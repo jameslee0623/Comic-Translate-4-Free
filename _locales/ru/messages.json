@@ -32,15 +32,6 @@
   "automation": {
     "message": "Автоматизация"
   },
-  "azure_key": {
-    "message": "Ключ API Azure"
-  },
-  "azure_region": {
-    "message": "Регион Azure"
-  },
-  "azure_region_ph": {
-    "message": "например, japaneast"
-  },
   "backend": {
     "message": "Движок перевода"
   },
@@ -55,9 +46,6 @@
   "backend_google_note": {
     "message": "Google не нужен ни ключ, ни настройка.",
     "description": "Note shown only when Google is the selected engine"
-  },
-  "backend_azure_opt": {
-    "message": "Azure Translator (требуется ключ)"
   },
   "backend_google_opt": {
     "message": "Google Translator (без ключа)"
@@ -87,9 +75,6 @@
   },
   "cancel_other_tab": {
     "message": "Отменить другую вкладку"
-  },
-  "check_azure": {
-    "message": "Проверить соединение с Azure"
   },
   "check_lmstudio": {
     "message": "Проверить соединение с LM Studio"
@@ -339,9 +324,6 @@
   "required_badge": {
     "message": "обязательно"
   },
-  "reset_azure_notice": {
-    "message": "Reset Azure notice"
-  },
   "reset_gemini_setup": {
     "message": "Reset Gemini setup"
   },
@@ -499,36 +481,6 @@
   "check_gemini": {
     "message": "Проверить соединение с Gemini"
   },
-  "azure_retire_title": {
-    "message": "Azure скоро будет отключён"
-  },
-  "azure_retire_body": {
-    "message": "Используйте Gemini для лучшего перевода. Azure будет удалён в будущей версии."
-  },
-  "azure_retire_step1": {
-    "message": "Откройте Google AI Studio и создайте ключ API."
-  },
-  "azure_retire_step2": {
-    "message": "Скопируйте ключ."
-  },
-  "azure_retire_step3": {
-    "message": "Вставьте его в поле «Ключ API Gemini» в настройках и нажмите «Проверить соединение с Gemini»."
-  },
-  "azure_retire_step4": {
-    "message": "Выберите Gemini в качестве движка перевода."
-  },
-  "azure_retire_get_key": {
-    "message": "Получить ключ Gemini"
-  },
-  "azure_retire_dismiss": {
-    "message": "Больше не показывать"
-  },
-  "azure_retire_close": {
-    "message": "Закрыть"
-  },
-  "azure_retire_open_settings": {
-    "message": "Открыть настройки"
-  },
   "pro_title": {
     "message": "Pro"
   },
@@ -540,6 +492,12 @@
   },
   "pro_usage": {
     "message": "Today"
+  },
+  "pro_free_usage": {
+    "message": "Бесплатно: $1 / $2 автоизображений сегодня"
+  },
+  "pro_unlimited": {
+    "message": "Pro — безлимитный автоперевод и предперевод"
   },
   "pro_key": {
     "message": "License key"
@@ -639,5 +597,26 @@
   "promo_title_holiday_season_2027": {
     "message": "Праздничный сезон — скидка $1% на Pro",
     "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "gemini_setup_step1": {
+    "message": "Откройте Google AI Studio и создайте ключ API."
+  },
+  "gemini_setup_step2": {
+    "message": "Скопируйте ключ."
+  },
+  "gemini_setup_step3": {
+    "message": "Вставьте его в поле «Ключ API Gemini» в настройках и нажмите «Проверить соединение с Gemini»."
+  },
+  "gemini_setup_step4": {
+    "message": "Выберите Gemini в качестве движка перевода."
+  },
+  "gemini_setup_get_key": {
+    "message": "Получить ключ Gemini"
+  },
+  "gemini_setup_dismiss": {
+    "message": "Больше не показывать"
+  },
+  "gemini_setup_close": {
+    "message": "Закрыть"
   }
 }

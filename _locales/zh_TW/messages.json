@@ -20,15 +20,6 @@
   "automation": {
     "message": "自動化"
   },
-  "azure_key": {
-    "message": "Azure API 金鑰"
-  },
-  "azure_region": {
-    "message": "Azure 區域"
-  },
-  "azure_region_ph": {
-    "message": "例如 japaneast"
-  },
   "backend": {
     "message": "翻譯引擎"
   },
@@ -44,9 +35,6 @@
     "message": "Google 不需要金鑰，也不需要設定。",
     "description": "Note shown only when Google is the selected engine"
   },
-  "backend_azure_opt": {
-    "message": "Azure Translator（需要金鑰）"
-  },
   "backend_google_opt": {
     "message": "Google Translator（無需金鑰）"
   },
@@ -61,9 +49,6 @@
   },
   "cancel_other_tab": {
     "message": "取消其他分頁"
-  },
-  "check_azure": {
-    "message": "檢查 Azure 連線"
   },
   "check_lmstudio": {
     "message": "檢查 LM Studio 連線"
@@ -211,9 +196,6 @@
   },
   "required_badge": {
     "message": "必要"
-  },
-  "reset_azure_notice": {
-    "message": "Reset Azure notice"
   },
   "reset_gemini_setup": {
     "message": "Reset Gemini setup"
@@ -499,36 +481,6 @@
   "check_gemini": {
     "message": "檢查 Gemini 連線"
   },
-  "azure_retire_title": {
-    "message": "Azure 即將停用"
-  },
-  "azure_retire_body": {
-    "message": "請改用 Gemini 以獲得更好的翻譯。Azure 將在未來版本中移除。"
-  },
-  "azure_retire_step1": {
-    "message": "開啟 Google AI Studio 並建立一個 API 金鑰。"
-  },
-  "azure_retire_step2": {
-    "message": "複製該金鑰。"
-  },
-  "azure_retire_step3": {
-    "message": "將其貼到設定中的「Gemini API 金鑰」欄位，然後點選「檢查 Gemini 連線」。"
-  },
-  "azure_retire_step4": {
-    "message": "將翻譯引擎選擇為 Gemini。"
-  },
-  "azure_retire_get_key": {
-    "message": "取得 Gemini 金鑰"
-  },
-  "azure_retire_dismiss": {
-    "message": "不再顯示"
-  },
-  "azure_retire_close": {
-    "message": "關閉"
-  },
-  "azure_retire_open_settings": {
-    "message": "開啟設定"
-  },
   "pro_title": {
     "message": "Pro"
   },
@@ -540,6 +492,12 @@
   },
   "pro_usage": {
     "message": "Today"
+  },
+  "pro_free_usage": {
+    "message": "免費：今日自動圖片 $1 / $2"
+  },
+  "pro_unlimited": {
+    "message": "Pro — 自動翻譯和預翻譯無限次使用"
   },
   "pro_key": {
     "message": "License key"
@@ -639,5 +597,26 @@
   "promo_title_holiday_season_2027": {
     "message": "節日季 — Pro $1% 折扣",
     "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "gemini_setup_step1": {
+    "message": "開啟 Google AI Studio 並建立一個 API 金鑰。"
+  },
+  "gemini_setup_step2": {
+    "message": "複製該金鑰。"
+  },
+  "gemini_setup_step3": {
+    "message": "將其貼到設定中的「Gemini API 金鑰」欄位，然後點選「檢查 Gemini 連線」。"
+  },
+  "gemini_setup_step4": {
+    "message": "將翻譯引擎選擇為 Gemini。"
+  },
+  "gemini_setup_get_key": {
+    "message": "取得 Gemini 金鑰"
+  },
+  "gemini_setup_dismiss": {
+    "message": "不再顯示"
+  },
+  "gemini_setup_close": {
+    "message": "關閉"
   }
 }

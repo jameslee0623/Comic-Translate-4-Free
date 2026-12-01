@@ -32,15 +32,6 @@
   "automation": {
     "message": "ऑटोमेशन"
   },
-  "azure_key": {
-    "message": "Azure API की"
-  },
-  "azure_region": {
-    "message": "Azure रीजन"
-  },
-  "azure_region_ph": {
-    "message": "जैसे japaneast"
-  },
   "backend": {
     "message": "अनुवाद इंजन"
   },
@@ -55,9 +46,6 @@
   "backend_google_note": {
     "message": "Google के लिए न तो कुंजी चाहिए, न ही कोई सेटअप।",
     "description": "Note shown only when Google is the selected engine"
-  },
-  "backend_azure_opt": {
-    "message": "Azure Translator (की ज़रूरी)"
   },
   "backend_google_opt": {
     "message": "Google Translator (बिना की)"
@@ -87,9 +75,6 @@
   },
   "cancel_other_tab": {
     "message": "दूसरा टैब रद्द करें"
-  },
-  "check_azure": {
-    "message": "Azure कनेक्शन जांचें"
   },
   "check_lmstudio": {
     "message": "LM Studio कनेक्शन जांचें"
@@ -339,9 +324,6 @@
   "required_badge": {
     "message": "ज़रूरी"
   },
-  "reset_azure_notice": {
-    "message": "Reset Azure notice"
-  },
   "reset_gemini_setup": {
     "message": "Reset Gemini setup"
   },
@@ -499,36 +481,6 @@
   "check_gemini": {
     "message": "Gemini कनेक्शन जांचें"
   },
-  "azure_retire_title": {
-    "message": "Azure जल्द बंद हो रहा है"
-  },
-  "azure_retire_body": {
-    "message": "बेहतर अनुवाद के लिए Gemini का उपयोग करें। Azure को भविष्य के संस्करण में हटा दिया जाएगा।"
-  },
-  "azure_retire_step1": {
-    "message": "Google AI Studio खोलें और एक API कुंजी बनाएँ।"
-  },
-  "azure_retire_step2": {
-    "message": "कुंजी कॉपी करें।"
-  },
-  "azure_retire_step3": {
-    "message": "इसे सेटिंग में Gemini API की फ़ील्ड में चिपकाएँ, फिर Gemini कनेक्शन जांचें पर क्लिक करें।"
-  },
-  "azure_retire_step4": {
-    "message": "अनुवाद इंजन के रूप में Gemini चुनें।"
-  },
-  "azure_retire_get_key": {
-    "message": "Gemini कुंजी प्राप्त करें"
-  },
-  "azure_retire_dismiss": {
-    "message": "फिर से न दिखाएँ"
-  },
-  "azure_retire_close": {
-    "message": "बंद करें"
-  },
-  "azure_retire_open_settings": {
-    "message": "सेटिंग खोलें"
-  },
   "pro_title": {
     "message": "Pro"
   },
@@ -540,6 +492,12 @@
   },
   "pro_usage": {
     "message": "Today"
+  },
+  "pro_free_usage": {
+    "message": "मुफ़्त: आज $1 / $2 ऑटो छवियाँ"
+  },
+  "pro_unlimited": {
+    "message": "Pro — असीमित ऑटो-ट्रांसलेट और प्री-ट्रांसलेट"
   },
   "pro_key": {
     "message": "License key"
@@ -639,5 +597,26 @@
   "promo_title_holiday_season_2027": {
     "message": "छुट्टियों का मौसम — Pro पर $1% छूट",
     "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "gemini_setup_step1": {
+    "message": "Google AI Studio खोलें और एक API कुंजी बनाएँ।"
+  },
+  "gemini_setup_step2": {
+    "message": "कुंजी कॉपी करें।"
+  },
+  "gemini_setup_step3": {
+    "message": "इसे सेटिंग में Gemini API की फ़ील्ड में चिपकाएँ, फिर Gemini कनेक्शन जांचें पर क्लिक करें।"
+  },
+  "gemini_setup_step4": {
+    "message": "अनुवाद इंजन के रूप में Gemini चुनें।"
+  },
+  "gemini_setup_get_key": {
+    "message": "Gemini कुंजी प्राप्त करें"
+  },
+  "gemini_setup_dismiss": {
+    "message": "फिर से न दिखाएँ"
+  },
+  "gemini_setup_close": {
+    "message": "बंद करें"
   }
 }

@@ -20,15 +20,6 @@
   "automation": {
     "message": "Otomatisasi"
   },
-  "azure_key": {
-    "message": "Kunci API Azure"
-  },
-  "azure_region": {
-    "message": "Wilayah Azure"
-  },
-  "azure_region_ph": {
-    "message": "mis. japaneast"
-  },
   "backend": {
     "message": "Mesin penerjemah"
   },
@@ -44,9 +35,6 @@
     "message": "Google tidak butuh kunci maupun pengaturan.",
     "description": "Note shown only when Google is the selected engine"
   },
-  "backend_azure_opt": {
-    "message": "Azure Translator (perlu kunci API)"
-  },
   "backend_google_opt": {
     "message": "Google Translator (tanpa kunci)"
   },
@@ -61,9 +49,6 @@
   },
   "cancel_other_tab": {
     "message": "Batalkan tab lain"
-  },
-  "check_azure": {
-    "message": "Periksa koneksi Azure"
   },
   "check_lmstudio": {
     "message": "Periksa koneksi LM Studio"
@@ -211,9 +196,6 @@
   },
   "required_badge": {
     "message": "wajib"
-  },
-  "reset_azure_notice": {
-    "message": "Reset Azure notice"
   },
   "reset_gemini_setup": {
     "message": "Reset Gemini setup"
@@ -499,36 +481,6 @@
   "check_gemini": {
     "message": "Periksa koneksi Gemini"
   },
-  "azure_retire_title": {
-    "message": "Azure akan dihentikan"
-  },
-  "azure_retire_body": {
-    "message": "Gunakan Gemini untuk terjemahan yang lebih baik. Azure akan dihapus pada versi mendatang."
-  },
-  "azure_retire_step1": {
-    "message": "Buka Google AI Studio dan buat kunci API."
-  },
-  "azure_retire_step2": {
-    "message": "Salin kunci tersebut."
-  },
-  "azure_retire_step3": {
-    "message": "Tempelkan ke kolom Kunci API Gemini di Pengaturan, lalu klik Periksa koneksi Gemini."
-  },
-  "azure_retire_step4": {
-    "message": "Pilih Gemini sebagai mesin penerjemah."
-  },
-  "azure_retire_get_key": {
-    "message": "Dapatkan kunci Gemini"
-  },
-  "azure_retire_dismiss": {
-    "message": "Jangan tampilkan lagi"
-  },
-  "azure_retire_close": {
-    "message": "Tutup"
-  },
-  "azure_retire_open_settings": {
-    "message": "Buka Pengaturan"
-  },
   "pro_title": {
     "message": "Pro"
   },
@@ -540,6 +492,12 @@
   },
   "pro_usage": {
     "message": "Today"
+  },
+  "pro_free_usage": {
+    "message": "Gratis: $1 / $2 gambar otomatis hari ini"
+  },
+  "pro_unlimited": {
+    "message": "Pro — terjemahan otomatis dan pra-terjemahan tanpa batas"
   },
   "pro_key": {
     "message": "License key"
@@ -639,5 +597,26 @@
   "promo_title_holiday_season_2027": {
     "message": "Musim Liburan — Diskon $1% untuk Pro",
     "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "gemini_setup_step1": {
+    "message": "Buka Google AI Studio dan buat kunci API."
+  },
+  "gemini_setup_step2": {
+    "message": "Salin kunci tersebut."
+  },
+  "gemini_setup_step3": {
+    "message": "Tempelkan ke kolom Kunci API Gemini di Pengaturan, lalu klik Periksa koneksi Gemini."
+  },
+  "gemini_setup_step4": {
+    "message": "Pilih Gemini sebagai mesin penerjemah."
+  },
+  "gemini_setup_get_key": {
+    "message": "Dapatkan kunci Gemini"
+  },
+  "gemini_setup_dismiss": {
+    "message": "Jangan tampilkan lagi"
+  },
+  "gemini_setup_close": {
+    "message": "Tutup"
   }
 }

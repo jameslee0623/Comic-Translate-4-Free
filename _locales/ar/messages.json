@@ -32,15 +32,6 @@
   "automation": {
     "message": "الأتمتة"
   },
-  "azure_key": {
-    "message": "مفتاح Azure API"
-  },
-  "azure_region": {
-    "message": "منطقة Azure"
-  },
-  "azure_region_ph": {
-    "message": "مثال: japaneast"
-  },
   "backend": {
     "message": "محرك الترجمة"
   },
@@ -55,9 +46,6 @@
   "backend_google_note": {
     "message": "Google لا يحتاج إلى مفتاح ولا إلى إعداد.",
     "description": "Note shown only when Google is the selected engine"
-  },
-  "backend_azure_opt": {
-    "message": "Azure Translator (يتطلب مفتاحًا)"
   },
   "backend_google_opt": {
     "message": "Google Translator (بلا مفتاح)"
@@ -87,9 +75,6 @@
   },
   "cancel_other_tab": {
     "message": "إلغاء التبويب الآخر"
-  },
-  "check_azure": {
-    "message": "اختبار اتصال Azure"
   },
   "check_lmstudio": {
     "message": "اختبار اتصال LM Studio"
@@ -339,9 +324,6 @@
   "required_badge": {
     "message": "مطلوب"
   },
-  "reset_azure_notice": {
-    "message": "Reset Azure notice"
-  },
   "reset_gemini_setup": {
     "message": "Reset Gemini setup"
   },
@@ -499,36 +481,6 @@
   "check_gemini": {
     "message": "اختبار اتصال Gemini"
   },
-  "azure_retire_title": {
-    "message": "سيتم إيقاف Azure"
-  },
-  "azure_retire_body": {
-    "message": "استخدم Gemini لترجمات أفضل. ستتم إزالة Azure في إصدار مستقبلي."
-  },
-  "azure_retire_step1": {
-    "message": "افتح Google AI Studio وأنشئ مفتاح API."
-  },
-  "azure_retire_step2": {
-    "message": "انسخ المفتاح."
-  },
-  "azure_retire_step3": {
-    "message": "الصقه في حقل «مفتاح Gemini API» في الإعدادات، ثم انقر على «اختبار اتصال Gemini»."
-  },
-  "azure_retire_step4": {
-    "message": "اختر Gemini كمحرك للترجمة."
-  },
-  "azure_retire_get_key": {
-    "message": "الحصول على مفتاح Gemini"
-  },
-  "azure_retire_dismiss": {
-    "message": "عدم الإظهار مجددًا"
-  },
-  "azure_retire_close": {
-    "message": "إغلاق"
-  },
-  "azure_retire_open_settings": {
-    "message": "فتح الإعدادات"
-  },
   "pro_title": {
     "message": "Pro"
   },
@@ -540,6 +492,12 @@
   },
   "pro_usage": {
     "message": "Today"
+  },
+  "pro_free_usage": {
+    "message": "مجاني: $1 / $2 صورة تلقائية اليوم"
+  },
+  "pro_unlimited": {
+    "message": "Pro — ترجمة تلقائية وترجمة مسبقة غير محدودة"
   },
   "pro_key": {
     "message": "License key"
@@ -639,5 +597,26 @@
   "promo_title_holiday_season_2027": {
     "message": "موسم العطلات — خصم $1% على Pro",
     "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "gemini_setup_step1": {
+    "message": "افتح Google AI Studio وأنشئ مفتاح API."
+  },
+  "gemini_setup_step2": {
+    "message": "انسخ المفتاح."
+  },
+  "gemini_setup_step3": {
+    "message": "الصقه في حقل «مفتاح Gemini API» في الإعدادات، ثم انقر على «اختبار اتصال Gemini»."
+  },
+  "gemini_setup_step4": {
+    "message": "اختر Gemini كمحرك للترجمة."
+  },
+  "gemini_setup_get_key": {
+    "message": "الحصول على مفتاح Gemini"
+  },
+  "gemini_setup_dismiss": {
+    "message": "عدم الإظهار مجددًا"
+  },
+  "gemini_setup_close": {
+    "message": "إغلاق"
   }
 }

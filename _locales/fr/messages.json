@@ -20,15 +20,6 @@
   "automation": {
     "message": "Automatisation"
   },
-  "azure_key": {
-    "message": "Clé API Azure"
-  },
-  "azure_region": {
-    "message": "Région Azure"
-  },
-  "azure_region_ph": {
-    "message": "p. ex. japaneast"
-  },
   "backend": {
     "message": "Moteur de traduction"
   },
@@ -44,9 +35,6 @@
     "message": "Google n'a besoin ni de clé ni de configuration.",
     "description": "Note shown only when Google is the selected engine"
   },
-  "backend_azure_opt": {
-    "message": "Azure Translator (clé requise)"
-  },
   "backend_google_opt": {
     "message": "Google Translator (sans clé)"
   },
@@ -61,9 +49,6 @@
   },
   "cancel_other_tab": {
     "message": "Annuler l'autre onglet"
-  },
-  "check_azure": {
-    "message": "Vérifier la connexion Azure"
   },
   "check_lmstudio": {
     "message": "Vérifier la connexion LM Studio"
@@ -211,9 +196,6 @@
   },
   "required_badge": {
     "message": "requis"
-  },
-  "reset_azure_notice": {
-    "message": "Reset Azure notice"
   },
   "reset_gemini_setup": {
     "message": "Reset Gemini setup"
@@ -499,36 +481,6 @@
   "check_gemini": {
     "message": "Vérifier la connexion Gemini"
   },
-  "azure_retire_title": {
-    "message": "Azure va être retiré"
-  },
-  "azure_retire_body": {
-    "message": "Utilisez Gemini pour de meilleures traductions. Azure sera supprimé dans une prochaine version."
-  },
-  "azure_retire_step1": {
-    "message": "Ouvrez Google AI Studio et créez une clé API."
-  },
-  "azure_retire_step2": {
-    "message": "Copiez la clé."
-  },
-  "azure_retire_step3": {
-    "message": "Collez-la dans le champ « Clé API Gemini » des paramètres, puis cliquez sur « Vérifier la connexion Gemini »."
-  },
-  "azure_retire_step4": {
-    "message": "Choisissez Gemini comme moteur de traduction."
-  },
-  "azure_retire_get_key": {
-    "message": "Obtenir une clé Gemini"
-  },
-  "azure_retire_dismiss": {
-    "message": "Ne plus afficher"
-  },
-  "azure_retire_close": {
-    "message": "Fermer"
-  },
-  "azure_retire_open_settings": {
-    "message": "Ouvrir les paramètres"
-  },
   "pro_title": {
     "message": "Pro"
   },
@@ -540,6 +492,12 @@
   },
   "pro_usage": {
     "message": "Today"
+  },
+  "pro_free_usage": {
+    "message": "Gratuit : $1 / $2 images automatiques aujourd'hui"
+  },
+  "pro_unlimited": {
+    "message": "Pro — traduction automatique et pré-traduction illimitées"
   },
   "pro_key": {
     "message": "License key"
@@ -639,5 +597,26 @@
   "promo_title_holiday_season_2027": {
     "message": "Fêtes de fin d'année — $1 % de réduction sur Pro",
     "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "gemini_setup_step1": {
+    "message": "Ouvrez Google AI Studio et créez une clé API."
+  },
+  "gemini_setup_step2": {
+    "message": "Copiez la clé."
+  },
+  "gemini_setup_step3": {
+    "message": "Collez-la dans le champ « Clé API Gemini » des paramètres, puis cliquez sur « Vérifier la connexion Gemini »."
+  },
+  "gemini_setup_step4": {
+    "message": "Choisissez Gemini comme moteur de traduction."
+  },
+  "gemini_setup_get_key": {
+    "message": "Obtenir une clé Gemini"
+  },
+  "gemini_setup_dismiss": {
+    "message": "Ne plus afficher"
+  },
+  "gemini_setup_close": {
+    "message": "Fermer"
   }
 }

@@ -20,15 +20,6 @@
   "automation": {
     "message": "Tự động hóa"
   },
-  "azure_key": {
-    "message": "Khóa API Azure"
-  },
-  "azure_region": {
-    "message": "Vùng Azure"
-  },
-  "azure_region_ph": {
-    "message": "ví dụ: japaneast"
-  },
   "backend": {
     "message": "Công cụ dịch"
   },
@@ -44,9 +35,6 @@
     "message": "Google không cần khóa và không cần cài đặt.",
     "description": "Note shown only when Google is the selected engine"
   },
-  "backend_azure_opt": {
-    "message": "Azure Translator (cần khóa)"
-  },
   "backend_google_opt": {
     "message": "Google Translator (không cần khóa)"
   },
@@ -61,9 +49,6 @@
   },
   "cancel_other_tab": {
     "message": "Hủy tab khác"
-  },
-  "check_azure": {
-    "message": "Kiểm tra kết nối Azure"
   },
   "check_lmstudio": {
     "message": "Kiểm tra kết nối LM Studio"
@@ -211,9 +196,6 @@
   },
   "required_badge": {
     "message": "bắt buộc"
-  },
-  "reset_azure_notice": {
-    "message": "Reset Azure notice"
   },
   "reset_gemini_setup": {
     "message": "Reset Gemini setup"
@@ -499,36 +481,6 @@
   "check_gemini": {
     "message": "Kiểm tra kết nối Gemini"
   },
-  "azure_retire_title": {
-    "message": "Azure sắp bị ngừng"
-  },
-  "azure_retire_body": {
-    "message": "Hãy dùng Gemini để có bản dịch tốt hơn. Azure sẽ bị gỡ bỏ trong phiên bản tương lai."
-  },
-  "azure_retire_step1": {
-    "message": "Mở Google AI Studio và tạo khóa API."
-  },
-  "azure_retire_step2": {
-    "message": "Sao chép khóa."
-  },
-  "azure_retire_step3": {
-    "message": "Dán khóa vào ô Khóa API Gemini trong Cài đặt, rồi bấm Kiểm tra kết nối Gemini."
-  },
-  "azure_retire_step4": {
-    "message": "Chọn Gemini làm công cụ dịch."
-  },
-  "azure_retire_get_key": {
-    "message": "Lấy khóa Gemini"
-  },
-  "azure_retire_dismiss": {
-    "message": "Không hiển thị lại"
-  },
-  "azure_retire_close": {
-    "message": "Đóng"
-  },
-  "azure_retire_open_settings": {
-    "message": "Mở Cài đặt"
-  },
   "pro_title": {
     "message": "Pro"
   },
@@ -540,6 +492,12 @@
   },
   "pro_usage": {
     "message": "Today"
+  },
+  "pro_free_usage": {
+    "message": "Miễn phí: $1 / $2 ảnh tự động hôm nay"
+  },
+  "pro_unlimited": {
+    "message": "Pro — dịch tự động và dịch trước không giới hạn"
   },
   "pro_key": {
     "message": "License key"
@@ -639,5 +597,26 @@
   "promo_title_holiday_season_2027": {
     "message": "Mùa lễ hội — Giảm $1% Pro",
     "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "gemini_setup_step1": {
+    "message": "Mở Google AI Studio và tạo khóa API."
+  },
+  "gemini_setup_step2": {
+    "message": "Sao chép khóa."
+  },
+  "gemini_setup_step3": {
+    "message": "Dán khóa vào ô Khóa API Gemini trong Cài đặt, rồi bấm Kiểm tra kết nối Gemini."
+  },
+  "gemini_setup_step4": {
+    "message": "Chọn Gemini làm công cụ dịch."
+  },
+  "gemini_setup_get_key": {
+    "message": "Lấy khóa Gemini"
+  },
+  "gemini_setup_dismiss": {
+    "message": "Không hiển thị lại"
+  },
+  "gemini_setup_close": {
+    "message": "Đóng"
   }
 }
