@@ -4,13 +4,12 @@
 import { translateBlocks } from './translators.js';
 
 self.onmessage = async (e) => {
-  const { blocks, settings } = e.data;
-  // Deadline signal: the worker used to pass null, so Google/Azure fetch
+  // Deadline signal: the worker used to pass null, so a fetch
   // had no abort signal and no timeout — a stalled backend hung the pill
   // forever. Abort at 30s, matching the Chrome path's abortController.
   // The abort is a failover trigger now, not a kill: translateBlocks
   // rescues onto a fresh signal when the abort wasn't a user cancel.
-  // The deadlineMs arg only caps LM Studio; this signal caps Google/Azure
+  // The deadlineMs arg only caps LM Studio; this signal caps Google
   // too. The message below derives from DEADLINE_MS so it can't drift
   // from the value again.
   // 30s is an app-chosen stall budget, not a server/API limit: it matches
@@ -24,6 +23,10 @@ self.onmessage = async (e) => {
   const ctrl = new AbortController();
   const deadlineId = setTimeout(() => ctrl.abort(), DEADLINE_MS);
   try {
+    // TR-6: the destructure used to sit outside the try, so a null message
+    // crashed with no error reply. Inside the try it posts {ok:false}
+    // like every other failure.
+    const { blocks, settings } = e.data;
     // Forward failover notices so the SW can show a pill and log the line.
     const onProgress = (p) => {
       if (p && p.failoverFrom && p.failoverTo) {

@@ -19,7 +19,7 @@ function tlog(line) { try { if (_translateLog) _translateLog(line); } catch {} }
 // backend, what happened, which retry, how long the wait is. Status is a
 // number (HTTP) or 'network'.
 function plainRetryLine(backend, attempt, total, status, waitMs) {
-  const label = backend === 'google' ? 'Google' : backend === 'gemini' ? 'Gemini' : backend === 'azure' ? 'Azure' : backend === 'lmstudio' ? 'LM Studio' : backend;
+  const label = backend === 'google' ? 'Google' : backend === 'gemini' ? 'Gemini' : backend === 'lmstudio' ? 'LM Studio' : backend;
   const why = status === 'network' ? 'network error' : status === 429 ? 'rate-limited (429)' : status === 408 ? 'timed out (408)' : (typeof status === 'number' && status >= 500) ? `server error (${status})` : `HTTP ${status}`;
   return `  ${label} ${why} — retry ${attempt} of ${total}, waiting ${(waitMs / 1000).toFixed(1)}s.`;
 }
@@ -66,10 +66,9 @@ function retryAfterMs(resp) {
   return null;
 }
 
-// Retry-After, plus the millisecond variant some Azure services send
-// (retry-after-ms). Returns ms, or null. The header path is kept even
-// though it is unverified for Azure Translator / Gemini: whichever
-// header is present wins, and the blind backoff is the fallback.
+// Retry-After, plus the millisecond variant (retry-after-ms). Returns ms,
+// or null. Whichever header is present wins, and the blind backoff is the
+// fallback.
 function retryAfterMsAny(resp) {
   const ra = retryAfterMs(resp);
   let ms = null;
@@ -92,7 +91,7 @@ function logRateLimitHeaders(resp, backend) {
       const v = resp.headers.get(name);
       if (v != null && String(v).trim() !== '') parts.push(`${name}=${v}`);
     }
-    if (parts.length) tlog(`  ${backend === 'gemini' ? 'Gemini' : backend === 'google' ? 'Google' : backend === 'azure' ? 'Azure' : backend} rate-limit info: ${parts.join(' ')}`);
+    if (parts.length) tlog(`  ${backend === 'gemini' ? 'Gemini' : backend === 'google' ? 'Google' : backend} rate-limit info: ${parts.join(' ')}`);
   } catch {}
 }
 
@@ -116,7 +115,7 @@ function mapHttpStatus(status, backend) {
 
 // Parse an error body once. Returns { code, message, status } (any field
 // may be null) — the callers surface code/message, never the raw slice
-// alone. Accepts both {error:{code,message,status}} (Azure/Gemini) and a
+// alone. Accepts both {error:{code,message,status}} (Gemini) and a
 // bare {code,message} shape.
 function parseErrorBody(text) {
   const out = { code: null, message: null, status: null };
@@ -280,7 +279,7 @@ function applySourceLanguageGuard(out, texts, settings, backend) {
 // NOTE: the old "10-min timeout per attempt; 2 retries with 2s/6s backoff"
 // line was stale and is corrected here — the code caps each attempt at 60s
 // (see the Math.min(60000, remaining) timer) and the whole call at
-// deadlineMs (default 30s), with up to 3 retries on backoffs [1000, 2000,
+// deadlineAt (default 30s), with up to 3 retries on backoffs [1000, 2000,
 // 4000]ms, on network errors and 5xx only (4xx are not retried).
 
 // LM Studio host permission check. Manifest covers localhost/127.0.0.1
@@ -327,22 +326,29 @@ export async function ensureLmStudioHostAccess(url) {
     throw err;
   }
 }
-// deadlineMs caps the TOTAL wall time across attempts + backoffs (default
-// 30s — matching the Firefox worker deadline and Chrome's translate
-// abort, so a hung server can't hold the worker past its kill). Callers
-// thread their own deadline: the SW passes 30s on both browser paths.
+// deadlineAt caps the TOTAL wall time across attempts + backoffs (an
+// absolute Date.now() clock, computed once per lmStudio() call — TR-1 —
+// so sequential discover + chat calls share one budget instead of each
+// restarting the clock; default 30s when null, matching the Firefox
+// worker deadline and Chrome's translate abort, so a hung server can't
+// hold the worker past its kill). Callers thread their own deadline:
+// the SW passes 30s on both browser paths.
 // The 30s value is an app-chosen budget, not a server/API limit: it is
 // sized so stall (30s) + rescue failover (20s) still fits under the
 // caller's 60s backstop (TRANSLATE_BACKSTOP_MS in service-worker.js).
-async function lmStudioFetch(url, opts, signal, label, deadlineMs = 30000) {
-  const deadline = Date.now() + deadlineMs;
+async function lmStudioFetch(url, opts, signal, label, deadlineAt = null) {
+  // One absolute deadline for the whole LM Studio call (TR-1): callers pass
+  // the deadline computed once in lmStudio(), so sequential discover + chat
+  // calls share one budget instead of each restarting a fresh 15s clock.
+  // Null keeps the old 30s default for direct callers.
+  const deadline = deadlineAt ?? Date.now() + 30000;
   // Retry backoff between LM Studio attempts: waits for a flaky local
   // server / transient network error to clear. No event exists for "the
   // server recovered", so a timed wait is the only option. This is the
   // one backoff in this file that is budget-safe: the wait is capped at
   // the remaining deadline (Math.min below), so retries can never eat
   // time reserved for failover — copy this pattern, don't copy the
-  // Google/Azure/Gemini delays. TODO: the 1000/2000/4000 values have no
+  // Google/Gemini delays. TODO: the 1000/2000/4000 values have no
   // measured basis or API contract in the code — conventional exponential
   // backoff; verify whether a shorter first delay would fail over sooner.
   const backoffs = [1000, 2000, 4000];
@@ -392,6 +398,14 @@ async function lmStudioFetch(url, opts, signal, label, deadlineMs = 30000) {
       if (resp.status === 408) retries408++;
       if ((resp.status === 429 || resp.status === 408 || (resp.status >= 500 && resp.status < 600)) && attempt < backoffs.length) {
         const ra = resp.status === 429 ? retryAfterMsAny(resp) : null;
+        // TR-3: like Google/Gemini, a Retry-After longer than
+        // RETRY_AFTER_MAX_MS means the server is down for a while — break
+        // out at once and fail over instead of sleeping out the budget.
+        if (ra != null && ra > RETRY_AFTER_MAX_MS) {
+          typeof tlog === 'function' && tlog(`  LM Studio asked to wait ${(ra / 1000).toFixed(1)}s — too long, failing over instead.`);
+          lastErr = new Error(`LM Studio: HTTP 429 from ${label} (Retry-After ${(ra / 1000).toFixed(1)}s — too long, failing over instead)`);
+          break;
+        }
         if (ra != null) pendingWait = ra;
         lastErr = new Error(`LM Studio: HTTP ${resp.status} from ${label} (retrying)`);
         typeof tlog === 'function' && tlog(plainRetryLine('lmstudio', attempt + 1, backoffs.length, resp.status, pendingWait != null ? pendingWait : backoffs[attempt]));
@@ -617,228 +631,6 @@ async function googlePerText(texts, src, dst, signal, deadlineAt) {
   return out;
 }
 
-function azureLang(code) {
-  // Same language, different code per backend (Google-style -> Azure).
-  // ku is a semantic trap: Google's ku is Kurmanji, Azure's ku is Central
-  // Kurdish (Sorani) — the mapping is mandatory, not cosmetic.
-  // Source of truth for the 114 codes: TARGET_LANGS in shared/settings.js.
-  // Verified against https://learn.microsoft.com/en-us/azure/ai-services/translator/language-support
-  const m = {
-    'zh-CN': 'zh-Hans', 'zh-TW': 'zh-Hant',
-    pt: 'pt-pt', 'pt-BR': 'pt', 'pt-PT': 'pt-pt', 'fr-CA': 'fr-ca',
-    sr: 'sr-Cyrl', mn: 'mn-Cyrl',
-    ny: 'nya', lg: 'lug', rn: 'run',
-    ku: 'kmr', ckb: 'ku',
-  };
-  const mapped = m[code] || code;
-  // Safety net: if TARGET_LANGS gains a code Azure doesn't support, fail
-  // fast with a clear message instead of sending a bad code (HTTP 400).
-  if (!AZURE_SUPPORTED.has(mapped.toLowerCase())) {
-    throw new Error(`Azure Translator does not support language "${code}" — pick Google or LM Studio for this target`);
-  }
-  return mapped;
-}
-
-// Azure Cloud Text-translation codes (lowercased). All 114 TARGET_LANGS
-// codes map into this set via azureLang() above.
-const AZURE_SUPPORTED = new Set(
-  ('af sq am ar hy as az bn ba eu bho bs bg yue ca zh-Hans zh-Hant sn hr cs da ' +
-   'dv doi nl en et fj fil fi fr fr-ca gl ka de el gu ht ha he hi hu is ig id ' +
-   'ga it ja kn kk km rw gom ko ku kmr ky lo lv lt ln lug mk mai mg ms ml mt ' +
-   'mi mr mn-Cyrl mn-Mong my ne nb nya or ps fa pl pt pt-pt pa ro run ru sm ' +
-   'sr-Cyrl sr-Latn st nso tn sd si sk sl so es sw sv ta tt te th ti tr tk uk ' +
-   'ur ug uz vi cy xh yo zu').toLowerCase().split(' ')
-);
-
-async function azure(texts, settings, signal, deadlineAt) {
-  const key = (settings.azureKey || '').trim();
-  const region = (settings.azureRegion || '').trim();
-  if (!key) throw new Error('azure translator: API key not set — add it in Settings');
-  if (!region) throw new Error('azure translator: region not set — add it in Settings');
-  const to = azureLang(settings.targetLang);
-  // Send the source language when the user picked one: without `from`,
-  // Azure auto-detects, and short manga fragments (sound effects, 2–3
-  // kana) are exactly what auto-detect gets wrong. 'auto' stays omitted —
-  // that is the correct call then. azureLang() also maps the zh codes
-  // (zh-CN -> zh-Hans, zh-TW -> zh-Hant), same as for the target.
-  const from = settings.sourceLang && settings.sourceLang !== 'auto'
-    ? azureLang(settings.sourceLang) : null;
-  // The 25-text batches used to run one at a time; now 3 batches fly in
-  // parallel (official paid API — no rate-limit gentleness needed).
-  const batches = [];
-  for (let i = 0; i < texts.length; i += 25) batches.push(texts.slice(i, i + 25));
-  const out = new Array(batches.length);
-  let next = 0;
-  async function lane() {
-    for (;;) {
-      const bi = next++;
-      if (bi >= batches.length) return;
-      out[bi] = await azureBatch(batches[bi], key, region, to, from, signal, deadlineAt);
-    }
-  }
-  const lanes = [];
-  for (let k = 0; k < Math.min(3, batches.length); k++) lanes.push(lane());
-  await Promise.all(lanes);
-
-  async function azureBatch(batch, key, region, to, from, signal, deadlineAt) {
-    const url = `https://api.cognitive.microsofttranslator.com/translate?api-version=3.0&to=${encodeURIComponent(to)}` +
-      (from ? `&from=${encodeURIComponent(from)}` : '');
-    // Like the Google path: one throttled batch (429/5xx) must not kill the
-    // whole page. Retry with exponential backoff + jitter.
-    // 3 tries only (James 2026-11-26 — the old 10s third delay is gone):
-    // waits are 1500+4000 = 5.5s max, plus jitter (~7.1s). Every backoff
-    // is capped at the remaining budget, like lmStudioFetch
-    // (Math.min(wait, remaining)); when nothing remains the loop breaks
-    // out and fails over instead of sleeping. Retry-After is honoured on
-    // 429 (see retryAfterMs; retry-after-ms is read too). TODO: the
-    // 1500/4000 values are copied verbatim from Google with no
-    // Azure-specific basis — verify.
-    // One X-ClientTraceId per batch across retries, so Microsoft can
-    // correlate the attempts (it used to be regenerated per attempt).
-    const traceId = crypto.randomUUID();
-    const delays = [1500, 4000];
-    let resp = null, lastErr = null;
-    let timeoutRetries = 0, networkRetries = 0, retries408 = 0, retried401 = false;
-    for (let attempt = 0; attempt <= delays.length; attempt++) {
-      const remaining = remainingMs(deadlineAt);
-      if (remaining <= 0) { lastErr = lastErr || new Error('azure translator: translate timed out'); break; }
-      try {
-        resp = await fetchAttempt(url, {
-          method: 'POST',
-          headers: {
-            'Ocp-Apim-Subscription-Key': key,
-            'Ocp-Apim-Subscription-Region': region,
-            'Content-type': 'application/json',
-            'X-ClientTraceId': traceId,
-          },
-          body: JSON.stringify(batch.map(t => ({ text: t }))),
-        }, signal, Math.min(remaining, 15000));
-      } catch (e) {
-        if (signal && signal.aborted) throw Object.assign(new Error('cancelled'), { cancelled: true });
-        if (e && e.timedOut) {
-          lastErr = new Error('azure translator: attempt timed out after 15s');
-          resp = null;
-          if (timeoutRetries >= 1) break;
-          timeoutRetries++;
-          continue;
-        }
-        if (e && e.name === 'TypeError') {
-          if (isCorsTypeError(e)) {
-            throw new Error('azure translator: blocked by browser permissions (CORS/host permission)');
-          }
-          lastErr = new Error(`azure translator: network error (${classifyTypeError(e)}) — ${String(e.message || e).slice(0, 120)}`);
-          resp = null;
-          if (networkRetries >= 1) break;
-          networkRetries++;
-          const rem = remainingMs(deadlineAt);
-          if (rem <= 0) break;
-          tlog(plainRetryLine('azure', attempt + 1, delays.length, 'network', 1500));
-          await sleepAbortable(Math.min(1500, rem), signal);
-          continue;
-        }
-        lastErr = e;
-        resp = null;
-      }
-      if (resp && resp.ok) break;
-      if (resp && resp.redirected) {
-        throw new Error(`azure translator: redirected to ${resp.url}`);
-      }
-      if (resp) {
-        logRateLimitHeaders(resp, 'azure');
-        // 401001 on a new token is transient (Microsoft Q&A): retry once
-        // after ~2s; a second 401 is a genuinely bad key.
-        if (resp.status === 401 && !retried401) {
-          retried401 = true;
-          const rem = remainingMs(deadlineAt);
-          if (rem <= 0) break;
-          tlog('  Azure refused the key once (401) — retrying.');
-          await sleepAbortable(Math.min(2000, rem), signal);
-          resp = null;
-          continue;
-        }
-        // 403 trial quota exhausted: never retry, fail over at once.
-        if (resp.status === 403) {
-          const bodyPeek = await resp.text().catch(() => '');
-          const parsed = parseErrorBody(bodyPeek);
-          if (parsed.code && /^403/.test(parsed.code)) {
-            throw new Error(`azure translator: Azure free/trial translations used up (403)${parsed.message ? ' — ' + parsed.message.slice(0, 160) : ''}`);
-          }
-          // Body already consumed: keep the parsed message for the throw below.
-          resp._bodyText = bodyPeek;
-        }
-      }
-      if (resp && resp.status === 408) {
-        tlog('  Azure timed out (408).');
-        if (retries408 >= 1) break;
-        retries408++;
-      }
-      const retryable = !resp || resp.status === 429 || resp.status === 408 || resp.status >= 500;
-      if (!retryable || attempt === delays.length) break;
-      // Retry-After first (see googleRequest): on a 429 use the server's own
-      // wait; longer than RETRY_AFTER_MAX_MS means break out and fail over
-      // to Google instead of burning the budget waiting. retry-after-ms
-      // is read too (retryAfterMsAny) — whichever is present wins.
-      let wait;
-      if (resp && resp.status === 429) {
-        const ra = retryAfterMsAny(resp);
-        if (ra != null && ra > RETRY_AFTER_MAX_MS) {
-          typeof tlog === 'function' && tlog(`  Azure asked to wait ${(ra / 1000).toFixed(1)}s — too long, failing over instead.`);
-          break;
-        }
-        if (ra != null) wait = ra;
-      }
-      if (wait == null) wait = delays[attempt] + Math.random() * 800;
-      const rem = remainingMs(deadlineAt);
-      if (rem <= 0) break;
-      wait = Math.min(wait, rem);
-      typeof tlog === 'function' && tlog(plainRetryLine('azure', attempt + 1, delays.length, resp ? resp.status : 'network', Math.round(wait)));
-      await sleepAbortable(wait, signal);
-      resp = null;
-    }
-    if (!resp) throw lastErr || new Error('azure translator: network error — no response');
-    if (!resp.ok) {
-      const reqId = requestIdOf(resp);
-      const body = resp._bodyText != null ? resp._bodyText : await resp.text().catch(() => '');
-      const parsed = parseErrorBody(body);
-      const slice = (parsed.message || body).slice(0, 160);
-      if (resp.status === 401) {
-        throw new Error(`azure translator: Azure key not accepted (401) — check key/region in Settings${parsed.code ? ` (code ${parsed.code})` : ''}`);
-      }
-      if (resp.status === 403 && parsed.code && /^403/.test(parsed.code)) {
-        throw new Error(`azure translator: Azure free/trial translations used up (403)${slice ? ' — ' + slice : ''}`);
-      }
-      const mapped = mapHttpStatus(resp.status, 'azure translator');
-      const suffix = [slice, reqId ? `X-RequestId ${reqId}` : null].filter(Boolean).join(' ');
-      if (resp.status >= 500 && reqId) tlog(`  Azure server error (${resp.status}).`);
-      throw new Error(`${mapped || `azure translator: HTTP ${resp.status} after retries`}${parsed.code ? ` (code ${parsed.code})` : ''}${suffix ? ' — ' + suffix : ''}`);
-    }
-    const data = await readJsonChecked(resp, 'azure translator');
-    // 2.2.12: validate the reply length matches the batch. The old code
-    // built `r` from whatever Azure returned — if Azure returned fewer
-    // translations than the batch, the tail blocks silently got ''.
-    if (!Array.isArray(data) || data.length !== batch.length) {
-      throw new Error(`azure translator: reply has ${Array.isArray(data) ? data.length : 'non-array'} translations for a batch of ${batch.length}`);
-    }
-    const r = [];
-    for (let i = 0; i < data.length; i++) {
-      const d = data[i];
-      if (d && typeof d === 'object' && d.error) {
-        const em = d.error.message || d.error.code || '';
-        throw new Error(`azure translator: error for item ${i + 1} of ${data.length}${em ? ' — ' + String(em).slice(0, 160) : ''}`);
-      }
-      const text = d && typeof d === 'object' && Array.isArray(d.translations) && d.translations[0] && typeof d.translations[0].text === 'string'
-        ? d.translations[0].text : null;
-      if (text == null) {
-        throw new Error(`azure translator: empty translation for item ${i + 1} of ${data.length}`);
-      }
-      r.push(text);
-    }
-    return r;
-  }
-
-  return out.flat();
-}
-
 // Gemini (Google AI Studio, free tier): gemini-3.5-flash-lite, 500 requests
 // a day. One batched request for all texts — the same JSON-array contract as
 // LM Studio, so entries stay aligned. The prompt is the manga-aware one
@@ -972,7 +764,7 @@ async function gemini(texts, settings, signal, deadlineAt, promptOverride = null
     contents: [{ parts: [{ text: promptOverride || geminiPrompt(texts, settings) }] }],
     generationConfig: { temperature: 0 },
   });
-  // Like the Google/Azure paths: one throttled call (429/5xx) must not kill
+  // Like the Google path: one throttled call (429/5xx) must not kill
   // the whole page. Retry with exponential backoff + jitter. 4xx are client
   // errors (bad key, unknown model) and are not retried.
   // 3 tries only (James 2026-11-26 — the old 10s third delay is gone):
@@ -1305,11 +1097,11 @@ function lmStudioEndpoints(settings) {
 // is gone (unloaded/swapped in LM Studio), the caller rediscovers once and
 // retries. Prefers the native v1 shape (key + loaded_instances), falls back
 // to older {id, state} shapes.
-async function lmStudioDiscoverModel(ep, headers, signal, deadlineMs) {
+async function lmStudioDiscoverModel(ep, headers, signal, deadlineAt) {
   await ensureLmStudioHostAccess(ep.models);
   let resp;
   try {
-    resp = await lmStudioFetch(ep.models, { headers }, signal, 'model discovery', deadlineMs);
+    resp = await lmStudioFetch(ep.models, { headers }, signal, 'model discovery', deadlineAt);
   } catch (e) {
     if (e && e.cancelled) throw e;
     throw new Error('LM Studio: cannot reach ' + ep.models + ' — is the server running?');
@@ -1373,7 +1165,10 @@ async function lmStudio(texts, settings, signal, deadlineMs) {
   await ensureLmStudioHostAccess(ep.chat);
   const headers = { 'Content-Type': 'application/json' };
   if ((settings.lmStudioKey || '').trim()) headers['Authorization'] = 'Bearer ' + settings.lmStudioKey.trim();
-  if (ep.flavor === 'lmstudio-v1') return lmStudioV1(texts, settings, ep, headers, signal, deadlineMs);
+  // One absolute deadline for this whole call (TR-1): discover + chat share
+  // it, so a slow server cannot stack two fresh 15s budgets into 30–45s.
+  const deadlineAt = Date.now() + deadlineMs;
+  if (ep.flavor === 'lmstudio-v1') return lmStudioV1(texts, settings, ep, headers, signal, deadlineAt);
   const body = {
     messages: [{ role: 'user', content: lmStudioPrompt(texts, settings) }],
     temperature: 0,
@@ -1387,7 +1182,7 @@ async function lmStudio(texts, settings, signal, deadlineMs) {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
-    }, signal, 'chat', deadlineMs);
+    }, signal, 'chat', deadlineAt);
   } catch (e) {
     if (e && e.cancelled) throw e;
     throw new Error('LM Studio: cannot reach ' + ep.chat + ' (' + ep.label + ') — is the server running? (' + String(e).slice(0, 100) + ')');
@@ -1399,13 +1194,13 @@ async function lmStudio(texts, settings, signal, deadlineMs) {
   if (!resp.ok && resp.status === 404) {
     // One-shot rediscover, like the v1 flavour: the model may have been
     // swapped/unloaded since the id was remembered. Retry once, then fail.
-    try { await lmStudioDiscoverModel(ep, headers, signal, deadlineMs); } catch {}
+    try { await lmStudioDiscoverModel(ep, headers, signal, deadlineAt); } catch {}
     try {
       resp = await lmStudioFetch(ep.chat, {
         method: 'POST',
         headers,
         body: JSON.stringify(body),
-      }, signal, 'chat', deadlineMs);
+      }, signal, 'chat', deadlineAt);
       bodyText = await resp.text().catch(() => '');
     } catch (e) {
       if (e && e.cancelled) throw e;
@@ -1422,7 +1217,7 @@ async function lmStudio(texts, settings, signal, deadlineMs) {
 // temperature}. The model id is the remembered one when we have it; learned
 // once when we don't; re-learned once if the remembered one fails (the user
 // may have swapped models in LM Studio since).
-async function lmStudioV1(texts, settings, ep, headers, signal, deadlineMs) {
+async function lmStudioV1(texts, settings, ep, headers, signal, deadlineAt) {
   const input = lmStudioPrompt(texts, settings);
   const post = async (modelId) => {
     try {
@@ -1430,7 +1225,7 @@ async function lmStudioV1(texts, settings, ep, headers, signal, deadlineMs) {
         method: 'POST',
         headers,
         body: JSON.stringify({ model: modelId, input, temperature: 0 }),
-      }, signal, 'v1 chat', deadlineMs);
+      }, signal, 'v1 chat', deadlineAt);
     } catch (e) {
       if (e && e.cancelled) throw e;
       throw new Error('LM Studio: cannot reach ' + ep.chat + ' — is the server running? (' + String(e).slice(0, 100) + ')');
@@ -1443,13 +1238,13 @@ async function lmStudioV1(texts, settings, ep, headers, signal, deadlineMs) {
   const n = texts.length;
   let modelId = settings.lmStudioModelId;
   if (!modelId) {
-    const resp = await post(await lmStudioDiscoverModel(ep, headers, signal, deadlineMs));
+    const resp = await post(await lmStudioDiscoverModel(ep, headers, signal, deadlineAt));
     if (!resp.ok) await fail(resp);
     return applySourceLanguageGuard(parseLmStudioBody(await resp.text(), n), texts, settings, 'LM Studio');
   }
   let resp = await post(modelId);
   if (!resp.ok) {
-    resp = await post(await lmStudioDiscoverModel(ep, headers, signal, deadlineMs));
+    resp = await post(await lmStudioDiscoverModel(ep, headers, signal, deadlineAt));
     if (!resp.ok) await fail(resp);
   }
   return applySourceLanguageGuard(parseLmStudioBody(await resp.text(), n), texts, settings, 'LM Studio');
@@ -1702,55 +1497,6 @@ export async function checkLmStudio(settings) {
   };
 }
 
-export async function checkAzure(settings) {
-  const key = (settings.azureKey || '').trim();
-  const region = (settings.azureRegion || '').trim();
-  if (!key) return { ok: false, error: 'API key not set' };
-  if (!region) return { ok: false, error: 'region not set' };
-  try {
-    // Minimal real call: translate one word. A 200 proves key+region+network.
-    // 10s timeout (probeRequest): fetch() has no built-in timeout, so a
-    // timer + AbortController is the only bound. 10s is an app-chosen UX
-    // bound (a one-word probe should answer in ~1s), not a server SLA.
-    const url = `https://api.cognitive.microsofttranslator.com/translate?api-version=3.0&to=en`;
-    const resp = await probeRequest((signal) => fetch(url, {
-      method: 'POST',
-      signal,
-      headers: {
-        'Ocp-Apim-Subscription-Key': key,
-        'Ocp-Apim-Subscription-Region': region,
-        'Content-type': 'application/json',
-        'X-ClientTraceId': crypto.randomUUID(),
-      },
-      body: JSON.stringify([{ text: 'test' }]),
-    }));
-    const bodyText = await resp.text().catch(() => '');
-    if (!resp.ok) {
-      const parsed = parseErrorBody(bodyText);
-      if (resp.status === 429) {
-        const secs = probeRateLimitSeconds(resp, bodyText);
-        return { ok: false, error: secs != null ? `Rate-limited — try again in ${secs}s` : 'Rate-limited — try again shortly' };
-      }
-      if (resp.status === 401) return { ok: false, error: 'Azure key not accepted (401) — check key/region in Settings' };
-      if (resp.status === 403 && parsed.code && /^403/.test(parsed.code)) return { ok: false, error: 'Azure free/trial translations used up (403)' };
-      const mapped = mapHttpStatus(resp.status, 'azure translator');
-      return { ok: false, error: `${mapped || `HTTP ${resp.status}`}${parsed.code ? ` (code ${parsed.code})` : ''}${parsed.message ? ' — ' + parsed.message.slice(0, 120) : bodyText ? ' — ' + bodyText.slice(0, 120) : ''}` };
-    }
-    // Validate the 200 body: it must be an array of length 1 with a
-    // translations[0].text — a 200 with [] is not "connected".
-    let okBody = false;
-    try {
-      const data = JSON.parse(bodyText);
-      okBody = Array.isArray(data) && data.length === 1 && data[0] && Array.isArray(data[0].translations)
-        && data[0].translations[0] && typeof data[0].translations[0].text === 'string';
-    } catch { okBody = false; }
-    if (!okBody) return { ok: false, error: 'connected, but the reply had no translation — try again' };
-    return { ok: true, detail: 'connected — key and region accepted' };
-  } catch (e) {
-    if (e && e.probeTimeout) return { ok: false, error: e.message };
-    return { ok: false, error: 'network error — ' + String(e).slice(0, 120) };
-  }
-}
 async function localLlm(texts, settings, signal, deadlineAt) {
   // WebLLM runtime removed from the bundle (was 6.6 MB). A stale stored
   // 'local-llm' pref falls back to Google instead of hard-failing.
@@ -1766,13 +1512,6 @@ export async function translateBlocks(blocks, settings, onProgress, signal, dead
   if (!texts.length) return translated;
   const backend = settings.translationBackend || 'google';
   const translateStart = performance.now();
-  // Azure reserve: REMOVED 2026-11-26 (audit 3b). The 8s AZURE_RESERVE_MS,
-  // azureStillToCome=false and the primary abort timer that depended on
-  // them were dead code — proven by grep: every reference lived in this
-  // function and the timer only fired when primaryCapMs < deadlineMs,
-  // which was false because azureStillToCome was the literal false.
-  // azureConsumed is KEPT: since the Google-primary failover (below) can
-  // now try Azure once, a consumed Azure attempt is live again.
   // PRIMARY CAP (James, 2026-11-26): the primary gets at most 15s of the
   // 30s budget, so a dead primary cannot eat the whole budget and leave
   // nothing for Google failover. 15s is half the 30s budget, leaving 15s
@@ -1783,14 +1522,13 @@ export async function translateBlocks(blocks, settings, onProgress, signal, dead
   // fails over to Google. The caller's signal is NOT aborted by this
   // cap, so failover runs in normal (non-rescue) mode with the remaining
   // 15s of the budget. (The old dead timer — it only fired when
-  // primaryCapMs < deadlineMs, false since azureStillToCome=false — is
-  // gone; this deadline IS the cap.)
+  // primaryCapMs < deadlineMs, which was always false — is gone;
+  // this deadline IS the cap.)
   // PRIMARY_CAP_MS: total wall time for the primary only, not per
   // attempt (the per-attempt 15s timeout in the backend loops is
   // separate). Capped by deadlineMs so a caller with a smaller budget
   // keeps it.
   const PRIMARY_CAP_MS = 15000;
-  let azureConsumed = false;
   // translateBlocks state: the primary result, the last error (primary
   // or fallback, for the combined throw), and which backend actually
   // produced the result. These MUST be declared: this file is an ES
@@ -1800,13 +1538,12 @@ export async function translateBlocks(blocks, settings, onProgress, signal, dead
   let results;
   let lastErr = null;
   let backendUsed = backend;
-  // Absolute deadline (Date.now() clock) for the Google/Azure/Gemini
+  // Absolute deadline (Date.now() clock) for the Google/Gemini
   // retry loops, so their per-attempt timers and backoff caps can be
   // computed against the same budget LM Studio gets as deadlineMs.
   const startDateMs = Date.now();
   const primaryDeadlineAt = startDateMs + Math.min(PRIMARY_CAP_MS, deadlineMs);
   const runBackend = async (b, attemptDeadlineMs, sig = signal, deadlineAt = primaryDeadlineAt) => {
-    if (b === 'azure') return await azure(texts, settings, sig, deadlineAt);
     if (b === 'gemini') return await gemini(texts, settings, sig, deadlineAt);
     if (b === 'lmstudio') return await lmStudio(texts, settings, sig, attemptDeadlineMs ?? deadlineMs);
     if (b === 'local-llm') return await localLlm(texts, settings, sig, deadlineAt);
@@ -1818,7 +1555,7 @@ export async function translateBlocks(blocks, settings, onProgress, signal, dead
   } catch (e) {
     // Only a real user cancel skips failover. A timeout-abort is also
     // marked 'cancelled' by the backend helpers, but it must still fail
-    // over — otherwise a stalled backend never switches to Azure.
+    // over — otherwise a stalled backend never fails over to Google.
     // A cancelled run throws a quiet 'cancelled', not the backend's
     // error: otherwise a run the user left (fast page-flip) surfaces
     // the backend's error (e.g. Gemini source-language) as a visible
@@ -1837,24 +1574,35 @@ export async function translateBlocks(blocks, settings, onProgress, signal, dead
     {
       // James's rule (2026-11-26): every backend fails over to Google
       // only, not to each other. Google is the free fallback for all of
-      // them. Chaining through LM Studio / Azure burned the budget on
-      // backends that were never the right next try (no LM Studio on a
-      // phone, Azure is being retired).
+      // them. Chaining through LM Studio burned the budget on a backend
+      // that was never the right next try (no LM Studio on a phone).
       const candidates = [];
       if (backend !== 'google') candidates.push('google');
       // Google-as-primary failover (audit 3b item 18): the ONLY case in
       // which a non-Google backend is tried as a fallback. Triggers only
-      // when Google itself is the primary and fails with a 429/5xx (not
-      // a 4xx). One alternate, once, inside the remaining budget:
-      // Gemini if a key is present, else Azure, else LM Studio. Only
-      // give up when no alternate is configured (LM Studio is always
-      // configured — it has a default local URL — so in practice an
-      // alternate always exists).
+      // when Google itself is the primary and fails with anything but a
+      // 4xx client error (TR-2: timeouts, network errors, CORS,
+      // redirects, empty replies and too-long text all fail over now).
+      // One alternate, once, inside the remaining budget: Gemini if a
+      // key is present, else LM Studio. Only give up when no alternate
+      // is configured (LM Studio is always configured — it has a
+      // default local URL — so in practice an alternate always exists).
       if (backend === 'google') {
-        const googleRetryable = /HTTP (429|500|502|503|504)/.test(String(primaryErr && primaryErr.message ? primaryErr.message : ''));
+        // TR-2: fail over on anything that is NOT a 4xx client error —
+        // timeouts, network errors, CORS, redirects, unparseable/empty
+        // replies and too-long text all fail over now (the old gate only
+        // matched HTTP 429/500/502/503/504, so those failed outright even
+        // with a Gemini key configured). 429 and 408 are the exceptions
+        // among 4xx: rate-limit / timeout, not a bad request. The mapped
+        // 4xx wordings (mapHttpStatus) carry no status code, so they are
+        // matched by phrase too — otherwise a 400 would slip through.
+        const googleMsg = String(primaryErr && primaryErr.message ? primaryErr.message : '');
+        const googleClientError =
+          (/HTTP (4\d\d)/.test(googleMsg) && !/HTTP (429|408)/.test(googleMsg)) ||
+          /google translate: (bad request|key invalid|forbidden \/ trial quota used up|model\/endpoint not found)/.test(googleMsg);
+        const googleRetryable = !googleClientError;
         if (googleRetryable) {
           if ((settings.geminiApiKey || '').trim()) candidates.push('gemini');
-          else if ((settings.azureKey || '').trim() && (settings.azureRegion || '').trim()) candidates.push('azure');
           else candidates.push('lmstudio');
         }
       }
@@ -1889,8 +1637,8 @@ export async function translateBlocks(blocks, settings, onProgress, signal, dead
       // backend (a running LM Studio server generating slowly) used to burn
       // the whole deadline, so later backends never got a turn and the
       // overall abort then poisoned their attempts too. Cap each LM Studio
-      // failover attempt at 15s and stop when the budget is gone, so Azure
-      // always gets its turn inside the 30s translate budget.
+      // failover attempt at 15s and stop when the budget is gone, so no
+      // single failover attempt can burn the whole budget.
       // TODO: why 15s? No measured value or model contract found in the
       // code — half the 30s budget is a round split, not a derivation;
       // verify whether 15s fits a real slow-model generation.
@@ -1907,17 +1655,16 @@ export async function translateBlocks(blocks, settings, onProgress, signal, dead
           // Skip LM Studio failover if it was the failing backend (avoid loop).
           // Skip backends that need config we don't have.
           if (fb === 'lmstudio' && backend === 'lmstudio') continue;
-          // Cap a non-Azure attempt so Azure keeps its reserve. LM Studio
-          // takes the cap as its attempt deadline; Google has no such
-          // parameter, so it gets a per-attempt abort timer instead. A
-          // timer abort is not a user cancel — the catch below checks
-          // isUserCancelled, so the loop still moves on to Azure.
-          let attemptSig = attemptSignal;
-          let attemptTimer = null;
+          // LM Studio takes the failover cap as its attempt deadline;
+          // Google/Gemini take the failover deadline (fbDeadlineAt) —
+          // their retry loops stop when it passes. (TR-4: the
+          // per-attempt abort timer this comment used to describe never
+          // existed; the dead attemptTimer is gone.)
+          const attemptSig = attemptSignal;
           // LM Studio failover cap: the smaller of the remaining budget
           // and the 15s per-attempt ceiling (see FAILOVER_LM_DEADLINE_MS).
           let lmCap = fb === 'lmstudio' ? Math.min(remaining, FAILOVER_LM_DEADLINE_MS) : undefined;
-          // Failover deadline for the Google/Azure/Gemini loops: the
+          // Failover deadline for the Google/Gemini loops: the
           // remaining failover budget, not the original 30s deadline.
           const fbDeadlineAt = Date.now() + remaining;
           // User-visible notice: failover must not happen silently. Carry
@@ -1930,36 +1677,34 @@ export async function translateBlocks(blocks, settings, onProgress, signal, dead
             failoverSource: primaryErr && primaryErr.guardFailure ? (primaryErr.guardSource || '') : '',
           });
           lastFallbackBackend = fb;
-          try {
-            results = await runBackend(fb, lmCap, attemptSig, fbDeadlineAt);
-          } finally {
-            if (attemptTimer) clearTimeout(attemptTimer);
-          }
+          results = await runBackend(fb, lmCap, attemptSig, fbDeadlineAt);
           if (isUserCancelled?.()) {
             if (failoverTimer) clearTimeout(failoverTimer);
             throw Object.assign(new Error('cancelled'), { cancelled: true });
           }
           lastErr = null;
           backendUsed = fb;
-          if (fb === 'azure') azureConsumed = true;
           console.warn(`[ct] backend failover: ${backend} failed, ${fb} succeeded`);
           break;
         } catch (fe) {
           if (isUserCancelled?.()) throw Object.assign(new Error('cancelled'), { cancelled: true });
           lastErr = fe;
-          if (fb === 'azure') azureConsumed = true;
         }
       }
       if (failoverTimer) clearTimeout(failoverTimer);
       // Keep BOTH errors: the primary's cause and the fallback's cause.
       // The generic "all backends failed or timed out" is only a prefix,
       // never the whole message — the primary error (e.g. a Gemini 401
-      // bad key or Azure 403 trial exhaustion) used to be lost here.
+      // bad key) used to be lost here.
       if (lastErr && primaryErr && lastErr !== primaryErr && lastFallbackBackend) {
-        const fbLabel = lastFallbackBackend === 'google' ? 'Google' : lastFallbackBackend === 'gemini' ? 'Gemini' : lastFallbackBackend === 'azure' ? 'Azure' : 'LM Studio';
-        const primaryLabel = backend === 'google' ? 'Google' : backend === 'gemini' ? 'Gemini' : backend === 'azure' ? 'Azure' : 'LM Studio';
+        const fbLabel = lastFallbackBackend === 'google' ? 'Google' : lastFallbackBackend === 'gemini' ? 'Gemini' : 'LM Studio';
+        const primaryLabel = backend === 'google' ? 'Google' : backend === 'gemini' ? 'Gemini' : 'LM Studio';
         const fallbackMsg = lastErr.message;
+        // TR-7: keep the fallback's .cancelled on the combined error, so
+        // the timeout rewrite below can still match it.
+        const fallbackCancelled = lastErr.cancelled === true;
         lastErr = new Error(`translation failed: ${primaryLabel} failed (${primaryErr.message}); ${fbLabel} fallback also failed (${fallbackMsg})`);
+        if (fallbackCancelled) lastErr.cancelled = true;
         try { tlog(`  ${primaryLabel} failed (${String(primaryErr.message).slice(0, 120)}).`); } catch {}
         try { tlog(`  ${fbLabel} fallback also failed (${String(fallbackMsg).slice(0, 120)}).`); } catch {}
       }
@@ -1974,14 +1719,10 @@ export async function translateBlocks(blocks, settings, onProgress, signal, dead
           : new Error(`translate timed out after ${deadlineMs / 1000}s — the translation backend may be stuck`);
       }
       // Failover goes to Google only (James 2026-11-26) — except the
-      // Google-primary case above, where one alternate is tried. Never
-      // imply Azure will be tried when it was not a candidate.
+      // Google-primary case above, where one alternate is tried.
       if (lastErr && failoverAttempted && backend !== 'google') {
         lastErr.message = `${lastErr.message} — failover goes to Google only`;
       }
-      // Failover already tried Azure (and it failed): don't offer a
-      // "retry with Azure" — it was just consumed.
-      if (lastErr && azureConsumed) lastErr.azureRetryAvailable = false;
     }
     if (lastErr) throw lastErr;
   }
@@ -1992,6 +1733,6 @@ export async function translateBlocks(blocks, settings, onProgress, signal, dead
   return translated;
 }
 
-export const BACKEND_LABEL = { google: 'Google (free)', azure: 'Azure Translator', gemini: 'Gemini (3.5 Flash-Lite)', lmstudio: 'LM Studio (local)', 'local-llm': 'Local LLM (experimental)' };
+export const BACKEND_LABEL = { google: 'Google (free)', gemini: 'Gemini (3.5 Flash-Lite)', lmstudio: 'LM Studio (local)', 'local-llm': 'Local LLM (experimental)' };
 // Short labels for the status pill (it has room for one word, not a sentence).
-export const BACKEND_SHORT_LABEL = { google: 'Google', azure: 'Azure', gemini: 'Gemini', lmstudio: 'LM Studio', 'local-llm': 'Local LLM' };
+export const BACKEND_SHORT_LABEL = { google: 'Google', gemini: 'Gemini', lmstudio: 'LM Studio', 'local-llm': 'Local LLM' };
