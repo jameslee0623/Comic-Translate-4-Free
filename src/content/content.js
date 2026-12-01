@@ -130,7 +130,9 @@
       // Long-press only: a touch must have started recently. A mouse
       // right-click has no preceding touchstart.
       if (!lpLastTouch || Date.now() - lpLastTouch.at > 1500) return;
-      const src = img.currentSrc || img.src || '';
+      // realSrc, not the live src: a lazy image still shows its shared
+      // placeholder, and the worker matches by the real (data-src) URL.
+      const src = realSrc(img) || '';
       if (!src) return;
       // The browser menu is NOT suppressed: it opens as normal next to
       // the pill. A mouse right-click has no recent touchstart, so it
@@ -158,20 +160,38 @@
         btn.appendChild(sp);
       } catch {}
       // At the top of the screen, centred: the browser menu opens near
-      // the finger, so the top stays clear of it.
-      const bw = 210;
-      const x = Math.max(8, Math.min(window.innerWidth - bw - 8, (window.innerWidth - bw) / 2));
+      // the finger, so the top stays clear of it. Centred with
+      // left:50% + translateX(-50%) so the browser measures the real
+      // button width (which depends on the localized title) instead of
+      // a fixed guess going off-centre in long locales.
       const y = 8;
       // 44px tall (phone touch target) and 20% transparent.
-      btn.style.cssText = 'position:fixed;left:' + x + 'px;top:' + y + 'px;z-index:2147483647;' +
+      btn.style.cssText = 'position:fixed;left:50%;transform:translateX(-50%);top:' + y + 'px;z-index:2147483647;max-width:calc(100vw - 16px);' +
         'display:flex;align-items:center;gap:8px;box-sizing:border-box;height:44px;' +
         'background:#1c1c22;color:#fff;font:700 15px/1 sans-serif;' +
         'border:2px solid #4a90d9;border-radius:28px;padding:8px 14px;opacity:0.8;' +
         'box-shadow:0 4px 16px rgba(0,0,0,.6);cursor:pointer;';
+      // Put the pill back if the tap never reached the background, so a
+      // dead tap is visible and retryable instead of silently doing nothing.
+      const reshowLpIcon = () => {
+        try {
+          document.documentElement.appendChild(btn);
+          lpIcon = btn;
+          lpIconTimer = setTimeout(hideLpIcon, 8000);
+          window.addEventListener('scroll', hideLpIcon, { capture: true, passive: true, once: true });
+        } catch {}
+      };
       btn.addEventListener('click', ev => {
         try { ev.stopPropagation(); ev.preventDefault(); } catch {}
         hideLpIcon();
-        try { chrome.runtime.sendMessage({ type: 'ct/translate-image', srcUrl: src }); } catch {}
+        try {
+          chrome.runtime.sendMessage({ type: 'ct/translate-image', srcUrl: src }, () => {
+            // The worker never replies {ok} — it returns the run promise,
+            // so a reply only means the channel closed after the run. Only
+            // a lastError means the tap never reached the background.
+            try { if (chrome.runtime.lastError) reshowLpIcon(); } catch {}
+          });
+        } catch { reshowLpIcon(); }
       });
       document.documentElement.appendChild(btn);
       lpIcon = btn;
@@ -324,7 +344,18 @@
   }
 
   function luminance(css) {
-    const m = /rgb\((\d+),(\d+),(\d+)\)/.exec(css || '');
+    const s = String(css || '').trim();
+    // Hex: font_color is hex ('#000000' default) — the old rgb-only match
+    // never parsed it and always returned 0 (white outline even for
+    // light text). Accept #rgb and #rrggbb.
+    let m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(s);
+    if (m) {
+      let h = m[1];
+      if (h.length === 3) h = h.split('').map(c => c + c).join('');
+      const r = parseInt(h.slice(0, 2), 16), g = parseInt(h.slice(2, 4), 16), b = parseInt(h.slice(4, 6), 16);
+      return (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+    }
+    m = /rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)/.exec(s);
     if (!m) return 0;
     return (0.299 * +m[1] + 0.587 * +m[2] + 0.114 * +m[3]) / 255;
   }
@@ -484,7 +515,11 @@
     // the original — page-canvas pixels would be the already-translated
     // image, which would translate the translation and poison the page-cache
     // key so revisits never hit the cache.
-    const wasTranslated = !!im.dataset.ctOriginal && /^data:/i.test(cur);
+    // Test the LIVE src for data:, not realSrc(): after a replace, realSrc
+    // returns the retained data-src (http) instead of the shown data URL,
+    // so a lazy translated image was reported as untranslated and re-run.
+    const live = im.currentSrc || im.src || '';
+    const wasTranslated = !!im.dataset.ctOriginal && /^data:/i.test(live);
     const r = im.getBoundingClientRect();
     return {
       src: wasTranslated ? im.dataset.ctOriginal : cur,
@@ -514,7 +549,9 @@
   // place? Report the ORIGINAL url (same reason as findMainImage).
   function describeImage(im) {
     const cur = realSrc(im);
-    const wasTranslated = !!im.dataset.ctOriginal && /^data:/i.test(cur);
+    // Live src, not realSrc(), for the data: test — see findMainImage.
+    const live = im.currentSrc || im.src || '';
+    const wasTranslated = !!im.dataset.ctOriginal && /^data:/i.test(live);
     const r = im.getBoundingClientRect();
     return {
       uid: ensureImgUid(im),
@@ -643,6 +680,8 @@
     // Wait for the direct triggers to finish: stop when all are loaded,
     // when nothing finished for DIRECT_STALL_MS (the rest were never
     // triggered and need the scroll), or at DIRECT_WAIT_MS.
+    // Fresh scan: the page may have appended pictures during Phase 0.
+    invalidateImageCache();
     {
       let lastPending = Infinity, stallSince = Date.now();
       for (;;) {
@@ -676,6 +715,10 @@
       try {
         let lastH = 0;
         for (;;) {
+          // Fresh scan each step: the scroll-through appends new <img>
+          // nodes (infinite-scroll readers), and the cached list would
+          // never see them — needsScroll/countPending would read stale.
+          invalidateImageCache();
           const h = pageHeight();
           const maxY = Math.max(0, h - vh);
           const y = Math.min(maxY, steps * vh);
@@ -697,6 +740,8 @@
     // invisible — the pictures download in the background. Poll until
     // all are complete (or errored — complete is true then too), or the
     // budget runs out; then translate whatever loaded.
+    // Fresh scan: the scroll-through may have appended new pictures.
+    invalidateImageCache();
     for (;;) {
       if (!countPending()) break;
       if (Date.now() - t0 >= BUDGET_MS) break;
@@ -706,6 +751,9 @@
       // scroll position, so this wait is invisible.
       await sleep(200);
     }
+    // Fresh scan for the final count: new pictures appended during the
+    // scroll-through are not in the entry-time cache.
+    invalidateImageCache();
     let loaded = 0, total = 0;
     for (const im of allImages()) {
       if (!im.isConnected) continue;
@@ -749,10 +797,15 @@
         const isBig = Math.max(im.naturalWidth || 0, im.naturalHeight || 0) >= 500 || Math.max(attrW, attrH) >= 500;
         const r = im.getBoundingClientRect();
         const inList = !!(im.isConnected && im.complete && im.naturalWidth && r.width >= 120 && r.height >= 120);
-        if (!im.isConnected) reasons.notConn++;
-        else if (!im.complete) reasons.notComplete++;
-        else if (!im.naturalWidth) reasons.noNat++;
-        else if (!inList) reasons.dispSmall++;
+        // Count reasons only for big pictures LEFT OUT of the list: the
+        // diag reports why big pictures were left out, so tiny pictures
+        // (e.g. a 16px icon) must not inflate the counts attached to it.
+        if (isBig && !inList) {
+          if (!im.isConnected) reasons.notConn++;
+          else if (!im.complete) reasons.notComplete++;
+          else if (!im.naturalWidth) reasons.noNat++;
+          else reasons.dispSmall++;
+        }
         if (isBig) {
           nBig++;
           if (inList) nBigIn++;
@@ -821,7 +874,9 @@
     }
     if (!im) return null;
     const cur = realSrc(im);
-    const wasTranslated = !!im.dataset.ctOriginal && /^data:/i.test(cur);
+    // Live src, not realSrc(), for the data: test — see findMainImage.
+    const live = im.currentSrc || im.src || '';
+    const wasTranslated = !!im.dataset.ctOriginal && /^data:/i.test(live);
     return {
       uid: ensureImgUid(im),
       src: wasTranslated ? im.dataset.ctOriginal : cur,
@@ -867,6 +922,7 @@
     c.width = Math.max(1, Math.round(im.naturalWidth * s));
     c.height = Math.max(1, Math.round(im.naturalHeight * s));
     const cx = c.getContext('2d');
+    if (!cx) throw new Error('canvas 2d context unavailable (context lost or canvas limit reached)');
     cx.drawImage(im, 0, 0, c.width, c.height);
     const blob = await new Promise((resolve, reject) =>
       c.toBlob(b => b ? resolve(b) : reject(new Error('toBlob failed')), 'image/webp', 0.95));
@@ -965,7 +1021,9 @@
     const im = allImages().find(im => {
       if (!im.isConnected) return false;
       const cur = im.currentSrc || im.src || '';
-      return cur === srcUrl || im.dataset.ctOriginal === srcUrl;
+      // Match by realSrc too: for a lazy image the live src is the
+      // placeholder while srcUrl is the real data-src URL.
+      return cur === srcUrl || realSrc(im) === srcUrl || im.dataset.ctOriginal === srcUrl;
     });
     if (!im) return false;
     // Always refresh the marker to this render's original (srcUrl): on
@@ -1005,7 +1063,7 @@
 
   // ------------------------------------------------------------ status pill
   let pill = null, pillTimer = null;
-  let lastPillHtml = '', lastPillSticky = false; // latest pill content, so it can be re-shown when the debug panel closes
+  let lastPillHtml = '', lastPillSticky = false, lastPillGrant = null; // latest pill content, so it can be re-shown when the debug panel closes
   // The debug panel and the pill are a toggle: when the panel is showing
   // the pill stays hidden (its text is mirrored into the panel instead);
   // when the panel is hidden the pill shows. Tap the pill to reopen the
@@ -1018,6 +1076,10 @@
     try {
       const p = ensurePill();
       p.innerHTML = lastPillHtml;
+      // innerHTML creates brand-new button/link elements with no handlers
+      // — re-bind them, or the re-shown error pill's Allow button is dead
+      // and its Dismiss link navigates to '#' (jumping the page to top).
+      bindPillButtons(p, lastPillGrant);
       p.style.display = 'block';
       p.style.borderColor = '#444';
       clearTimeout(pillTimer);
@@ -1076,6 +1138,7 @@
     const p = ensurePill();
     lastPillHtml = html;
     lastPillSticky = !!sticky;
+    lastPillGrant = null; // plain pills carry no grant button
     p.innerHTML = html;
     mirrorPillStatus(p.textContent);
     // Panel/pill toggle: when the debug panel is showing, the pill stays
@@ -1119,6 +1182,7 @@
       esc(dismissLabel()) + '</a>';
     lastPillHtml = html;
     lastPillSticky = true;
+    lastPillGrant = grant || null;
     p.innerHTML = html;
     mirrorPillStatus(p.textContent);
     // Panel/pill toggle: when the debug panel is showing, the pill stays
@@ -1129,24 +1193,37 @@
       p.style.display = 'block';
     }
     p.style.borderColor = '#a33';
+    bindPillButtons(p, grant);
+  }
+  // Bind the error pill's Dismiss link and Grant button. Shared by
+  // showPillError and showPillFromLast: innerHTML rebuilds the elements,
+  // so the handlers must be (re-)bound every time the HTML is set.
+  function bindPillButtons(p, grant) {
     const x = document.getElementById('ct-pill-x');
     if (x) x.onclick = e => { e.preventDefault(); p.style.display = 'none'; };
     const g = document.getElementById('ct-pill-grant');
-    if (g) g.onclick = e => {
+    if (g && grant && grant.host) g.onclick = e => {
       e.preventDefault();
       g.disabled = true;
       g.style.opacity = '.6';
       // Classic script (no modules): use the literal message type.
-      chrome.runtime.sendMessage({ type: 'ct/grant-image-host', host: grant.host }, r => {
-        if (r && r.ok) {
-          // Granted — the worker re-runs the pipeline; hide the error.
-          p.style.display = 'none';
-        } else {
-          g.disabled = false;
-          g.style.opacity = '';
-          g.textContent = pillDeniedLabel();
-        }
-      });
+      // Guarded: if the send throws (extension context invalidated) the
+      // button re-enables instead of staying disabled with no recovery.
+      try {
+        chrome.runtime.sendMessage({ type: 'ct/grant-image-host', host: grant.host }, r => {
+          if (r && r.ok) {
+            // Granted — the worker re-runs the pipeline; hide the error.
+            p.style.display = 'none';
+          } else {
+            g.disabled = false;
+            g.style.opacity = '';
+            g.textContent = pillDeniedLabel();
+          }
+        });
+      } catch {
+        g.disabled = false;
+        g.style.opacity = '';
+      }
     };
   }
   // Stage labels come from the shared stage_* i18n keys (also used by the
@@ -1654,6 +1731,12 @@
   }
   function closeTabKeepAlive(runId) {
     try {
+      // An explicit falsy runId (terminal progress with no runId) must NOT
+      // close the live run's keep-alive: the mismatch guard below skips
+      // when runId is falsy. Only a no-argument call (replacing the port
+      // in openTabKeepAlive, or the heartbeat failure path) closes
+      // unconditionally.
+      if (arguments.length > 0 && !runId) return;
       if (runId && tabKeepAliveRunId && tabKeepAliveRunId !== runId) return;
       if (tabKeepAliveTimer) { clearInterval(tabKeepAliveTimer); tabKeepAliveTimer = null; }
       if (tabKeepAlivePort) { try { tabKeepAlivePort.disconnect(); } catch {} }
@@ -1787,22 +1870,27 @@
     if (p.error) html += `<p style="color:#f66">${esc(p.error)}</p>`;
     if (p.image) html += `<img src="${p.image}" style="max-width:100%;border:1px solid #444">`;
     if (p.mask) html += `<img src="${p.mask}" style="max-width:100%;border:1px solid #444">`;
-    if (p.boxes) {
+    if (Array.isArray(p.boxes)) {
       html += `<p>${p.boxes.length} boxes (threshold ${esc(p.threshold)})</p>`;
       html += '<table style="width:100%;border-collapse:collapse">' +
-        p.boxes.slice(0, 60).map(b =>
-          `<tr><td style="border:1px solid #333;padding:2px">${b.label === 0 ? 'bubble' : 'text'}</td>` +
-          `<td style="border:1px solid #333;padding:2px">${b.score.toFixed(2)}</td>` +
-          `<td style="border:1px solid #333;padding:2px">${b.xyxy.map(v => Math.round(v)).join(',')}</td></tr>`
-        ).join('') + '</table>';
+        p.boxes.slice(0, 60).map(b => {
+          // Malformed box payloads must not throw here: the debug-stage
+          // handler replies after this render, so a throw would leave the
+          // worker hanging to its timeout and the tab blank.
+          const score = (b && typeof b.score === 'number') ? b.score.toFixed(2) : '';
+          const xy = (b && Array.isArray(b.xyxy)) ? b.xyxy.map(v => Math.round(v)).join(',') : '';
+          return `<tr><td style="border:1px solid #333;padding:2px">${b && b.label === 0 ? 'bubble' : 'text'}</td>` +
+          `<td style="border:1px solid #333;padding:2px">${score}</td>` +
+          `<td style="border:1px solid #333;padding:2px">${xy}</td></tr>`;
+        }).join('') + '</table>';
       if (p.boxes.length > 60) html += `<p style="color:#888">…and ${p.boxes.length - 60} more</p>`;
     }
-    if (p.blocks) {
+    if (Array.isArray(p.blocks)) {
       html += '<table style="width:100%;border-collapse:collapse">' +
         p.blocks.map(b =>
-          `<tr><td style="border:1px solid #333;padding:2px">${b.i}</td>` +
-          `<td style="border:1px solid #333;padding:2px">${esc(b.text_class)}</td>` +
-          `<td style="border:1px solid #333;padding:2px">${b.xyxy.join(',')}</td></tr>`
+          `<tr><td style="border:1px solid #333;padding:2px">${b ? b.i : ''}</td>` +
+          `<td style="border:1px solid #333;padding:2px">${esc(b && b.text_class)}</td>` +
+          `<td style="border:1px solid #333;padding:2px">${(b && Array.isArray(b.xyxy)) ? b.xyxy.join(',') : ''}</td></tr>`
         ).join('') + '</table>';
     }
     if (p.crops) {
@@ -2151,6 +2239,7 @@
           work.width = Math.max(1, Math.round(width * rs));
           work.height = Math.max(1, Math.round(height * rs));
           const wctx = work.getContext('2d');
+          if (!wctx) throw new Error('canvas 2d context unavailable (context lost or canvas limit reached)');
           // The inpainted page arrives as a WebP data URL (raw pixel buffers do
           // not survive extension messaging from the service worker).
           const baseImg = new Image();
@@ -2161,7 +2250,11 @@
           });
           wctx.drawImage(baseImg, 0, 0, work.width, work.height);
           if (rs < 1) wctx.scale(rs, rs);
-          const settings = await chrome.storage.local.get('settings').then(r => r.settings || {});
+          // Storage failure must not kill an otherwise complete render:
+          // settings are only needed for the sourceLang fallback (usually
+          // already on blocks[0]).
+          let settings = {};
+          try { settings = await chrome.storage.local.get('settings').then(r => r.settings || {}); } catch { settings = {}; }
           // Font size bounds are fixed now (the Maximum/Minimum settings
           // were removed in 1.2.6): 120px cap, 10px floor. Sizing starts
           // from the estimated original size (see drawBlock), so the
@@ -2170,7 +2263,11 @@
           const srcLang = (blocks[0] && blocks[0].source_lang) || settings.sourceLang || 'ja';
           const renderInfo = [];
           for (const b of blocks) {
-            const info = drawBlock(wctx, b, srcLang, maxSize, minSize);
+            // One malformed block must not kill the whole render: skip it
+            // (and log it) and draw the rest.
+            let info = null;
+            try { info = drawBlock(wctx, b, srcLang, maxSize, minSize); }
+            catch (e) { try { console.warn('[ct] skipping malformed block', e); } catch {} continue; }
             if (info) {
               // render_xyxy is debug info in original coordinates; scale to
               // match the downscaled output when the guard kicked in.
@@ -2205,6 +2302,11 @@
             // and render, but the src survives the swap. Only the no-uid /
             // no-src auto path replaces the detected main image, so a
             // multi-pic run never replaces the wrong picture.
+            // Fresh scan before each replace attempt: the awaits above
+            // (decode, storage, toBlob, FileReader) are long enough for
+            // the site to swap the <img>, and the entry-time cache would
+            // then miss an element that is right there in the DOM.
+            invalidateImageCache();
             replaced = false;
             if (msg.uid) replaced = replaceImageByUid(msg.uid, dataUrl);
             if (!replaced && msg.srcUrl) replaced = replaceImageBySrc(msg.srcUrl, dataUrl);
@@ -2220,6 +2322,8 @@
             // must not touch it.
             if (mode === 'replace') {
               try {
+                // Fresh scan before the verify step, same reason as above.
+                invalidateImageCache();
                 findMainImage();
                 const mainEl = mainImgEl && mainImgEl.isConnected ? mainImgEl : null;
                 if (mainEl) {
