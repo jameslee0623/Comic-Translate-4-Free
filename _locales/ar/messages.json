@@ -565,9 +565,6 @@
   "pro_deactivated": {
     "message": "تم إلغاء تفعيل Pro"
   },
-  "pro_get": {
-    "message": "Get Pro — $3/month"
-  },
   "pro_get_short": {
     "message": "Get Pro"
   },

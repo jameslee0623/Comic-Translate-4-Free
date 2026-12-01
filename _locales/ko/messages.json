@@ -565,9 +565,6 @@
   "pro_deactivated": {
     "message": "Pro가 비활성화되었습니다"
   },
-  "pro_get": {
-    "message": "Get Pro — $3/month"
-  },
   "pro_get_short": {
     "message": "Get Pro"
   },
