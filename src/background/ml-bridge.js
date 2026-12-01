@@ -63,8 +63,10 @@ export async function ensureMlHost() {
         if (!/already|only one/i.test(String((e && e.message) || e))) throw e;
       }
       // Poll for readiness: creation resolves before the document's scripts run.
-      // Wait — mlHostAlive() (a ping round-trip) every 200ms, up to 10 tries (2s
-      // total). No ready event exists: the doc never posts a "loaded" message the
+      // Wait — mlHostAlive() (a ping round-trip) every 200ms, up to 10 tries.
+      // Worst case is ~32 s, not 2 s: each mlHostAlive() can take the full
+      // 3 s ping race, so 10 tries x (3 s ping + 200 ms sleep) ~= 32 s.
+      // No ready event exists: the doc never posts a "loaded" message the
       // SW could await, so polling the ping is the only readiness signal.
       // TODO: neither 200ms nor 10 tries is sourced in the code — verify. Better
       // approach: have offscreen.js post an ML_READY message on load and await
@@ -73,6 +75,11 @@ export async function ensureMlHost() {
         if (await mlHostAlive()) return;
         await new Promise(r => setTimeout(r, 200));
       }
+      // MB-3: a doc that never answers ping is dead, not slow — close it
+      // before throwing, or every later call repeats this ~32 s failure
+      // (createDocument throws "Only one offscreen document" for the dead
+      // doc, then the poll fails again).
+      try { await chrome.offscreen.closeDocument(); } catch {}
       throw new Error('ML host failed to start');
     })().finally(() => { creatingPromise = null; });
   }
@@ -126,6 +133,9 @@ const ML_TIMEOUT_MS = {
   [MSG.ML_OCR]: 120 * 1000,
   [MSG.ML_INPAINT]: 120 * 1000,
   [MSG.ML_DIAG]: 10 * 1000,
+  // MB-12: a cancel that never replies (worker wedged) must not block
+  // the caller for the 90 s default — 10 s, like ML_DIAG.
+  [MSG.ML_CANCEL]: 10 * 1000,
   // 2.2.12: downloads are not compute — a 206 MB model on a slow
   // connection takes far longer than the 90s default, and the old default
   // made the manual download path report a spurious failure for a download
@@ -251,10 +261,13 @@ function routeMlMessage(e) {
   if (!p) return;
   mlPending.delete(d.callId);
   if (d.ok) p.resolve(d.res);
-  // A handler error is the handler's answer, not a worker failure: surface
-  // it — except out-of-memory, where the main thread's memory pool may
-  // still have room and a direct retry is worth one attempt.
-  else if (OOM_RE.test(String(d.error || ''))) p.reject(mlWorkerFallbackError());
+  // MB-4: a worker OOM is terminal for this call — do NOT fall back to
+  // in-process compute. The fallback would re-run the whole op under the
+  // already-consumed callMl timer, on the main thread that owns the
+  // timer, so the timeout may never fire. The error carries mlWorkerOom
+  // so callMl knows the OOM demonstrably came from the worker path
+  // (MB-7); the caller retries on a fresh worker if it wants a retry.
+  else if (OOM_RE.test(String(d.error || ''))) p.reject(Object.assign(new Error(d.error || 'Out of memory'), { mlWorkerOom: true }));
   else p.reject(new Error(d.error || 'ML worker failed'));
 }
 
@@ -354,16 +367,40 @@ async function runMlViaWorker(msg) {
   try {
     w = await ensureMlWorker();
   } catch (e) {
-    throw mlWorkerFallbackError();
+    // MB-5: ensureMlWorker's 5 s wait is only a per-call wait — a worker
+    // that is still starting (not errored) must not push this compute
+    // call to in-process handlers, where WASM blocks the main thread and
+    // callMl's timeout cannot fire. Wait for the shared ready promise
+    // instead, bounded by the hung guard (ML_WORKER_HUNG_MS from
+    // creation): a genuinely hung worker still falls back. A worker that
+    // errored (mlWorker cleared by its onerror handler) falls back at
+    // once — there is nothing to wait for.
+    if (mlWorker && !mlWorkerReadyResolved && mlWorkerReady) {
+      const remain = ML_WORKER_HUNG_MS - (Date.now() - mlWorkerStartedAt);
+      if (remain > 0) {
+        try {
+          w = await Promise.race([
+            mlWorkerReady,
+            new Promise((_, reject) => setTimeout(() => reject(mlWorkerFallbackError()), remain)),
+          ]);
+        } catch { throw mlWorkerFallbackError(); }
+      } else throw mlWorkerFallbackError();
+    } else throw mlWorkerFallbackError();
   }
+  // MB-9: the worker may have been killed/replaced while ensureMlWorker
+  // awaited — posting to a terminated worker silently drops the message
+  // and strands the call until the callMl timeout. Refuse a stale worker.
+  if (w !== mlWorker) throw mlWorkerFallbackError();
   const callId = ++mlCallSeq;
   return await new Promise((resolve, reject) => {
     mlPending.set(callId, { resolve, reject, runId: msg.runId });
     try {
       w.postMessage({ ...msg, callId });
     } catch (e) {
-      failMlPending(mlWorkerFallbackError);
-      killMlWorker();
+      // MB-9: only this call's post failed — reject only this callId,
+      // never failMlPending (all runs) + killMlWorker for one bad post.
+      mlPending.delete(callId);
+      reject(mlWorkerFallbackError());
     }
   });
 }
@@ -400,6 +437,23 @@ export async function restartMlHost() {
 // Either way no browser restart is needed.
 function cancelMlRun(runId) {
   if (!runId) return;
+  // MB-1: always tell the worker to cancel this run, even when the
+  // worker is shared — before the only-caller kill decision below. The
+  // old code never posted ML_CANCEL in the shared case, so the worker's
+  // in-flight WASM op (and this run's queued jobs) ran to completion.
+  // MB-2: also tell the worker to skip this run's queued jobs by callId:
+  // the timed-out calls were already rejected on the bridge side, and
+  // without the skip they still execute in the worker and delay every
+  // job behind them. (A job already running is unaffected by the skip;
+  // the ML_CANCEL flag above stops it at its next stage boundary.)
+  if (mlWorker) {
+    try { mlWorker.postMessage({ type: MSG.ML_CANCEL, runId, callId: ++mlCallSeq }); } catch {}
+    for (const [callId, p] of [...mlPending.entries()]) {
+      if (p.runId === runId) {
+        try { mlWorker.postMessage({ type: 'ml/cancel-call', callId }); } catch {}
+      }
+    }
+  }
   if (mlWorker && [...mlPending.values()].some(p => p.runId === runId)) {
     // 2.2.12: fail ONLY this run's pending calls, and terminate the worker
     // ONLY when this run is its only pending caller (same rule as
@@ -533,11 +587,20 @@ export async function callMl(msg, opts = {}) {
   } catch (e) {
     // Out-of-memory poisons the host's memory pool: restart it so the
     // next run starts clean (timeouts restart via cancelMlRun above).
-    // Firefox: the worker's pool is exhausted, so terminate it too.
+    // MB-7: only kill the shared worker and fail ALL pending calls when
+    // the OOM demonstrably came from the worker path (mlWorkerOom, set
+    // by routeMlMessage). An OOM in the in-process fallback / Chrome doc
+    // must not terminate a worker serving other runs: fail only this
+    // run's pending calls, and let restartMlHost handle the doc side
+    // (no-op on Firefox).
     if (OOM_RE.test(String((e && e.message) || e))) {
-      if (mlWorker) {
-        killMlWorker();
-        failMlPending(() => new Error('ML worker stopped'));
+      if (e && e.mlWorkerOom) {
+        if (mlWorker) {
+          killMlWorker();
+          failMlPending(() => new Error('ML worker stopped'));
+        }
+      } else {
+        failMlPendingForRun(msg.runId, () => e);
       }
       restartMlHost().catch(() => {});
     }
@@ -616,7 +679,12 @@ async function callMlInner(msg) {
       if (e && e.mlWorkerFallback) {
         // Fall through to in-process handlers below.
       } else {
-        throw mlHostError(msg.type, e);
+        // MB-4/MB-7: preserve the worker-OOM provenance through the
+        // mlHostError rewrite, so callMl can tell a worker OOM (kill the
+        // shared worker) from an in-process OOM (fail this run only).
+        const err = mlHostError(msg.type, e);
+        if (e && e.mlWorkerOom) err.mlWorkerOom = true;
+        throw err;
       }
     }
   }
@@ -713,12 +781,16 @@ export const GPU_WATCHDOG_INACTIVITY_MS = 30 * 1000;
 // loadWindowMs is an opts override so the Node harness can use short
 // windows; production always uses 30 s.
 export const GPU_LOAD_WINDOW_MS = 30 * 1000;
-// Wait — the GPU worker's 'ml-ready' message (createGpuSlot, below). Same shape
-// as the ML worker ready wait: the only guard against a worker that never posts
-// ready. TODO: the 5s value cites no measurement in the code — verify. (The
-// 30s watchdog/load windows above ARE sourced: cold load ~6s, 5x margin;
-// slowest single GPU patch ~1s — see the 1.4.0 m3 comment.)
+// Wait — the GPU worker's 'ml-ready' message (createGpuSlot, below).
+// This is the PER-CALL wait only: a slow worker is not killed at 5 s —
+// the call waits longer (see runGpuInpaint), mirroring the ML worker
+// shape. The worker is killed only by the hang guard below, 30 s with
+// no ready at all (cf. ML_WORKER_HUNG_MS): a cold GPU import is ~6 s,
+// so 30 s is a hang, not slowness. (The old 5 s value cited no
+// measurement in the code — it was the bug: a cold import > 5 s meant
+// GPU was never used for that run.)
 const GPU_READY_TIMEOUT_MS = 5 * 1000;
+const GPU_WORKER_HUNG_MS = 30 * 1000;
 
 function gpuHangError(watchdogMs) {
   const err = new Error(`GPU inpaint hang: no progress or reply for ${watchdogMs / 1000}s — the GPU worker was terminated automatically. Downgrading to WASM for this run.`);
@@ -737,7 +809,7 @@ export function cancelGpuInpaint(runId) {
   try { job.close(gpuCancelledError()); } catch {}
 }
 
-function createGpuSlot(createWorker, readyTimeoutMs) {
+function createGpuSlot(createWorker) {
   const worker = createWorker();
   const slot = { worker, pending: new Map(), seq: 0, dead: false, terminated: false, onProgress: null, readyPromise: null, _rejectReady: null };
   // 1.4.0 (m10): no-op-catch guard — a
@@ -746,14 +818,17 @@ function createGpuSlot(createWorker, readyTimeoutMs) {
   // after the promise is assigned, below.)
   slot.readyPromise = new Promise((resolve, reject) => {
     slot._rejectReady = reject;
-    // Wait — this GPU worker's 'ml-ready' message. A worker that never posts
-    // ready (hung import) posts no error either, so the timer is the only guard;
-    // on fire the worker is terminated so a late ready cannot revive it.
+    // MB-8: the hang guard, not a per-call timeout. The ready promise
+    // rejects ONLY on a real worker error or on this 30 s guard — never
+    // at 5 s. The 5 s per-call wait lives in runGpuInpaint's race, so a
+    // slow worker keeps starting past 5 s and the call still uses it
+    // once ready (mirroring ensureMlWorker). On fire the worker is
+    // terminated so a late ready cannot revive it.
     const to = setTimeout(() => {
       slot.dead = true;
       try { worker.terminate(); } catch {}
       reject(new Error('GPU worker did not become ready'));
-    }, readyTimeoutMs);
+    }, GPU_WORKER_HUNG_MS);
     worker.onmessage = (e) => {
       const d = e && e.data;
       if (!d) return;
@@ -837,7 +912,12 @@ export async function runGpuInpaint(opts) {
   } = opts || {};
   if (!patches || !patches.length) return { results: [], ms: 0, totalTiles: 0 };
   if (isCancelled()) throw gpuCancelledError();
-  const slot = createGpuSlot(createWorker, readyTimeoutMs);
+  // MB-11: activeGpuJobs is keyed by runId only — a second concurrent
+  // GPU call for the same run would overwrite the first's job (making
+  // it un-cancellable) and route its progress to the second call.
+  // Reject the second call instead; the caller downgrades to WASM.
+  if (activeGpuJobs.has(runId)) throw new Error('GPU inpaint already running for run ' + runId);
+  const slot = createGpuSlot(createWorker);
   let watchdogTimer = null;
   let watchdogFired = false;
   let seenProgress = false;
@@ -861,7 +941,20 @@ export async function runGpuInpaint(opts) {
   const job = { close(err) { clearWatchdog(); terminateGpuSlot(slot, err || gpuCancelledError()); } };
   activeGpuJobs.set(runId, job);
   try {
-    await slot.readyPromise;
+    // MB-8: the 5 s readyTimeoutMs bounds only this call's first wait.
+    // On timeout, if the worker is still starting (not dead), keep
+    // waiting for ready — the hang guard in createGpuSlot (30 s) is the
+    // bound that rejects the ready promise. A cold GPU import > 5 s is
+    // therefore still used instead of downgrading the run to WASM.
+    try {
+      await Promise.race([
+        slot.readyPromise,
+        new Promise((_, reject) => setTimeout(() => reject(new Error('GPU worker not ready after ' + readyTimeoutMs + 'ms (worker keeps starting)')), readyTimeoutMs)),
+      ]);
+    } catch (e) {
+      if (slot.dead || slot.terminated) throw e;
+      await slot.readyPromise;
+    }
     if (isCancelled()) throw gpuCancelledError();
     slot.onProgress = (frac) => {
       noteActivity();
@@ -975,14 +1068,24 @@ export async function runChromeGpuInpaint(opts) {
   } = opts || {};
   if (!patches || !patches.length) return { results: [], ms: 0, totalTiles: 0 };
   if (isCancelled()) throw gpuCancelledError();
+  // MB-11: activeChromeGpuJobs / chromeGpuProgressHooks are keyed by
+  // runId only — a second concurrent GPU call for the same run would
+  // overwrite the first's job and hook (un-cancellable, progress
+  // misrouted, and the first call's finally could delete the second's
+  // hook). Reject the second call instead; the caller downgrades to WASM.
+  if (activeChromeGpuJobs.has(runId)) throw new Error('GPU inpaint already running for run ' + runId);
   let watchdogTimer = null;
   let watchdogFired = false;
   let seenProgress = false;
   let lastWindowMs = loadWindowMs;
   let cancelReject = null;
+  // MB-10: settled once the reply has been received (before resolving),
+  // so the watchdog cannot fire in the gap between reply and
+  // clearWatchdog and terminate the shared GPU worker after a success.
+  let settled = false;
   const clearWatchdog = () => { if (watchdogTimer) { clearTimeout(watchdogTimer); watchdogTimer = null; } };
   const fireWatchdog = () => {
-    if (watchdogFired) return;
+    if (settled || watchdogFired) return;
     watchdogFired = true;
     try { diag('Inpaint GPU stalled (no progress for ' + (lastWindowMs / 1000) + 's) — stopping it.'); } catch {}
     try { cancelGpuMessage({ type: MSG.ML_GPU_CANCEL, runId }); } catch {}
@@ -1026,10 +1129,16 @@ export async function runChromeGpuInpaint(opts) {
       try {
         reply = sendGpuMessage({ type: MSG.ML_GPU_INPAINT, runId, patches: patches.map(({ id, key, maskKey, width, height }) => ({ id, key, maskKey, width, height })) });
       } catch (e) {
+        settled = true;
+        clearWatchdog();
         reject(e);
         return;
       }
       Promise.resolve(reply).then((r) => {
+        // MB-10: mark settled and clear the watchdog BEFORE resolving,
+        // so a timer expiring in this gap cannot terminate the worker.
+        settled = true;
+        clearWatchdog();
         if (!r) { reject(new Error('ML host did not respond')); return; }
         if (r.ok === false) {
           const m = String(r.error || 'GPU worker failed');
@@ -1038,7 +1147,7 @@ export async function runChromeGpuInpaint(opts) {
           return;
         }
         resolve(r);
-      }, (e) => reject(e));
+      }, (e) => { settled = true; clearWatchdog(); reject(e); });
     });
     clearWatchdog();
     return { results: (res && res.results) || [], ms: (res && res.ms) || 0, totalTiles: (res && res.totalTiles) || 0, readyMs: (res && res.readyMs), loadMs: (res && res.loadMs) || 0, patchStats: (res && res.patchStats) || [], tileMax: (res && res.tileMax) || 0, hostMs, docMs: (res && res.docMs) || 0 };

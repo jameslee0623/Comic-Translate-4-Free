@@ -74,7 +74,11 @@ async function loadModel(db, idbGet, readChunked, id) {
 
 function median(xs) {
   const s = [...xs].sort((a, b) => a - b);
-  return s[Math.floor(s.length / 2)];
+  // MB-14: for even n, average the two middle values — s[floor(n/2)]
+  // alone is the upper median (the 11th of 20 step samples), a small
+  // upward bias in stepMs, hence in totalMs and the thread-count choice.
+  const m = Math.floor(s.length / 2);
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
 }
 
 async function benchOne(threads, steps, warmup) {
@@ -175,9 +179,13 @@ async function benchOne(threads, steps, warmup) {
     try {
       for (let i = 0; i < warmup; i++) disposeAll(await stp.run(feed));
       for (let i = 0; i < steps; i++) {
+        // MB-14: time the run only — disposeAll sits OUTSIDE the timed
+        // window, as vision/prefill already do (they push the time
+        // before disposing). Timing disposal too biased stepMs upward.
         const t0 = performance.now();
-        disposeAll(await stp.run(feed));
+        const out = await stp.run(feed);
         stepTimes.push(performance.now() - t0);
+        disposeAll(out);
       }
     } finally {
       for (const t of Object.values(feed)) { try { t.dispose(); } catch {} }
@@ -192,14 +200,21 @@ async function benchOne(threads, steps, warmup) {
   }
 }
 
+// MB-15: ignore any bench message while one is running. A second
+// benchOne would reset ort.env.wasm.numThreads after sessions exist
+// and run a second set of sessions concurrently in the same realm,
+// invalidating both runs' timings.
+let benchRunning = false;
 self.onmessage = (e) => {
   const d = e && e.data;
   if (!d || d.type !== 'bench') return;
+  if (benchRunning) return;
   const threads = d.threads | 0;
   const steps = Math.max(1, d.steps | 0 || 20);
   const warmup = Math.max(0, d.warmup | 0 || 2);
+  benchRunning = true;
   benchOne(threads, steps, warmup).then(
     (r) => self.postMessage({ type: 'bench-result', ok: true, threads, visionMs: r.visionMs, prefillMs: r.prefillMs, stepMs: r.stepMs, totalMs: r.totalMs, n: steps }),
     (err) => self.postMessage({ type: 'bench-result', ok: false, threads, error: String((err && err.message) || err).slice(0, 200) }),
-  );
+  ).finally(() => { benchRunning = false; });
 };

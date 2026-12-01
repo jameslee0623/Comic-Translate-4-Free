@@ -54,7 +54,18 @@ Promise.all([
   // comment above), so serialization is the fix itself, and a job's own
   // completion is the signal — there is nothing to poll or time out here.
   let mlQueue = Promise.resolve();
+  // MB-2: callIds the bridge has already timed out (and rejected) — a
+  // job still queued behind a slow op must be skipped at dequeue, not
+  // run to completion after its timeout burned. The bridge posts
+  // {type:'ml/cancel-call', callId} from cancelMlRun; the entry is
+  // consumed when the job is dequeued (or evicted by the bound below if
+  // the job was already running — the skip then has nothing to do).
+  const cancelledCallIds = new Set();
   const runMl = async (msg) => {
+    if (msg.callId != null && cancelledCallIds.has(msg.callId)) {
+      cancelledCallIds.delete(msg.callId);
+      return;
+    }
     try {
       const fn = mlHandlers[msg.type];
       if (!fn) throw new Error('ML worker has no handler for ' + msg.type);
@@ -67,6 +78,16 @@ Promise.all([
   self.onmessage = (e) => {
     const msg = e.data;
     if (!msg || !msg.type) return;
+    // MB-2: skip marker for a timed-out call — bypasses the queue (it
+    // must land at once, even while a long job is running) and posts no
+    // reply; the bridge already rejected that callId.
+    if (msg.type === 'ml/cancel-call') {
+      if (msg.callId != null) {
+        cancelledCallIds.add(msg.callId);
+        while (cancelledCallIds.size > 512) cancelledCallIds.delete(cancelledCallIds.values().next().value);
+      }
+      return;
+    }
     if (ML_COMPUTE.has(msg.type)) {
       mlQueue = mlQueue.then(() => runMl(msg)).catch(() => {});
     } else {

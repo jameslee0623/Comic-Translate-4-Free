@@ -57,9 +57,16 @@ Promise.all([
   globalThis.__ctInpaintProgress = (runId, frac) => {
     try { self.postMessage({ type: 'inpaint-progress', runId, frac }); } catch {}
   };
-  self.onmessage = async (e) => {
-    const msg = e.data;
-    if (!msg || !msg.type) return;
+  // MB-6: serialize GPU compute, mirroring ml-worker.js's mlQueue.
+  // Two concurrent session.run() calls on the one shared LaMa WebGPU
+  // session collide ("Session already started" / "Session mismatch").
+  // The Chrome doc owns ONE shared GPU worker across runs, so two
+  // concurrent runs doing GPU inpaint can overlap in it. ML_CANCEL
+  // bypasses the queue: it must run at once to stop the in-flight work,
+  // not wait behind it.
+  const ML_COMPUTE = new Set([MSG.ML_INPAINT]);
+  let mlQueue = Promise.resolve();
+  const runGpu = async (msg) => {
     try {
       const fn = mlHandlers[msg.type];
       if (!fn) throw new Error('ML worker has no handler for ' + msg.type);
@@ -67,6 +74,15 @@ Promise.all([
       self.postMessage({ callId: msg.callId, runId: msg.runId, ok: true, res });
     } catch (err) {
       self.postMessage({ callId: msg.callId, runId: msg.runId, ok: false, error: String((err && err.message) || err) });
+    }
+  };
+  self.onmessage = (e) => {
+    const msg = e.data;
+    if (!msg || !msg.type) return;
+    if (ML_COMPUTE.has(msg.type)) {
+      mlQueue = mlQueue.then(() => runGpu(msg)).catch(() => {});
+    } else {
+      runGpu(msg);
     }
   };
   // DIAGNOSTIC (temporary): log errors that escape the handler
