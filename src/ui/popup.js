@@ -2,7 +2,7 @@
 import { baseDomain, imageHostOrigins, originAccessPatterns, displayHost, hostOf, isSiteAllowed } from '../shared/site-access.js';
 import { NATIVE_LANGS as LANGS, TARGET_LANGS, getSettings, updateSettings as writeSettings } from '../shared/settings.js';
 import { PRO_FREE_DAILY_LIMIT, DODO_CHECKOUT_URL, getProUsageCount, proIsActive } from '../shared/pro.js';
-import { CURRENT_PROMO, promoActive } from '../shared/promo.js';
+import { PROMO_CALENDAR, getActivePromo } from '../shared/promo.js';
 const $ = id => document.getElementById(id);
 // Escape for innerHTML interpolation (hostnames are DNS-safe, but explicit).
 const escHtml = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -228,33 +228,36 @@ async function refreshPro() {
   }
 }
 
-// Promo banner (2.4.14, 2.4.15): the active promo from src/shared/promo.js.
-// Shows to ALL users (free and Pro) while the promo is live
-// (begin <= now < end, local time), so it launches by itself at begin
-// and changes back by itself at end. The text comes from the
-// promo_* locale keys, with the code and discount from the promo ($1).
+// Promo banner (2.4.14, 2.4.15, auto-switch 2.4.22): the promo live
+// right now, picked from the calendar in src/shared/promo.js. Shows to
+// ALL users (free and Pro) while a promo is live (begin <= now < end,
+// local time), so it launches by itself at begin and retires by itself
+// at end, with no manual switch. Between promos the banner hides. The
+// text comes from the promo_* locale keys, with the code and discount
+// from the active promo ($1).
 async function refreshPromo() {
   const banner = $('promoBanner'), btn = $('promoBtn');
   if (!banner) return;
-  if (!promoActive(CURRENT_PROMO, new Date())) { banner.style.display = 'none'; return; }
+  const promo = getActivePromo(PROMO_CALENDAR, new Date());
+  if (!promo) { banner.style.display = 'none'; return; }
   const title = $('promoTitle'), body = $('promoBody');
-  // 2.4.20: the icon comes from the promo config (CURRENT_PROMO.icon),
-  // not the locale string, so each sale gets its own icon. The locale
-  // promo_title has no icon; the config icon is prepended here.
+  // 2.4.20: the icon comes from the promo config (promo.icon), not the
+  // locale string, so each sale gets its own icon. The locale title key
+  // (promo.titleKey) has no icon; the config icon is prepended here.
   if (title) {
-    const t = ctMsg('promo_title', [String(CURRENT_PROMO.discount)]);
-    if (t) title.textContent = (CURRENT_PROMO.icon ? CURRENT_PROMO.icon + ' ' : '') + t;
+    const t = ctMsg(promo.titleKey, [String(promo.discount)]);
+    if (t) title.textContent = (promo.icon ? promo.icon + ' ' : '') + t;
   }
-  if (body) body.textContent = ctMsg('promo_body', [CURRENT_PROMO.code]) || body.textContent;
-  if (btn) btn.textContent = ctMsg('promo_button', [String(CURRENT_PROMO.discount)]) || btn.textContent;
+  if (body) body.textContent = ctMsg('promo_body', [promo.code]) || body.textContent;
+  if (btn) btn.textContent = ctMsg('promo_button', [String(promo.discount)]) || btn.textContent;
   banner.style.display = '';
   if (btn) {
     btn.onclick = async () => {
       try {
-        if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(CURRENT_PROMO.code);
+        if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(promo.code);
         else {
           const ta = document.createElement('textarea');
-          ta.value = CURRENT_PROMO.code;
+          ta.value = promo.code;
           ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0;';
           document.body.appendChild(ta);
           ta.select();

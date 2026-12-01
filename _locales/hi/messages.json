@@ -586,9 +586,6 @@
   "ocr_distil_test_hint": {
     "message": "केवल जापानी पृष्ठों के लिए छोटा तेज़ OCR। नीचे OCR मॉडल डाउनलोड करना होगा। अंग्रेज़ी और चीनी सामान्य OCR पर ही रहेंगे।"
   },
-  "promo_title": {
-    "message": "ब्लैक फ्राइडे — Pro पर $1% छूट"
-  },
   "promo_body": {
     "message": "असीमित ऑटो-ट्रांसलेट और प्री-ट्रांसलेट। चेकआउट पर $1 कोड का उपयोग करें।"
   },
@@ -597,5 +594,53 @@
   },
   "pro_change_plan": {
     "message": "प्लान बदलें"
+  },
+  "promo_title_holiday_season_2026": {
+    "message": "छुट्टियों का मौसम — Pro पर $1% छूट",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_lunar_new_year_2027": {
+    "message": "चंद्र नववर्ष — Pro पर $1% छूट",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_valentines_day_2027": {
+    "message": "वेलेंटाइन डे — Pro पर $1% छूट",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_easter_2027": {
+    "message": "ईस्टर — Pro पर $1% छूट",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_golden_week_2027": {
+    "message": "गोल्डन वीक — Pro पर $1% छूट",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_summer_sales_2027": {
+    "message": "ग्रीष्मकालीन बिक्री — Pro पर $1% छूट",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_mid_autumn_2027": {
+    "message": "मध्य-शरद उत्सव — Pro पर $1% छूट",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_diwali_2027": {
+    "message": "दिवाली — Pro पर $1% छूट",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_halloween_2027": {
+    "message": "हैलोवीन — Pro पर $1% छूट",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_singles_day_2027": {
+    "message": "सिंगल्स डे — Pro पर $1% छूट",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_black_friday_2027": {
+    "message": "ब्लैक फ्राइडे — Pro पर $1% छूट",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_holiday_season_2027": {
+    "message": "छुट्टियों का मौसम — Pro पर $1% छूट",
+    "description": "Promo banner title for one sale; $1 = discount percent."
   }
 }

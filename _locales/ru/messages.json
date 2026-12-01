@@ -586,9 +586,6 @@
   "ocr_distil_test_hint": {
     "message": "Небольшой быстрый OCR только для японских страниц. Требуется загрузить модель OCR ниже. Английский и китайский остаются на обычном OCR."
   },
-  "promo_title": {
-    "message": "Чёрная пятница — скидка $1% на Pro"
-  },
   "promo_body": {
     "message": "Безлимитный автоперевод и предперевод. Используйте код $1 при оформлении."
   },
@@ -597,5 +594,53 @@
   },
   "pro_change_plan": {
     "message": "Сменить тариф"
+  },
+  "promo_title_holiday_season_2026": {
+    "message": "Праздничный сезон — скидка $1% на Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_lunar_new_year_2027": {
+    "message": "Лунный Новый год — скидка $1% на Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_valentines_day_2027": {
+    "message": "День святого Валентина — скидка $1% на Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_easter_2027": {
+    "message": "Пасха — скидка $1% на Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_golden_week_2027": {
+    "message": "Золотая неделя — скидка $1% на Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_summer_sales_2027": {
+    "message": "Летняя распродажа — скидка $1% на Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_mid_autumn_2027": {
+    "message": "Праздник середины осени — скидка $1% на Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_diwali_2027": {
+    "message": "Дивали — скидка $1% на Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_halloween_2027": {
+    "message": "Хэллоуин — скидка $1% на Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_singles_day_2027": {
+    "message": "День холостяков — скидка $1% на Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_black_friday_2027": {
+    "message": "Чёрная пятница — скидка $1% на Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_holiday_season_2027": {
+    "message": "Праздничный сезон — скидка $1% на Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
   }
 }

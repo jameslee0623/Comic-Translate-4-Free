@@ -586,9 +586,6 @@
   "ocr_distil_test_hint": {
     "message": "OCR صغير وسريع للصفحات اليابانية فقط. يحتاج إلى تنزيل نموذج OCR أدناه. الإنجليزية والصينية تستخدمان OCR العادي."
   },
-  "promo_title": {
-    "message": "الجمعة السوداء — خصم $1% على Pro"
-  },
   "promo_body": {
     "message": "ترجمة تلقائية وترجمة مسبقة غير محدودة. استخدم الرمز $1 عند الدفع."
   },
@@ -597,5 +594,53 @@
   },
   "pro_change_plan": {
     "message": "تغيير الخطة"
+  },
+  "promo_title_holiday_season_2026": {
+    "message": "موسم العطلات — خصم $1% على Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_lunar_new_year_2027": {
+    "message": "السنة القمرية الجديدة — خصم $1% على Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_valentines_day_2027": {
+    "message": "عيد الحب — خصم $1% على Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_easter_2027": {
+    "message": "عيد الفصح — خصم $1% على Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_golden_week_2027": {
+    "message": "الأسبوع الذهبي — خصم $1% على Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_summer_sales_2027": {
+    "message": "تخفيضات الصيف — خصم $1% على Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_mid_autumn_2027": {
+    "message": "مهرجان منتصف الخريف — خصم $1% على Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_diwali_2027": {
+    "message": "ديوالي — خصم $1% على Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_halloween_2027": {
+    "message": "الهالوين — خصم $1% على Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_singles_day_2027": {
+    "message": "يوم العزاب — خصم $1% على Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_black_friday_2027": {
+    "message": "الجمعة السوداء — خصم $1% على Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_holiday_season_2027": {
+    "message": "موسم العطلات — خصم $1% على Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
   }
 }

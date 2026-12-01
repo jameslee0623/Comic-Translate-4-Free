@@ -586,9 +586,6 @@
   "ocr_distil_test_hint": {
     "message": "শুধুমাত্র জাপানি পৃষ্ঠার জন্য ছোট দ্রুত OCR। নিচে OCR মডেলটি ডাউনলোড করতে হবে। ইংরেজি এবং চীনা সাধারণ OCR-এই থাকবে।"
   },
-  "promo_title": {
-    "message": "ব্ল্যাক ফ্রাইডে — Pro-তে $1% ছাড়"
-  },
   "promo_body": {
     "message": "সীমাহীন স্বয়ংক্রিয় অনুবাদ ও প্রাক-অনুবাদ। চেকআউটে $1 কোডটি ব্যবহার করুন।"
   },
@@ -597,5 +594,53 @@
   },
   "pro_change_plan": {
     "message": "প্ল্যান পরিবর্তন করুন"
+  },
+  "promo_title_holiday_season_2026": {
+    "message": "ছুটির মৌসুম — Pro-তে $1% ছাড়",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_lunar_new_year_2027": {
+    "message": "চন্দ্র নববর্ষ — Pro-তে $1% ছাড়",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_valentines_day_2027": {
+    "message": "ভ্যালেন্টাইনস ডে — Pro-তে $1% ছাড়",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_easter_2027": {
+    "message": "ইস্টার — Pro-তে $1% ছাড়",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_golden_week_2027": {
+    "message": "গোল্ডেন উইক — Pro-তে $1% ছাড়",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_summer_sales_2027": {
+    "message": "গ্রীষ্মের বিক্রয় — Pro-তে $1% ছাড়",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_mid_autumn_2027": {
+    "message": "মধ্য-শরৎ উৎসব — Pro-তে $1% ছাড়",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_diwali_2027": {
+    "message": "দিওয়ালি — Pro-তে $1% ছাড়",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_halloween_2027": {
+    "message": "হ্যালোইন — Pro-তে $1% ছাড়",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_singles_day_2027": {
+    "message": "সিঙ্গেলস ডে — Pro-তে $1% ছাড়",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_black_friday_2027": {
+    "message": "ব্ল্যাক ফ্রাইডে — Pro-তে $1% ছাড়",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_holiday_season_2027": {
+    "message": "ছুটির মৌসুম — Pro-তে $1% ছাড়",
+    "description": "Promo banner title for one sale; $1 = discount percent."
   }
 }

@@ -586,9 +586,6 @@
   "ocr_distil_test_hint": {
     "message": "OCR kecil dan cepat hanya untuk halaman Jepang. Membutuhkan model OCR yang diunduh di bawah. Bahasa Inggris dan Mandarin tetap menggunakan OCR normal."
   },
-  "promo_title": {
-    "message": "Black Friday — Diskon $1% untuk Pro"
-  },
   "promo_body": {
     "message": "Terjemahan otomatis dan pra-terjemahan tanpa batas. Gunakan kode $1 saat checkout."
   },
@@ -597,5 +594,53 @@
   },
   "pro_change_plan": {
     "message": "Ubah Paket"
+  },
+  "promo_title_holiday_season_2026": {
+    "message": "Musim Liburan — Diskon $1% untuk Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_lunar_new_year_2027": {
+    "message": "Tahun Baru Imlek — Diskon $1% untuk Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_valentines_day_2027": {
+    "message": "Hari Valentine — Diskon $1% untuk Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_easter_2027": {
+    "message": "Paskah — Diskon $1% untuk Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_golden_week_2027": {
+    "message": "Golden Week — Diskon $1% untuk Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_summer_sales_2027": {
+    "message": "Diskon Musim Panas — Diskon $1% untuk Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_mid_autumn_2027": {
+    "message": "Festival Pertengahan Musim Gugur — Diskon $1% untuk Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_diwali_2027": {
+    "message": "Diwali — Diskon $1% untuk Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_halloween_2027": {
+    "message": "Halloween — Diskon $1% untuk Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_singles_day_2027": {
+    "message": "Hari Jomblo — Diskon $1% untuk Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_black_friday_2027": {
+    "message": "Black Friday — Diskon $1% untuk Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_holiday_season_2027": {
+    "message": "Musim Liburan — Diskon $1% untuk Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
   }
 }

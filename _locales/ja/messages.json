@@ -586,9 +586,6 @@
   "ocr_distil_test_hint": {
     "message": "日本語ページ専用の小型で高速なOCRです。下のOCRモデルをダウンロードする必要があります。英語と中国語は通常のOCRのままです。"
   },
-  "promo_title": {
-    "message": "ブラックフライデー — Proが$1%オフ"
-  },
   "promo_body": {
     "message": "自動翻訳と事前翻訳が無制限。チェックアウトでコード $1 を使ってください。"
   },
@@ -597,5 +594,53 @@
   },
   "pro_change_plan": {
     "message": "プランを変更"
+  },
+  "promo_title_holiday_season_2026": {
+    "message": "ホリデーシーズン — Proが$1%オフ",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_lunar_new_year_2027": {
+    "message": "旧正月 — Proが$1%オフ",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_valentines_day_2027": {
+    "message": "バレンタインデー — Proが$1%オフ",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_easter_2027": {
+    "message": "イースター — Proが$1%オフ",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_golden_week_2027": {
+    "message": "ゴールデンウィーク — Proが$1%オフ",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_summer_sales_2027": {
+    "message": "サマーセール — Proが$1%オフ",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_mid_autumn_2027": {
+    "message": "中秋節 — Proが$1%オフ",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_diwali_2027": {
+    "message": "ディワリ — Proが$1%オフ",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_halloween_2027": {
+    "message": "ハロウィン — Proが$1%オフ",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_singles_day_2027": {
+    "message": "独身の日 — Proが$1%オフ",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_black_friday_2027": {
+    "message": "ブラックフライデー — Proが$1%オフ",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_holiday_season_2027": {
+    "message": "ホリデーシーズン — Proが$1%オフ",
+    "description": "Promo banner title for one sale; $1 = discount percent."
   }
 }

@@ -586,9 +586,6 @@
   "ocr_distil_test_hint": {
     "message": "OCR petit et rapide pour les pages japonaises uniquement. Nécessite le modèle OCR téléchargé ci-dessous. L'anglais et le chinois restent sur l'OCR normal."
   },
-  "promo_title": {
-    "message": "Black Friday — $1 % de réduction sur Pro"
-  },
   "promo_body": {
     "message": "Traduction automatique et pré-traduction illimitées. Utilisez le code $1 au paiement."
   },
@@ -597,5 +594,53 @@
   },
   "pro_change_plan": {
     "message": "Changer de forfait"
+  },
+  "promo_title_holiday_season_2026": {
+    "message": "Fêtes de fin d'année — $1 % de réduction sur Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_lunar_new_year_2027": {
+    "message": "Nouvel An lunaire — $1 % de réduction sur Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_valentines_day_2027": {
+    "message": "Saint-Valentin — $1 % de réduction sur Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_easter_2027": {
+    "message": "Pâques — $1 % de réduction sur Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_golden_week_2027": {
+    "message": "Golden Week — $1 % de réduction sur Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_summer_sales_2027": {
+    "message": "Soldes d'été — $1 % de réduction sur Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_mid_autumn_2027": {
+    "message": "Fête de la mi-automne — $1 % de réduction sur Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_diwali_2027": {
+    "message": "Diwali — $1 % de réduction sur Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_halloween_2027": {
+    "message": "Halloween — $1 % de réduction sur Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_singles_day_2027": {
+    "message": "Fête des célibataires — $1 % de réduction sur Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_black_friday_2027": {
+    "message": "Black Friday — $1 % de réduction sur Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_holiday_season_2027": {
+    "message": "Fêtes de fin d'année — $1 % de réduction sur Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
   }
 }

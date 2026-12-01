@@ -586,9 +586,6 @@
   "ocr_distil_test_hint": {
     "message": "OCR mic și rapid, doar pentru pagini în japoneză. Necesită modelul OCR descărcat mai jos. Engleza și chineza rămân pe OCR-ul normal."
   },
-  "promo_title": {
-    "message": "Black Friday — $1% reducere la Pro"
-  },
   "promo_body": {
     "message": "Traducere automată și pre-traducere nelimitate. Folosește codul $1 la finalizarea comenzii."
   },
@@ -597,5 +594,53 @@
   },
   "pro_change_plan": {
     "message": "Schimbă planul"
+  },
+  "promo_title_holiday_season_2026": {
+    "message": "Sezonul sărbătorilor — $1% reducere la Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_lunar_new_year_2027": {
+    "message": "Anul Nou Lunar — $1% reducere la Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_valentines_day_2027": {
+    "message": "Ziua Îndrăgostiților — $1% reducere la Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_easter_2027": {
+    "message": "Paște — $1% reducere la Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_golden_week_2027": {
+    "message": "Săptămâna de Aur — $1% reducere la Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_summer_sales_2027": {
+    "message": "Reduceri de vară — $1% reducere la Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_mid_autumn_2027": {
+    "message": "Festivalul de la Mijlocul Toamnei — $1% reducere la Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_diwali_2027": {
+    "message": "Diwali — $1% reducere la Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_halloween_2027": {
+    "message": "Halloween — $1% reducere la Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_singles_day_2027": {
+    "message": "Ziua Celibatarilor — $1% reducere la Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_black_friday_2027": {
+    "message": "Black Friday — $1% reducere la Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_holiday_season_2027": {
+    "message": "Sezonul sărbătorilor — $1% reducere la Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
   }
 }

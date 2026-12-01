@@ -586,9 +586,6 @@
   "ocr_distil_test_hint": {
     "message": "OCR nhỏ và nhanh chỉ dành cho trang tiếng Nhật. Cần tải mô hình OCR bên dưới. Tiếng Anh và tiếng Trung vẫn dùng OCR thường."
   },
-  "promo_title": {
-    "message": "Black Friday — Giảm $1% Pro"
-  },
   "promo_body": {
     "message": "Dịch tự động và dịch trước không giới hạn. Dùng mã $1 khi thanh toán."
   },
@@ -597,5 +594,53 @@
   },
   "pro_change_plan": {
     "message": "Đổi gói"
+  },
+  "promo_title_holiday_season_2026": {
+    "message": "Mùa lễ hội — Giảm $1% Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_lunar_new_year_2027": {
+    "message": "Tết Nguyên Đán — Giảm $1% Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_valentines_day_2027": {
+    "message": "Ngày Valentine — Giảm $1% Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_easter_2027": {
+    "message": "Lễ Phục Sinh — Giảm $1% Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_golden_week_2027": {
+    "message": "Tuần lễ Vàng — Giảm $1% Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_summer_sales_2027": {
+    "message": "Khuyến mãi mùa hè — Giảm $1% Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_mid_autumn_2027": {
+    "message": "Tết Trung Thu — Giảm $1% Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_diwali_2027": {
+    "message": "Diwali — Giảm $1% Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_halloween_2027": {
+    "message": "Halloween — Giảm $1% Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_singles_day_2027": {
+    "message": "Ngày Độc thân — Giảm $1% Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_black_friday_2027": {
+    "message": "Black Friday — Giảm $1% Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_holiday_season_2027": {
+    "message": "Mùa lễ hội — Giảm $1% Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
   }
 }

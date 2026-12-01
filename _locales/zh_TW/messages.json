@@ -586,9 +586,6 @@
   "ocr_distil_test_hint": {
     "message": "僅適用於日文頁面的小型快速 OCR。需要下載下方的 OCR 模型。英文和中文仍使用一般 OCR。"
   },
-  "promo_title": {
-    "message": "黑色星期五 — Pro $1% 折扣"
-  },
   "promo_body": {
     "message": "自動翻譯和預翻譯無限次使用。結帳時使用代碼 $1。"
   },
@@ -597,5 +594,53 @@
   },
   "pro_change_plan": {
     "message": "更改方案"
+  },
+  "promo_title_holiday_season_2026": {
+    "message": "節日季 — Pro $1% 折扣",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_lunar_new_year_2027": {
+    "message": "農曆新年 — Pro $1% 折扣",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_valentines_day_2027": {
+    "message": "情人節 — Pro $1% 折扣",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_easter_2027": {
+    "message": "復活節 — Pro $1% 折扣",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_golden_week_2027": {
+    "message": "黃金週 — Pro $1% 折扣",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_summer_sales_2027": {
+    "message": "夏季大促 — Pro $1% 折扣",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_mid_autumn_2027": {
+    "message": "中秋節 — Pro $1% 折扣",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_diwali_2027": {
+    "message": "排燈節 — Pro $1% 折扣",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_halloween_2027": {
+    "message": "萬聖節 — Pro $1% 折扣",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_singles_day_2027": {
+    "message": "光棍節 — Pro $1% 折扣",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_black_friday_2027": {
+    "message": "黑色星期五 — Pro $1% 折扣",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_holiday_season_2027": {
+    "message": "節日季 — Pro $1% 折扣",
+    "description": "Promo banner title for one sale; $1 = discount percent."
   }
 }
