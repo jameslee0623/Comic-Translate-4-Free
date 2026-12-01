@@ -41,6 +41,7 @@ function autoSave() {
   }, 400);
 }
 function saveNow() {
+  if (!formLoaded) return Promise.resolve();
   clearTimeout(saveTimer);
   const s = collect();
   if (!s) return Promise.resolve(); // invalid — don't save or flash
@@ -163,8 +164,6 @@ function applyToForm(s) {
   fillLangs($('targetLang'), TARGET_LANGS, s.targetLang);
   setVal('backend', s.translationBackend);
   setChecked('backendFailover', s.backendFailover);
-  setVal('azureKey', s.azureKey || '');
-  setVal('azureRegion', s.azureRegion || '');
   setVal('geminiKey', s.geminiApiKey || '');
   setVal('lmStudioUrl', s.lmStudioUrl || '');
   setVal('lmStudioApi', s.lmStudioApi || 'lmstudio-v1');
@@ -186,6 +185,13 @@ function applyToForm(s) {
 }
 
 async function load() {
+  // Bind the log/cache controls BEFORE any await (UI-3): if a storage
+  // read/write below fails, load() rejects but these controls still work —
+  // the user can copy the diagnostic log exactly when they most need it.
+  window.addEventListener('focus', refreshDiagLog);
+  $('copyDiagLog').onclick = copyDiagLog;
+  $('copyDiagLogFull').onclick = copyDiagLogFull;
+  $('clearCache').onclick = onClearCacheClick;
   const s = await getSettings();
   lastSettings = s;
   applyToForm(s);
@@ -206,9 +212,8 @@ async function load() {
   refreshDiagLog();
   // The log refreshes whenever the Settings page is focused, so there is
   // no Refresh button any more — switching to the tab is the refresh.
-  window.addEventListener('focus', refreshDiagLog);
-  $('copyDiagLog').onclick = copyDiagLog;
-  $('copyDiagLogFull').onclick = copyDiagLogFull;
+  // (The focus listener and the copy-log buttons are bound at the top of
+  // load(), before any await, so a storage failure can't leave them dead.)
   // Reset rate popup (Debug only): clears the shown date + the Rate flag +
   // the "Do not show again" dismiss flag, so the full flow (popup → Rate →
   // Discount Code, or popup → Do not show again) can be tested from
@@ -233,17 +238,6 @@ async function load() {
     const old = resetGeminiBtn.textContent;
     resetGeminiBtn.textContent = 'Reset ✓';
     setTimeout(() => { resetGeminiBtn.textContent = old; }, 1500);
-  };
-  // Reset Azure notice (Debug only): clears both Azure retirement notice
-  // flags, so the notice shows again to a user on Azure. Same mirror of
-  // the dismiss handler as the Gemini button above.
-  const resetAzureBtn = $('resetAzureNotice');
-  if (resetAzureBtn) resetAzureBtn.onclick = async () => {
-    const s = collect();
-    if (s) { s.azureRetireDismissed = false; s.azureRetireUpdateShown = false; lastSettings = s; await persistSettings(s).catch(() => {}); }
-    const old = resetAzureBtn.textContent;
-    resetAzureBtn.textContent = 'Reset ✓';
-    setTimeout(() => { resetAzureBtn.textContent = old; }, 1500);
   };
   // Benchmark table (Debug only): every finished run is recorded with
   // its per-stage times; Copy puts the whole log out as a Markdown
@@ -271,19 +265,8 @@ async function load() {
     setTimeout(() => { clearBenchBtn.textContent = old; }, 1500);
   };
   refreshBenchCount();
-  $('clearCache').onclick = onClearCacheClick;
   refreshCacheStats();
   refreshPro();
-  // Azure retirement notice (2.3.1): same once-after-update nudge as the
-  // popup — users already on Azure never touch the dropdown, so show the
-  // notice once on first Settings open, then remember it. The flag is
-  // shared with the popup, so it shows exactly once across both pages.
-  if (s.translationBackend === 'azure' && !s.azureRetireDismissed && !s.azureRetireUpdateShown) {
-    const next = { ...s, azureRetireUpdateShown: true };
-    lastSettings = next;
-    await persistSettings(next);
-    showAzureRetireModal();
-  }
 }
 
 // All settings writes go through here.
@@ -301,7 +284,7 @@ async function refreshPro() {
   const s = await getSettings().catch(() => ({}));
   const active = proIsActive(s);
   const used = await getProUsageCount();
-  statusEl.textContent = active ? 'Pro — unlimited auto-translate and pre-translate' : 'Free: ' + used + ' / ' + PRO_FREE_DAILY_LIMIT + ' auto images today';
+  statusEl.textContent = active ? (ctMsg('pro_unlimited') || 'Pro — unlimited auto-translate and pre-translate') : (ctMsg('pro_free_usage', [String(used), String(PRO_FREE_DAILY_LIMIT)]) || 'Free: ' + used + ' / ' + PRO_FREE_DAILY_LIMIT + ' auto images today');
   if (actBtn) actBtn.style.display = active ? 'none' : '';
   if (deactBtn) deactBtn.style.display = active ? '' : 'none';
   if (keyEl && active) keyEl.value = '';
@@ -404,7 +387,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
 });
 
 // Every control auto-saves; no Save button.
-for (const id of ['sourceLang', 'targetLang', 'backend', 'backendFailover', 'azureKey', 'azureRegion', 'geminiKey',
+for (const id of ['sourceLang', 'targetLang', 'backend', 'backendFailover', 'geminiKey',
     'lmStudioUrl', 'lmStudioApi', 'lmStudioKey',
     'minImageSize',
     'debugMode', 'ocrDistilTest', 'bypassInpaint', 'autoTranslate', 'pretranslateNext', 'playDing']) {
@@ -441,7 +424,6 @@ function collect() {
     ...lastSettings,
     sourceLang: $('sourceLang').value, targetLang: $('targetLang').value,
     translationBackend: $('backend').value,
-    azureKey: $('azureKey').value.trim(), azureRegion: $('azureRegion').value.trim(),
     geminiApiKey: $('geminiKey').value.trim(),
     lmStudioUrl: $('lmStudioUrl').value.trim() || DEFAULTS.lmStudioUrl,
     lmStudioApi: $('lmStudioApi').value,
@@ -465,29 +447,11 @@ function setCheckResult(el, r) {
 
 function checkingText() { return ctMsg('checking') || 'checking…'; }
 
-// Azure retirement notice (2.2.17): Azure will be retired — when the user
-// checks Azure or picks it as the engine, say so and show how to get a
-// Gemini key. Shown every time until "Don't show again" is clicked.
-function showAzureRetireModal() {
-  if (lastSettings.azureRetireDismissed) return;
-  const m = $('azureRetireModal');
-  if (m) m.style.display = 'flex';
-}
-function hideAzureRetireModal() {
-  const m = $('azureRetireModal');
-  if (m) m.style.display = 'none';
-}
-$('azureRetireClose').onclick = hideAzureRetireModal;
-$('azureRetireModal').onclick = e => { if (e.target === $('azureRetireModal')) hideAzureRetireModal(); };
-$('azureRetireDismiss').onclick = async () => {
-  const s = collect();
-  if (s) { s.azureRetireDismissed = true; lastSettings = s; await persistSettings(s); }
-  hideAzureRetireModal();
-};
 // Gemini setup steps: shown when the user picks Gemini (or clicks Check
-// Gemini connection) with no API key set yet. The steps and buttons reuse
-// the Azure modal's locale keys — the text is identical and already
-// translated in all locales. Only the title and body are new keys.
+// Gemini connection) with no API key set yet. The steps and buttons are
+// hardcoded English in the HTML (their locale keys went away with the
+// retired-backend notice they used to share). Only the title and body are
+// translated keys.
 function geminiKeySet() {
   const field = ($('geminiKey') && $('geminiKey').value) || '';
   if (field.trim()) return true;
@@ -509,11 +473,10 @@ $('geminiSetupDismiss').onclick = async () => {
   if (s) { s.geminiSetupDismissed = true; lastSettings = s; await persistSettings(s); }
   hideGeminiSetupModal();
 };
-// Picking Azure as the engine shows the notice (programmatic .value sets
-// from applyToForm do not fire 'change', so loading the page with Azure
-// already selected does not pop it up).
+// Picking Gemini with no key shows the setup steps (programmatic .value
+// sets from applyToForm do not fire 'change', so loading the page with
+// Gemini already selected does not pop it up).
 $('backend').addEventListener('change', e => {
-  if (e.target.value === 'azure') showAzureRetireModal();
   if (e.target.value === 'gemini' && !geminiKeySet()) showGeminiSetupModal();
   showEngineFields();
 });
@@ -537,20 +500,6 @@ function showEngineFields() {
 // blocked, the exact hazard the popup's bgMessage guards against with its
 // own 2.5s timeout. The button is re-enabled in a finally so it never
 // sticks disabled.
-$('checkAzure').onclick = async () => {
-  showAzureRetireModal(); // Azure is being retired — say so first, then check as usual.
-  const btn = $('checkAzure'), out = $('azureResult');
-  btn.disabled = true; out.className = 'check-result'; out.textContent = checkingText();
-  try {
-    await persistSettings(collect());
-    const r = await Promise.race([
-      chrome.runtime.sendMessage({ type: 'ct/check-azure' }),
-      new Promise((_, rej) => setTimeout(() => rej(new Error('check timed out after 15s — the background may be busy; try again')), 15000)),
-    ]).catch(e => ({ ok: false, error: String((e && e.message) || e) }));
-    setCheckResult(out, r);
-  } finally { btn.disabled = false; }
-};
-
 $('checkLmStudio').onclick = async () => {
   const btn = $('checkLmStudio'), out = $('lmStudioResult');
   btn.disabled = true; out.className = 'check-result'; out.textContent = checkingText();
@@ -819,6 +768,11 @@ async function refreshModels() {
     const bgMsg = ctMsg('bg_unreachable') || 'could not reach background service';
     const bgHint = ctMsg('bg_unreachable_hint') || 'Try reloading the extension at about:debugging, then reopen this page.';
     box.innerHTML = `<span style="color:#f85149">${bgMsg}${detail}<br><span style="color:#9a9aa0;font-size:12px">${bgHint}</span></span>`;
+    // Dead-button guard (UI-2): the button's handler is only assigned
+    // below, after this early return — disable it and clear any stuck
+    // "Downloading…" state so it can't sit enabled and do nothing.
+    dlAll.dataset.busy = '';
+    dlAll.disabled = true;
     return;
   }
   const missing = r.models.filter(g => !g.downloaded);
@@ -897,8 +851,8 @@ ctApplyI18n();
 // ctApplyI18n sets each h2's textContent from its locale, so an emoji put
 // in the HTML would be wiped. Prepending after i18n keeps it in all
 // languages, and a future icon change is one line here. Gear is NOT used:
-// it already means Settings. The modal h2s (Azure, Gemini setup) have no
-// id and are left alone.
+// it already means Settings. The modal h2 (Gemini setup) has no
+// id and is left alone.
 const SECTION_EMOJIS = {
   siteSection: '🌐', langSection: '🗣️', engineSection: '🔄',
   automationSection: '🤖', proSection: '⭐', modelsSection: '🧠',

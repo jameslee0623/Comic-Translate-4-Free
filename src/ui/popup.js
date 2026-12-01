@@ -177,7 +177,6 @@ async function refreshSettings() {
     }
   } catch { /* permissions API unavailable — leave storage alone */ }
   if (settings) {
-    azureRetireDismissed = !!(settings && settings.azureRetireDismissed);
     // Never stomp a control the user already set or is using (see the init
     // race guards above): during init their pick wins, and a focused control
     // keeps its value so an open dropdown isn't disrupted mid-interaction.
@@ -188,16 +187,6 @@ async function refreshSettings() {
       if (settings.targetLang && TARGET_LANGS.some(([c]) => c === settings.targetLang)) $('targetLang').value = settings.targetLang;
       else $('targetLang').value = 'en';
     }
-  }
-  // Azure retirement notice (2.3.1): users already on Azure never touch the
-  // dropdown, so the interaction triggers never fire for them. Show the
-  // notice once, the first time the popup opens with Azure selected, then
-  // remember it so it never nags again. Dismissed users never see it.
-  // Runs on every refreshSettings call, but the flag makes it fire once —
-  // the storage echo re-running this function sees the flag and skips.
-  if (settings && settings.translationBackend === 'azure' && !settings.azureRetireDismissed && !settings.azureRetireUpdateShown) {
-    await writeSettings({ azureRetireUpdateShown: true }).catch(() => {});
-    showAzureRetireModal();
   }
   initDone = true;
   await refreshSite(settings || {});
@@ -217,7 +206,7 @@ async function refreshPro() {
   }
   if (rowEl) rowEl.style.display = '';
   const used = await getProUsageCount();
-  statusEl.textContent = 'Free: ' + used + ' / ' + PRO_FREE_DAILY_LIMIT + ' auto images today';
+  statusEl.textContent = ctMsg('pro_free_usage', [String(used), String(PRO_FREE_DAILY_LIMIT)]) || 'Free: ' + used + ' / ' + PRO_FREE_DAILY_LIMIT + ' auto images today';
   if (linkEl) {
     linkEl.style.display = '';
     linkEl.onclick = e => {
@@ -271,14 +260,17 @@ async function refreshPromo() {
   }
 }
 
-// Full refresh: status + settings. The 3s interval only needs the status
-// part — rewriting the settings dropdowns on every tick stomps the user's
+// Full refresh: status + settings. Status runs FIRST: refreshSite()
+// (called from refreshSettings) reads lastStatus for the grant row, so
+// the status must be fetched before the settings load (UI-6). bgMessage
+// times out in 2.5s, so a hung background can't stall this long.
+// The 3s interval also re-runs the cheap Pro/promo reads (UI-5) —
+// rewriting the settings dropdowns on every tick stomps the user's
 // in-progress selection (the open language list collapses), so settings
 // controls update only here, at init, and on real storage changes.
 async function refresh() {
-  // Status and settings load in parallel: a hung status (blocked background)
-  // must not delay the settings UI.
-  await Promise.all([refreshStatus(), refreshSettings(), refreshPro(), refreshPromo()]);
+  await refreshStatus();
+  await Promise.all([refreshSettings(), refreshPro(), refreshPromo()]);
 }
 
 // The pictures often live on CDN hosts different from the page host; without
@@ -509,7 +501,7 @@ $('cancelBtn').onclick = async () => {
   // cancels that run instead of this tab's (which has none).
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => [null]);
   const other = !ownRunning && otherRunning;
-  chrome.runtime.sendMessage({ type: 'ct/cancel-run', tabId: tab ? tab.id : undefined, ...(other ? { otherTabs: true } : {}) });
+  chrome.runtime.sendMessage({ type: 'ct/cancel-run', tabId: tab ? tab.id : undefined, ...(other ? { otherTabs: true } : {}) }).catch(() => {});
   // Re-read the state at once: the 3s tick would leave Translate grayed
   // out until then, even though the other run is already cancelled.
   refreshStatus().catch(() => {});
@@ -526,39 +518,13 @@ $('translateBtn').onclick = async () => {
     if (currentHost) await requestSiteAccessNow(currentHost);
   } catch { /* optional; the pipeline reports what it can't read */ }
   const r = await chrome.runtime.sendMessage({ type: 'ct/translate-page' }).catch(e => ({ ok: false, error: String(e) }));
-  if (!r.ok) $('error').textContent = r.error;
+  if (!r || !r.ok) $('error').textContent = (r && r.error) || 'Translation failed';
   refresh();
 };
 
 $('backend').onchange = e => {
   markDirty('backend');
   writeSettings({ translationBackend: e.target.value }).catch(() => {});
-  if (e.target.value === 'azure') showAzureRetireModal();
-};
-
-// Azure retirement notice (2.2.17): same message as Settings — picking
-// Azure shows how to get a Gemini key. The dismissed flag is cached from
-// refreshSettings; the buttons below keep it in sync.
-let azureRetireDismissed = false;
-function showAzureRetireModal() {
-  if (azureRetireDismissed) return;
-  const m = $('azureRetireModal');
-  if (m) m.style.display = 'flex';
-}
-function hideAzureRetireModal() {
-  const m = $('azureRetireModal');
-  if (m) m.style.display = 'none';
-}
-$('azureRetireClose').onclick = hideAzureRetireModal;
-$('azureRetireModal').onclick = e => { if (e.target === $('azureRetireModal')) hideAzureRetireModal(); };
-$('azureRetireDismiss').onclick = () => {
-  azureRetireDismissed = true;
-  writeSettings({ azureRetireDismissed: true }).catch(() => {});
-  hideAzureRetireModal();
-};
-$('azureRetireSettings').onclick = () => {
-  try { chrome.runtime.openOptionsPage(); } catch { /* popup closes — nothing to do */ }
-  hideAzureRetireModal();
 };
 
 // ---- translated page cache (same stats as the Settings page) ----
@@ -620,7 +586,7 @@ $('options').onclick = e => {
 chrome.runtime.onMessage.addListener(msg => {
   // A model download finishing (or failing) can flip the Translate gate.
   if (msg && msg.type === 'ct/model-progress') { refreshModelsReady(); return; }
-  if (msg.type === 'ct/run-progress') {
+  if (msg && msg.type === 'ct/run-progress') {
     setStatus(STAGE_LABEL[msg.stage] || msg.stage);
     setProgress(msg.progress);
     if (msg.stage === 'error') {
@@ -657,4 +623,11 @@ fillLangs();
 // Cache this tab's id first: refreshStatus needs it to split own/other runs.
 refreshPopupTab().then(() => Promise.all([refresh(), refreshModelsReady()])).catch(() => {});
 refreshCacheStats();
-setInterval(refreshStatus, 3000);
+// Pro status and the promo banner also refresh on the 3s tick (UI-5):
+// both are cheap storage/local reads, and the quota line / Get Pro row /
+// banner would otherwise go stale while the popup stays open.
+setInterval(() => {
+  refreshStatus();
+  refreshPro().catch(() => {});
+  refreshPromo().catch(() => {});
+}, 3000);
