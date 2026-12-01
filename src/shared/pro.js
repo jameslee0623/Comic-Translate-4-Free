@@ -100,7 +100,14 @@ export function anyProFeatureOn(settings) {
 // images only, by URL. A re-translation of the same image is free, so the
 // quota matches the cache's distinct-image count. A cancelled run never
 // reaches here (it throws before counting). Returns new images counted.
-export async function addProUsageForImages(entries) {
+// SC-6 (2026-12-01): serialised through a module-level promise chain, the
+// same pattern as settingsWriteChain — the old unserialised
+// read-modify-write lost counts when a foreground run and a pre-translate
+// job finished at the same moment (both read count=10, both wrote 11).
+// The chain is per-JS-context; both callers live in the service worker,
+// so they share this chain.
+let proUsageChain = Promise.resolve();
+export function addProUsageForImages(entries) {
   // Each entry is a URL string (counts as 1 image) or { key/url/src, w, h }
   // (counts as 1 image — long strips are 1:1, see pagesForImage).
   // Distinct images only: a re-translation of the same URL is free.
@@ -115,7 +122,8 @@ export async function addProUsageForImages(entries) {
       return null;
     })
     .filter(Boolean);
-  if (!list.length) return 0;
+  if (!list.length) return Promise.resolve(0);
+  const w = proUsageChain.then(async () => {
   try {
     const stored = await chrome.storage.local.get(USAGE_KEY);
     const rec = stored[USAGE_KEY];
@@ -141,6 +149,9 @@ export async function addProUsageForImages(entries) {
     await chrome.storage.local.set({ [USAGE_KEY]: { date: today, count: Math.min(count + added, PRO_FREE_DAILY_LIMIT), keys: keysArr } });
     return added;
   } catch { return 0; }
+  });
+  proUsageChain = w.then(() => {}, () => {});
+  return w;
 }
 
 // Pro is active when a license key + instance are stored and the last

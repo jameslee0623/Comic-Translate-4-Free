@@ -6,12 +6,8 @@ export const DEFAULT_SETTINGS = {
   ocrDistilTest: false, // distil OCR test (2026-11-25): when on, Japanese (or auto) pages OCR with the small distil model instead of Baberu; EN/ZH stay on Baberu
   bypassInpaint: false, // skip inpaint test (2026-11-26): when on, LaMa never loads and the translated text renders over the original image; hidden in the Debug section
   targetLang: 'en', // static fallback only — with no stored value, readSettingsRaw()/getSettings() use the browser language instead (browserTargetLang, below)
-  translationBackend: 'google', // 'google' | 'azure' | 'gemini' | 'lmstudio' | 'local-llm'
+  translationBackend: 'google', // 'google' | 'gemini' | 'lmstudio' | 'local-llm'
   backendFailover: true, // Debug "Drop untranslated text" switch (2026-11-26): ON (default) drops untranslated output — guard + Gemini second chance, then failover to Google. OFF keeps it and logs the OCR. Failover itself is always on regardless of this setting.
-  azureKey: '',
-  azureRegion: '',
-  azureRetireDismissed: false, // Azure retirement notice: once dismissed, never show it again (2.2.17)
-  azureRetireUpdateShown: false, // Azure retirement notice: shown once after an update to users already on Azure (2.3.1)
   geminiSetupDismissed: false, // Gemini setup steps: once dismissed, never show them again
   geminiApiKey: '', // Google AI Studio key for the Gemini backend (gemini-3.5-flash-lite, 500 req/day free)
   lmStudioUrl: 'http://127.0.0.1:1234', // LM Studio server (bare host:port; flavour adds its path)
@@ -20,6 +16,12 @@ export const DEFAULT_SETTINGS = {
   lmStudioModelId: '', // auto-managed: loaded model id for the v1 flavour (no UI)
   localLlmModel: 'SmolLM2-1.7B-Instruct-q4f16_1-MLC',
   debugMode: false,
+  // SC-1 (2026-12-01): new installs default to "already reset", so a
+  // fresh install's first deliberate debug enable is never reset away.
+  // Old stored objects without the key still trigger the reset once,
+  // because getSettings() below reads stored.settings._debugModeReset,
+  // not the merged value.
+  _debugModeReset: true,
   detectionThreshold: 0.3,
   minImageSize: 460, // skip images smaller than this (max dimension, px)
   siteWhitelist: [], // hostnames with site access, e.g. ['example.com']
@@ -48,8 +50,7 @@ export const NATIVE_LANGS = [
   ['zh-TW', '繁體中文'],
 ];
 
-// Every language both Google Translate and Azure Translator support
-// (intersection verified 2026-09-28). Google-style codes, matching LANGS.
+// Target languages offered in the UI. Google-style codes, matching LANGS.
 export const TARGET_LANGS = [
 
   ['en', 'English'],
@@ -246,9 +247,21 @@ export function updateSettings(patch) {
 // persisting the discovered lmStudioModelId while the popup may be saving).
 // Reads fresh at write time and changes ONLY that field, so at worst we
 // overwrite with near-current data instead of a stale snapshot.
-export async function updateSettingsField(key, value) {
-  const s = await readSettingsRaw();
-  await chrome.storage.local.set({ settings: { ...s, [key]: value } });
+// SC-2 (2026-12-01): chained through settingsWriteChain like
+// updateSettings(), so concurrent field writes in this context serialise
+// instead of racing each other (a migration write-back used to be able to
+// clobber a Pro activation written between the read and the set).
+// NOTE: the chain is per-JS-context — the SW, popup, and options page each
+// have their own. Concurrent writes from DIFFERENT contexts can still race,
+// but each write now carries a fresh read, never a stale getSettings()
+// snapshot.
+export function updateSettingsField(key, value) {
+  const w = settingsWriteChain.then(async () => {
+    const s = await readSettingsRaw();
+    await chrome.storage.local.set({ settings: { ...s, [key]: value } });
+  }).catch(() => {});
+  settingsWriteChain = w;
+  return w;
 }
 
 export async function getSettings() {
@@ -264,7 +277,12 @@ export async function getSettings() {
   // the user deliberately chose is left alone.
   if (stored.settings && (stored.settings.minImageSize === 600 || stored.settings.minImageSize === 500)) {
     s.minImageSize = 460;
-    chrome.storage.local.set({ settings: s }).catch(() => {});
+    // SC-2 (2026-12-01): persist via updateSettingsField (fresh re-read
+    // at write time), never the whole getSettings() snapshot — a
+    // concurrent write (e.g. a Pro activation) between the read and the
+    // set must not be reverted by a stale snapshot. Same for every
+    // migration write-back below.
+    updateSettingsField('minImageSize', 460);
   }
   // One-time migration (2026-11-27, 2.4.16): debug mode default is off,
   // but a stored "on" wins over the default, so users who had it on from
@@ -272,9 +290,9 @@ export async function getSettings() {
   // reset from running again, so after this the user can turn debug back
   // on (the switch / 5-click) and it stays on.
   if (stored.settings && !stored.settings._debugModeReset) {
-    if (stored.settings.debugMode === true) s.debugMode = false;
+    if (stored.settings.debugMode === true) { s.debugMode = false; updateSettingsField('debugMode', false); }
     s._debugModeReset = true;
-    chrome.storage.local.set({ settings: s }).catch(() => {});
+    updateSettingsField('_debugModeReset', true);
   }
   // One-time migration (2026-09-28): Latin/Russian source languages were
   // removed. A stored sourceLang that's no longer offered falls back to
@@ -285,13 +303,12 @@ export async function getSettings() {
   const offered = new Set(['auto', ...LANGS.map(([code]) => code)]);
   if (s.sourceLang && !offered.has(s.sourceLang)) {
     s.sourceLang = DEFAULT_SETTINGS.sourceLang;
-    chrome.storage.local.set({ settings: s }).catch(() => {});
+    updateSettingsField('sourceLang', DEFAULT_SETTINGS.sourceLang);
   }
-  // Target languages are now the Google∩Azure intersection (2026-09-28).
   // A stored targetLang that's not in the list falls back to the browser language.
   if (s.targetLang && !TARGET_LANGS.some(([code]) => code === s.targetLang)) {
     s.targetLang = browserTargetLang();
-    chrome.storage.local.set({ settings: s }).catch(() => {});
+    updateSettingsField('targetLang', s.targetLang);
   }
   // Prune removed models. Tracks which IDs were pruned so newly added
   // removals are picked up on installs where an earlier prune already ran.
@@ -302,7 +319,7 @@ export async function getSettings() {
     if (pending.length) {
       await pruneModelIds(pending);
       s._prunedModelIds = [...new Set([...doneIds, ...pending])];
-      chrome.storage.local.set({ settings: s }).catch(() => {});
+      updateSettingsField('_prunedModelIds', s._prunedModelIds);
     }
   } catch { /* best effort */ }
   // Safety-net clamps (mirrors options.js validNum): stored values are
@@ -317,12 +334,20 @@ export async function getSettings() {
   // opening Settings no longer silently converts it on every save.
   if (s.translationBackend === 'local-llm') {
     s.translationBackend = 'google';
-    chrome.storage.local.set({ settings: s }).catch(() => {});
+    updateSettingsField('translationBackend', 'google');
+  }
+  // One-time migration (2026-12-01): the Azure Translator backend is
+  // retired and removed. A stored 'azure' backend migrates to Google
+  // once, with a write-back, so existing Azure users keep translating
+  // instead of landing on an unknown backend string.
+  if (s.translationBackend === 'azure') {
+    s.translationBackend = 'google';
+    updateSettingsField('translationBackend', 'google');
   }
   // 2.2.12: validate the backend too — a corrupt/retired stored value used
   // to pass through, leaving the popup's backend dropdown blank and the
   // pipeline with an unknown backend string.
-  const VALID_BACKENDS = ['google', 'azure', 'gemini', 'lmstudio', 'local-llm'];
+  const VALID_BACKENDS = ['google', 'gemini', 'lmstudio', 'local-llm'];
   if (!VALID_BACKENDS.includes(s.translationBackend)) s.translationBackend = DEFAULT_SETTINGS.translationBackend;
   return s;
 }

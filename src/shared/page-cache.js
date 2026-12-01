@@ -49,12 +49,13 @@ export function initPageCache() {
         try { await clearStore(); } catch { /* best effort */ }
       }
       // Prune dead entries (best-effort hygiene, never fails init): the
-      // old v2t1 keys carried the build stamp, so they can never be served
-      // again (the lookup now uses v2t2) — but they were still counted in
-      // stats and held space. Also drops Tier-2 entries whose Tier-1 base
-      // is gone (the lookup is Tier-1-first, so they can never render).
-      // Legacy (non-v2t2) keys are left alone: the v1 fallback still
-      // serves them.
+      // old v2t1 keys carried the build stamp, and the v2t2 keys predate
+      // the OCR/inpaint toggle components (SC-3, 2026-12-01), so neither
+      // can ever be served again (the lookup now uses v2t3) — but they
+      // were still counted in stats and held space. Old v1 keys are dead
+      // for the same reason (the v1 key is now v2 with the toggles).
+      // Also drops Tier-2 entries whose Tier-1 base is gone (the lookup
+      // is Tier-1-first, so they can never render).
       try {
         const d = await db();
         const metas = await scanMeta(d);
@@ -62,13 +63,14 @@ export function initPageCache() {
         const dead = [];
         for (const m of metas) {
           const id = String(m.id);
-          // Old v2t1 format (with the build stamp): dead.
-          if (id.startsWith('v2t1~')) { dead.push(m.id); continue; }
-          if (!id.startsWith('v2t2~')) continue;
+          // Pre-toggle formats (v2t1 with the build stamp, v2t2 without
+          // the toggle components, v1): dead, never served again.
+          if (id.startsWith('v2t1~') || id.startsWith('v2t2~') || id.startsWith('v1~')) { dead.push(m.id); continue; }
+          if (!id.startsWith('v2t3~')) continue;
           const seg = id.split('~');
           const t2 = seg.indexOf('t2');
-          // Tier-1 is the first 6 segments (v2t2~hash~WxH~src~thr~models).
-          if (t2 >= 0 && !ids.has(seg.slice(0, 6).join('~'))) dead.push(m.id);
+          // Tier-1 is the first 8 segments (v2t3~hash~WxH~src~thr~models~distil~bypass).
+          if (t2 >= 0 && !ids.has(seg.slice(0, 8).join('~'))) dead.push(m.id);
         }
         if (dead.length) {
           await new Promise((resolve, reject) => {
@@ -95,9 +97,9 @@ export function initPageCache() {
 // It used to: every update then wiped the whole cache and every page
 // re-translated on refresh. The version does not change the output — the
 // models component below already invalidates when a model changes, and the
-// schema prefix (v2t2) is bumped only when the translation pipeline itself
+// schema prefix (v2t3) is bumped only when the translation pipeline itself
 // changes what it outputs. So the cache now survives version updates.
-// Bump the v2t2 prefix (and the v1 prefix below) when the pipeline output
+// Bump the v2t3 prefix (and the v2 prefix below) when the pipeline output
 // changes in a way the models component cannot capture.
 function hex(buf) {
   return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
@@ -125,13 +127,20 @@ export async function buildCacheKey(rgba, w, h, settings) {
   const models = MODEL_GROUPS
     .map(g => g.id + ':' + g.files.map(f => f.id + '@' + f.file + '@' + f.bytes).join(','))
     .join('|');
+  // SC-3 (2026-12-01): the OCR engine choice (ocrDistilTest) and the
+  // inpaint choice (bypassInpaint) change the cached output, so they are
+  // key components — without them a toggle flip kept serving the old
+  // mode's entry. Prefix bumped v1 -> v2 with them, so pre-toggle entries
+  // can never be served again (their toggle state is unknown).
   return [
-    'v1',
+    'v2',
     hex(digest),
     `${w}x${h}`,
     settings.sourceLang, settings.targetLang, settings.translationBackend,
     String(settings.detectionThreshold),
     models,
+    String(!!settings.ocrDistilTest),
+    String(!!settings.bypassInpaint),
   ].join('~');
 }
 
@@ -146,13 +155,19 @@ export async function buildCacheKeyTier1(rgba, w, h, settings) {
   const models = MODEL_GROUPS
     .map(g => g.id + ':' + g.files.map(f => f.id + '@' + f.file + '@' + f.bytes).join(','))
     .join('|');
+  // SC-3 (2026-12-01): same toggle components as the v2 key above — the
+  // inpainted base + OCR blocks are exactly what those toggles change.
+  // Prefix bumped v2t2 -> v2t3 with them, so pre-toggle entries can never
+  // be served again (their toggle state is unknown).
   return [
-    'v2t2',
+    'v2t3',
     hex(digest),
     `${w}x${h}`,
     settings.sourceLang,
     String(settings.detectionThreshold),
     models,
+    String(!!settings.ocrDistilTest),
+    String(!!settings.bypassInpaint),
   ].join('~');
 }
 
@@ -178,7 +193,7 @@ function db() {
 }
 
 function scanMeta(d) {
-  // [{id, bytes, createdAt}] — via cursor so the big payloads stay on disk.
+  // [{id, bytes, createdAt, lastUsed}] — via cursor so the big payloads stay on disk.
   return new Promise((resolve, reject) => {
     const out = [];
     const rq = d.transaction(PAGE_CACHE_STORE, 'readonly')
@@ -186,7 +201,7 @@ function scanMeta(d) {
     rq.onsuccess = () => {
       const c = rq.result;
       if (c) {
-        out.push({ id: c.key, bytes: c.value.bytes || 0, createdAt: c.value.createdAt || 0 });
+        out.push({ id: c.key, bytes: c.value.bytes || 0, createdAt: c.value.createdAt || 0, lastUsed: c.value.lastUsed || 0 });
         c.continue();
       } else resolve(out);
     };
@@ -194,20 +209,38 @@ function scanMeta(d) {
   });
 }
 
+// SC-8 (2026-12-01): a hit refreshes lastUsed, so eviction is LRU by
+// actual use (a page revisited daily is no longer evicted by age like one
+// never revisited). The touch runs in the same readwrite transaction as
+// the get; a touch failure must never fail the read, so transaction
+// errors after resolve are swallowed.
 export async function pageCacheGet(key) {
   await initPageCache();
   const d = await db();
   return new Promise((resolve, reject) => {
-    const rq = d.transaction(PAGE_CACHE_STORE, 'readonly')
-      .objectStore(PAGE_CACHE_STORE).get(key);
-    rq.onsuccess = () => resolve(rq.result || null);
+    const t = d.transaction(PAGE_CACHE_STORE, 'readwrite');
+    const st = t.objectStore(PAGE_CACHE_STORE);
+    const rq = st.get(key);
+    rq.onsuccess = () => {
+      const v = rq.result || null;
+      if (v) {
+        try { v.lastUsed = Date.now(); st.put(v); } catch { /* touch is best-effort */ }
+      }
+      resolve(v);
+    };
     rq.onerror = () => reject(rq.error);
+    t.onerror = () => { /* a failed touch must not fail the read */ };
+    t.onabort = () => { /* same */ };
   });
 }
 
 // entry: Tier-1 {imageDataUrl, width, height, blocks, mode} or
 // Tier-2 {translations, targetLang, backend} — shape-agnostic.
-// LRU eviction (~200 entries / 512 MB) runs inside the same transaction.
+// SC-8 (2026-12-01): LRU eviction (~200 entries / 512 MB) — eviction is
+// by lastUsed (a hit refreshes it in pageCacheGet; entries that predate
+// lastUsed fall back to createdAt), and the scan, evict, and put all run
+// in ONE readwrite transaction, so two concurrent puts can no longer both
+// decide no eviction is needed and push the store past the limits.
 export async function pageCachePut(key, entry) {
   await initPageCache();
   const d = await db();
@@ -215,24 +248,36 @@ export async function pageCachePut(key, entry) {
   // Shape-agnostic: works for Tier-1 (image+blocks) and Tier-2 (translations).
   const bytes = JSON.stringify(entry).length * 2;
   const now = Date.now();
-  const metas = await scanMeta(d);
-  const existing = metas.find(m => m.id === key);
-  let total = metas.reduce((a, m) => a + (m.bytes || 0), 0) - (existing ? existing.bytes || 0 : 0);
-  let count = metas.length - (existing ? 1 : 0);
-  metas.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0)); // oldest first
-  const evict = [];
-  for (const m of metas) {
-    if (m.id === key) continue;
-    if (count < PAGE_CACHE_MAX_ENTRIES && total + bytes <= PAGE_CACHE_MAX_BYTES) break;
-    evict.push(m.id);
-    total -= m.bytes || 0;
-    count--;
-  }
   return new Promise((resolve, reject) => {
     const t = d.transaction(PAGE_CACHE_STORE, 'readwrite');
     const st = t.objectStore(PAGE_CACHE_STORE);
-    for (const id of evict) st.delete(id);
-    st.put({ ...entry, id: key, bytes, createdAt: now });
+    const metas = [];
+    const cursorRq = st.openCursor();
+    cursorRq.onsuccess = () => {
+      const c = cursorRq.result;
+      if (c) {
+        metas.push({ id: c.key, bytes: c.value.bytes || 0, createdAt: c.value.createdAt || 0, lastUsed: c.value.lastUsed || 0 });
+        c.continue();
+        return;
+      }
+      // Cursor exhausted: decide evictions from this transaction's own
+      // snapshot, then evict + put without ever leaving the transaction.
+      const existing = metas.find(m => m.id === key);
+      let total = metas.reduce((a, m) => a + (m.bytes || 0), 0) - (existing ? existing.bytes || 0 : 0);
+      let count = metas.length - (existing ? 1 : 0);
+      // Least-recently-used first; createdAt is the fallback for entries
+      // written before lastUsed existed.
+      metas.sort((a, b) => ((a.lastUsed || a.createdAt || 0) - (b.lastUsed || b.createdAt || 0)));
+      for (const m of metas) {
+        if (m.id === key) continue;
+        if (count < PAGE_CACHE_MAX_ENTRIES && total + bytes <= PAGE_CACHE_MAX_BYTES) break;
+        st.delete(m.id);
+        total -= m.bytes || 0;
+        count--;
+      }
+      st.put({ ...entry, id: key, bytes, createdAt: now, lastUsed: now });
+    };
+    cursorRq.onerror = () => reject(cursorRq.error);
     t.oncomplete = () => resolve();
     t.onerror = () => reject(t.error);
     t.onabort = () => reject(t.error || new DOMException('page-cache write aborted (storage full?)', 'AbortError'));
@@ -255,17 +300,23 @@ export async function clearPageCache() {
 }
 
 // Distinct-image key for stats: collapse each Tier-2 entry into its Tier-1
-// image. Key shapes: Tier-1 = v2t2~hash~WxH~src~thr~models,
+// image. Key shapes: Tier-1 = v2t3~hash~WxH~src~thr~models~distil~bypass,
 // Tier-2 = Tier-1 + ~t2~target~backend~model.
 export function baseImageKey(id) {
   const seg = String(id).split('~');
-  // Legacy v1 keys (v1~hash~WxH~src~target~backend~thr~models) map onto
-  // the Tier-1 base (v2t2~hash~WxH~src~thr~models): without this, the v1
-  // backfill written by older builds counts as a second image for the same
-  // picture. Only the current 8-segment layout is normalized; anything else
-  // falls through to the generic path below.
+  // Legacy v2 keys (v2~hash~WxH~src~target~backend~thr~models~distil~
+  // bypass) map onto the Tier-1 base (v2t3~hash~WxH~src~thr~models~
+  // distil~bypass): without this, a v2 entry counts as a second image
+  // for the same picture. Only the current 10-segment layout is
+  // normalized; anything else falls through to the generic path below.
+  if (seg[0] === 'v2' && seg.length >= 10) {
+    return ['v2t3', seg[1], seg[2], seg[3], seg[6], seg[7], seg[8], seg[9]].join('~');
+  }
+  // Pre-toggle v1 keys (v1~hash~WxH~src~target~backend~thr~models): map
+  // onto the default-toggle Tier-1 base, so an old v1 entry and its
+  // Tier-1 counterpart do not count as two images.
   if (seg[0] === 'v1' && seg.length >= 8) {
-    return ['v2t2', seg[1], seg[2], seg[3], seg[6], seg[7]].join('~');
+    return ['v2t3', seg[1], seg[2], seg[3], seg[6], seg[7], 'false', 'false'].join('~');
   }
   const t2 = seg.indexOf('t2');
   const end = t2 >= 0 ? t2 : seg.length;

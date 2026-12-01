@@ -103,8 +103,12 @@ export async function getModelStatus() {
         id: f.id, file: f.file, bytes: rec ? rec.bytes : 0,
         expectedBytes: f.bytes, downloaded, bytesOk,
       });
+      // SC-5 (2026-12-01): check the mismatch BEFORE the continue — the
+      // old order skipped it exactly when it would fire, so sizeMismatch
+      // was always false. Only a stored record with the wrong size is a
+      // mismatch; a file with no record at all is simply not downloaded.
+      if (rec && !bytesOk) { done = false; sizeMismatch = true; }
       if (!downloaded) { done = false; continue; }
-      if (!bytesOk) { done = false; sizeMismatch = true; }
     }
     out.push({ id: g.id, label: g.label, labelKey: g.labelKey, required: !!g.required, downloaded: done, sizeMismatch, files });
   }
@@ -285,6 +289,12 @@ const DOWNLOAD_MAX_ATTEMPTS = 3; // attempts per file per call, then give up
 // sent Retry-After in the audit, so this floor is a guess that a rate
 // limit needs minutes, not seconds, to clear — not a server fact.
 const DOWNLOAD_MIN_RATE_WAIT_MS = 3 * 60 * 1000;
+// SC-9 (2026-12-01): cap on a single 429/5xx retry wait.
+// parseRetryWaitMs() returns Retry-After / an HTTP-date delta with no
+// upper bound, so one large value used to stall a file's download for
+// minutes-to-hours with no progress and no cancel path. The floor above
+// (3 min) is untouched — only unbounded waits are cut down to 5 min.
+const DOWNLOAD_MAX_RETRY_WAIT_MS = 5 * 60 * 1000;
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
@@ -573,7 +583,7 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
       }
       if (status === 429 || status >= 500) {
         streamFailures = 0; // not a stream failure; a fresh attempt starts clean
-        const waitMs = parseRetryWaitMs(resp.headers);
+        const waitMs = Math.min(parseRetryWaitMs(resp.headers), DOWNLOAD_MAX_RETRY_WAIT_MS);
         if (attempt >= DOWNLOAD_MAX_ATTEMPTS) {
           if (status === 429) {
             throw new Error(`rate-limited, retry later (HTTP 429 for ${fileId} after ${DOWNLOAD_MAX_ATTEMPTS} attempts; RateLimit=${String(resp.headers.get('ratelimit') || 'absent')})`);

@@ -184,7 +184,7 @@ export function observeLinkRules(rules, origin, text, oldUrl, newUrl) {
   if (!turn) return next;
   const cur = next[key];
   if (cur && cur.pattern.kind === 'link-text') {
-    next[key] = { ...cur, count: cur.count + 1 };
+    next[key] = { ...cur, count: cur.count + 1, misses: 0 };
   } else {
     next[key] = { pattern: { kind: 'link-text', origin, text: normalizeLinkText(text) }, count: 1, misses: 0 };
   }
@@ -222,7 +222,7 @@ export function observePicLinkRules(rules, origin, oldUrl, newUrl) {
   const key = picLinkKey(origin);
   const cur = next[key];
   if (cur && cur.pattern.kind === 'pic-link') {
-    next[key] = { ...cur, count: cur.count + 1 };
+    next[key] = { ...cur, count: cur.count + 1, misses: 0 };
   } else {
     next[key] = { pattern: { kind: 'pic-link', origin }, count: 1, misses: 0 };
   }
@@ -243,7 +243,7 @@ export function observeRules(rules, oldUrl, newUrl) {
   const cur = next[pattern.shape];
   if (cur && cur.pattern.kind === pattern.kind &&
       cur.pattern.index === pattern.index && cur.pattern.name === pattern.name) {
-    next[pattern.shape] = { ...cur, count: cur.count + 1 };
+    next[pattern.shape] = { ...cur, count: cur.count + 1, misses: 0 };
   } else {
     next[pattern.shape] = { pattern, count: 1, misses: 0 };
   }
