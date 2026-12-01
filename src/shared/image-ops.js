@@ -154,9 +154,15 @@ export function erode(src, w, h, k, iterations = 1) {
       for (let x = 0; x < w; x++) {
         let v = 1;
         for (let dy = -r; dy <= r && v; dy++) {
-          const ny = dy < -y ? 0 : dy > h - 1 - y ? h - 1 : y + dy;
+          const ny = y + dy;
+          // Out of bounds counts as 0 (background), unlike dilate which
+          // replicates the border: an edge-touching component must erode
+          // on its edge side too, or morphClose is asymmetric at the crop
+          // edge (a 3-wide block at x=0..2 would erode to 2-wide, not 1).
+          if (ny < 0 || ny >= h) { v = 0; break; }
           for (let dx = -r; dx <= r; dx++) {
-            const nx = dx < -x ? 0 : dx > w - 1 - x ? w - 1 : x + dx;
+            const nx = x + dx;
+            if (nx < 0 || nx >= w) { v = 0; break; }
             if (!cur[ny * w + nx]) { v = 0; break; }
           }
         }

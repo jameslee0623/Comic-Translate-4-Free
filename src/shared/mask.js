@@ -283,6 +283,10 @@ function cropPageRgba(pageRgba, pageW, x1, y1, x2, y2) {
 // Returns {mask: 0/255 Uint8Array, w, h, bounds:[x1,y1,x2,y2]} or null.
 export function buildBlockMaskData(pageRgba, pageW, pageH, pageGray, blk, defaultPadding = 5) {
   if (!blk.text && !blk.translation) return null;
+  // No text box: resolveBlockCropBounds -> adjustTextLineCoords would
+  // throw destructuring null, killing the whole mask stage for every
+  // block. Skip this block instead.
+  if (!blk.xyxy) return null;
   const [cx1, cy1, cx2, cy2] = resolveBlockCropBounds(pageW, pageH, blk, defaultPadding);
   const cw = cx2 - cx1, ch = cy2 - cy1;
   if (cw <= 0 || ch <= 0) return null;
@@ -301,8 +305,18 @@ export function buildBlockMaskData(pageRgba, pageW, pageH, pageGray, blk, defaul
   // Filter to text-like components for BOTH bubble and free text. Free text
   // on textured/photo backgrounds otherwise masks huge non-text areas,
   // producing giant LaMa patches (slow, blurry, OOM-prone).
+  const preSelectMask = cropMask;
   const sel = selectTextLikeComponents({ data: cropMask, w: cw, h: ch }, textBounds, searchPadding);
   cropMask = sel.data;
+  // Anchor failure: selectTextLikeComponents returns an all-zero mask when
+  // no component reaches the core-coverage anchor threshold. The pre-select
+  // `any` check above ran before selection, so without this re-check the
+  // empty mask would be returned as a valid entry and the original text
+  // would never be inpainted. Fall back to the pre-select mask, which is
+  // known non-empty.
+  let anySelected = false;
+  for (let i = 0; i < cropMask.length; i++) { if (cropMask[i]) { anySelected = true; break; } }
+  if (!anySelected) cropMask = preSelectMask;
 
   const k = Math.min(defaultPadding, 3), iters = 2;
   let dilated;

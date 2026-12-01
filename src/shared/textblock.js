@@ -29,23 +29,45 @@ export function center(b) {
 }
 
 // Reading order: top-to-bottom, then right-to-left for vertical/JP text.
+// Blocks are clustered into rows first (a pairwise |Δy| test is
+// non-transitive: A~B and B~C can hold while A~C does not, so a plain
+// comparator can order x before y inconsistently), then sorted by
+// (row, x). Blocks without xyxy are dropped — they carry no position
+// to order by and would throw in center().
 export function sortBlocks(blocks, rtl = true) {
-  return [...blocks].sort((a, b) => {
-    const ca = center(a), cb = center(b);
-    const ay = (a.xyxy[0] + a.xyxy[2]) / 2, by = (b.xyxy[0] + b.xyxy[2]) / 2;
-    // rough row grouping: same row if y-centers within half of min height
-    const ha = a.xyxy[3] - a.xyxy[1], hb = b.xyxy[3] - b.xyxy[1];
-    if (Math.abs(ca[1] - cb[1]) < Math.min(ha, hb) * 0.5) {
-      return rtl ? cb[0] - ca[0] : ca[0] - cb[0];
+  const placed = (blocks || []).filter(b => b && b.xyxy);
+  const byY = [...placed].sort((a, b) => center(a)[1] - center(b)[1]);
+  const rows = []; // [{cy, h, items:[]}]
+  for (const b of byY) {
+    const cy = center(b)[1];
+    const h = b.xyxy[3] - b.xyxy[1];
+    let row = null;
+    for (const r of rows) {
+      if (Math.abs(cy - r.cy) < Math.min(h, r.h) * 0.5) { row = r; break; }
     }
-    return ca[1] - cb[1];
-  });
+    if (!row) { row = { cy, h, items: [] }; rows.push(row); }
+    row.items.push(b);
+  }
+  rows.sort((a, b) => a.cy - b.cy);
+  const out = [];
+  for (const r of rows) {
+    r.items.sort((a, b) => rtl ? center(b)[0] - center(a)[0] : center(a)[0] - center(b)[0]);
+    out.push(...r.items);
+  }
+  return out;
 }
 
+// Port of ogkalu2/comic-translate's shrink_bbox (Apache License 2.0,
+// https://github.com/ogkalu2/comic-translate): `pct` is the TOTAL shrink,
+// applied centered, i.e. pct/2 inset per side. shrinkBbox(b, 0.3) leaves
+// 70% of the box's width/height (15% per side), NOT 40% (30% per side).
+// Same semantics as the copy in content.js.
 export function shrinkBbox(xyxy, pct) {
   const [x1, y1, x2, y2] = xyxy;
-  const w = x2 - x1, h = y2 - y1;
-  return [x1 + w * pct, y1 + h * pct, x2 - w * pct, y2 - h * pct];
+  const cx = (x1 + x2) / 2, cy = (y1 + y2) / 2;
+  const w = (x2 - x1) * (1 - pct), h = (y2 - y1) * (1 - pct);
+  if (w <= 0 || h <= 0) return [x1, y1, x2, y2];
+  return [cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2];
 }
 
 export function clampBox(xyxy, w, h) {
@@ -104,6 +126,10 @@ export function mergeOverlappingBoxes(boxes, iouThresh = 0.3) {
 // line (within tolerance) on opposite sides, with >50% overlap on the
 // perpendicular axis.
 export function seamAdjacent(a, b, seams, vertical, tol = 24) {
+  // Same label only: a bubble above a seam and a text box below it must
+  // never merge into one box — text boxes live inside bubble boxes and
+  // the merge would lose one detection.
+  if (a.label !== b.label) return false;
   const [ax1, ay1, ax2, ay2] = a.xyxy;
   const [bx1, by1, bx2, by2] = b.xyxy;
   for (const s of seams) {
@@ -137,7 +163,9 @@ export function dedupAndMergeSeams(boxes, seams, vertical) {
   const all = [...boxes].sort((a, b) => b.score - a.score);
   const kept = [];
   for (const b of all) {
-    if (kept.some(k => boxIoU(k.xyxy, b.xyxy) >= 0.5)) continue;
+    // IoU dedup, same label only: a text box nested in a tight bubble
+    // (IoU >= 0.5) is a real detection, not a duplicate of the bubble.
+    if (kept.some(k => k.label === b.label && boxIoU(k.xyxy, b.xyxy) >= 0.5)) continue;
     kept.push(b);
   }
   // Containment dedup (same label only): a slice may see a partial bubble

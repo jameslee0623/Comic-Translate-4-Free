@@ -11,13 +11,23 @@ export const BENCH_MAX = 100;
 // ('Firefox'/'Chrome'), host = image host, img = 'WxH', blk = text
 // block count, ocr = OCR engine id, be = backend, tier = capture tier,
 // then one ms number per pipeline stage. Missing stages are 0.
+// Serialise recordBenchRun writes through a promise chain: two runs
+// finishing at once (foreground + pre-translate overlap) would otherwise
+// both read the same stored array and one entry would be lost on set.
+let benchWriteChain = Promise.resolve();
+
 export async function recordBenchRun(entry) {
-  try {
-    const stored = await chrome.storage.local.get(BENCH_KEY);
-    const arr = Array.isArray(stored[BENCH_KEY]) ? stored[BENCH_KEY] : [];
-    arr.push(entry);
-    await chrome.storage.local.set({ [BENCH_KEY]: arr.slice(-BENCH_MAX) });
-  } catch { /* benchmark logging must never fail a run */ }
+  const run = benchWriteChain.then(async () => {
+    try {
+      const stored = await chrome.storage.local.get(BENCH_KEY);
+      const arr = Array.isArray(stored[BENCH_KEY]) ? stored[BENCH_KEY] : [];
+      arr.push(entry);
+      await chrome.storage.local.set({ [BENCH_KEY]: arr.slice(-BENCH_MAX) });
+    } catch { /* benchmark logging must never fail a run */ }
+  });
+  // Keep the chain alive even if a queued write ever rejects.
+  benchWriteChain = run.catch(() => {});
+  return run;
 }
 
 export async function readBenchLog() {
