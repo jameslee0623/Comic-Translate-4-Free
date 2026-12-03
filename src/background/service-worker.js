@@ -582,17 +582,25 @@ async function syncAutoStartRegistrations() {
     // Paths are extension-root-relative for registerContentScripts (unlike
     // executeScript on Firefox, which resolves relative to the calling
     // page — hence the two CONTENT_SCRIPT_FILES variants).
-    await sc.registerContentScripts([{
-      id: AUTO_START_SCRIPT_ID,
-      matches,
-      js: ['src/content/content.js'],
-      // document_end, not document_idle: the auto-start must fire as soon
-      // as the DOM is parsed, not after the browser goes idle (on an
-      // image-heavy reader page 'idle' can be seconds after the main
-      // picture is visible). The pipeline force-loads images itself, so
-      // starting early is safe.
-      runAt: 'document_end',
-    }]);
+    // 2.4.28: log a registration failure — if this fails, the content
+    // script is on NO page and the auto-start trigger is dead everywhere
+    // with no trace. The outer catch swallows it silently otherwise.
+    try {
+      await sc.registerContentScripts([{
+        id: AUTO_START_SCRIPT_ID,
+        matches,
+        js: ['src/content/content.js'],
+        // document_end, not document_idle: the auto-start must fire as soon
+        // as the DOM is parsed, not after the browser goes idle (on an
+        // image-heavy reader page 'idle' can be seconds after the main
+        // picture is visible). The pipeline force-loads images itself, so
+        // starting early is safe.
+        runAt: 'document_end',
+      }]);
+    } catch (e) {
+      try { diagPush('Content-script registration failed: ' + String((e && e.message) || e).slice(0, 120)); } catch {}
+      return;
+    }
   } catch {}
 }
 
@@ -5243,6 +5251,31 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   maybeAutoStart(tabId, tab, 'page-load', true);
 });
 
+// 2.4.28: worker-side trigger for a tab switch (James: "what would
+// fire when I really switch the page?"). The content script is the
+// primary trigger, but for a pre-loaded page it runs during prerender
+// and never re-runs on activation (Chromium source: prerendered pages
+// already ran content scripts and don't need to run them again), and
+// its activation events can all miss on Vivaldi. tabs.onActivated
+// fires in the WORKER when the user switches tabs — it does not depend
+// on the content script at all, and it fires no matter how long the
+// user waited on the previous page (the content-script poll is capped
+// at 120s from pre-load). The maybeAutoStart gates (host, setting,
+// active, 2-min dedupe, live-run, one-tab, Pro) all still apply, so a
+// switch to an already-translated tab is a no-op. The tab's URL may
+// not be set when onActivated fires (Chrome docs), so fetch the tab
+// with tabs.get. injectFirst=true: the content script must be on the
+// page for the pill and the anti-right-click override.
+chrome.tabs.onActivated.addListener((activeInfo) => {
+  try {
+    if (!activeInfo || activeInfo.tabId === undefined || activeInfo.tabId === null) return;
+    chrome.tabs.get(activeInfo.tabId).then((tab) => {
+      if (!tab) return;
+      maybeAutoStart(tab.id, tab, 'tab-activated', true);
+    }).catch(() => {});
+  } catch {}
+});
+
 // 2.3.15/1.7.15: auto-translate trigger, shared by the page-load
 // listener above and the registered content script (MSG.AUTO_START).
 // Same gates, same diag lines — `source` only tags the log
@@ -5817,9 +5850,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         try { sendResponse({ ok: true }); } catch {}
         // 2.4.27: the reason names the trigger event
         // (load-visible / visibilitychange / prerenderingchange /
-        // pageshow / poll / url-change), so the log shows which event
+        // pageshow / focus / poll / url-change), so the log shows which event
         // fired on Vivaldi. Absent for older content scripts.
         const reason = (msg && typeof msg.reason === 'string' && msg.reason) || '';
+        // 2.4.28: log the receipt, so the log proves whether the message
+        // arrived (Case A: lost message) or never sent (Case B: no event
+        // fired). The storage marker (ct-last-autostart-trigger) shows
+        // the content-script side; this shows the worker side.
+        try { diagPush('Auto-start message received (' + (reason || 'content') + '): ' + (tab.url || '').slice(0, 120)); } catch {}
         maybeAutoStart(tab.id, tab, reason ? 'content:' + reason : 'content', false);
       } else {
         try { sendResponse({ ok: false }); } catch {}

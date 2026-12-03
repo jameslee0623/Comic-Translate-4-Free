@@ -114,8 +114,11 @@
     // so if visibilitychange never fires, nothing ever sent. Now the
     // trigger listens to every activation signal, first one wins:
     // prerenderingchange (prerender activation), visibilitychange
-    // (hidden -> visible), pageshow (bfcache / activation backstop).
-    // A normal visible load fires at once.
+    // (hidden -> visible), pageshow (bfcache / activation backstop),
+    // focus (window gains focus on switch), plus a bounded visibility
+    // poll (2.4.28: 60 checks, 2s apart, 120s max — James waits ~50s
+    // on the previous page, so a 30s poll would be dead by the time
+    // he switches). A normal visible load fires at once.
     if (document.prerendering) {
       document.addEventListener('prerenderingchange', () => { fireAutoStart('prerenderingchange'); }, { once: true });
     } else if (document.visibilityState === 'hidden') {
@@ -134,14 +137,25 @@
     window.addEventListener('pageshow', () => {
       if (document.visibilityState === 'visible') fireAutoStart('pageshow');
     });
-    // Visibility poll backstop (2.4.27): if NO event fires at all on
-    // Vivaldi — no prerenderingchange, no visibilitychange, no
-    // pageshow — the trigger would still be dead. Poll for at most
-    // 30s (15 checks, 2s apart), stop on ack. Bounded, and it only
-    // fires when the page is actually visible.
+    // focus backstop (2.4.28): when the user switches to this page
+    // the window gains focus. Another activation signal, in case
+    // prerenderingchange / visibilitychange / pageshow all miss on
+    // Vivaldi. Dedupe (first event wins) makes repeat focuses safe.
+    window.addEventListener('focus', () => {
+      if (document.visibilityState === 'visible') fireAutoStart('focus');
+    });
+    // Visibility poll backstop (2.4.27, extended 2.4.28): if NO event
+    // fires at all on Vivaldi — no prerenderingchange, no
+    // visibilitychange, no pageshow, no focus — the trigger would
+    // still be dead. Poll for at most 120s (60 checks, 2s apart),
+    // stop on ack. 2.4.27 capped it at 30s, but James waits ~50s on
+    // the previous page for pre-translate to finish — a poll that
+    // starts at pre-load would already be dead when he switches.
+    // The cap must outlive his wait. Bounded, and it only fires when
+    // the page is actually visible.
     (function () {
       let checks = 0;
-      const POLL_MAX = 15;
+      const POLL_MAX = 60;
       const POLL_MS = 2000;
       const iv = setInterval(() => {
         if (autoStartAcked || autoStartFiredReason) { clearInterval(iv); return; }
