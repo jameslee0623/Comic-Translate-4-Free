@@ -3569,56 +3569,82 @@ async function runPipeline(tabId, opts = {}) {
     // Auto-download (2.2.2): if the models are not here yet (install
     // download still going, or it never ran), fetch them now and wait,
     // showing progress in the pill, instead of failing the run.
-    // 2.2.19: the wait is the gate for EVERY run — manual Translate,
-    // right-click Send, auto, resume. No ML call runs before it (the
-    // Chrome LaMa preload below moved after it), so a run can never
-    // reach "model not in local cache" mid-pipeline.
-    persistDiagStage(runId, 'models-wait');
-    await waitForModels(runId);
-    // 2.2.19: never start ML with a model still missing — if the wait
-    // ever returns early, fail here with a clear error instead of
-    // hitting "model not in local cache" at detect/OCR/inpaint.
-    {
-      const st = await getModelDownloadState().catch(() => null);
-      if (st && st.missing.length) {
-        throw new Error('models are not ready (' + st.missing.map(f => f.id).join(', ') + ' still missing) — the download did not finish; open Settings → Models and tap "Download all models".');
+    // 2.4.30 (R2): the model wait is LAZY — it runs on first ML use, in
+    // runOneImage, AFTER the page-cache lookup. A cache serve needs no
+    // ML, so a run that is a full cache hit must not wait for models
+    // (on a page revisited while models are still downloading, the old
+    // eager wait held the pill hostage before the cached translation
+    // could render). The gate itself is unchanged: 2.2.19 still holds —
+    // no ML call runs before the wait, and a post-wait re-check fails
+    // the run instead of letting ML touch a missing model. The wait and
+    // the one-time ML prep below run once per run (modelsReady /
+    // mlPrepped), on the first picture that actually needs ML. A wait
+    // failure is sticky (modelsError) — the per-image loop continues to
+    // the next picture on a throw, and without it every picture would
+    // re-wait instead of failing fast with the same error.
+    let modelsReady = false, modelsError = null;
+    async function ensureModels() {
+      if (modelsReady) return;
+      if (modelsError) throw modelsError;
+      try {
+        // 2.2.19: the wait is the gate for EVERY run — manual Translate,
+        // right-click Send, auto, resume. No ML call runs before it, so
+        // a run can never reach "model not in local cache" mid-pipeline.
+        persistDiagStage(runId, 'models-wait');
+        await waitForModels(runId);
+        // 2.2.19: never start ML with a model still missing — if the wait
+        // ever returns early, fail here with a clear error instead of
+        // hitting "model not in local cache" at detect/OCR/inpaint.
+        const st = await getModelDownloadState().catch(() => null);
+        if (st && st.missing.length) {
+          throw new Error('models are not ready (' + st.missing.map(f => f.id).join(', ') + ' still missing) — the download did not finish; open Settings → Models and tap "Download all models".');
+        }
+        modelsReady = true;
+      } catch (e) {
+        modelsError = e;
+        throw e;
       }
     }
-    // Firefox: pre-load the 206MB LaMa first, before detector/OCR fragment the
-    // WASM heap. A fragmented heap can't provide the contiguous block LaMa needs.
-    // (2.2.19: moved after the model gate — the preload is an ML call, and
-    // no ML runs before the models are ready.)
-    // Skip-inpaint (Debug setting): never load LaMa at all.
-    if (directHandlers() && !settings.bypassInpaint) {
-      persistDiagStage(runId, 'lama-preload');
-      try { await callMl({ type: MSG.ML_ENSURE, model: 'inpaint' }); } catch (e) { diagPush('Inpaint preload failed, loading on demand: ' + String((e && e.message) || e).slice(0, 120)); }
-    }
-    // MEASURE1: thread-info diagnostic (best-effort, never fails the run).
-    // Served by the same ML host as compute (worker on Firefox, offscreen
-    // doc on Chrome — see ML_WORKER_TYPES in ml-bridge.js), so the numbers
-    // describe the realm actually running WASM, not the background page.
-    try {
-      const d = await callMl({ type: MSG.ML_DIAG, runId }, { tabId });
-      // First-startup detection, ML-realm number: if onInstalled missed
-      // it (or the SW number differed), this first run saves it. Only
-      // saves when missing or changed, never blocks the run.
-      saveDetectedCores(d && d.hardwareConcurrency, 'thread-info');
-    } catch (e) {
-      diagPush('Could not read thread info: ' + String((e && e.message) || e).slice(0, 120));
-    }
-    // Chrome GPU1 (2.0.7): warm the shared GPU worker NOW, at pipeline
-    // start, so the ~6s LaMa load overlaps detect/OCR/translate instead
-    // of blocking the inpaint stage. Fire and forget — the run never
-    // waits for it. If the worker is already warm this is ~free; if
-    // warmup fails the normal GPU path still falls back to WASM.
-    // Placed after ML_DIAG, so the offscreen doc is proven alive and
-    // listening. Firefox already preloads above (awaited, for heap
-    // reasons), so this is Chrome-only.
-    if (!directHandlers()) {
+    let mlPrepped = false;
+    async function ensureMlPrepped() {
+      if (mlPrepped) return;
+      mlPrepped = true;
+      // Firefox: pre-load the 206MB LaMa first, before detector/OCR fragment the
+      // WASM heap. A fragmented heap can't provide the contiguous block LaMa needs.
+      // (2.2.19: moved after the model gate — the preload is an ML call, and
+      // no ML runs before the models are ready.)
+      // Skip-inpaint (Debug setting): never load LaMa at all.
+      if (directHandlers() && !settings.bypassInpaint) {
+        persistDiagStage(runId, 'lama-preload');
+        try { await callMl({ type: MSG.ML_ENSURE, model: 'inpaint' }); } catch (e) { diagPush('Inpaint preload failed, loading on demand: ' + String((e && e.message) || e).slice(0, 120)); }
+      }
+      // MEASURE1: thread-info diagnostic (best-effort, never fails the run).
+      // Served by the same ML host as compute (worker on Firefox, offscreen
+      // doc on Chrome — see ML_WORKER_TYPES in ml-bridge.js), so the numbers
+      // describe the realm actually running WASM, not the background page.
       try {
-        const p = chrome.runtime.sendMessage({ type: MSG.ML_GPU_WARMUP, runId });
-        if (p && p.catch) p.catch(() => {});
-      } catch {}
+        const d = await callMl({ type: MSG.ML_DIAG, runId }, { tabId });
+        // First-startup detection, ML-realm number: if onInstalled missed
+        // it (or the SW number differed), this first run saves it. Only
+        // saves when missing or changed, never blocks the run.
+        saveDetectedCores(d && d.hardwareConcurrency, 'thread-info');
+      } catch (e) {
+        diagPush('Could not read thread info: ' + String((e && e.message) || e).slice(0, 120));
+      }
+      // Chrome GPU1 (2.0.7): warm the shared GPU worker NOW, at first ML
+      // use, so the ~6s LaMa load overlaps detect/OCR/translate instead
+      // of blocking the inpaint stage. Fire and forget — the run never
+      // waits for it. If the worker is already warm this is ~free; if
+      // warmup fails the normal GPU path still falls back to WASM.
+      // Placed after ML_DIAG, so the offscreen doc is proven alive and
+      // listening. Firefox already preloads above (awaited, for heap
+      // reasons), so this is Chrome-only.
+      if (!directHandlers()) {
+        try {
+          const p = chrome.runtime.sendMessage({ type: MSG.ML_GPU_WARMUP, runId });
+          if (p && p.catch) p.catch(() => {});
+        } catch {}
+      }
     }
     // Inject the overlay early so debug-stage payloads have a panel to land in.
     // content.js guards against double-injection; the canvas stays empty until render.
@@ -4122,6 +4148,12 @@ async function runPipeline(tabId, opts = {}) {
 
       // ---- 2. detection (+ tall-image slicing)
       checkCancelled(runId);
+      // 2.4.30 (R2): the model wait is lazy — it runs here, after the
+      // cache lookup above, so a full cache hit never waits for models.
+      // The one-time ML prep (LaMa preload / thread info / GPU warmup)
+      // runs with it, on the first picture that needs ML.
+      await ensureModels();
+      await ensureMlPrepped();
       imgSetProgress('detect', 0.1);
       t0 = performance.now();
       let detections, detectInputMean = null;
