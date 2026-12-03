@@ -5538,13 +5538,17 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
       saveLastTabUrl();
     }
   } catch {}
-  // 2.4.30 trigger cleanup (James): the 'complete' -> 'page-load'
-  // trigger is removed. It never fired in the .28 log: for a pre-loaded
-  // tab the page is already complete before activation, so 'complete'
-  // cannot fire on switch, and a fresh load is covered by the content
-  // script's 'load-visible' fire. The worker's onActivated is the
-  // page-switch trigger. This listener keeps the 'loading' dedupe clear
-  // and the next-page URL learning above.
+  // 2.4.31 (R2, audit): restore the worker 'complete' -> 'page-load'
+  // trigger. It is the ONLY worker-side trigger for a fresh navigation
+  // in the already-active tab, and the ONLY path with injectFirst=true
+  // that force-injects the content script when registration is broken
+  // or missing. 2.4.30 removed it on the claim that a fresh load is
+  // covered by the content script's 'load-visible' fire — but that
+  // assumes the content script is on the page, which is exactly what
+  // page-load exists to avoid. onActivated only fires on tab switches;
+  // the AUTO_START handler passes injectFirst=false.
+  if (!changeInfo || changeInfo.status !== 'complete') return;
+  maybeAutoStart(tabId, tab, 'page-load', true);
 });
 
 // 2.4.28: worker-side trigger for a tab switch (James: "what would
@@ -5592,14 +5596,16 @@ chrome.tabs.onActivated.addListener((activeInfo) => {
   } catch {}
 });
 
-// 2.3.15/1.7.15: auto-translate trigger, shared by tabs.onActivated
-// and the registered content script (MSG.AUTO_START). Same gates, same
-// diag lines — `source` only tags the log ('tab-activated' vs
-// 'content:...'), so a pasted log shows which trigger fired. Returns a
-// decision ({started:true} or {skipped:'reason'}) as soon as the gates
-// decide; the run itself continues in the background and is never
-// awaited by the caller. `injectFirst` is only for the worker-side
-// paths: the content path already runs inside the script.
+// 2.3.15/1.7.15: auto-translate trigger, shared by tabs.onUpdated
+// 'complete' ('page-load'), tabs.onActivated ('tab-activated'), and
+// the registered content script (MSG.AUTO_START). Same gates, same
+// diag lines — `source` only tags the log ('page-load' vs
+// 'tab-activated' vs 'content:...'), so a pasted log shows which
+// trigger fired. Returns a decision ({started:true} or
+// {skipped:'reason'}) as soon as the gates decide; the run itself
+// continues in the background and is never awaited by the caller.
+// `injectFirst` is only for the worker-side paths: the content path
+// already runs inside the script.
 async function maybeAutoStart(tabId, tab, source, injectFirst) {
   try {
     const srcTag = ' (' + source + ')';
