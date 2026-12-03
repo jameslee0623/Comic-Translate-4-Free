@@ -1112,6 +1112,21 @@
   // 2.4.30 (render confirm): returns the replaced element (null when
   // it could not be found), so the caller can confirm the picture
   // actually shows the translation instead of trusting the assignment.
+  // 2.4.30 (E-E10): the original marker must be the REAL url, not the
+  // live src — an element still showing a placeholder when rendered
+  // would stash the placeholder, and on revisit the worker would fetch
+  // the placeholder and fail or mistranslate. Store it with the page
+  // URL (without the fragment — a hash change is the same page, a
+  // path/query change is a different page) so a stale marker from a
+  // previous page is cleared at run start instead of being fetched.
+  // Never store a data: URL — on a re-render the element shows the old
+  // translation, and the existing marker is the true original.
+  function storeOriginal(im, url) {
+    if (!url || /^data:/i.test(url)) return;
+    im.dataset.ctOriginal = url;
+    im.dataset.ctPage = location.href.split('#')[0];
+  }
+
   // 2.4.30 (E-E8): a replaced src alone does not stick — the page's
   // lazy observer, SPA re-render, or a <picture> <source> can swap the
   // original back over the translation. Point every lazy/alias attribute
@@ -1159,11 +1174,9 @@
     if (!im) { findMainImage(); im = mainImgEl && mainImgEl.isConnected ? mainImgEl : null; }
     if (!im) return null;
     // Always refresh the marker: on SPA-reused elements the old marker
-    // points at a previous picture. Never overwrite with a data: URL —
-    // on a re-render the element shows the old translation, and the
-    // existing marker is the true original.
-    const cur = im.currentSrc || im.src;
-    if (cur && !/^data:/i.test(cur)) im.dataset.ctOriginal = cur;
+    // points at a previous picture. Store the REAL url (realSrc resolves
+    // a placeholder to data-src), not the live src.
+    storeOriginal(im, realSrc(im));
     stickReplacedImage(im, dataUrl);
     return im;
   }
@@ -1171,13 +1184,13 @@
   // Multi-pic: swap the exact <img> a run named by uid. The stored element
   // can go stale over a long pipeline (page re-rendered the <img>); uid
   // lookup re-queries, so that case is covered too.
-  function replaceImageByUid(uid, dataUrl) {
+  function replaceImageByUid(uid, dataUrl, srcUrl) {
     const im = imgElByUid(uid);
     if (!im) return null;
     // Always refresh the marker: on SPA-reused elements the old marker
-    // points at a previous picture. Never overwrite with a data: URL.
-    const cur = im.currentSrc || im.src;
-    if (cur && !/^data:/i.test(cur)) im.dataset.ctOriginal = cur;
+    // points at a previous picture. Prefer the render message's srcUrl
+    // (the real url the worker ran on); fall back to the real src.
+    storeOriginal(im, srcUrl || realSrc(im));
     stickReplacedImage(im, dataUrl);
     return im;
   }
@@ -1195,9 +1208,7 @@
     if (!im) return null;
     // Always refresh the marker to this render's original (srcUrl): on
     // SPA-reused elements the old marker points at a previous picture.
-    // Never overwrite with a data: URL (re-translate after the run-start
-    // clear wiped the marker) — any existing marker stays.
-    if (srcUrl && !/^data:/i.test(srcUrl)) im.dataset.ctOriginal = srcUrl;
+    storeOriginal(im, srcUrl);
     stickReplacedImage(im, dataUrl);
     return im;
   }
@@ -2405,7 +2416,16 @@
       try {
         allImages().forEach(im => {
           const cur = im.currentSrc || im.src || '';
-          if (!/^data:/i.test(cur)) delete im.dataset.ctOriginal;
+          // 2.4.30 (E-E10): a marker is only valid for the page it was
+          // stored on — clear it when the page URL differs, even when
+          // the element still shows a data URL (SPA navigation reused
+          // the element, so its original belongs to the old page). A
+          // marker with no stored page (older version) keeps the old
+          // data-URL rule.
+          if ((im.dataset.ctPage && im.dataset.ctPage !== location.href.split('#')[0]) || !/^data:/i.test(cur)) {
+            delete im.dataset.ctOriginal;
+            delete im.dataset.ctPage;
+          }
         });
       } catch { /* best-effort */ }
       sendResponse({ ok: true });
@@ -2521,7 +2541,7 @@
             invalidateImageCache();
             replaced = false;
             let replacedEl = null;
-            if (msg.uid) replacedEl = replaceImageByUid(msg.uid, dataUrl);
+            if (msg.uid) replacedEl = replaceImageByUid(msg.uid, dataUrl, msg.srcUrl);
             if (!replacedEl && msg.srcUrl) replacedEl = replaceImageBySrc(msg.srcUrl, dataUrl);
             if (!replacedEl && !msg.uid && !msg.srcUrl) replacedEl = replaceMainImage(dataUrl);
             replaced = !!replacedEl;
@@ -2545,7 +2565,10 @@
                   const forMain = (!msg.uid && !msg.srcUrl) || (msg.uid && mainUid && msg.uid === mainUid);
                   const mainCur = mainEl.currentSrc || mainEl.src || '';
                   if (forMain && !/^data:/i.test(mainCur)) {
-                    if (mainCur) mainEl.dataset.ctOriginal = mainCur;
+                    // 2.4.30 (E-E10): prefer the render message's srcUrl,
+                    // else the real src — never the live src, which can
+                    // still be a placeholder.
+                    storeOriginal(mainEl, msg.srcUrl || realSrc(mainEl));
                     mainEl.removeAttribute('srcset');
                     mainEl.src = dataUrl;
                     replaced = true;
