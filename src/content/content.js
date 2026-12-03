@@ -134,6 +134,12 @@
       // placeholder, and the worker matches by the real (data-src) URL.
       const src = realSrc(img) || '';
       if (!src) return;
+      // Tell the background the real URL now, while the long-press is
+      // fresh: the browser's context-menu click only carries info.srcUrl,
+      // which is the placeholder on lazy pages, so the menu send would
+      // translate nothing. The background keeps this per tab and the menu
+      // handler prefers it when it is recent (see LONGPRESS_SRC).
+      try { chrome.runtime.sendMessage({ type: 'ct/longpress-src', srcUrl: src }); } catch {}
       // The browser menu is NOT suppressed: it opens as normal next to
       // the pill. A mouse right-click has no recent touchstart, so it
       // returned above and the menu still shows with the extension item.

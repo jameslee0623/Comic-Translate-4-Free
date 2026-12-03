@@ -5131,7 +5131,7 @@ async function detectSliced(rgba, w, h, threshold, runId, pxKeys) {
 // Fires the pipeline automatically when an allowed page finishes loading —
 // no button click needed. One run per page load; only for the active tab.
 const autoFired = new Map(); // tabId -> {url, at}
-chrome.tabs.onRemoved.addListener(tabId => { autoFired.delete(tabId); lastTabUrl.delete(tabId); predictedNext.delete(tabId); });
+chrome.tabs.onRemoved.addListener(tabId => { autoFired.delete(tabId); lastTabUrl.delete(tabId); predictedNext.delete(tabId); lastLongPressSrc.delete(tabId); });
 
 // Auto-download on install (2.2.2): start fetching missing models in the
 // background right after install, so the first run usually finds them
@@ -5381,6 +5381,14 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
 // replaces it in place. The page cache keys on image content, so it works
 // for manual sends too.
 const CTX_MENU_ID = 'ct-send-image';
+// Last long-pressed image's real URL per tab (content -> SW, one-way):
+// the browser's context-menu click only carries info.srcUrl, which is
+// the placeholder on lazy-loaded pages, so the menu send would translate
+// nothing. The content script reports the real (data-src) URL on every
+// long-press; the menu handler prefers it when it is recent. Entries
+// are keyed by tab and expire by timestamp, so a stale press never
+// hijacks a later menu click on a different image.
+const lastLongPressSrc = new Map(); // tabId -> { srcUrl, at }
 function menuPatternsFor(settings) {
   if (settings.allowAllSites) return null;
   const hosts = settings.siteWhitelist || [];
@@ -5731,8 +5739,18 @@ if (chrome.contextMenus && chrome.contextMenus.onClicked) {
   chrome.contextMenus.onClicked.addListener((info, tab) => {
     if (!info || info.menuItemId !== CTX_MENU_ID) return;
     if (!tab || tab.id == null || !info.srcUrl) return;
+    // Prefer the long-press real URL when it is recent: the browser's
+    // info.srcUrl is the placeholder on lazy-loaded pages, so sending
+    // that would translate nothing. A long-press within the last 60s on
+    // this tab means the user long-pressed this image and then tapped
+    // the menu item; otherwise fall back to info.srcUrl.
+    let srcUrl = info.srcUrl;
+    try {
+      const lp = lastLongPressSrc.get(tab.id);
+      if (lp && lp.srcUrl && Date.now() - lp.at < 60000) srcUrl = lp.srcUrl;
+    } catch {}
     // Return the promise so the worker stays alive for the run.
-    return handleTranslateImage(tab.id, info.srcUrl);
+    return handleTranslateImage(tab.id, srcUrl);
   });
 }
 chrome.storage.onChanged.addListener((changes, area) => {
@@ -5779,6 +5797,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (tab && tab.id !== undefined && tab.id !== null && msg.srcUrl) {
         // Return the promise so the worker stays alive for the run.
         return handleTranslateImage(tab.id, msg.srcUrl);
+      }
+    } catch {}
+    return false;
+  }
+  // Long-press real URL (content -> SW one-way, no reply). The content
+  // script reports the real (data-src) URL on every long-press, so the
+  // context-menu send can use it instead of the browser's placeholder
+  // srcUrl. Stored per tab with a timestamp; the menu handler only
+  // trusts it when it is recent.
+  if (msg && msg.type === MSG.LONGPRESS_SRC) {
+    try {
+      const tab = sender && sender.tab;
+      if (tab && tab.id !== undefined && tab.id !== null && msg.srcUrl) {
+        lastLongPressSrc.set(tab.id, { srcUrl: String(msg.srcUrl), at: Date.now() });
       }
     } catch {}
     return false;

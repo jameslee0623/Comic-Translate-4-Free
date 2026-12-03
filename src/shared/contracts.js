@@ -55,6 +55,7 @@ export const MSG = {
   OPEN_LINK: 'ct/open-link',             // {url} -> {ok} (support popup buttons; SW allowlists the URL and opens a tab)
   AUTO_START: 'ct/auto-start',           // {} (content -> SW one-way: page loaded on an allowed site; ask for an auto run)
   TRANSLATE_IMAGE: 'ct/translate-image', // {srcUrl} (content -> SW one-way: long-press icon tapped; translate this one image)
+  LONGPRESS_SRC: 'ct/longpress-src',     // {srcUrl} (content -> SW one-way: long-press on an image; the real (data-src) URL, so the context-menu send uses it instead of the browser's placeholder srcUrl)
   SET_DEBUG_MODE: 'ct/set-debug-mode',   // {on} (content -> SW one-way: debug panel Hide button; set debugMode in settings, same as the Settings switch)
   // SW/popup <-> content (tabs.sendMessage; content is a classic script
   // with no imports, so it uses these strings literally — this is the
