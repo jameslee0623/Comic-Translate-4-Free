@@ -41,13 +41,28 @@ import { urlShape, applyPattern, patternNumber, observeRules, observeLinkRules, 
 // the tag was 9 useless characters per line). Cap 2000.
 // Defined here (before any use) so top-level calls cannot hit TDZ.
 const diagLogBuf = [];
+// 2.4.28: timestamp every log line (James) — without it a pasted log
+// cannot say WHEN a line happened (a stale run from Nov 27 looks like
+// today). Local time, YYYY-MM-DD HH:MM:SS.
+function diagTimestamp() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+}
+// Strip a leading "YYYY-MM-DD HH:MM:SS " timestamp (2.4.28) for
+// comparisons — the same message at a different time is still the
+// same message. Lines stored before 2.4.28 have no timestamp and
+// pass through unchanged.
+function stripDiagTimestamp(line) {
+  return String(line).replace(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} /, '');
+}
 function diagPush(line) {
   try {
     // No console writes, no prefix (James, 2026-11-26): the log is never
     // read from the console — the user copies it from Settings on the
     // phone — so every line goes only to the buffer + the persisted
     // trace, as the plain line.
-    const s = String(line);
+    const s = diagTimestamp() + ' ' + String(line);
     diagLogBuf.push(s);
     // 2.1.55: persist the line (last 2000) so a background restart does
     // not wipe the log orphan recovery needs. Fire-and-forget, chained.
@@ -186,8 +201,11 @@ async function diagPushOnce(line) {
   try {
     const arr = await readDiagTrace();
     // Old stored lines still carry the '[ct-diag] ' prefix until they
-    // age out, so strip it when comparing.
-    if (arr.some((l) => l.replace(/^\[ct-diag\] /, '') === s)) return;
+    // age out, so strip it when comparing. 2.4.28: also strip the
+    // timestamp prefix, so the same message logged at a different
+    // time still dedupes (the version stamp must not repeat on
+    // every restart).
+    if (arr.some((l) => stripDiagTimestamp(l.replace(/^\[ct-diag\] /, '')) === s)) return;
   } catch {}
   diagPush(line);
 }
@@ -217,7 +235,12 @@ async function replayDiagTrace() {
       const verSaved = await chrome.storage.local.get('diagLogVersion');
       const storedVersion = verSaved && typeof verSaved.diagLogVersion === 'string' ? verSaved.diagLogVersion : '';
       if (storedVersion !== cur) {
-        await chrome.storage.local.set({ [DIAG_TRACE_KEY]: [], diagLogVersion: cur });
+        // 2.4.28: also clear the run records (ct-active-runs). The
+        // trace clear alone left stale runs in the log's "runs in
+        // storage" section — a run that died on Nov 27 kept showing
+        // up in every pasted log as if it were today. A new version
+        // starts with no runs, same as no log lines.
+        await chrome.storage.local.set({ [DIAG_TRACE_KEY]: [], [ACTIVE_RUNS_KEY]: {}, diagLogVersion: cur });
         return 0;
       }
     }
