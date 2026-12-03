@@ -2363,13 +2363,22 @@ async function includeDistilModels() {
 // the log proves it ran. A live download is never duplicated: a file
 // with a fresh mark is skipped. A file the watchdog gave up on, or one
 // with a permanent failure (404), is skipped too.
-async function downloadAllMissingModels(source) {
+async function downloadAllMissingModels(source, groupIds) {
   let state;
   try { state = await getModelDownloadState({ includeDistil: await includeDistilModels() }); } catch { return { started: [], skippedGaveUp: [] }; }
+  // 2.4.31 (R5): a caller may scope the download to specific groups
+  // (the per-file Download button in Settings) — only files in those
+  // groups start. No groups (or an empty list) means all missing
+  // files, as before. The old code ignored the scope: the per-file
+  // button sent download-all and started every missing model.
+  const missing = (Array.isArray(groupIds) && groupIds.length)
+    ? state.missing.filter(f => groupIds.includes(f.group))
+    : state.missing;
+  const scope = (Array.isArray(groupIds) && groupIds.length) ? ' [' + groupIds.join(', ') + ']' : '';
   const started = [];
   const skippedGaveUp = []; // { id, reason } — files the give-up still blocks
   let gaveUpChanged = false;
-  for (const f of state.missing) {
+  for (const f of missing) {
     // 2.4.30 (A-D8): a file the watchdog gave up on is skipped — but an
     // explicit user action (the Settings "Download all" button, source
     // 'manual') clears a NON-permanent give-up, so the file actually
@@ -2412,8 +2421,8 @@ async function downloadAllMissingModels(source) {
     } catch {}
   }
   if (gaveUpChanged) persistModelDownloadGaveUp();
-  if (started.length) diagPush('Download all (' + source + '): started ' + started.length + ' model file(s): ' + started.join(', '));
-  else if (state.missing.length) diagPush('Download all (' + source + '): ' + state.missing.length + ' file(s) missing, none started' + (skippedGaveUp.length ? ' (' + skippedGaveUp.length + ' gave up)' : ''));
+  if (started.length) diagPush('Download all (' + source + ')' + scope + ': started ' + started.length + ' model file(s): ' + started.join(', '));
+  else if (missing.length) diagPush('Download all (' + source + ')' + scope + ': ' + missing.length + ' file(s) missing, none started' + (skippedGaveUp.length ? ' (' + skippedGaveUp.length + ' gave up)' : ''));
   return { started, skippedGaveUp };
 }
 
@@ -6590,7 +6599,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           // Settings can clear its in-flight bookkeeping for them and show
           // "download failed — tap to retry" instead of hanging on
           // "Downloading…" forever.
-          const { started, skippedGaveUp } = await downloadAllMissingModels('manual');
+          // 2.4.31 (R5): msg.groups scopes the download — the per-file
+          // Download button passes its one group, so only that group's
+          // files start. No groups means everything missing, as before.
+          const { started, skippedGaveUp } = await downloadAllMissingModels('manual', msg.groups);
           sendResponse({ ok: true, started, skippedGaveUp });
           break;
         }

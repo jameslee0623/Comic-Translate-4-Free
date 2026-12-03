@@ -788,6 +788,9 @@ async function refreshModels() {
   // the auto triggers can no longer disagree. The per-file in-flight
   // bookkeeping stays here so the button busy state and dlDoneCheck
   // still work off the progress broadcasts.
+  // 2.4.31 (R5): the groups ARE the scope — the message carries them,
+  // so the per-file button starts only its own group. Before, the send
+  // ignored its argument and always started every missing model.
   const downloadGroups = groups => {
     dlAll.dataset.busy = '1'; dlAll.disabled = true;
     dlAll.textContent = ctMsg('downloading_generic') || 'Downloading…';
@@ -795,7 +798,7 @@ async function refreshModels() {
       dlInFlight.add(f.id);
       delete dlErrors[f.id];
     }
-    chrome.runtime.sendMessage({ type: 'ct/download-all-models' }).then(r => {
+    chrome.runtime.sendMessage({ type: 'ct/download-all-models', groups: groups.map(g => g.id) }).then(r => {
       // 2.4.30 (A-D8): the worker reports the files the give-up still
       // blocks (a permanent 404 — the file is gone). Those never start,
       // so no progress event will ever arrive for them: clear them from
