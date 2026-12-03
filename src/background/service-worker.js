@@ -605,11 +605,28 @@ async function syncAutoStartRegistrations() {
 }
 
 // ---------------------------------------------------------------- state
-const runs = new Map();          // runId -> {cancelled, tabId, stage}
+const runs = new Map();          // runId -> {cancelled, tabId, stage, startedAt, lastProgressAt}
 let currentRun = null;           // {runId, stage, progress} | null
 let runSeq = 0;                  // ensures runId uniqueness within the same millisecond
+// 2.4.31: a run whose pipeline never settles (wedged ML call, dead
+// worker) stays in the map forever, and every live-run guard treats it
+// as still going — auto-translate skips, the menu stays grayed out,
+// the popup stays disabled. A healthy run reports progress at least
+// every couple of minutes (the longest ML call caps at 120s and ticks
+// on completion; the model wait ticks 'downloading' on each loop), so
+// a run with no progress update for 5 minutes is dead. The guards
+// below ignore such entries; the next run start cancels the wedged
+// run first (cancelRunsForTab), so it cannot finish on top of the new
+// run. Missing timestamp = not stale (fail open).
 
 const isCancelled = runId => runs.get(runId)?.cancelled;
+// 2.4.31: staleness bound (see the RUN_STALE_MS comment above). A run
+// with no progress update for over 5 minutes is dead and must not
+// block a later run, the menu, or the popup.
+const RUN_STALE_MS = 5 * 60 * 1000;
+function isRunStale(r) {
+  return !!(r && r.lastProgressAt && Date.now() - r.lastProgressAt > RUN_STALE_MS);
+}
 function checkCancelled(runId) {
   if (isCancelled(runId)) throw Object.assign(new Error('cancelled'), { cancelled: true });
 }
@@ -730,7 +747,9 @@ async function cancelRunsForOtherTabs(tabId) {
 function foregroundRunState(tabId) {
   let own = false, other = false;
   for (const [, r] of runs) {
-    if (r.cancelled || r.tabId === null || r.tabId === undefined) continue;
+    // 2.4.31: a run with no progress for over 5 minutes is wedged,
+    // not live — it must not block another tab or this tab.
+    if (r.cancelled || r.tabId === null || r.tabId === undefined || isRunStale(r)) continue;
     if (tabId == null) own = true;
     else if (r.tabId === tabId) own = true;
     else other = true;
@@ -1863,6 +1882,11 @@ let diagProgressLastOk = 0;
 let lastProgressFailRunId = null;
 function setProgress(runId, stage, progress, extra = {}) {
   currentRun = { runId, stage, progress };
+  // 2.4.31: every progress report is proof the run is alive — stamp
+  // it so the staleness bound (isRunStale) can tell a wedged run from
+  // a live one.
+  const entry = runs.get(runId);
+  if (entry) entry.lastProgressAt = Date.now();
   // FIX1: persist stage changes only (not every progress tick, and never
   // 'done'/'cancelled' — the finally below clears the record anyway).
   // Fire-and-forget: never blocks progress updates.
@@ -3067,7 +3091,7 @@ function startPretranslateJob(nextUrl, sourceTabId, sourceUrl, settings, learned
   const job = { url: nextUrl, runId, done: null, learnedKey: learnedKey || null };
   pretranslateJob = job;
   const abortController = new AbortController();
-  runs.set(runId, { cancelled: false, tabId: null, stage: 'pretranslate', abortController });
+  runs.set(runId, { cancelled: false, tabId: null, stage: 'pretranslate', abortController, startedAt: Date.now(), lastProgressAt: Date.now() });
   keepAliveStart(runId);
   persistPretranslateJob({ nextUrl, sourceUrl, sourceTabId, learnedKey: job.learnedKey, startedAt, attempts });
   job.done = (async () => {
@@ -3660,7 +3684,7 @@ async function runPipeline(tabId, opts = {}) {
   // AbortController for in-flight translation fetches — aborted on cancel so
   // a 50-block translate doesn't keep burning quota after the user cancelled.
   const abortController = new AbortController();
-  runs.set(runId, { cancelled: false, tabId, abortController });
+  runs.set(runId, { cancelled: false, tabId, abortController, startedAt: Date.now(), lastProgressAt: Date.now() });
   // A foreground run just started — gray out the right-click send item
   // (it is global, so it grays out on every tab until the run ends).
   refreshContextMenuEnabled();
@@ -5607,12 +5631,21 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
     // (slow iframe, ad slot, …) is not a new page and must not kill the run
     // and restart it from scratch. This matters more now that tiled inpaint
     // can keep a run busy for many minutes. Backstop: if it has been wedged
-    // for >15min, let the restart through anyway.
+    // for >15min, let the restart through anyway. (2.4.31: the staleness
+    // bound below is tighter — a run with no progress for >5 min is
+    // dead, so it never blocks this guard at all.)
     // (Checked against the live runs map — not a recorded run id — so the
     // guard works while the run is in flight, which is when it matters.)
     if (prev && prev.url === url && now - prev.at < 900000) {
       for (const [inFlightId, r] of runs) {
         if (r.tabId === tabId && !r.cancelled) {
+          // 2.4.31: a run with no progress for over 5 minutes is wedged,
+          // not live — do not let it block this switch. The cancel below
+          // (before runPipeline starts) drops the wedged run.
+          if (isRunStale(r)) {
+            diagPush('Auto-translate: ignoring stale run on this page (no progress for ' + Math.round((Date.now() - r.lastProgressAt) / 60000) + ' min): ' + url.slice(0, 120) + srcTag);
+            continue;
+          }
           diagPush('Auto-translate skipped — a run is already going on this page: ' + url.slice(0, 120) + srcTag);
           // The content script just injected (it sent this auto-start)
           // and missed the run's early progress: the first send failed
@@ -5680,7 +5713,18 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
     // (The earlier guard only ran when an autoFired record existed.)
     {
       let liveOwn = false, liveOwnId = null;
-      for (const [rid, r] of runs) { if (r.tabId === tabId && !r.cancelled) { liveOwn = true; liveOwnId = rid; break; } }
+      for (const [rid, r] of runs) {
+        if (r.tabId === tabId && !r.cancelled) {
+          // 2.4.31: a run with no progress for over 5 minutes is wedged,
+          // not live — do not let it block this switch. The cancel below
+          // (before runPipeline starts) drops the wedged run.
+          if (isRunStale(r)) {
+            diagPush('Auto-translate: ignoring stale run on this page (no progress for ' + Math.round((Date.now() - r.lastProgressAt) / 60000) + ' min): ' + url.slice(0, 120) + srcTag);
+            continue;
+          }
+          liveOwn = true; liveOwnId = rid; break;
+        }
+      }
       if (liveOwn) {
         const cur = autoFired.get(tabId);
         if (cur && cur.url === url) autoFired.delete(tabId);
@@ -5799,7 +5843,8 @@ async function refreshContextMenuEnabled() {
     if (!chrome.contextMenus || !chrome.contextMenus.update) return;
     let anyForeground = false;
     for (const [, r] of runs) {
-      if (r.cancelled || r.tabId === null || r.tabId === undefined) continue;
+      // 2.4.31: a stale run must not keep the menu item grayed out.
+      if (r.cancelled || r.tabId === null || r.tabId === undefined || isRunStale(r)) continue;
       anyForeground = true;
       break;
     }
