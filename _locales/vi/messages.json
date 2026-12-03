@@ -319,6 +319,9 @@
   "stage_translate": {
     "message": "Đang dịch…"
   },
+  "starting": {
+    "message": "Đang bắt đầu…"
+  },
   "stage_render": {
     "message": "Đang hiển thị…"
   },

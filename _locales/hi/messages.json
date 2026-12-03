@@ -392,6 +392,9 @@
   "stage_translate": {
     "message": "अनुवाद हो रहा है…"
   },
+  "starting": {
+    "message": "शुरू हो रहा है…"
+  },
   "support_hint": {
     "message": "अपने ब्राउज़र में मंगा और कॉमिक्स का अनुवाद करें।"
   },

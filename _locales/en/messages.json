@@ -319,6 +319,9 @@
   "stage_translate": {
     "message": "Translating…"
   },
+  "starting": {
+    "message": "Starting…"
+  },
   "stage_render": {
     "message": "Rendering…"
   },

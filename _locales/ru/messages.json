@@ -392,6 +392,9 @@
   "stage_translate": {
     "message": "Перевод…"
   },
+  "starting": {
+    "message": "Запуск…"
+  },
   "support_hint": {
     "message": "Переводите мангу и комиксы в браузере."
   },

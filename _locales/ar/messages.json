@@ -392,6 +392,9 @@
   "stage_translate": {
     "message": "جارٍ الترجمة…"
   },
+  "starting": {
+    "message": "جارٍ البدء…"
+  },
   "support_hint": {
     "message": "ترجم المانغا والقصص المصورة في متصفحك."
   },

@@ -392,6 +392,9 @@
   "stage_translate": {
     "message": "ترجمہ ہو رہا ہے…"
   },
+  "starting": {
+    "message": "شروع ہو رہا ہے…"
+  },
   "support_hint": {
     "message": "اپنے براؤزر میں مانگا اور کامکس کا ترجمہ کریں۔"
   },

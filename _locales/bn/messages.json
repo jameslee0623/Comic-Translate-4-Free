@@ -319,6 +319,9 @@
   "stage_translate": {
     "message": "অনুবাদ চলছে…"
   },
+  "starting": {
+    "message": "শুরু হচ্ছে…"
+  },
   "stage_render": {
     "message": "রেন্ডার হচ্ছে…"
   },

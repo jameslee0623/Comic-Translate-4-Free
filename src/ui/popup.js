@@ -519,13 +519,25 @@ $('cancelBtn').onclick = async () => {
 
 $('translateBtn').onclick = async () => {
   $('error').textContent = '';
+  // 2.4.30 (D1): show "Starting…" at once, and never let the permission
+  // prompt hang the click — chrome.permissions.request() can sit
+  // unsettled (prompt never fires, user ignores it), so race it against
+  // a 3s timeout and proceed regardless; the pipeline reports what it
+  // can't read. The status set is synchronous (no await), so Firefox's
+  // transient activation still survives for the prompt.
+  setStatus(ctMsg('starting') || 'Starting…');
   try {
     // Best-effort one-time permission so the worker can download the page's
     // picture at full resolution (covers the picture's host too).
     // Uses the host cached at popup-open: no awaits before
     // permissions.request(), so Firefox's transient activation survives and
     // the prompt actually fires.
-    if (currentHost) await requestSiteAccessNow(currentHost);
+    if (currentHost) {
+      await Promise.race([
+        requestSiteAccessNow(currentHost),
+        new Promise(res => setTimeout(res, 3000)),
+      ]);
+    }
   } catch { /* optional; the pipeline reports what it can't read */ }
   const r = await chrome.runtime.sendMessage({ type: 'ct/translate-page' }).catch(e => ({ ok: false, error: String(e) }));
   if (!r || !r.ok) $('error').textContent = (r && r.error) || 'Translation failed';

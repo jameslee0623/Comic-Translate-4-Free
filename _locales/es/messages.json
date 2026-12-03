@@ -392,6 +392,9 @@
   "stage_translate": {
     "message": "Traduciendo…"
   },
+  "starting": {
+    "message": "Iniciando…"
+  },
   "support_hint": {
     "message": "Traduce manga y cómics en tu navegador."
   },

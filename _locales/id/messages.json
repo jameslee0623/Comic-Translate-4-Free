@@ -319,6 +319,9 @@
   "stage_translate": {
     "message": "Menerjemahkan…"
   },
+  "starting": {
+    "message": "Memulai…"
+  },
   "stage_render": {
     "message": "Merender…"
   },

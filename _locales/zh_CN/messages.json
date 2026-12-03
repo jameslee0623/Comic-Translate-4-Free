@@ -319,6 +319,9 @@
   "stage_translate": {
     "message": "正在翻译…"
   },
+  "starting": {
+    "message": "正在开始…"
+  },
   "stage_render": {
     "message": "正在渲染…"
   },

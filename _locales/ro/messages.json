@@ -319,6 +319,9 @@
   "stage_translate": {
     "message": "Se traduce…"
   },
+  "starting": {
+    "message": "Se pornește…"
+  },
   "stage_render": {
     "message": "Se redă…"
   },
