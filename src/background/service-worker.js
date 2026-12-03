@@ -3678,6 +3678,13 @@ async function runPipeline(tabId, opts = {}) {
     try {
       await withTimeout(chrome.tabs.sendMessage(tabId, { type: MSG.RUN_STARTED, runId }), MSG_TIMEOUT_MS, 'content script ping');
       contentScriptReady = true;
+      // 2.4.30 (B3): the script is listening now — re-send the run's
+      // current progress once, so the pill appears at once instead of
+      // waiting for the next stage tick. The early capture 1% send
+      // (above) may have gone nowhere (the script was not there yet).
+      if (currentRun && currentRun.runId === runId) {
+        try { setProgress(runId, currentRun.stage, currentRun.progress); } catch {}
+      }
     } catch { /* no content script yet — inject it below */ }
     if (!contentScriptReady) {
       // Injection has no completion event beyond its own promise, and on
@@ -3697,6 +3704,11 @@ async function runPipeline(tabId, opts = {}) {
       // still showing a data URL, so no resume flag is needed here.)
       try {
         await withTimeout(chrome.tabs.sendMessage(tabId, { type: MSG.RUN_STARTED, runId }), MSG_TIMEOUT_MS, 'content script ping');
+        // 2.4.30 (B3): same re-send as the ping path above — the script
+        // was just injected, so it missed the run's early progress.
+        if (currentRun && currentRun.runId === runId) {
+          try { setProgress(runId, currentRun.stage, currentRun.progress); } catch {}
+        }
       } catch { /* content script not there yet */ }
     }
     persistDiagStage(runId, 'inventory');
@@ -5498,12 +5510,19 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
     // start a second foreground run while another tab owns the ML worker.
     // (The earlier guard only ran when an autoFired record existed.)
     {
-      let liveOwn = false;
-      for (const [, r] of runs) { if (r.tabId === tabId && !r.cancelled) { liveOwn = true; break; } }
+      let liveOwn = false, liveOwnId = null;
+      for (const [rid, r] of runs) { if (r.tabId === tabId && !r.cancelled) { liveOwn = true; liveOwnId = rid; break; } }
       if (liveOwn) {
         const cur = autoFired.get(tabId);
         if (cur && cur.url === url) autoFired.delete(tabId);
         diagPush('Auto-translate skipped — a run is already going on this page: ' + url.slice(0, 120) + srcTag);
+        // 2.4.30 (B3/D3): same re-send as the pre-gate skip above — the
+        // content script just injected and missed the run's early
+        // progress, so re-send the current progress now that it is
+        // listening, or the pill never appears on a fast cache-hit run.
+        if (liveOwnId && currentRun && currentRun.runId === liveOwnId) {
+          try { setProgress(liveOwnId, currentRun.stage, currentRun.progress); } catch {}
+        }
         return { skipped: 'live-own' };
       }
       if (foregroundRunState(tabId).other) {
