@@ -161,12 +161,20 @@
     // already be dead when he switches if capped at 30s. The cap must
     // outlive his wait. Bounded, and it only fires when the page is
     // actually visible.
+    // 2.4.32 (T1-3): stop on ack ONLY — never on autoStartFiredReason.
+    // The reason is set the instant any trigger fires, long before the
+    // worker answers, so stopping on it killed the poll on its first
+    // fire — exactly when a transient skip needs it to keep trying
+    // (the skip re-arm clears the reason, but the poll was already
+    // gone). Keeping the poll alive cannot double-send: fireAutoStart
+    // early-returns while a reason is set, so a tick during an
+    // in-flight send is a no-op.
     (function () {
       let checks = 0;
       const POLL_MAX = 60;
       const POLL_MS = 2000;
       const iv = setInterval(() => {
-        if (autoStartAcked || autoStartFiredReason) { clearInterval(iv); return; }
+        if (autoStartAcked) { clearInterval(iv); return; }
         checks++;
         if (checks > POLL_MAX) { clearInterval(iv); return; }
         if (document.visibilityState === 'visible') fireAutoStart('poll');
