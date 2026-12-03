@@ -72,7 +72,7 @@ export const DISTIL_VOCAB_ASSET = 'src/offscreen/ml/dicts/distil-vocab.json';
 export const ALL_FILES = MODEL_GROUPS.flatMap(g =>
   g.files.map(f => ({ ...f, group: g.id, groupLabel: g.label })));
 
-export async function getModelStatus() {
+export async function getModelStatus(opts = {}) {
   const db = await openDb();
   const keys = await idbKeys(db).catch(() => []);
   const chunkCount = (fileId) => {
@@ -84,6 +84,11 @@ export async function getModelStatus() {
   };
   const out = [];
   for (const g of MODEL_GROUPS) {
+    // 2.4.30 (A-D6): the Distil test model is optional — it is not a
+    // required model, so it is hidden from the gate/list unless the test
+    // is on. Otherwise every install/run/popup treats the 31 MB test
+    // file as required.
+    if (g.id === 'ocr-distil' && !opts.includeDistil) continue;
     const files = [];
     let done = true, sizeMismatch = false;
     for (const f of g.files) {
@@ -128,7 +133,7 @@ export async function getModelStatus() {
 // actually present — an orphaned manifest (correct bytes, missing chunks)
 // is treated as not done so it re-downloads instead of failing at run
 // time with "missing chunk".
-export async function getModelDownloadState() {
+export async function getModelDownloadState(opts = {}) {
   const db = await openDb();
   const keys = await idbKeys(db).catch(() => []);
   const chunkCount = (fileId) => {
@@ -168,12 +173,17 @@ export async function getModelDownloadState() {
     }
     files.push({ id: f.id, group: f.group, file: f.file, bytes: f.bytes, loaded, done, started });
   }
-  const missing = files.filter(f => !f.done);
+  // 2.4.30 (A-D6): the Distil test model is optional — files still lists
+  // every file (per-file lookups keep working), but missing/totalBytes/
+  // loadedBytes cover only the models the run actually needs. Distil
+  // counts only when the test is on (opts.includeDistil).
+  const gated = opts.includeDistil ? files : files.filter(f => f.group !== 'ocr-distil');
+  const missing = gated.filter(f => !f.done);
   return {
     files,
     missing,
-    totalBytes: files.reduce((a, f) => a + f.bytes, 0),
-    loadedBytes: files.reduce((a, f) => a + f.loaded, 0),
+    totalBytes: gated.reduce((a, f) => a + f.bytes, 0),
+    loadedBytes: gated.reduce((a, f) => a + f.loaded, 0),
   };
 }
 

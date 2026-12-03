@@ -2274,6 +2274,13 @@ function triggerModelDownload(fileId) {
   return p;
 }
 
+// 2.4.30 (A-D6): the Distil test model only counts toward the gate /
+// download-all when the test is on (settings.ocrDistilTest, default off).
+async function includeDistilModels() {
+  const s = await getSettings().catch(() => ({}));
+  return !!s.ocrDistilTest;
+}
+
 // Download-all (2.4.29): the single entry point for starting every
 // missing model, used by install/update, the watchdog, run start, and
 // the Settings "Download all" button alike. The old auto path only
@@ -2287,7 +2294,7 @@ function triggerModelDownload(fileId) {
 // with a permanent failure (404), is skipped too.
 async function downloadAllMissingModels(source) {
   let state;
-  try { state = await getModelDownloadState(); } catch { return []; }
+  try { state = await getModelDownloadState({ includeDistil: await includeDistilModels() }); } catch { return []; }
   const started = [];
   for (const f of state.missing) {
     if (modelDownloadGaveUp.has(f.id)) continue;
@@ -2320,6 +2327,9 @@ async function downloadAllMissingModels(source) {
 // Throws if the wait is cancelled, stalls, or hits the overall cap.
 async function waitForModels(runId) {
   await downloadAllMissingModels('run');
+  // 2.4.30 (A-D6): read the Distil flag once for the whole wait — the
+  // gate must not flip mid-run if the user toggles the test.
+  const includeDistil = await includeDistilModels();
   const t0 = Date.now();
   // 2.2.12: stall is tracked PER FILE, not on the aggregate byte sum.
   // The old aggregate check false-fired on a healthy slow file (its own
@@ -2332,7 +2342,7 @@ async function waitForModels(runId) {
   for (;;) {
     if (runs.get(runId)?.cancelled) throw new Error('cancelled');
     let state;
-    try { state = await getModelDownloadState(); } catch (e) {
+    try { state = await getModelDownloadState({ includeDistil }); } catch (e) {
       throw new Error('could not check downloaded models: ' + String((e && e.message) || e).slice(0, 100));
     }
     if (!state.missing.length) {
@@ -2470,7 +2480,7 @@ async function modelWatchdogTick() {
   // A run's wait loop owns restarts while it is active.
   if (runs.size > 0) return;
   let state;
-  try { state = await getModelDownloadState(); } catch { return; }
+  try { state = await getModelDownloadState({ includeDistil: await includeDistilModels() }); } catch { return; }
   if (!state.missing.length) {
     modelWatchdogProgress.clear();
     clearModelWatchdog();
@@ -3611,7 +3621,7 @@ async function runPipeline(tabId, opts = {}) {
         // 2.2.19: never start ML with a model still missing — if the wait
         // ever returns early, fail here with a clear error instead of
         // hitting "model not in local cache" at detect/OCR/inpaint.
-        const st = await getModelDownloadState().catch(() => null);
+        const st = await getModelDownloadState({ includeDistil: await includeDistilModels() }).catch(() => null);
         if (st && st.missing.length) {
           throw new Error('models are not ready (' + st.missing.map(f => f.id).join(', ') + ' still missing) — the download did not finish; open Settings → Models and tap "Download all models".');
         }
@@ -5971,6 +5981,16 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'local' && changes.settings) {
     refreshContextMenu().catch(() => {});
     try { syncAutoStartRegistrations(); } catch {}
+    // 2.4.30 (A-D6): the Distil test model downloads lazily the first
+    // time the test is enabled — it is not part of install/run
+    // downloads, so enabling it must start the fetch.
+    try {
+      const nv = changes.settings.newValue || {};
+      const ov = changes.settings.oldValue || {};
+      if (nv.ocrDistilTest && !ov.ocrDistilTest) {
+        downloadAllMissingModels('distil-enabled').catch(() => {});
+      }
+    } catch {}
   }
 });
 refreshContextMenu().catch(() => {});
@@ -6310,7 +6330,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           // of the generic "downloading" line.
           const errors = {};
           for (const [id, rec] of modelDownloadErrors) errors[id] = rec.error;
-          sendResponse({ ok: true, models: await getModelStatus(), errors });
+          sendResponse({ ok: true, models: await getModelStatus({ includeDistil: await includeDistilModels() }), errors });
           break;
         }
         case MSG.DOWNLOAD_MODEL: {

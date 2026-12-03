@@ -384,6 +384,11 @@ chrome.storage.onChanged.addListener((changes, area) => {
   lastSettings = s;
   if (formLoaded) applyToForm(s);
   if (formLoaded) refreshPro();
+  // 2.4.30 (A-D6): enabling the Distil test adds its model row to the
+  // list (the worker starts the lazy download) — refresh so it shows.
+  if (formLoaded && s.ocrDistilTest && !(changes.settings.oldValue || {}).ocrDistilTest) {
+    refreshModels();
+  }
 });
 
 // Every control auto-saves; no Save button.
