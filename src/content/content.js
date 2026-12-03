@@ -1083,12 +1083,15 @@
     return captureElementPixels(im);
   }
 
+  // 2.4.30 (render confirm): returns the replaced element (null when
+  // it could not be found), so the caller can confirm the picture
+  // actually shows the translation instead of trusting the assignment.
   function replaceMainImage(dataUrl) {
     let im = mainImgEl && mainImgEl.isConnected ? mainImgEl : null;
     // The stored element can go stale over a long pipeline (page re-rendered
     // the <img>); re-find it before giving up.
     if (!im) { findMainImage(); im = mainImgEl && mainImgEl.isConnected ? mainImgEl : null; }
-    if (!im) return false;
+    if (!im) return null;
     // Always refresh the marker: on SPA-reused elements the old marker
     // points at a previous picture. Never overwrite with a data: URL —
     // on a re-render the element shows the old translation, and the
@@ -1097,7 +1100,7 @@
     if (cur && !/^data:/i.test(cur)) im.dataset.ctOriginal = cur;
     im.removeAttribute('srcset');
     im.src = dataUrl;
-    return true;
+    return im;
   }
 
   // Multi-pic: swap the exact <img> a run named by uid. The stored element
@@ -1105,14 +1108,14 @@
   // lookup re-queries, so that case is covered too.
   function replaceImageByUid(uid, dataUrl) {
     const im = imgElByUid(uid);
-    if (!im) return false;
+    if (!im) return null;
     // Always refresh the marker: on SPA-reused elements the old marker
     // points at a previous picture. Never overwrite with a data: URL.
     const cur = im.currentSrc || im.src;
     if (cur && !/^data:/i.test(cur)) im.dataset.ctOriginal = cur;
     im.removeAttribute('srcset');
     im.src = dataUrl;
-    return true;
+    return im;
   }
 
   // In-place replace for the manual-send path: swap the <img> matching
@@ -1125,7 +1128,7 @@
       // placeholder while srcUrl is the real data-src URL.
       return cur === srcUrl || realSrc(im) === srcUrl || im.dataset.ctOriginal === srcUrl;
     });
-    if (!im) return false;
+    if (!im) return null;
     // Always refresh the marker to this render's original (srcUrl): on
     // SPA-reused elements the old marker points at a previous picture.
     // Never overwrite with a data: URL (re-translate after the run-start
@@ -1133,7 +1136,50 @@
     if (srcUrl && !/^data:/i.test(srcUrl)) im.dataset.ctOriginal = srcUrl;
     im.removeAttribute('srcset');
     im.src = dataUrl;
-    return true;
+    return im;
+  }
+
+  // 2.4.30 (render confirm, Fix 6 + E-E9): an assigned src is not a
+  // shown picture — the load can fail, or the page can swap the src back
+  // (lazy observer, SPA re-render) right after the assignment. Wait for
+  // the element's load event (short timeout), confirm currentSrc is the
+  // data URL and the image decoded (naturalWidth > 0), then re-check once
+  // after ~500ms. Returns true only when the element is still showing
+  // the translation after the re-check.
+  async function confirmReplaced(el, dataUrl) {
+    if (!el || !el.isConnected) return false;
+    const shows = () => {
+      if (!el.isConnected) return false;
+      const cur = el.currentSrc || el.src || '';
+      return /^data:/i.test(cur) && el.naturalWidth > 0;
+    };
+    if (!el.complete || el.naturalWidth === 0) {
+      const loaded = await new Promise((res) => {
+        let done = false;
+        const finish = (ok) => { if (!done) { done = true; res(ok); } };
+        const to = setTimeout(() => finish(false), 3000);
+        try {
+          el.addEventListener('load', () => { clearTimeout(to); finish(true); }, { once: true });
+          el.addEventListener('error', () => { clearTimeout(to); finish(false); }, { once: true });
+        } catch { finish(false); }
+        // The load may already have finished between the assignment and
+        // this listener attach — re-check so we never wait the full 3s.
+        if (el.complete) { clearTimeout(to); finish(el.naturalWidth > 0); }
+      });
+      if (!loaded && !shows()) return false;
+    }
+    if (!shows()) {
+      // One re-assign: the page may have swapped the src back between
+      // the replace and this check. If it still does not stick, report
+      // the miss.
+      try { el.removeAttribute('srcset'); el.src = dataUrl; } catch {}
+      await new Promise(r => setTimeout(r, 500));
+      return shows();
+    }
+    // Re-check once after ~500ms: catches a swap-back that happens just
+    // after the assignment.
+    await new Promise(r => setTimeout(r, 500));
+    return shows();
   }
 
   // Render-miss diagnostic (2.2.18): when the put-back cannot find the
@@ -2411,9 +2457,11 @@
             // then miss an element that is right there in the DOM.
             invalidateImageCache();
             replaced = false;
-            if (msg.uid) replaced = replaceImageByUid(msg.uid, dataUrl);
-            if (!replaced && msg.srcUrl) replaced = replaceImageBySrc(msg.srcUrl, dataUrl);
-            if (!replaced && !msg.uid && !msg.srcUrl) replaced = replaceMainImage(dataUrl);
+            let replacedEl = null;
+            if (msg.uid) replacedEl = replaceImageByUid(msg.uid, dataUrl);
+            if (!replacedEl && msg.srcUrl) replacedEl = replaceImageBySrc(msg.srcUrl, dataUrl);
+            if (!replacedEl && !msg.uid && !msg.srcUrl) replacedEl = replaceMainImage(dataUrl);
+            replaced = !!replacedEl;
             // 2.4.10: verify the visible main picture actually shows the
             // translation. On a page change the put-back above can succeed
             // on an element that is not the picture on screen, so the run
@@ -2438,9 +2486,20 @@
                     mainEl.removeAttribute('srcset');
                     mainEl.src = dataUrl;
                     replaced = true;
+                    replacedEl = mainEl;
                   }
                 }
               } catch {}
+            }
+            // 2.4.30 (render confirm, Fix 6 + E-E9): the assignment above
+            // is not proof the picture shows the translation. Confirm the
+            // TARGETED element (uid / srcUrl / main), not just the main
+            // picture — the old verify only fixed the main picture, so a
+            // non-main render reported replaced:true on assignment alone.
+            // If the element no longer shows the translation, the run
+            // reports the miss instead of "Run done".
+            if (replaced && replacedEl) {
+              replaced = await confirmReplaced(replacedEl, dataUrl);
             }
             if (replaced) {
               if (overlay) overlay.style.display = 'none';
