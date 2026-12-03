@@ -2959,7 +2959,23 @@ async function joinOrCancelPretranslate(runId, tabUrl, isAuto = true) {
   const decision = joinOrCancelDecision(job.url, tabUrl, isAuto);
   if (decision === 'join') {
     try { setProgress(runId, 'capture', 0.01); } catch { /* pill is best-effort */ }
-    try { await job.done; } catch { /* a failed job just means this run does the work */ }
+    // 2.4.30 (Defect 6): the join waits for the background job, but the
+    // job can stall (a hung ML call, a model download stuck) — without a
+    // bound the foreground run hangs with it and the pill sits at
+    // capture 1% forever. Race the wait against 60s; on timeout stop
+    // waiting and do the work ourselves. 60s is generous: the job already
+    // had a head start while the user read the previous page, and a full
+    // page translation on a phone takes ~30-60s. The job is NOT cancelled
+    // — it keeps running in the background, and its cache write still
+    // helps a later run.
+    try {
+      await withTimeout(job.done, 60000, 'pre-translate join');
+    } catch (e) {
+      if (/timed out/.test(String((e && e.message) || ''))) {
+        diagPush('Pre-translate join timed out after 60s — proceeding with this run instead of waiting.');
+      }
+      // a failed job just means this run does the work
+    }
     // 2.2.12: a run cancelled while waiting for the job must stop here,
     // not do the injection + inventory work and abort later.
     checkCancelled(runId);
