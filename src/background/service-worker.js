@@ -5774,16 +5774,30 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     } catch {}
     return false;
   }
-  // 2.3.15: Vivaldi auto-translate trigger (one-way, no reply). The
-  // registered content script sends this on page load; the background
-  // runs the same auto gates as the page-load listener. sender.tab
-  // carries the tab (id, url, active).
+  // 2.3.15: Vivaldi auto-translate trigger. The registered content
+  // script sends this on page load; the background runs the same auto
+  // gates as the page-load listener. sender.tab carries the tab (id,
+  // url, active).
+  // 2.4.26: the reply ACKS receipt only — not the run. The content
+  // script used to send this once, fire-and-forget; after the worker
+  // has been idle (~50s) it is asleep, and that one send can be lost
+  // (worker does not wake in time / message dropped). The 'complete'
+  // backup can also be missed on Vivaldi. The content script now
+  // retries until it gets this ack (bounded), so a lost send is no
+  // longer fatal. The ack is sent synchronously on receipt;
+  // maybeAutoStart runs async after it and is NOT awaited here.
+  // Return true to keep the channel open for the ack.
   if (msg && msg.type === MSG.AUTO_START) {
     try {
       const tab = sender && sender.tab;
-      if (tab && tab.id !== undefined && tab.id !== null) maybeAutoStart(tab.id, tab, 'content', false);
+      if (tab && tab.id !== undefined && tab.id !== null) {
+        try { sendResponse({ ok: true }); } catch {}
+        maybeAutoStart(tab.id, tab, 'content', false);
+      } else {
+        try { sendResponse({ ok: false }); } catch {}
+      }
     } catch {}
-    return false;
+    return true;
   }
   // 2.4.3: long-press translate icon (content -> SW one-way). The
   // content script shows a floating icon when the user long-presses an

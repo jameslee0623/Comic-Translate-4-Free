@@ -15,6 +15,65 @@
   // lines, so this and the page-load listener can only fire once per
   // page. Top frame only: iframes must not start runs.
   if (window.top === window.self) {
+    // 2.4.26: reliable auto-start. The content script used to send
+    // ct/auto-start once, fire-and-forget, no reply, no retry. After
+    // the worker has been idle (~50s) it is asleep, and that one send
+    // can be lost (worker does not wake in time / message dropped);
+    // the 'complete' backup can also be missed on Vivaldi. No retry
+    // meant the trigger was gone forever. Now the worker acks receipt
+    // immediately, and this helper retries (bounded) until acked.
+    // Duplicates are safe: the worker dedupes via autoFired (2-min
+    // same-URL window), so a retried auto-start never starts two runs.
+    let autoStartAcked = false;
+    let autoStartInFlight = false;
+    let autoStartGen = 0;
+    function sendAutoStart() {
+      if (autoStartAcked || autoStartInFlight) return;
+      autoStartInFlight = true;
+      const gen = autoStartGen;
+      let attempt = 0;
+      // Bounded: 5 attempts, 2s to ack each, 1s between attempts.
+      // Worst case ~14s of trying, then it gives up quietly.
+      const MAX_ATTEMPTS = 5;
+      const ACK_TIMEOUT_MS = 2000;
+      const RETRY_DELAY_MS = 1000;
+      function tryOnce() {
+        if (gen !== autoStartGen) return; // superseded by a URL change
+        attempt++;
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          if (gen !== autoStartGen) return;
+          if (attempt < MAX_ATTEMPTS) setTimeout(tryOnce, RETRY_DELAY_MS);
+          else autoStartInFlight = false;
+        }, ACK_TIMEOUT_MS);
+        try {
+          chrome.runtime.sendMessage({ type: 'ct/auto-start' }, (resp) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            void chrome.runtime.lastError;
+            if (gen !== autoStartGen) return;
+            if (resp && resp.ok) {
+              autoStartAcked = true;
+              autoStartInFlight = false;
+            } else if (attempt < MAX_ATTEMPTS) {
+              setTimeout(tryOnce, RETRY_DELAY_MS);
+            } else {
+              autoStartInFlight = false;
+            }
+          });
+        } catch (e) {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (attempt < MAX_ATTEMPTS) setTimeout(tryOnce, RETRY_DELAY_MS);
+          else autoStartInFlight = false;
+        }
+      }
+      tryOnce();
+    }
     // Pre-loaded page (2.4.12): Vivaldi (and Chrome) pre-load the next
     // page in the background — either as a prerender
     // (document.prerendering true) or in a background tab
@@ -34,11 +93,11 @@
       document.addEventListener('visibilitychange', () => {
         if (!sent && document.visibilityState === 'visible') {
           sent = true;
-          try { chrome.runtime.sendMessage({ type: 'ct/auto-start' }); } catch {}
+          sendAutoStart();
         }
       });
     } else {
-      try { chrome.runtime.sendMessage({ type: 'ct/auto-start' }); } catch {}
+      sendAutoStart();
     }
     // Same-document URL change (reader "next" via history.pushState):
     // the URL changes but the document never reloads, so there is no
@@ -52,7 +111,13 @@
       try { u = location.href.split('#')[0]; } catch { return; }
       if (u === lastUrl) return;
       lastUrl = u;
-      try { chrome.runtime.sendMessage({ type: 'ct/auto-start' }); } catch {}
+      // New page: the old ack no longer applies — reset so the new
+      // page gets its own acknowledged trigger. Bumping the generation
+      // also retires any retry loop still running for the old URL.
+      autoStartAcked = false;
+      autoStartInFlight = false;
+      autoStartGen++;
+      sendAutoStart();
     };
     const wrapHistory = (fn) => function (...args) {
       const r = fn.apply(this, args);
