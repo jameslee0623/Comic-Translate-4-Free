@@ -2250,25 +2250,52 @@ function triggerModelDownload(fileId) {
   return p;
 }
 
-// Start downloads for every missing file that is not already in flight.
-// 2.3.4: a file with chunks but no live download is dead (its run was
-// cancelled, or the background died) — restart it at once instead of
-// leaving it for the 3-minute stall branches. triggerModelDownload
-// no-ops when the file is already in flight, so a live download is
-// never duplicated.
-async function autoDownloadMissingModels() {
+// Download-all (2.4.29): the single entry point for starting every
+// missing model, used by install/update, the watchdog, run start, and
+// the Settings "Download all" button alike. The old auto path only
+// called triggerModelDownload, which no-ops when a stale in-flight
+// mark exists — so the pill showed "downloading" while nothing
+// actually started, until the user pressed the button by hand. This
+// clears a stale mark first (older than the stall window) so the
+// trigger cannot no-op on a dead attempt, and logs what it started so
+// the log proves it ran. A live download is never duplicated: a file
+// with a fresh mark is skipped. A file the watchdog gave up on, or one
+// with a permanent failure (404), is skipped too.
+async function downloadAllMissingModels(source) {
   let state;
-  try { state = await getModelDownloadState(); } catch { return; }
+  try { state = await getModelDownloadState(); } catch { return []; }
+  const started = [];
   for (const f of state.missing) {
-    if (f.started && modelDownloadInflight.has(f.id)) continue;
-    try { triggerModelDownload(f.id); } catch {}
+    if (modelDownloadGaveUp.has(f.id)) continue;
+    // A permanent failure is a give-up, not a retry: record it once so
+    // the watchdog does not re-trigger a 404 every minute.
+    const err = modelDownloadErrors.get(f.id);
+    if (err && err.error && isPermanentModelDownloadError(err.error)) {
+      modelDownloadGaveUp.set(f.id, { reason: err.error, permanent: true, at: Date.now() });
+      continue;
+    }
+    const inflight = modelDownloadInflight.get(f.id);
+    if (inflight) {
+      // Fresh mark = a live (or just-started) download — never duplicate
+      // it. A stale mark = a dead attempt — clear it so the trigger fires.
+      if (Date.now() - (inflight.startedAt || 0) <= MODEL_DOWNLOAD_STALL_MS) continue;
+      modelDownloadInflight.delete(f.id);
+      persistModelDownloadInflight();
+    }
+    try {
+      const p = triggerModelDownload(f.id);
+      if (p) started.push(f.id);
+    } catch {}
   }
+  if (started.length) diagPush('Download all (' + source + '): started ' + started.length + ' model file(s): ' + started.join(', '));
+  else if (state.missing.length) diagPush('Download all (' + source + '): ' + state.missing.length + ' file(s) missing, none started');
+  return started;
 }
 
 // Wait until all models are downloaded, showing progress in the pill.
 // Throws if the wait is cancelled, stalls, or hits the overall cap.
 async function waitForModels(runId) {
-  await autoDownloadMissingModels();
+  await downloadAllMissingModels('run');
   const t0 = Date.now();
   // 2.2.12: stall is tracked PER FILE, not on the aggregate byte sum.
   // The old aggregate check false-fired on a healthy slow file (its own
@@ -2382,7 +2409,7 @@ async function waitForModels(runId) {
 }
 
 // Model-download watchdog (2.3.2): a download that dies OUTSIDE a run
-// never retries by itself — autoDownloadMissingModels only runs at
+// never retries by itself — downloadAllMissingModels only runs at
 // install/update and inside waitForModels, and it skips files that
 // already wrote chunks. On a phone the ML host (offscreen document) is
 // killed when the browser is backgrounded, so a big file can die
@@ -5211,7 +5238,7 @@ chrome.runtime.onInstalled.addListener(details => {
     }
     // Fire-and-forget: a run that starts before they finish waits for
     // them (see waitForModels), so a slow or failed start here is not fatal.
-    try { await autoDownloadMissingModels(); } catch {}
+    try { await downloadAllMissingModels('install'); } catch {}
   }).catch(() => {});
 });
 
@@ -6153,6 +6180,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             }).catch(() => {}),
           );
           sendResponse({ ok: true });
+          break;
+        }
+        case MSG.DOWNLOAD_ALL_MODELS: {
+          // 2.4.29: the Settings "Download all" button routes through the
+          // same download-all as install, the watchdog, and run start —
+          // one code path, so a manual click and an auto trigger can
+          // never disagree about what "download all" does.
+          const started = await downloadAllMissingModels('manual');
+          sendResponse({ ok: true, started });
           break;
         }
         case MSG.DELETE_MODEL: {

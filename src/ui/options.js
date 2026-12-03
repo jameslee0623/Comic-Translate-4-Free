@@ -778,19 +778,26 @@ async function refreshModels() {
   const missing = r.models.filter(g => !g.downloaded);
   for (const g of r.models) for (const f of g.files) fileToGroup[f.id] = g.id;
   // Download one or more groups; progress arrives via ct/model-progress.
+  // 2.4.29: one message starts every missing file through the same
+  // download-all the install/watchdog/run triggers use — the button and
+  // the auto triggers can no longer disagree. The per-file in-flight
+  // bookkeeping stays here so the button busy state and dlDoneCheck
+  // still work off the progress broadcasts.
   const downloadGroups = groups => {
     dlAll.dataset.busy = '1'; dlAll.disabled = true;
     dlAll.textContent = ctMsg('downloading_generic') || 'Downloading…';
     for (const g of groups) for (const f of g.files) {
       dlInFlight.add(f.id);
       delete dlErrors[f.id];
-      chrome.runtime.sendMessage({ type: 'ct/download-model', fileId: f.id }).catch(e => {
-        // A send failure is surfaced like a download error so the UI never hangs.
+    }
+    chrome.runtime.sendMessage({ type: 'ct/download-all-models' }).catch(e => {
+      // A send failure is surfaced like a download error so the UI never hangs.
+      for (const g of groups) for (const f of g.files) {
         dlErrors[f.id] = 'sendMessage failed: ' + String((e && e.message) || e);
         dlInFlight.delete(f.id);
-        dlDoneCheck();
-      });
-    }
+      }
+      dlDoneCheck();
+    });
     // done/error broadcasts drive dlDoneCheck -> refreshModels per file.
   };
   // One button downloads everything that's missing.
