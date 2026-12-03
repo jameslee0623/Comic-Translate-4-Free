@@ -6152,11 +6152,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           if (!settings.allowAllSites && !isSiteAllowed(host, settings.siteWhitelist || [])) {
             throw new Error(`"${host}" is not in your site access list — allow it from the popup or Settings, or turn on "Allow all sites"`);
           }
-          // Awaited (not fire-and-forget) so the popup can report the result.
-          // NOTE: awaiting does NOT keep the worker alive — Chrome may kill
-          // it idle (~30s) or at the 5-minute per-event cap mid-run. The ML
-          // alarm backup (ml-bridge.js) and inpaint progress keep-alive cover
-          // that; without them a killed worker meant a frozen pill, no error.
+          // 2.4.30 (D2): fire-and-forget, like the AUTO_START ack pattern.
+          // The old code awaited the whole pipeline before replying, so
+          // the popup's sendMessage only resolved when the run finished
+          // (minutes) — and awaiting does NOT keep the worker alive.
+          // Chrome may kill it idle (~30s) or at the 5-minute per-event
+          // cap mid-run, and the popup's pending send then rejects with
+          // a port-closed error that is lost silently once the popup
+          // closed. Now the handler replies {ok:true} at once and the
+          // run continues in the background; progress and errors flow
+          // through the ct/run-progress broadcasts the pill and the
+          // popup already listen to.
           // One tab at a time (2.3.89, James): safety net — if a translate
           // action somehow still gets through (stale popup, menu not yet
           // updated), cancel the other tab's job first, then start the new
@@ -6168,8 +6174,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
           // Any in-flight run for this tab is dropped first — the new request wins.
           await cancelRunsForTab(tab.id);
-          const r = await runPipeline(tab.id);
-          sendResponse(r.ok ? { ok: true, runId: r.runId } : { ok: false, error: r.error });
+          runPipeline(tab.id).catch(() => {});
+          sendResponse({ ok: true });
           break;
         }
         case MSG.CHECK_LMSTUDIO: {

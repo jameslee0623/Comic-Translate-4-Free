@@ -4,7 +4,7 @@
 
 export const MSG = {
   // popup -> SW
-  TRANSLATE_PAGE: 'ct/translate-page',   // {} -> {ok, runId} | {ok:false, error}
+  TRANSLATE_PAGE: 'ct/translate-page',   // {} -> {ok} | {ok:false, error} (fire-and-forget: the run starts in the background; progress/error arrive via ct/run-progress broadcasts)
   CANCEL_RUN: 'ct/cancel-run',           // {} -> {ok}
   GET_STATUS: 'ct/get-status',           // {} -> {ok, status:{stage, progress, ...}, ownTabRunning, otherTabRunning}
   GET_MODELS: 'ct/get-models',           // {} -> {models:[{id,label,sizeMb,downloaded,bytes}]}
