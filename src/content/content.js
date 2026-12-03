@@ -1112,6 +1112,46 @@
   // 2.4.30 (render confirm): returns the replaced element (null when
   // it could not be found), so the caller can confirm the picture
   // actually shows the translation instead of trusting the assignment.
+  // 2.4.30 (E-E8): a replaced src alone does not stick — the page's
+  // lazy observer, SPA re-render, or a <picture> <source> can swap the
+  // original back over the translation. Point every lazy/alias attribute
+  // at the data URL, make the image eager, point sibling <source>
+  // elements at the data URL too, and watch the src for a few seconds
+  // so a swap-back is re-applied.
+  function stickReplacedImage(im, dataUrl) {
+    im.removeAttribute('srcset');
+    // Lazy attributes the page's observer reads — if left pointing at
+    // the original, the next re-evaluation restores it.
+    for (const attr of ['data-src', 'data-srcset', 'data-original']) {
+      if (im.hasAttribute(attr)) im.setAttribute(attr, dataUrl);
+    }
+    im.setAttribute('loading', 'eager');
+    // A <picture> <source> with the original srcset wins over the <img>
+    // src for matching viewports — point it at the translation too.
+    const pic = im.parentElement;
+    if (pic && pic.tagName === 'PICTURE') {
+      for (const src of pic.querySelectorAll('source')) {
+        if (src.hasAttribute('srcset')) src.setAttribute('srcset', dataUrl);
+        if (src.hasAttribute('data-srcset')) src.setAttribute('data-srcset', dataUrl);
+      }
+    }
+    im.src = dataUrl;
+    // Short-lived guard: if the page swaps the src back within 5s
+    // (lazy observer, SPA re-render), re-apply the data URL. Disconnects
+    // on its own — this is a guard, not a permanent watch. The guard
+    // only fires when the shown src is NOT the data URL, so re-applying
+    // cannot loop on its own mutation.
+    try {
+      const obs = new MutationObserver(() => {
+        if (!im.isConnected) { obs.disconnect(); return; }
+        const cur = im.currentSrc || im.src || '';
+        if (!/^data:/i.test(cur)) im.src = dataUrl;
+      });
+      obs.observe(im, { attributes: true, attributeFilter: ['src', 'srcset'] });
+      setTimeout(() => obs.disconnect(), 5000);
+    } catch { /* MutationObserver unavailable — the attribute fixes above still hold */ }
+  }
+
   function replaceMainImage(dataUrl) {
     let im = mainImgEl && mainImgEl.isConnected ? mainImgEl : null;
     // The stored element can go stale over a long pipeline (page re-rendered
@@ -1124,8 +1164,7 @@
     // existing marker is the true original.
     const cur = im.currentSrc || im.src;
     if (cur && !/^data:/i.test(cur)) im.dataset.ctOriginal = cur;
-    im.removeAttribute('srcset');
-    im.src = dataUrl;
+    stickReplacedImage(im, dataUrl);
     return im;
   }
 
@@ -1139,8 +1178,7 @@
     // points at a previous picture. Never overwrite with a data: URL.
     const cur = im.currentSrc || im.src;
     if (cur && !/^data:/i.test(cur)) im.dataset.ctOriginal = cur;
-    im.removeAttribute('srcset');
-    im.src = dataUrl;
+    stickReplacedImage(im, dataUrl);
     return im;
   }
 
@@ -1160,8 +1198,7 @@
     // Never overwrite with a data: URL (re-translate after the run-start
     // clear wiped the marker) — any existing marker stays.
     if (srcUrl && !/^data:/i.test(srcUrl)) im.dataset.ctOriginal = srcUrl;
-    im.removeAttribute('srcset');
-    im.src = dataUrl;
+    stickReplacedImage(im, dataUrl);
     return im;
   }
 
