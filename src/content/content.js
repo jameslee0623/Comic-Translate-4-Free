@@ -133,9 +133,18 @@
     if (document.prerendering) {
       document.addEventListener('prerenderingchange', () => { fireAutoStart('prerenderingchange'); }, { once: true });
     } else if (document.visibilityState === 'hidden') {
+      // 2.4.32 (T1-4): NO {once:true} here. A one-shot listener is
+      // consumed by a wasted fire: switch -> worker skips (e.g.
+      // other-tab) -> content re-arms, but the listener is gone and
+      // nothing ever fires again for this page. The first-event-wins
+      // dedupe (autoStartFiredReason) already prevents duplicate
+      // sends, so a persistent listener is safe: after an ack it
+      // early-returns, after a skip it re-fires on the next switch.
+      // prerenderingchange above keeps {once:true}: it fires once per
+      // document by nature, and the poll (T1-3) covers its re-fire.
       document.addEventListener('visibilitychange', () => {
         if (document.visibilityState === 'visible') fireAutoStart('visibilitychange');
-      }, { once: true });
+      });
     } else {
       fireAutoStart('load-visible');
     }
