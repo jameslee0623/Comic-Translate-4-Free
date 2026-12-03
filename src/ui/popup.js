@@ -86,7 +86,17 @@ async function refreshModelsReady() {
   if (ready === modelsReady) return;
   modelsReady = ready;
   applyButtons();
-  if (!ready) setStatus(ctMsg('models_downloading_auto') || 'Models are downloading automatically');
+  if (!ready) {
+    // 2.4.30: name the missing/failed model instead of the generic line —
+    // a download that failed (e.g. inpaint, network/CORS) otherwise looks
+    // identical to a healthy download in progress. The appended file ids
+    // and error text are data, not UI strings.
+    const missing = [];
+    for (const g of r.models) for (const f of (g.files || [])) if (!f.downloaded) missing.push(f.id);
+    const errs = (r.errors && typeof r.errors === 'object') ? r.errors : {};
+    const detail = missing.map(id => errs[id] ? id + ': ' + String(errs[id]).slice(0, 100) : id).join('; ');
+    setStatus((ctMsg('models_downloading_auto') || 'Models are downloading automatically') + (detail ? ' — ' + detail : ''));
+  }
 }
 
 function fillLangs() {

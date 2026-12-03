@@ -2124,6 +2124,16 @@ function isTransientModelDownloadError(text) {
   if (text.includes('rate-limited, retry later')) return true;
   return /download failed \(HTTP 5\d\d\)/.test(text);
 }
+// Network/CORS fetch failures (2.4.30): the download never reaches the
+// server — no HTTP status, no bytes. The error text comes from
+// model-specs.js ("download failed (network/CORS error — ...)") or a raw
+// fetch TypeError ("Failed to fetch" on Chrome, "NetworkError when
+// attempting to fetch resource." on Firefox). Restarting it 3x only
+// holds the run hostage — it fails the same way every time.
+function isNetworkModelDownloadError(text) {
+  if (typeof text !== 'string') return false;
+  return /network\/CORS error/i.test(text) || /failed to fetch/i.test(text) || /NetworkError when attempting to fetch resource/i.test(text);
+}
 function recordModelDownloadError(fileId, err) {
   const text = String((err && err.message) || err || '').slice(0, 300);
   if (!fileId || !text) return;
@@ -2147,6 +2157,19 @@ function modelRestartDecision(fileId, counts, gaveUp) {
       gaveUp.set(fileId, { reason: err.error, permanent: true, at: Date.now() });
       return 'gaveup';
     }
+    if (isNetworkModelDownloadError(err.error)) {
+      // One restart rules out a momentary blip; a second failure gives
+      // up at once with a clear message naming the cause, instead of
+      // burning 3 restarts x 3-min stall windows (9-12 min) holding the
+      // pill, the menu click, and auto-translate hostage.
+      const n = (counts.get(fileId) || 0) + 1;
+      if (n > 1) {
+        gaveUp.set(fileId, { reason: 'model download failed — the network blocked the download (' + fileId + '): ' + err.error.slice(0, 120), network: true, at: Date.now() });
+        return 'gaveup';
+      }
+      counts.set(fileId, n);
+      return 'restart';
+    }
     if (isTransientModelDownloadError(err.error) && Date.now() - err.at < MODEL_TRANSIENT_BACKOFF_MS) return 'backoff';
   }
   const n = (counts.get(fileId) || 0) + 1;
@@ -2161,7 +2184,7 @@ function modelRestartDecision(fileId, counts, gaveUp) {
 // permanent error text when that is the cause, else the 3-restart text.
 function modelWaitGiveUpMessage(fileId, gaveUp) {
   const rec = gaveUp.get(fileId) || {};
-  if (rec.permanent && rec.reason) return rec.reason;
+  if ((rec.permanent || rec.network) && rec.reason) return rec.reason;
   return 'model download failed after 3 restarts — check the connection (' + fileId + ')';
 }
 // Live bytes for a file: the broadcast byte count when it is ahead of the
@@ -6171,7 +6194,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           break;
         }
         case MSG.GET_MODELS: {
-          sendResponse({ ok: true, models: await getModelStatus() });
+          // 2.4.30: include the last hard download error per file, so the
+          // popup can name the missing/failed model at click time instead
+          // of the generic "downloading" line.
+          const errors = {};
+          for (const [id, rec] of modelDownloadErrors) errors[id] = rec.error;
+          sendResponse({ ok: true, models: await getModelStatus(), errors });
           break;
         }
         case MSG.DOWNLOAD_MODEL: {
