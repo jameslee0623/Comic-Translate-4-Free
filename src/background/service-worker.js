@@ -3533,6 +3533,15 @@ async function runPipeline(tabId, opts = {}) {
     // 2% -> 100%, so the user thought it was stuck. The pill must
     // appear the moment the run starts.
     try { setProgress(runId, 'capture', 0.01); } catch { /* pill is best-effort */ }
+    // B2 (2.4.30): tell the page this run is current BEFORE the model wait.
+    // The content script only accepts progress/error from latestRunId, and
+    // latestRunId is set by RUN_STARTED — which used to arrive only after
+    // waitForModels + LaMa preload + ML_DIAG + join. On a tab whose script
+    // already ran a previous run, every early tick (capture 1%, model
+    // download) and the run's error were dropped, so a failing run showed
+    // nothing at all. This send is best-effort: it fails silently when the
+    // script is not injected yet, and the ping below still checks that.
+    try { const p = chrome.tabs.sendMessage(tabId, { type: MSG.RUN_STARTED, runId }); if (p && p.catch) p.catch(() => {}); } catch {}
     // Auto-download (2.2.2): if the models are not here yet (install
     // download still going, or it never ran), fetch them now and wait,
     // showing progress in the pill, instead of failing the run.

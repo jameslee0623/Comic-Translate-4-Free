@@ -2305,7 +2305,10 @@
       // done/error/cancelled used to overwrite the pill (and fire the
       // ding) after a newer run started. The keep-alive close above still
       // runs so a stale run's port is not leaked.
-      if (msg.runId && latestRunId && msg.runId !== latestRunId) return false;
+      // 2.4.30 (B2): an error must always surface — a run that dies before
+      // its RUN_STARTED arrives (model wait, host check, join) would
+      // otherwise fail with no pill and no explanation at all.
+      if (msg.runId && latestRunId && msg.runId !== latestRunId && st !== 'error') return false;
       if (st === 'error') showPillError(msg.error || stageLabel('error'),
         msg.grantHost ? { host: msg.grantHost, label: msg.grantLabel } : null);
       else if (st === 'done') { showPill('Comic Translate 4 Free — ' + esc(stageLabel('done')) + ' ✓' + (msg.cached ? ' (from cache)' : msg.backendLabel ? ' (' + esc(msg.backendLabel) + ')' : '')); maybeDing(); }
