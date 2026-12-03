@@ -27,7 +27,22 @@
     let autoStartAcked = false;
     let autoStartInFlight = false;
     let autoStartGen = 0;
-    function sendAutoStart() {
+    // 2.4.27: which trigger fired this page (load-visible /
+    // visibilitychange / prerenderingchange / pageshow / poll /
+    // url-change). One fire per URL generation — the first event to
+    // fire wins, the rest are ignored. The reason travels in the
+    // AUTO_START message so the worker log shows which event fired.
+    let autoStartFiredReason = null;
+    // Diagnostic marker (2.4.27): the content script records its
+    // trigger attempt in storage, so even if the message never
+    // reaches the worker, the attempt is visible. Written once per
+    // URL generation, on the first trigger event.
+    function markAutoStartAttempt(reason) {
+      try {
+        chrome.storage.local.set({ 'ct-last-autostart-trigger': { url: location.href.split('#')[0], at: Date.now(), reason } }).catch(() => {});
+      } catch {}
+    }
+    function sendAutoStart(reason) {
       if (autoStartAcked || autoStartInFlight) return;
       autoStartInFlight = true;
       const gen = autoStartGen;
@@ -49,7 +64,7 @@
           else autoStartInFlight = false;
         }, ACK_TIMEOUT_MS);
         try {
-          chrome.runtime.sendMessage({ type: 'ct/auto-start' }, (resp) => {
+          chrome.runtime.sendMessage({ type: 'ct/auto-start', reason }, (resp) => {
             if (settled) return;
             settled = true;
             clearTimeout(timer);
@@ -74,31 +89,67 @@
       }
       tryOnce();
     }
-    // Pre-loaded page (2.4.12): Vivaldi (and Chrome) pre-load the next
-    // page in the background — either as a prerender
+    // Fire once per URL generation, from whichever trigger event
+    // fires first. Records the reason in storage (diagnostic) and
+    // sends with the ack+retry loop.
+    function fireAutoStart(reason) {
+      if (autoStartFiredReason) return;
+      autoStartFiredReason = reason;
+      markAutoStartAttempt(reason);
+      sendAutoStart(reason);
+    }
+    // Pre-loaded page (2.4.12, 2.4.27): Vivaldi (and Chrome) pre-load
+    // the next page in the background — either as a prerender
     // (document.prerendering true) or in a background tab
     // (prerendering false, but the document is hidden). Either way the
     // script runs while the page is hidden, so a load-time AUTO_START
     // is skipped as "tab not active", and no trigger ever fires when
     // the user opens it (no reload, no 'complete', no fresh injection,
     // no URL change — the URL was already the new one at pre-load).
-    // One trigger covers both: when the page becomes visible, send
-    // once. A prerendered document becomes visible on activation, so
-    // no separate prerenderingchange listener is needed (2.4.2's is
-    // removed). Only pages loaded hidden get the listener, and it
-    // fires only on the first transition to visible — never on a
-    // tab-switch back. A normal visible load sends at once.
-    if (document.visibilityState === 'hidden') {
-      let sent = false;
+    // 2.4.27: the old code trusted visibilitychange alone to cover
+    // prerender activation (2.4.2 removed the prerenderingchange
+    // listener on that assumption). The Chrome core source says the
+    // tab does not change visibility during prerender activation, and
+    // content-script messages around prerendering are unreliable —
+    // so if visibilitychange never fires, nothing ever sent. Now the
+    // trigger listens to every activation signal, first one wins:
+    // prerenderingchange (prerender activation), visibilitychange
+    // (hidden -> visible), pageshow (bfcache / activation backstop).
+    // A normal visible load fires at once.
+    if (document.prerendering) {
+      document.addEventListener('prerenderingchange', () => { fireAutoStart('prerenderingchange'); }, { once: true });
+    } else if (document.visibilityState === 'hidden') {
       document.addEventListener('visibilitychange', () => {
-        if (!sent && document.visibilityState === 'visible') {
-          sent = true;
-          sendAutoStart();
-        }
-      });
+        if (document.visibilityState === 'visible') fireAutoStart('visibilitychange');
+      }, { once: true });
     } else {
-      sendAutoStart();
+      fireAutoStart('load-visible');
     }
+    // pageshow backstop: fires on initial load and on bfcache /
+    // prerender activation. If none of the above fired yet and the
+    // page is visible, fire here. No {once:true}: pageshow can fire
+    // while the page is still hidden (prerender load), which would
+    // consume a once-listener without firing — the fireAutoStart
+    // dedupe already prevents double-firing, so keep it armed.
+    window.addEventListener('pageshow', () => {
+      if (document.visibilityState === 'visible') fireAutoStart('pageshow');
+    });
+    // Visibility poll backstop (2.4.27): if NO event fires at all on
+    // Vivaldi — no prerenderingchange, no visibilitychange, no
+    // pageshow — the trigger would still be dead. Poll for at most
+    // 30s (15 checks, 2s apart), stop on ack. Bounded, and it only
+    // fires when the page is actually visible.
+    (function () {
+      let checks = 0;
+      const POLL_MAX = 15;
+      const POLL_MS = 2000;
+      const iv = setInterval(() => {
+        if (autoStartAcked || autoStartFiredReason) { clearInterval(iv); return; }
+        checks++;
+        if (checks > POLL_MAX) { clearInterval(iv); return; }
+        if (document.visibilityState === 'visible') fireAutoStart('poll');
+      }, POLL_MS);
+    })();
     // Same-document URL change (reader "next" via history.pushState):
     // the URL changes but the document never reloads, so there is no
     // tabs.onUpdated 'complete' and no fresh content-script injection.
@@ -116,8 +167,9 @@
       // also retires any retry loop still running for the old URL.
       autoStartAcked = false;
       autoStartInFlight = false;
+      autoStartFiredReason = null;
       autoStartGen++;
-      sendAutoStart();
+      fireAutoStart('url-change');
     };
     const wrapHistory = (fn) => function (...args) {
       const r = fn.apply(this, args);

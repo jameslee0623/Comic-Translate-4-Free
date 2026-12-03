@@ -5792,7 +5792,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const tab = sender && sender.tab;
       if (tab && tab.id !== undefined && tab.id !== null) {
         try { sendResponse({ ok: true }); } catch {}
-        maybeAutoStart(tab.id, tab, 'content', false);
+        // 2.4.27: the reason names the trigger event
+        // (load-visible / visibilitychange / prerenderingchange /
+        // pageshow / poll / url-change), so the log shows which event
+        // fired on Vivaldi. Absent for older content scripts.
+        const reason = (msg && typeof msg.reason === 'string' && msg.reason) || '';
+        maybeAutoStart(tab.id, tab, reason ? 'content:' + reason : 'content', false);
       } else {
         try { sendResponse({ ok: false }); } catch {}
       }
