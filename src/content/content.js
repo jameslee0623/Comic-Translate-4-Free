@@ -285,7 +285,15 @@
         try { ev.stopPropagation(); ev.preventDefault(); } catch {}
         hideLpIcon();
         try {
-          chrome.runtime.sendMessage({ type: 'ct/translate-image', srcUrl: src }, () => {
+          // A1 (2.4.30): re-resolve the URL at tap time — the src
+          // captured at long-press can be stale by the time the user
+          // taps (lazy-load swap, CDN host rotation, page re-render).
+          // The img element is in scope here. Also send its uid:
+          // element identity survives a src change, so the worker
+          // tries find-by-uid first.
+          const freshSrc = realSrc(img) || src;
+          const uid = ensureImgUid(img);
+          chrome.runtime.sendMessage({ type: 'ct/translate-image', srcUrl: freshSrc, uid }, () => {
             // The worker never replies {ok} — it returns the run promise,
             // so a reply only means the channel closed after the run. Only
             // a lastError means the tap never reached the background.
@@ -964,7 +972,25 @@
   // image 5 would translate image 1). If several images share the live
   // src there is no way to tell which was clicked from the URL alone —
   // return null instead of guessing.
-  function findImageBySrc(srcUrl) {
+  // 2.4.30 (A1): when a uid is given, try it first — element identity
+  // survives a src change (lazy-load swap, CDN host rotation), which is
+  // exactly when the URL lookup fails.
+  function findImageBySrc(srcUrl, uid) {
+    if (uid) {
+      const byUid = imgElByUid(uid);
+      if (byUid) {
+        const cur = realSrc(byUid);
+        const live = byUid.currentSrc || byUid.src || '';
+        const wasTranslated = !!byUid.dataset.ctOriginal && /^data:/i.test(live);
+        return {
+          uid: ensureImgUid(byUid),
+          src: wasTranslated ? byUid.dataset.ctOriginal : cur,
+          w: Math.round(byUid.getBoundingClientRect().width), h: Math.round(byUid.getBoundingClientRect().height),
+          nw: byUid.naturalWidth || 0, nh: byUid.naturalHeight || 0,
+          translated: wasTranslated,
+        };
+      }
+    }
     if (!srcUrl) return null;
     const imgs = allImages().filter(im => im.isConnected);
     let im = imgs.find(im => realSrc(im) === srcUrl || im.dataset.ctOriginal === srcUrl);
@@ -2125,7 +2151,7 @@
       return false;
     }
     if (msg.type === 'ct/find-image-by-src') {
-      try { sendResponse({ ok: true, image: findImageBySrc(msg.srcUrl) }); }
+      try { sendResponse({ ok: true, image: findImageBySrc(msg.srcUrl, msg.uid) }); }
       catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
       return false;
     }

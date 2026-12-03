@@ -1052,10 +1052,11 @@ const MAX_IMAGES_PER_PAGE = 50;
 // order), capped at MAX_IMAGES_PER_PAGE. Returns {images, skipped, ignored}.
 async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
   const manualSrc = opts.srcUrl || null;
+  const manualUid = opts.uid || null;
   const minSize = settings.minImageSize || 460;
   if (manualSrc) {
     let info = null;
-    try { info = (await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/find-image-by-src', srcUrl: manualSrc }), MSG_TIMEOUT_MS, 'find-image-by-src'))?.image || null; }
+    try { info = (await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/find-image-by-src', srcUrl: manualSrc, uid: manualUid }), MSG_TIMEOUT_MS, 'find-image-by-src'))?.image || null; }
     catch { info = null; }
     if (!info || !info.src) {
       throw new Error('could not find that image on the page anymore — it may have been removed or the page reloaded');
@@ -3753,7 +3754,7 @@ async function runPipeline(tabId, opts = {}) {
     // (e.g. its displayed size grew once loaded).
     const pollPipelineImages = async () => {
       try {
-        return await getPipelineImages(tabId, settings, tabUrl, { srcUrl: manualSrc, quiet: true });
+        return await getPipelineImages(tabId, settings, tabUrl, { srcUrl: manualSrc, uid: opts.uid || null, quiet: true });
       } catch (e) {
         if (!forceLoadSettled) return null;
         throw e;
@@ -3804,7 +3805,7 @@ async function runPipeline(tabId, opts = {}) {
     // Each one then runs the full pipeline; per-image stage progress maps onto
     // its slice of the overall run, debug titles carry the image index, and one
     // bad picture never kills the rest of the run.
-    let { images, skipped, skippedDetail, ignored, inventoryHosts, inventoryMissing, inventoryTotal } = await getPipelineImages(tabId, settings, tabUrl, { srcUrl: manualSrc });
+    let { images, skipped, skippedDetail, ignored, inventoryHosts, inventoryMissing, inventoryTotal } = await getPipelineImages(tabId, settings, tabUrl, { srcUrl: manualSrc, uid: opts.uid || null });
     if (isPipelined) {
       // First batch through the queue state: already-translated pictures
       // are dropped here (counted in pipe.alreadyDone) instead of by the
@@ -3838,7 +3839,7 @@ async function runPipeline(tabId, opts = {}) {
           }
           if (forceLoadSettled) {
             let extra = null;
-            try { extra = await getPipelineImages(tabId, settings, tabUrl, { srcUrl: manualSrc, quiet: true }); } catch { extra = null; }
+            try { extra = await getPipelineImages(tabId, settings, tabUrl, { srcUrl: manualSrc, uid: opts.uid || null, quiet: true }); } catch { extra = null; }
             if (extra) takeNewPipelineImages(extra, images);
             return;
           }
@@ -5587,7 +5588,7 @@ async function refreshContextMenuEnabled() {
 }
 // Manual send: the right-clicked image goes through the pipeline like a page
 // run — same gate, same stages, same page cache, in-place replace.
-async function handleTranslateImage(tabId, srcUrl) {
+async function handleTranslateImage(tabId, srcUrl, uid) {
   try {
     const tab = await chrome.tabs.get(tabId).catch(() => null);
     if (!tab || /^chrome:\/\//.test(tab.url || '')) return;
@@ -5617,7 +5618,7 @@ async function handleTranslateImage(tabId, srcUrl) {
     }
     // Any in-flight run for this tab is dropped first — the new request wins.
     await cancelRunsForTab(tabId);
-    const r = await runPipeline(tabId, { srcUrl });
+    const r = await runPipeline(tabId, { srcUrl, uid });
     // 403 fallback: the image server refused our download, but opening the
     // image URL directly makes it same-origin, so the canvas tier can read it
     // with no download at all. Capture the pixels in a background tab, then
@@ -5626,7 +5627,7 @@ async function handleTranslateImage(tabId, srcUrl) {
     if (!r.ok && r.fallbackUrl) {
       try {
         const preCaptured = await fallbackCaptureViaTab(tabId, r.fallbackUrl);
-        await runPipeline(tabId, { srcUrl, preCaptured });
+        await runPipeline(tabId, { srcUrl, uid, preCaptured });
       } catch (e) {
         // Fallback failed — the 403 error pill from the first attempt is
         // already showing; leave it.
@@ -5970,7 +5971,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const tab = sender && sender.tab;
       if (tab && tab.id !== undefined && tab.id !== null && msg.srcUrl) {
         // Return the promise so the worker stays alive for the run.
-        return handleTranslateImage(tab.id, msg.srcUrl);
+        // 2.4.30 (A1): the pill also sends the image uid — element
+        // identity survives a src change, so the lookup tries it first.
+        return handleTranslateImage(tab.id, msg.srcUrl, msg.uid);
       }
     } catch {}
     return false;
