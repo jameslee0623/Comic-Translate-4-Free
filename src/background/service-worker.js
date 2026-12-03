@@ -2245,6 +2245,41 @@ async function restoreModelDownloadInflight() {
   } catch { /* a failed restore just means the first tick may duplicate a download; resume makes that safe */ }
 }
 
+// 2.4.30 (A-D8): the give-up map was in-memory and permanent for the SW
+// lifetime — a file the watchdog gave up on was skipped by every later
+// download-all, including the Settings button, and the button sat on
+// "Downloading…" forever because no progress event ever arrived for a
+// skipped file. Persist it with a timestamp and a 24h expiry: long
+// enough to stop the watchdog's 1-minute retry loop for a genuinely
+// broken file, short enough that a transient outage recovers on its own
+// within a day. The restore drops expired entries and entries for files
+// that have since completed.
+const MODEL_DL_GAVEUP_KEY = 'ctModelDlGaveUp'; // chrome.storage.local: { fileId: { reason, permanent, at } }
+const MODEL_DL_GAVEUP_TTL_MS = 24 * 60 * 60 * 1000; // a give-up is forgotten after a day
+async function persistModelDownloadGaveUp() {
+  try {
+    const rec = {};
+    for (const [id, v] of modelDownloadGaveUp) rec[id] = { reason: (v && v.reason) || '', permanent: !!(v && v.permanent), at: (v && v.at) || Date.now() };
+    if (Object.keys(rec).length) await chrome.storage.local.set({ [MODEL_DL_GAVEUP_KEY]: rec });
+    else await chrome.storage.local.remove(MODEL_DL_GAVEUP_KEY);
+  } catch { /* storage write failed — the in-memory map still guards this lifetime */ }
+}
+async function restoreModelDownloadGaveUp() {
+  try {
+    const saved = await chrome.storage.local.get(MODEL_DL_GAVEUP_KEY);
+    const rec = (saved && saved[MODEL_DL_GAVEUP_KEY]) || {};
+    let state = null;
+    try { state = await getModelDownloadState(); } catch { /* restore without the filter */ }
+    const missing = new Set(((state && state.missing) || []).map(f => f.id));
+    const now = Date.now();
+    for (const [id, v] of Object.entries(rec)) {
+      if (state && !missing.has(id)) continue;
+      if (now - (Number(v && v.at) || 0) > MODEL_DL_GAVEUP_TTL_MS) continue;
+      if (!modelDownloadGaveUp.has(id)) modelDownloadGaveUp.set(id, { reason: (v && v.reason) || '', permanent: !!(v && v.permanent), at: Number(v && v.at) || now });
+    }
+  } catch { /* a failed restore just means a gave-up file may retry once — harmless */ }
+}
+
 // Fire-and-forget one file's download. Returns the host call's promise,
 // or null if it is already going (same SW lifetime) — a duplicate start
 // would write the same chunk keys twice and corrupt the file. The
@@ -2306,15 +2341,37 @@ async function includeDistilModels() {
 // with a permanent failure (404), is skipped too.
 async function downloadAllMissingModels(source) {
   let state;
-  try { state = await getModelDownloadState({ includeDistil: await includeDistilModels() }); } catch { return []; }
+  try { state = await getModelDownloadState({ includeDistil: await includeDistilModels() }); } catch { return { started: [], skippedGaveUp: [] }; }
   const started = [];
+  const skippedGaveUp = []; // { id, reason } — files the give-up still blocks
+  let gaveUpChanged = false;
   for (const f of state.missing) {
-    if (modelDownloadGaveUp.has(f.id)) continue;
+    // 2.4.30 (A-D8): a file the watchdog gave up on is skipped — but an
+    // explicit user action (the Settings "Download all" button, source
+    // 'manual') clears a NON-permanent give-up, so the file actually
+    // retries. A permanent give-up (a 404 — the file is gone) stays
+    // skipped and is reported, so the button does not hang on a file
+    // that can never download. The per-file retry (DOWNLOAD_MODEL) also
+    // clears the give-up, permanent or not — it is the user's deliberate
+    // choice for that one file.
+    const gave = modelDownloadGaveUp.get(f.id);
+    if (gave) {
+      if (source === 'manual' && !gave.permanent) {
+        modelDownloadGaveUp.delete(f.id);
+        modelDownloadErrors.delete(f.id); // a fresh attempt, not the stale error
+        gaveUpChanged = true;
+      } else {
+        skippedGaveUp.push({ id: f.id, reason: gave.reason || 'download failed' });
+        continue;
+      }
+    }
     // A permanent failure is a give-up, not a retry: record it once so
     // the watchdog does not re-trigger a 404 every minute.
     const err = modelDownloadErrors.get(f.id);
     if (err && err.error && isPermanentModelDownloadError(err.error)) {
       modelDownloadGaveUp.set(f.id, { reason: err.error, permanent: true, at: Date.now() });
+      skippedGaveUp.push({ id: f.id, reason: err.error });
+      gaveUpChanged = true;
       continue;
     }
     const inflight = modelDownloadInflight.get(f.id);
@@ -2330,9 +2387,10 @@ async function downloadAllMissingModels(source) {
       if (p) started.push(f.id);
     } catch {}
   }
+  if (gaveUpChanged) persistModelDownloadGaveUp();
   if (started.length) diagPush('Download all (' + source + '): started ' + started.length + ' model file(s): ' + started.join(', '));
-  else if (state.missing.length) diagPush('Download all (' + source + '): ' + state.missing.length + ' file(s) missing, none started');
-  return started;
+  else if (state.missing.length) diagPush('Download all (' + source + '): ' + state.missing.length + ' file(s) missing, none started' + (skippedGaveUp.length ? ' (' + skippedGaveUp.length + ' gave up)' : ''));
+  return { started, skippedGaveUp };
 }
 
 // Wait until all models are downloaded, showing progress in the pill.
@@ -2587,6 +2645,10 @@ async function modelWatchdogTick() {
       triggerModelDownload(f.id);
     }
   }
+  // 2.4.30 (A-D8): the watchdog may have set or cleared give-ups above
+  // (via modelRestartDecision) — persist them so a background restart
+  // does not forget a give-up and retry a dead file from scratch.
+  persistModelDownloadGaveUp();
 }
 
 // 2.3.4: the watchdog alarm must exist from background load, not only
@@ -2600,6 +2662,9 @@ ensureModelWatchdog();
 // re-read them before the first tick/run, or a still-running download gets
 // a duplicate start.
 restoreModelDownloadInflight();
+// 2.4.30 (A-D8): same reason for the persisted give-ups — a background
+// restart must not forget a file the watchdog gave up on.
+restoreModelDownloadGaveUp();
 
 // Daily support popup: the first time the user hits the 50/day free limit
 // ON EACH DAY, remind them the free auto-translate limit is reached and
@@ -6367,6 +6432,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           // fire-and-forget; progress arrives via MODEL_PROGRESS broadcasts.
           // Routed through triggerModelDownload so a manual click cannot
           // start a duplicate of an auto-download already in flight.
+          // 2.4.30 (A-D8): a per-file retry is the user's deliberate
+          // choice for that one file, so it clears the watchdog give-up
+          // (permanent or not) and its recorded error before triggering.
+          if (msg.fileId) {
+            modelDownloadGaveUp.delete(msg.fileId);
+            modelDownloadErrors.delete(msg.fileId);
+            persistModelDownloadGaveUp();
+          }
           const p = triggerModelDownload(msg.fileId);
           if (p) p.then(
             () => chrome.runtime.sendMessage({
@@ -6382,11 +6455,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
         case MSG.DOWNLOAD_ALL_MODELS: {
           // 2.4.29: the Settings "Download all" button routes through the
-          // same download-all as install, the watchdog, and run start —
-          // one code path, so a manual click and an auto trigger can
-          // never disagree about what "download all" does.
-          const started = await downloadAllMissingModels('manual');
-          sendResponse({ ok: true, started });
+          // same download-all as install, the watchdog, and run start — one
+          // code path, so a manual click and an auto trigger can never
+          // disagree about what "download all" does.
+          // 2.4.30 (A-D8): return the files the give-up still blocks, so
+          // Settings can clear its in-flight bookkeeping for them and show
+          // "download failed — tap to retry" instead of hanging on
+          // "Downloading…" forever.
+          const { started, skippedGaveUp } = await downloadAllMissingModels('manual');
+          sendResponse({ ok: true, started, skippedGaveUp });
           break;
         }
         case MSG.DELETE_MODEL: {

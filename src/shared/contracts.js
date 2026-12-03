@@ -9,7 +9,7 @@ export const MSG = {
   GET_STATUS: 'ct/get-status',           // {} -> {ok, status:{stage, progress, ...}, ownTabRunning, otherTabRunning}
   GET_MODELS: 'ct/get-models',           // {} -> {models:[{id,label,sizeMb,downloaded,bytes}]}
   DOWNLOAD_MODEL: 'ct/download-model',   // {fileId} -> {ok} (progress via MODEL_PROGRESS)
-  DOWNLOAD_ALL_MODELS: 'ct/download-all-models', // {} -> {ok, started:[fileId]} (progress via MODEL_PROGRESS)
+  DOWNLOAD_ALL_MODELS: 'ct/download-all-models', // {} -> {ok, started:[fileId], skippedGaveUp:[{id, reason}]} (progress via MODEL_PROGRESS)
   DELETE_MODEL: 'ct/delete-model',       // {id} -> {ok}
   CHECK_LMSTUDIO: 'ct/check-lmstudio',   // {} -> {ok, detail} | {ok:false, error}
   CHECK_GEMINI: 'ct/check-gemini',       // {} -> {ok, detail} | {ok:false, error}

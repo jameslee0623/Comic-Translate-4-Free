@@ -795,7 +795,20 @@ async function refreshModels() {
       dlInFlight.add(f.id);
       delete dlErrors[f.id];
     }
-    chrome.runtime.sendMessage({ type: 'ct/download-all-models' }).catch(e => {
+    chrome.runtime.sendMessage({ type: 'ct/download-all-models' }).then(r => {
+      // 2.4.30 (A-D8): the worker reports the files the give-up still
+      // blocks (a permanent 404 — the file is gone). Those never start,
+      // so no progress event will ever arrive for them: clear them from
+      // the in-flight set now or the button hangs on "Downloading…"
+      // forever, and show the failure so the per-file Download button
+      // below is the retry ("download failed — tap to retry").
+      const skipped = (r && Array.isArray(r.skippedGaveUp)) ? r.skippedGaveUp : [];
+      for (const s of skipped) {
+        dlErrors[s.id] = s.reason || 'download failed — tap to retry';
+        dlInFlight.delete(s.id);
+      }
+      if (skipped.length) dlDoneCheck();
+    }).catch(e => {
       // A send failure is surfaced like a download error so the UI never hangs.
       for (const g of groups) for (const f of g.files) {
         dlErrors[f.id] = 'sendMessage failed: ' + String((e && e.message) || e);
