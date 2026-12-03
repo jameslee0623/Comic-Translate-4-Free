@@ -672,6 +672,30 @@ async function callMlChecked(runId, msg) {
   }
 }
 
+// 2.4.32 (T1-2): liveness heartbeat for one long ML await. A single
+// OCR/inpaint ML call can stay silent for 120s + one 120s retry = 240s
+// — most of the 5-minute staleness bound — with ticks only at
+// completion, and a concurrent pre-translate job's ML call can queue
+// ahead of it, pushing the silence past the bound. Re-stamping the
+// same stage/frac every 60s proves the run is still awaiting that
+// call. The await itself is bounded by callMlChecked (it throws after
+// the second timeout), so the heartbeat can never mask a genuinely
+// wedged run — it only covers the known-bounded wait. withLivenessBeat
+// starts the beat before fn() runs and stops it in a finally, so a
+// throw or cancel can never leak the interval.
+function startLivenessBeat(tick) {
+  const id = setInterval(() => { try { tick(); } catch {} }, 60000);
+  return () => { try { clearInterval(id); } catch {} };
+}
+async function withLivenessBeat(tick, fn) {
+  const stop = startLivenessBeat(tick);
+  try {
+    return await fn();
+  } finally {
+    stop();
+  }
+}
+
 // Shared abort sequence for a single run: mark cancelled, abort in-flight
 // translation network requests, and kill the Firefox translate worker.
 // cancelRunsForTab (tab-scoped, below) and the CANCEL_RUN handler (popup
@@ -4395,7 +4419,14 @@ async function runPipeline(tabId, opts = {}) {
       t0 = performance.now();
       let detections, detectInputMean = null;
       if (h / w > 3.5) {
-        detections = await detectSliced(rgba, w, h, settings.detectionThreshold, runId, imgPxKeys);
+        // 2.4.32 (T1-2): per-slice tick — the sliced loop is the only
+        // multi-call detect path, and without a tick a tall strip goes
+        // silent past the 5-minute staleness bound (see detectSliced).
+        // The pre-translate call site passes no tick: pre-translate runs
+        // are exempt from the staleness readers, and ticking there would
+        // broadcast stray progress for a run with no pill.
+        detections = await detectSliced(rgba, w, h, settings.detectionThreshold, runId, imgPxKeys,
+          (done, total) => imgSetProgress('detect', 0.1 + 0.15 * done / total));
       } else {
         // NOTE: pixel bytes go through the IDB pixel bus — chrome.runtime
         // messaging drops ArrayBuffers sent from the service worker.
@@ -4490,10 +4521,13 @@ async function runPipeline(tabId, opts = {}) {
           // (4 on the M4) via threadsReady() in the doc. The thread bench
           // itself stays: it measures and saves the best count, and single
           // OCR reads it on every run.
-          const r = await callMlChecked(runId, {
+          // 2.4.32 (T1-2): heartbeat — one OCR call can stay silent for
+          // 120s + one 120s retry with ticks only at completion, most of
+          // the 5-minute staleness bound.
+          const r = await withLivenessBeat(() => imgSetProgress('ocr', 0.38), () => callMlChecked(runId, {
             type: MSG.ML_OCR, runId, sourceLang: settings.sourceLang, useDistil: settings.ocrDistilTest,
             crops: crops.map(({ id, key, width, height }) => ({ id, key, width, height })),
-          });
+          }));
           ocrCallMs = Math.round(performance.now() - ocrCallT0);
           ocrEngineLabel = (MODEL_GROUPS.find(g => g.id === r.engine) || {}).label || r.engine || '';
           imgTimings.ocrEngine = r.engine || '';
@@ -4729,7 +4763,10 @@ async function runPipeline(tabId, opts = {}) {
               inpaintPath = 'gpu-failed-wasm';
               diagPush('  Inpaint fell back to WASM (GPU failed: ' + String((e && e.message) || e).slice(0, 80) + ').');
               markGpuInpaintDead().catch(() => {});
-              r = await callMlChecked(runId, { type: MSG.ML_INPAINT, runId, patches: wirePatches });
+              // 2.4.32 (T1-2): heartbeat — a single-tile WASM inpaint
+              // has no per-tile tick, so one call can stay silent 240s
+              // (120s + one 120s retry) with ticks only at completion.
+              r = await withLivenessBeat(() => parProgress('inpaint', par.inpaint), () => callMlChecked(runId, { type: MSG.ML_INPAINT, runId, patches: wirePatches }));
             }
           } else if (!directHandlers() && !gpuDowngradedThisRun && gpuInpaintAllowed()) {
           // GPU1-Chrome: LaMa on WebGPU in a dedicated worker spawned by
@@ -4757,13 +4794,15 @@ async function runPipeline(tabId, opts = {}) {
               if (e && e.gpuSkipped) {
                 inpaintPath = 'gpu-skipped-wasm';
                 diagPush('  Inpaint skipped GPU (' + String((e && e.message) || e).slice(0, 80) + '), using WASM.');
-                r = await callMlChecked(runId, { type: MSG.ML_INPAINT, runId, patches: wirePatches });
+                // 2.4.32 (T1-2): heartbeat — see the WASM fallback above.
+                r = await withLivenessBeat(() => parProgress('inpaint', par.inpaint), () => callMlChecked(runId, { type: MSG.ML_INPAINT, runId, patches: wirePatches }));
               } else {
                 gpuDowngradedThisRun = true;
                 inpaintPath = 'gpu-failed-wasm';
                 diagPush('  Inpaint fell back to WASM (GPU failed: ' + String((e && e.message) || e).slice(0, 80) + ').');
                 markGpuInpaintDead().catch(() => {});
-                r = await callMlChecked(runId, { type: MSG.ML_INPAINT, runId, patches: wirePatches });
+                // 2.4.32 (T1-2): heartbeat — see the WASM fallback above.
+                r = await withLivenessBeat(() => parProgress('inpaint', par.inpaint), () => callMlChecked(runId, { type: MSG.ML_INPAINT, runId, patches: wirePatches }));
               }
             }
           } else {
@@ -4772,10 +4811,11 @@ async function runPipeline(tabId, opts = {}) {
             // 80.5s single on the standard page, 2026-11-04), and on this
             // Mac it never ran anyway (Firefox has GPU, GPU fails, then
             // single WASM). One big patch sets the floor no split can beat.
-            r = await callMlChecked(runId, {
+            // 2.4.32 (T1-2): heartbeat — see the WASM fallback above.
+            r = await withLivenessBeat(() => parProgress('inpaint', par.inpaint), () => callMlChecked(runId, {
               type: MSG.ML_INPAINT, runId,
               patches: wirePatches,
-            });
+            }));
           }
           inpaintMs = r.ms;
           callMs = Math.round(performance.now() - callT0);
@@ -5460,9 +5500,16 @@ async function runPipeline(tabId, opts = {}) {
 }
 
 // Tall-image detection: vertical slices (ratio 3.0, overlap 0.2), merge.
-async function detectSliced(rgba, w, h, threshold, runId, pxKeys) {
+// 2.4.32 (T1-2): onSlice(done, total) is called after every slice
+// completes — the caller re-stamps progress there. Without it a tall
+// strip goes silent for the whole loop (up to 60s per slice: 30s
+// ML_DETECT timeout + one retry; 7 slices x 45s = 315s > the 5-minute
+// staleness bound) and the next trigger cancels a live run as "dead".
+async function detectSliced(rgba, w, h, threshold, runId, pxKeys, onSlice) {
   const sliceH = Math.round(w * 3.0);
   const step = Math.round(sliceH * 0.8);
+  const total = Math.max(1, Math.ceil(h / step));
+  let done = 0;
   const all = [];
   const seams = [];
   for (let y0 = 0; y0 < h; y0 += step) {
@@ -5480,6 +5527,8 @@ async function detectSliced(rgba, w, h, threshold, runId, pxKeys) {
     for (const b of r.boxes) {
       all.push({ ...b, xyxy: [b.xyxy[0], b.xyxy[1] + y0, b.xyxy[2], b.xyxy[3] + y0] });
     }
+    done++;
+    if (onSlice) { try { onSlice(done, total); } catch {} }
     if (y1 >= h) break;
     seams.push(y1);
   }
