@@ -37,8 +37,8 @@ export async function mlHostAlive() {
 }
 
 // Serializes offscreen-document creation: two concurrent callMl()s can both
-// see !alive and both call createDocument; the second throws "Only one
-// offscreen document". The loser waits for (or reaps) the winner's document.
+// see !alive and both call createDocument; the second throws "Only a single
+// offscreen document may be created". The loser waits for (or reaps) the winner's document.
 let creatingPromise = null;
 export async function ensureMlHost() {
   if (await mlHostAlive()) return;
@@ -47,8 +47,8 @@ export async function ensureMlHost() {
     throw new Error('this browser does not support offscreen documents — ML cannot run');
   }
   // Two concurrent callMl()s can both see !alive and both call createDocument;
-  // the second throws "Only one offscreen document". Serialize creation so the
-  // loser waits for (or reaps the benefit of) the winner's document.
+  // the second throws "Only a single offscreen document may be created".
+  // Serialize creation so the loser waits for (or reaps the benefit of) the winner's document.
   if (!creatingPromise) {
     creatingPromise = (async () => {
       try {
@@ -58,9 +58,13 @@ export async function ensureMlHost() {
           justification: 'Host ONNX Runtime Web (WASM) sessions for manga translation models',
         });
       } catch (e) {
-        // "Only one offscreen document" / "already exists" means someone else
-        // won the race — treat as success and verify below.
-        if (!/already|only one/i.test(String((e && e.message) || e))) throw e;
+        // "Only a single offscreen document may be created" / "already
+        // exists" means someone else won the race — treat as success
+        // and verify below. (2.4.31: Chrome's real message says
+        // "single", not "only one" — the old /already|only one/ regex
+        // missed it, so a doc that already existed was treated as a
+        // creation failure instead of a win.)
+        if (!/already|only one|single offscreen/i.test(String((e && e.message) || e))) throw e;
       }
       // Poll for readiness: creation resolves before the document's scripts run.
       // Wait — mlHostAlive() (a ping round-trip) every 200ms, up to 10 tries.
@@ -77,8 +81,8 @@ export async function ensureMlHost() {
       }
       // MB-3: a doc that never answers ping is dead, not slow — close it
       // before throwing, or every later call repeats this ~32 s failure
-      // (createDocument throws "Only one offscreen document" for the dead
-      // doc, then the poll fails again).
+      // (createDocument throws "Only a single offscreen document may be
+      // created" for the dead doc, then the poll fails again).
       try { await chrome.offscreen.closeDocument(); } catch {}
       throw new Error('ML host failed to start');
     })().finally(() => { creatingPromise = null; });
