@@ -100,9 +100,11 @@
   // a touch within the last 1.5s counts as a long-press (desktop
   // right-click keeps using the working menu item, no icon). The browser
   // menu is NOT suppressed (2.4.9): it stays fully working. The pill
-  // sits at the top of the screen, above where the menu opens, so the
-  // menu never covers it. It stays put when the user taps to dismiss the
-  // menu — it disappears only on tap, on scroll, or after 8s.
+  // docks to the left or right edge of the screen at the press height
+  // (2.4.25): left half of the screen -> left edge, right half ->
+  // right edge, so it sits next to the finger and clear of the menu.
+  // It stays put when the user taps to dismiss the menu — it disappears
+  // only on tap, on scroll, or after 8s.
   let lpIcon = null, lpIconTimer = null, lpLastTouch = null;
   function hideLpIcon() {
     try {
@@ -165,14 +167,20 @@
         sp.style.cssText = 'white-space:nowrap;pointer-events:none;';
         btn.appendChild(sp);
       } catch {}
-      // At the top of the screen, centred: the browser menu opens near
-      // the finger, so the top stays clear of it. Centred with
-      // left:50% + translateX(-50%) so the browser measures the real
-      // button width (which depends on the localized title) instead of
-      // a fixed guess going off-centre in long locales.
-      const y = 8;
+      // Dock to the left or right edge at the press height (James,
+      // 2026-12-03): left half of the screen -> left edge, right half
+      // -> right edge. The pill's vertical position matches the
+      // long-press Y so it sits next to the finger, clamped so the
+      // 44px pill stays fully on screen. The browser menu opens near
+      // the finger, so the pill is at the edge, clear of it.
+      const vw = window.innerWidth || 0;
+      const vh = window.innerHeight || 0;
+      const leftHalf = lpLastTouch && lpLastTouch.x < vw / 2;
+      let py = lpLastTouch ? lpLastTouch.y : 8;
+      py = Math.max(8, Math.min(vh - 44 - 8, py));
+      const edge = leftHalf ? 'left:8px;' : 'right:8px;';
       // 44px tall (phone touch target) and 20% transparent.
-      btn.style.cssText = 'position:fixed;left:50%;transform:translateX(-50%);top:' + y + 'px;z-index:2147483647;max-width:calc(100vw - 16px);' +
+      btn.style.cssText = 'position:fixed;' + edge + 'top:' + py + 'px;z-index:2147483647;max-width:calc(100vw - 16px);' +
         'display:flex;align-items:center;gap:8px;box-sizing:border-box;height:44px;' +
         'background:#1c1c22;color:#fff;font:700 15px/1 sans-serif;' +
         'border:2px solid #4a90d9;border-radius:28px;padding:8px 14px;opacity:0.8;' +
