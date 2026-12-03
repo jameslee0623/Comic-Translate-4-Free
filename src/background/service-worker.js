@@ -2111,6 +2111,10 @@ const modelDownloadGaveUp = new Map(); // fileId -> { reason, at } (watchdog gav
 const modelWatchdogRestarts = new Map(); // fileId -> consecutive restarts without progress
 const MODEL_MAX_RESTARTS = 3; // restarts per file per run, then give up
 const MODEL_TRANSIENT_BACKOFF_MS = MODEL_DOWNLOAD_STALL_MS; // 3-min floor after a 429/5xx
+// 2.4.30 (A-D2): back-off window after a network/CORS failure — the
+// network is down or the fetch is blocked, so restarting at once fails
+// the same way. 30s gives a dropped connection time to recover.
+const MODEL_NETWORK_BACKOFF_MS = 30000;
 
 // Permanent download failures (model-specs.js throws these verbatim):
 // the file is gone from Hugging Face, so no retry in this run will help.
@@ -2159,10 +2163,13 @@ function modelRestartDecision(fileId, counts, gaveUp) {
       return 'gaveup';
     }
     if (isNetworkModelDownloadError(err.error)) {
-      // One restart rules out a momentary blip; a second failure gives
-      // up at once with a clear message naming the cause, instead of
-      // burning 3 restarts x 3-min stall windows (9-12 min) holding the
-      // pill, the menu click, and auto-translate hostage.
+      // Back off first: a network/CORS failure that just happened will
+      // fail again at once (the network is down / the fetch is blocked).
+      // Wait out a short window, then allow one restart; a second
+      // failure gives up at once with a clear message naming the cause,
+      // instead of burning 3 restarts x 3-min stall windows (9-12 min)
+      // holding the pill, the menu click, and auto-translate hostage.
+      if (Date.now() - err.at < MODEL_NETWORK_BACKOFF_MS) return 'backoff';
       const n = (counts.get(fileId) || 0) + 1;
       if (n > 1) {
         gaveUp.set(fileId, { reason: 'model download failed — the network blocked the download (' + fileId + '): ' + err.error.slice(0, 120), network: true, at: Date.now() });
@@ -2173,6 +2180,11 @@ function modelRestartDecision(fileId, counts, gaveUp) {
     }
     if (isTransientModelDownloadError(err.error) && Date.now() - err.at < MODEL_TRANSIENT_BACKOFF_MS) return 'backoff';
   }
+  // 2.4.30 (A-D2): a restart fired <1s after the failure is not a
+  // meaningful attempt — the download died instantly (or two triggers
+  // raced). Do not count it toward the restart cap; wait for the next
+  // poll instead.
+  if (err && err.at && Date.now() - err.at < 1000) return 'backoff';
   const n = (counts.get(fileId) || 0) + 1;
   if (n > MODEL_MAX_RESTARTS) {
     gaveUp.set(fileId, { reason: 'model download failed after 3 restarts — check the connection', at: Date.now() });

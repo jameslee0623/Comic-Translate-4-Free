@@ -294,6 +294,11 @@ export async function readChunked(db, fileId, manifest) {
 // not a measured server value; do not tune it from testing alone.
 
 const DOWNLOAD_MAX_ATTEMPTS = 3; // attempts per file per call, then give up
+// 2.4.30 (A-D2): base back-off between attempts after a network/CORS
+// fetch failure — 10s after the first failure, 20s after the second
+// (10s x attempt). A network that just failed fails again at once, so
+// retrying immediately burns all 3 attempts back-to-back with zero delay.
+const DOWNLOAD_NETWORK_BACKOFF_MS = 10000;
 // Minimum wait before retrying a 429/5xx when the server sends neither
 // Retry-After nor a RateLimit reset. UNVERIFIED (see above): HF never
 // sent Retry-After in the audit, so this floor is a guess that a rate
@@ -444,6 +449,7 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
   const DOWNLOAD_INACTIVITY_MS = 60000;
   const progressTotal = (spec && spec.bytes) || 0;
   let lastError = null;
+  let fetchNetworkError = false; // this attempt's fetch threw a TypeError (network/CORS)
   let streamFailures = 0; // consecutive attempts ending in a stream error
   let restartFromZero = false; // set after a 2nd consecutive stream error
   // Bytes of stored chunks already proven complete. Only the LAST chunk
@@ -526,14 +532,17 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
       } catch (e) {
         stopInactivity();
         if (e && e.name === 'AbortError') {
+          fetchNetworkError = false;
           lastError = new Error(`download timed out (no data for ${DOWNLOAD_INACTIVITY_MS / 1000}s) for ${fileId}`);
         } else if (e && e.name === 'TypeError') {
+          fetchNetworkError = true;
           // Network error (DNS, offline, reset, TLS) or CORS rejection:
           // fetch gives no status, so the class is the diagnosis. Fetch
           // options are NOT changed here — CORS behaviour must be
           // verified in the real extension context first.
           lastError = new Error(`download failed (network/CORS error — ${String((e && e.message) || e).slice(0, 120)}) for ${fileId}`);
         } else {
+          fetchNetworkError = false;
           lastError = e;
         }
         resp = null;
@@ -580,6 +589,10 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
       // Fetch threw (lastError set above). Retry with resume while
       // attempts remain.
       if (attempt >= DOWNLOAD_MAX_ATTEMPTS) throw lastError;
+      // 2.4.30 (A-D2): a network/CORS failure retries immediately into
+      // the same dead network — back off before the next attempt (10s,
+      // then 20s), instead of burning all 3 attempts back-to-back.
+      if (fetchNetworkError) await sleep(DOWNLOAD_NETWORK_BACKOFF_MS * attempt);
       continue;
     }
     logRateLimit(fileId, resp.headers);
