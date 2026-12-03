@@ -5808,13 +5808,37 @@ async function refreshContextMenuEnabled() {
 }
 // Manual send: the right-clicked image goes through the pipeline like a page
 // run — same gate, same stages, same page cache, in-place replace.
-async function handleTranslateImage(tabId, srcUrl, uid) {
+async function handleTranslateImage(tabId, srcUrl, uid, tabUrl) {
+  // 2.4.31: log every tap at the top — a menu/pill tap that dies before
+  // the pipeline starts must leave a log line, or the failure is
+  // invisible (the old code returned silently when the tab URL was
+  // missing, so a tap on Vivaldi left no trace at all).
+  diagPush('Manual send: ' + String(srcUrl || '').slice(0, 120));
   try {
-    const tab = await chrome.tabs.get(tabId).catch(() => null);
-    if (!tab || /^chrome:\/\//.test(tab.url || '')) return;
+    // 2.4.31: do not depend on tabs.get for the URL — on Vivaldi it can
+    // return a tab with no URL yet, and the old code then returned
+    // silently (no log, no pill, no retry). Prefer the URL the caller
+    // already has (onClicked tab / sender.tab); only fetch the tab when
+    // the caller did not pass one, and retry once after 500ms when it
+    // comes back empty. If the URL still cannot be found, log the
+    // give-up instead of returning silently.
+    let url = (typeof tabUrl === 'string' && tabUrl) ? tabUrl : '';
+    if (!url) {
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      url = (tab && tab.url) || '';
+      if (!url) {
+        await new Promise(r => setTimeout(r, 500));
+        const tab2 = await chrome.tabs.get(tabId).catch(() => null);
+        url = (tab2 && tab2.url) || '';
+      }
+    }
+    if (/^chrome:\/\//.test(url || '')) return;
     const settings = await getSettings();
-    const host = hostOf(tab.url);
-    if (!host) return;
+    const host = hostOf(url);
+    if (!host) {
+      diagPush('Manual send failed — tab URL not available, giving up: tab ' + tabId);
+      return;
+    }
     if (!settings.allowAllSites && !isSiteAllowed(host, settings.siteWhitelist || [])) {
       // Unreachable in practice (the menu patterns mirror this gate);
       // best-effort: surface it on the page's pill when a content script
@@ -6117,7 +6141,9 @@ if (chrome.contextMenus && chrome.contextMenus.onClicked) {
       if (lp && lp.srcUrl && Date.now() - lp.at < 60000) srcUrl = lp.srcUrl;
     } catch {}
     // Return the promise so the worker stays alive for the run.
-    return handleTranslateImage(tab.id, srcUrl);
+    // 2.4.31: pass the tab URL the menu event already carries —
+    // handleTranslateImage must not depend on tabs.get for it.
+    return handleTranslateImage(tab.id, srcUrl, undefined, tab.url);
   });
 }
 chrome.storage.onChanged.addListener((changes, area) => {
@@ -6203,7 +6229,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         // Return the promise so the worker stays alive for the run.
         // 2.4.30 (A1): the pill also sends the image uid — element
         // identity survives a src change, so the lookup tries it first.
-        return handleTranslateImage(tab.id, msg.srcUrl, msg.uid);
+        // 2.4.31: pass the tab URL the message already carries
+        // (sender.tab) — handleTranslateImage must not depend on
+        // tabs.get for it.
+        return handleTranslateImage(tab.id, msg.srcUrl, msg.uid, tab.url);
       }
     } catch {}
     return false;
