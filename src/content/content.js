@@ -114,9 +114,14 @@
     // onActivated fails (tab URL not ready), nothing else fires and
     // auto-translate dies for that switch. Restored: the visibilitychange
     // listener and the bounded poll. NOT restored: window 'focus'
-    // (proven dead — window focus does not change on a tab switch) and
-    // pageshow (the poll covers bfcache activation). The worker's
-    // onActivated stays the primary page-switch trigger.
+    // (proven dead — window focus does not change on a tab switch).
+    // 2.4.31 (R3, audit): pageshow is restored too — the poll does NOT
+    // cover bfcache restore (the poll clears itself once any trigger
+    // fires, so on a back/forward restore it is already gone, the
+    // script does not re-run because of the __ctContentLoaded guard,
+    // and no reload / tab change fires any other trigger). pageshow is
+    // the bfcache trigger; visibilitychange (also restored) covers the
+    // app-switch return.
     // Pre-loaded page (2.4.12, 2.4.27): Vivaldi (and Chrome) pre-load
     // the next page in the background — either as a prerender
     // (document.prerendering true) or in a background tab
@@ -134,6 +139,19 @@
     } else {
       fireAutoStart('load-visible');
     }
+    // pageshow backstop (2.4.27, restored 2.4.31 R3): fires on initial
+    // load and on bfcache / prerender activation. If none of the above
+    // fired yet and the page is visible, fire here. No {once:true}:
+    // pageshow can fire while the page is still hidden (prerender
+    // load), which would consume a once-listener without firing — the
+    // fireAutoStart dedupe already prevents double-firing, so keep it
+    // armed. This is the ONLY trigger for a bfcache restore: the
+    // script does not re-run (__ctContentLoaded guard), there is no
+    // reload, and the tab does not change, so no onUpdated 'complete'
+    // and no onActivated ever fire.
+    window.addEventListener('pageshow', () => {
+      if (document.visibilityState === 'visible') fireAutoStart('pageshow');
+    });
     // Visibility poll backstop (2.4.27, extended 2.4.28, restored
     // 2.4.31): if NO event fires at all on Vivaldi — no
     // prerenderingchange, no visibilitychange — the trigger would
