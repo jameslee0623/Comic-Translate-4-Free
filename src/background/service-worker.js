@@ -2363,9 +2363,13 @@ async function includeDistilModels() {
 // the log proves it ran. A live download is never duplicated: a file
 // with a fresh mark is skipped. A file the watchdog gave up on, or one
 // with a permanent failure (404), is skipped too.
-async function downloadAllMissingModels(source, groupIds) {
+async function downloadAllMissingModels(source, groupIds, includeDistil) {
   let state;
-  try { state = await getModelDownloadState({ includeDistil: await includeDistilModels() }); } catch { return { started: [], skippedGaveUp: [] }; }
+  // 2.4.31 (R6): a run passes its run-start Distil snapshot in — the
+  // flag must not flip mid-run. Callers outside a run (install,
+  // watchdog, Settings) pass nothing and read it fresh, as before.
+  const useDistil = (typeof includeDistil === 'boolean') ? includeDistil : await includeDistilModels();
+  try { state = await getModelDownloadState({ includeDistil: useDistil }); } catch { return { started: [], skippedGaveUp: [] }; }
   // 2.4.31 (R5): a caller may scope the download to specific groups
   // (the per-file Download button in Settings) — only files in those
   // groups start. No groups (or an empty list) means all missing
@@ -2428,11 +2432,17 @@ async function downloadAllMissingModels(source, groupIds) {
 
 // Wait until all models are downloaded, showing progress in the pill.
 // Throws if the wait is cancelled, stalls, or hits the overall cap.
-async function waitForModels(runId) {
-  await downloadAllMissingModels('run');
-  // 2.4.30 (A-D6): read the Distil flag once for the whole wait — the
-  // gate must not flip mid-run if the user toggles the test.
-  const includeDistil = await includeDistilModels();
+async function waitForModels(runId, includeDistil) {
+  // 2.4.31 (R6): the Distil flag is snapshotted ONCE for the whole run
+  // — the caller (runPipeline) passes its run-start snapshot in, so the
+  // download-all below, this wait loop, and the post-wait re-check all
+  // agree. The old code read the flag three times (download-all, then
+  // here, then the post-check), so toggling the test mid-run failed
+  // the run at the post-check even though the wait had passed, or
+  // attempted to load a missing Distil model after it was toggled off.
+  // No snapshot passed (no other caller) reads it fresh once, here.
+  const useDistil = (typeof includeDistil === 'boolean') ? includeDistil : await includeDistilModels();
+  await downloadAllMissingModels('run', undefined, useDistil);
   const t0 = Date.now();
   // 2.2.12: stall is tracked PER FILE, not on the aggregate byte sum.
   // The old aggregate check false-fired on a healthy slow file (its own
@@ -2445,7 +2455,7 @@ async function waitForModels(runId) {
   for (;;) {
     if (runs.get(runId)?.cancelled) throw new Error('cancelled');
     let state;
-    try { state = await getModelDownloadState({ includeDistil }); } catch (e) {
+    try { state = await getModelDownloadState({ includeDistil: useDistil }); } catch (e) {
       throw new Error('could not check downloaded models: ' + String((e && e.message) || e).slice(0, 100));
     }
     if (!state.missing.length) {
@@ -3743,6 +3753,12 @@ async function runPipeline(tabId, opts = {}) {
     // runs-map entry — orphan recovery could later auto-resume a run that
     // never started.
     settings = await getSettings();
+    // 2.4.31 (R6): snapshot the Distil test flag ONCE for this run —
+    // the wait, the download-all, and the post-wait re-check below all
+    // use this one value, and the OCR engine choice
+    // (settings.ocrDistilTest) is the same run-start snapshot, so
+    // toggling the test mid-run cannot flip the gate.
+    const runUseDistil = !!settings.ocrDistilTest;
     keepAliveStart(runId); // FIX2: hold the background alive for this run only; released in finally.
     // ML worker warm-up (item 6, 2026-11-26 — James: start it from the
     // beginning of the whole pipeline): on Firefox the ML worker is only
@@ -3792,11 +3808,14 @@ async function runPipeline(tabId, opts = {}) {
         // right-click Send, auto, resume. No ML call runs before it, so
         // a run can never reach "model not in local cache" mid-pipeline.
         persistDiagStage(runId, 'models-wait');
-        await waitForModels(runId);
+        await waitForModels(runId, runUseDistil);
         // 2.2.19: never start ML with a model still missing — if the wait
         // ever returns early, fail here with a clear error instead of
         // hitting "model not in local cache" at detect/OCR/inpaint.
-        const st = await getModelDownloadState({ includeDistil: await includeDistilModels() }).catch(() => null);
+        // 2.4.31 (R6): the re-check uses the same run-start snapshot as
+        // the wait — a fresh read here could disagree with the wait and
+        // fail a run that already passed.
+        const st = await getModelDownloadState({ includeDistil: runUseDistil }).catch(() => null);
         if (st && st.missing.length) {
           throw new Error('models are not ready (' + st.missing.map(f => f.id).join(', ') + ' still missing) — the download did not finish; open Settings → Models and tap "Download all models".');
         }
