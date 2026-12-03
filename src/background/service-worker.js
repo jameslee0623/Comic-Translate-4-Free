@@ -2369,6 +2369,24 @@ async function waitForModels(runId) {
     // the same stall window (startedAt is when this attempt began); a
     // duplicate start is harmless (same chunk keys).
     for (const f of state.missing) {
+      // 2.4.30 (A-D1): a started file whose download died (no in-flight
+      // mark — the worker was killed, the trigger failed, or a hard error
+      // already cleared it) restarts at once, no 3-min wait. The stall
+      // window below only applies to files that ARE in flight. Mirrors
+      // the watchdog's 2.3.4 branch. A recorded hard error is gated the
+      // same way as an unstarted re-trigger (permanent gives up, 429/5xx
+      // backs off, network gives up after one restart).
+      if (f.started && !modelDownloadInflight.has(f.id)) {
+        if (modelDownloadErrors.has(f.id)) {
+          const decision = modelRestartDecision(f.id, restartCounts, gaveUp);
+          if (decision === 'gaveup') throw new Error(modelWaitGiveUpMessage(f.id, gaveUp));
+          if (decision === 'backoff') continue;
+        }
+        diagPush('Model download not in flight, restarting: ' + f.id);
+        perFileProgress.delete(f.id);
+        triggerModelDownload(f.id);
+        continue;
+      }
       if (f.started) continue;
       const inflight = modelDownloadInflight.get(f.id);
       if (!inflight) {
