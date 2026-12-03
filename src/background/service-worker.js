@@ -5300,55 +5300,74 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
       lastTabUrl.set(tabId, newUrl);
     }
   } catch {}
-  // DIAGNOSTIC (temporary): log every document change for a tab with a
-  // run in flight, so the log proves or refutes a mid-run navigation
-  // without asking the user.
-  try {
-    const inFlight = [...runs].some(([, r]) => r.tabId === tabId && !r.cancelled);
-  } catch {}
-  if (!changeInfo || changeInfo.status !== 'complete') return;
-  maybeAutoStart(tabId, tab, 'page-load', true);
+  // 2.4.30 trigger cleanup (James): the 'complete' -> 'page-load'
+  // trigger is removed. It never fired in the .28 log: for a pre-loaded
+  // tab the page is already complete before activation, so 'complete'
+  // cannot fire on switch, and a fresh load is covered by the content
+  // script's 'load-visible' fire. The worker's onActivated is the
+  // page-switch trigger. This listener keeps the 'loading' dedupe clear
+  // and the next-page URL learning above.
 });
 
 // 2.4.28: worker-side trigger for a tab switch (James: "what would
-// fire when I really switch the page?"). The content script is the
-// primary trigger, but for a pre-loaded page it runs during prerender
-// and never re-runs on activation (Chromium source: prerendered pages
-// already ran content scripts and don't need to run them again), and
-// its activation events can all miss on Vivaldi. tabs.onActivated
-// fires in the WORKER when the user switches tabs — it does not depend
-// on the content script at all, and it fires no matter how long the
-// user waited on the previous page (the content-script poll is capped
-// at 120s from pre-load). The maybeAutoStart gates (host, setting,
-// active, 2-min dedupe, live-run, one-tab, Pro) all still apply, so a
-// switch to an already-translated tab is a no-op. The tab's URL may
-// not be set when onActivated fires (Chrome docs), so fetch the tab
-// with tabs.get. injectFirst=true: the content script must be on the
-// page for the pill and the anti-right-click override.
+// fire when I really switch the page?"). 2.4.30: this is THE page-switch
+// trigger for a pre-loading browser, alongside the content script's
+// immediate 'load-visible' fire. tabs.onActivated fires in the WORKER
+// when the user switches tabs — it does not depend on the content script
+// at all, and it fires no matter how long the user waited on the previous
+// page. The maybeAutoStart gates (host, setting, active, 2-min dedupe,
+// live-run, one-tab, Pro) all still apply, so a switch to an
+// already-translated tab is a no-op. The tab's URL may not be set when
+// onActivated fires (Chrome docs), so fetch the tab with tabs.get (D1:
+// retry once, then fall back to the last known URL). injectFirst=true:
+// the content script must be on the page for the pill and the
+// anti-right-click override.
 chrome.tabs.onActivated.addListener((activeInfo) => {
   try {
     if (!activeInfo || activeInfo.tabId === undefined || activeInfo.tabId === null) return;
-    chrome.tabs.get(activeInfo.tabId).then((tab) => {
+    const tabId = activeInfo.tabId;
+    const fire = (tab) => {
       if (!tab) return;
       maybeAutoStart(tab.id, tab, 'tab-activated', true);
+    };
+    chrome.tabs.get(tabId).then((tab) => {
+      if (tab && tab.url) { fire(tab); return; }
+      // D1 (2.4.30): the tab's URL may not be set yet when onActivated
+      // fires (Chrome docs) — maybeAutoStart would then skip it as
+      // "no host" with no log line. Log it and retry once after 500ms;
+      // if the URL is still missing, fall back to the last known URL
+      // for the tab, which the tab already had.
+      diagPush('Auto-translate: tab-activated fired before the tab URL was ready, retrying once: tab ' + tabId);
+      setTimeout(() => {
+        chrome.tabs.get(tabId).then((tab2) => {
+          if (tab2 && tab2.url) { fire(tab2); return; }
+          const lastUrl = lastTabUrl.get(tabId);
+          if (lastUrl) {
+            diagPush('Auto-translate: tab URL still not ready, using last known URL: ' + lastUrl.slice(0, 120));
+            fire({ id: tabId, url: lastUrl, active: true });
+          } else {
+            diagPush('Auto-translate: tab URL never became ready, giving up: tab ' + tabId);
+          }
+        }).catch(() => {});
+      }, 500);
     }).catch(() => {});
   } catch {}
 });
 
-// 2.3.15/1.7.15: auto-translate trigger, shared by the page-load
-// listener above and the registered content script (MSG.AUTO_START).
-// Same gates, same diag lines — `source` only tags the log
-// ('page-load' vs 'content'), so a pasted log shows which trigger
-// fired. The content trigger exists because on Vivaldi the worker can
-// wake after the page loaded and miss 'complete' entirely.
-// `injectFirst` is only for the page-load path: the content path
-// already runs inside the script.
+// 2.3.15/1.7.15: auto-translate trigger, shared by tabs.onActivated
+// and the registered content script (MSG.AUTO_START). Same gates, same
+// diag lines — `source` only tags the log ('tab-activated' vs
+// 'content:...'), so a pasted log shows which trigger fired. Returns a
+// decision ({started:true} or {skipped:'reason'}) as soon as the gates
+// decide; the run itself continues in the background and is never
+// awaited by the caller. `injectFirst` is only for the worker-side
+// paths: the content path already runs inside the script.
 async function maybeAutoStart(tabId, tab, source, injectFirst) {
   try {
     const srcTag = ' (' + source + ')';
     const settings = await getSettings();
     const host = hostOf(tab.url || '');
-    if (!host || (!settings.allowAllSites && !isSiteAllowed(host, settings.siteWhitelist || []))) return;
+    if (!host || (!settings.allowAllSites && !isSiteAllowed(host, settings.siteWhitelist || []))) return { skipped: 'host' };
     // Inject the content script on page load for allowed sites, even
     // when auto-translate is off: it carries the anti-right-click
     // override, so it must be on the page BEFORE the user right-clicks
@@ -5360,16 +5379,16 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
       withTimeout(chrome.scripting.executeScript({ target: { tabId }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection').catch(() => {});
     }
     // AUTO DIAGNOSTIC (2.3.3): log every auto decision for an allowed
-    // site — on Vivaldi the page-load signal may never arrive (the
-    // worker wakes after the page loaded) or a gate may stop it, and
-    // the log then shows which. Silent for disallowed sites (chrome://
-    // tabs would flood the log). One line per 'complete'.
+    // site — on Vivaldi a trigger may never arrive (the worker wakes
+    // after the page loaded) or a gate may stop it, and the log then
+    // shows which. Silent for disallowed sites (chrome:// tabs would
+    // flood the log). One line per trigger.
     const url = tab.url || '';
-    if (!settings.autoTranslateOnLoad) { diagPush('Auto-translate off — skipping ' + url.slice(0, 120) + srcTag); return; }
-    if (!tab || !tab.active) { diagPush('Auto-translate skipped — tab not active: ' + url.slice(0, 120) + srcTag); return; }
+    if (!settings.autoTranslateOnLoad) { diagPush('Auto-translate off — skipping ' + url.slice(0, 120) + srcTag); return { skipped: 'off' }; }
+    if (!tab || !tab.active) { diagPush('Auto-translate skipped — tab not active: ' + url.slice(0, 120) + srcTag); return { skipped: 'inactive' }; }
     const prev = autoFired.get(tabId);
     const now = Date.now();
-    if (prev && prev.url === url && now - prev.at < 120000) { diagPush('Auto-translate skipped — same page within 2 minutes: ' + url.slice(0, 120) + srcTag); return; } // same load, don't double-fire
+    if (prev && prev.url === url && now - prev.at < 120000) { diagPush('Auto-translate skipped — same page within 2 minutes: ' + url.slice(0, 120) + srcTag); return { skipped: 'dedupe' }; } // same load, don't double-fire
     // Same page and a run for this tab is still working: a late 'complete'
     // (slow iframe, ad slot, …) is not a new page and must not kill the run
     // and restart it from scratch. This matters more now that tiled inpaint
@@ -5391,7 +5410,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
           if (currentRun && currentRun.runId === inFlightId) {
             try { setProgress(inFlightId, currentRun.stage, currentRun.progress); } catch {}
           }
-          return;
+          return { skipped: 'live-own' };
         }
       }
     }
@@ -5406,7 +5425,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
     // failure below).
     if (foregroundRunState(tabId).other) {
       diagPush('Auto-translate skipped — a run is already going on another tab: ' + url.slice(0, 120) + srcTag);
-      return;
+      return { skipped: 'other-tab' };
     }
     // Record the fire SYNCHRONOUSLY here, BEFORE the gate await below.
     // The dedupe check and this record are one synchronous block (no await
@@ -5436,7 +5455,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
       // been shown today. The pre-translate limit skip does not trigger it — the
       // user never sees that one, so a popup there would surprise them.
       try { maybeShowSupportPopupAtLimit(tabId).catch(() => {}); } catch {}
-      return;
+      return { skipped: 'limit' };
     }
     if (gate.pro && proCheckDue(settings)) validateProLicense(settings).then(r => { if (r && r.ok === false) diagPush('Pro license check failed: ' + (r.error || 'unknown') + ' — keeping Pro state.'); }).catch(() => {});
     // 2.4.22 (SW-B-2/SW-B-6): re-check the live runs map unconditionally
@@ -5452,13 +5471,13 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
         const cur = autoFired.get(tabId);
         if (cur && cur.url === url) autoFired.delete(tabId);
         diagPush('Auto-translate skipped — a run is already going on this page: ' + url.slice(0, 120) + srcTag);
-        return;
+        return { skipped: 'live-own' };
       }
       if (foregroundRunState(tabId).other) {
         const cur = autoFired.get(tabId);
         if (cur && cur.url === url) autoFired.delete(tabId);
         diagPush('Auto-translate skipped — a run is already going on another tab: ' + url.slice(0, 120) + srcTag);
-        return;
+        return { skipped: 'other-tab' };
       }
     }
     diagPush('Auto-translate starting: ' + url.slice(0, 120) + srcTag);
@@ -5467,23 +5486,35 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
     // already recorded above, before the gate await, so a second 'complete'
     // in the same tick is deduped before it reaches here.
     await cancelRunsForTab(tabId);
-    const r = await runPipeline(tabId, { auto: true });
-    // Freemium counting now lives inside runPipeline (it counts a finished
-    // translation when any Pro feature is on), so nothing to add here.
-    // A run cancelled in the middle throws above and counts nothing.
-    if (!r.ok && !r.cancelled) {
-      console.warn('[ct] auto-translate failed:', String(r.error).slice(0, 160));
-      // 2.3.5: a failed auto run must not consume the dedupe window.
-      // The user may fix the cause (e.g. lower the minimum image size)
-      // and reload at once — that reload would otherwise be skipped as
-      // a dupe for 2 minutes, and auto looks dead. Only clear our own
-      // record (same url), so a newer fire's record survives.
+    // 2.4.30 (D3): the run continues in the background — the decision
+    // ({started:true}) is returned now, so the AUTO_START handler can
+    // ack the content script with the outcome instead of acking blind
+    // on receipt. The failure handling below is unchanged, just moved
+    // into the run's own continuation. No caller awaits the run.
+    runPipeline(tabId, { auto: true }).then((r) => {
+      // Freemium counting now lives inside runPipeline (it counts a finished
+      // translation when any Pro feature is on), so nothing to add here.
+      // A run cancelled in the middle throws above and counts nothing.
+      if (!r.ok && !r.cancelled) {
+        console.warn('[ct] auto-translate failed:', String(r.error).slice(0, 160));
+        // 2.3.5: a failed auto run must not consume the dedupe window.
+        // The user may fix the cause (e.g. lower the minimum image size)
+        // and reload at once — that reload would otherwise be skipped as
+        // a dupe for 2 minutes, and auto looks dead. Only clear our own
+        // record (same url), so a newer fire's record survives.
+        const cur = autoFired.get(tabId);
+        if (cur && cur.url === url) autoFired.delete(tabId);
+      }
+    }).catch((e) => {
+      console.warn('[ct] auto-translate error:', String((e && e.message) || e).slice(0, 120));
       const cur = autoFired.get(tabId);
       if (cur && cur.url === url) autoFired.delete(tabId);
-    }
+    });
+    return { started: true };
   } catch (e) {
     console.warn('[ct] auto-translate error:', String((e && e.message) || e).slice(0, 120));
     diagPush('Auto-translate failed: ' + String((e && e.message) || e).slice(0, 120));
+    return { skipped: 'error' };
   }
 }
 // ---------------------------------------------------------------- message router
@@ -5891,25 +5922,26 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   // 2.3.15: Vivaldi auto-translate trigger. The registered content
   // script sends this on page load; the background runs the same auto
-  // gates as the page-load listener. sender.tab carries the tab (id,
+  // gates as tabs.onActivated. sender.tab carries the tab (id,
   // url, active).
-  // 2.4.26: the reply ACKS receipt only — not the run. The content
-  // script used to send this once, fire-and-forget; after the worker
-  // has been idle (~50s) it is asleep, and that one send can be lost
-  // (worker does not wake in time / message dropped). The 'complete'
-  // backup can also be missed on Vivaldi. The content script now
-  // retries until it gets this ack (bounded), so a lost send is no
-  // longer fatal. The ack is sent synchronously on receipt;
-  // maybeAutoStart runs async after it and is NOT awaited here.
+  // 2.4.26: the reply ACKS the outcome — not just receipt, and not the
+  // run. The content script used to send this once, fire-and-forget;
+  // after the worker has been idle (~50s) it is asleep, and that one
+  // send can be lost (worker does not wake in time / message dropped).
+  // The content script now retries until it gets this ack (bounded),
+  // so a lost send is no longer fatal. 2.4.30 (D3): the ack carries the
+  // decision — {ok:true} when a run started, {ok:false, skipped:true,
+  // reason} when maybeAutoStart skipped — so the content script does
+  // not burn its retry loop on a skip and does not treat a skipped
+  // trigger as a fired one. The decision resolves at the gates (fast);
+  // the run itself continues in the background and is NOT awaited here.
   // Return true to keep the channel open for the ack.
   if (msg && msg.type === MSG.AUTO_START) {
     try {
       const tab = sender && sender.tab;
       if (tab && tab.id !== undefined && tab.id !== null) {
-        try { sendResponse({ ok: true }); } catch {}
         // 2.4.27: the reason names the trigger event
-        // (load-visible / visibilitychange / prerenderingchange /
-        // pageshow / focus / poll / url-change), so the log shows which event
+        // (load-visible / url-change), so the log shows which event
         // fired on Vivaldi. Absent for older content scripts.
         const reason = (msg && typeof msg.reason === 'string' && msg.reason) || '';
         // 2.4.28: log the receipt, so the log proves whether the message
@@ -5917,7 +5949,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         // fired). The storage marker (ct-last-autostart-trigger) shows
         // the content-script side; this shows the worker side.
         try { diagPush('Auto-start message received (' + (reason || 'content') + '): ' + (tab.url || '').slice(0, 120)); } catch {}
-        maybeAutoStart(tab.id, tab, reason ? 'content:' + reason : 'content', false);
+        maybeAutoStart(tab.id, tab, reason ? 'content:' + reason : 'content', false).then((d) => {
+          if (d && d.started) { try { sendResponse({ ok: true }); } catch {} }
+          else { try { sendResponse({ ok: false, skipped: true, reason: (d && d.skipped) || 'unknown' }); } catch {} }
+        }).catch(() => { try { sendResponse({ ok: false }); } catch {} });
       } else {
         try { sendResponse({ ok: false }); } catch {}
       }

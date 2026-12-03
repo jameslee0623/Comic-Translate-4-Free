@@ -54,7 +54,7 @@ export const MSG = {
   LINK_CLICKED: 'ct/link-clicked',       // {text, href} (content -> SW: a link was clicked; feeds learned next-page link text)
   // content -> SW
   OPEN_LINK: 'ct/open-link',             // {url} -> {ok} (support popup buttons; SW allowlists the URL and opens a tab)
-  AUTO_START: 'ct/auto-start',           // {reason?} -> {ok} (content -> SW, acked: page loaded on an allowed site; ask for an auto run; SW acks receipt at once so the content script can retry until it gets through; reason names the trigger event: load-visible / visibilitychange / prerenderingchange / pageshow / focus / poll / url-change)
+  AUTO_START: 'ct/auto-start',           // {reason?} -> {ok} | {ok:false, skipped:true, reason} (content -> SW, acked: page loaded on an allowed site; ask for an auto run; SW acks the decision so the content script can retry until it gets through; reason names the trigger event: load-visible / url-change)
   TRANSLATE_IMAGE: 'ct/translate-image', // {srcUrl} (content -> SW one-way: long-press icon tapped; translate this one image)
   LONGPRESS_SRC: 'ct/longpress-src',     // {srcUrl} (content -> SW one-way: long-press on an image; the real (data-src) URL, so the context-menu send uses it instead of the browser's placeholder srcUrl)
   SET_DEBUG_MODE: 'ct/set-debug-mode',   // {on} (content -> SW one-way: debug panel Hide button; set debugMode in settings, same as the Settings switch)

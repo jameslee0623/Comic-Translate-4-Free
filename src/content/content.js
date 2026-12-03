@@ -8,27 +8,26 @@
   // 2.3.15/1.7.15: Vivaldi auto-translate trigger. This script is
   // registered for allowed sites (see syncAutoStartRegistrations in the
   // background), so the browser injects it on page load by itself — even
-  // when the background worker wakes after the page loaded and misses
-  // tabs.onUpdated 'complete'. On load, wake the background and ask for
-  // an auto run; the background applies the same gates (auto off / tab
-  // not active / dedupe / run in flight) and logs the same auto diag
-  // lines, so this and the page-load listener can only fire once per
-  // page. Top frame only: iframes must not start runs.
+  // when the background worker wakes after the page loaded. On load, wake
+  // the background and ask for an auto run; the background applies the
+  // same gates (auto off / tab not active / dedupe / run in flight) and
+  // logs the same auto diag lines, so this and the worker's onActivated
+  // can only fire once per page. Top frame only: iframes must not
+  // start runs.
   if (window.top === window.self) {
     // 2.4.26: reliable auto-start. The content script used to send
     // ct/auto-start once, fire-and-forget, no reply, no retry. After
     // the worker has been idle (~50s) it is asleep, and that one send
     // can be lost (worker does not wake in time / message dropped);
-    // the 'complete' backup can also be missed on Vivaldi. No retry
-    // meant the trigger was gone forever. Now the worker acks receipt
-    // immediately, and this helper retries (bounded) until acked.
+    // the worker's onActivated is the backup for a tab switch. No
+    // retry meant the trigger was gone forever. Now the worker acks
+    // receipt immediately, and this helper retries (bounded) until acked.
     // Duplicates are safe: the worker dedupes via autoFired (2-min
     // same-URL window), so a retried auto-start never starts two runs.
     let autoStartAcked = false;
     let autoStartInFlight = false;
     let autoStartGen = 0;
     // 2.4.27: which trigger fired this page (load-visible /
-    // visibilitychange / prerenderingchange / pageshow / poll /
     // url-change). One fire per URL generation — the first event to
     // fire wins, the rest are ignored. The reason travels in the
     // AUTO_START message so the worker log shows which event fired.
@@ -73,6 +72,14 @@
             if (resp && resp.ok) {
               autoStartAcked = true;
               autoStartInFlight = false;
+            } else if (resp && resp.skipped) {
+              // 2.4.30 (D3): the worker received the trigger but skipped
+              // the run (dedupe, live run, other tab, limit). That is a
+              // terminal answer for this trigger — do not burn the retry
+              // loop on it — but it must not consume the trigger forever:
+              // re-arm so a later trigger event can fire again.
+              autoStartInFlight = false;
+              autoStartFiredReason = null;
             } else if (attempt < MAX_ATTEMPTS) {
               setTimeout(tryOnce, RETRY_DELAY_MS);
             } else {
@@ -98,72 +105,20 @@
       markAutoStartAttempt(reason);
       sendAutoStart(reason);
     }
-    // Pre-loaded page (2.4.12, 2.4.27): Vivaldi (and Chrome) pre-load
-    // the next page in the background — either as a prerender
-    // (document.prerendering true) or in a background tab
-    // (prerendering false, but the document is hidden). Either way the
-    // script runs while the page is hidden, so a load-time AUTO_START
-    // is skipped as "tab not active", and no trigger ever fires when
-    // the user opens it (no reload, no 'complete', no fresh injection,
-    // no URL change — the URL was already the new one at pre-load).
-    // 2.4.27: the old code trusted visibilitychange alone to cover
-    // prerender activation (2.4.2 removed the prerenderingchange
-    // listener on that assumption). The Chrome core source says the
-    // tab does not change visibility during prerender activation, and
-    // content-script messages around prerendering are unreliable —
-    // so if visibilitychange never fires, nothing ever sent. Now the
-    // trigger listens to every activation signal, first one wins:
-    // prerenderingchange (prerender activation), visibilitychange
-    // (hidden -> visible), pageshow (bfcache / activation backstop),
-    // focus (window gains focus on switch), plus a bounded visibility
-    // poll (2.4.28: 60 checks, 2s apart, 120s max — James waits ~50s
-    // on the previous page, so a 30s poll would be dead by the time
-    // he switches). A normal visible load fires at once.
-    if (document.prerendering) {
-      document.addEventListener('prerenderingchange', () => { fireAutoStart('prerenderingchange'); }, { once: true });
-    } else if (document.visibilityState === 'hidden') {
-      document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible') fireAutoStart('visibilitychange');
-      }, { once: true });
-    } else {
-      fireAutoStart('load-visible');
-    }
-    // pageshow backstop: fires on initial load and on bfcache /
-    // prerender activation. If none of the above fired yet and the
-    // page is visible, fire here. No {once:true}: pageshow can fire
-    // while the page is still hidden (prerender load), which would
-    // consume a once-listener without firing — the fireAutoStart
-    // dedupe already prevents double-firing, so keep it armed.
-    window.addEventListener('pageshow', () => {
-      if (document.visibilityState === 'visible') fireAutoStart('pageshow');
-    });
-    // focus backstop (2.4.28): when the user switches to this page
-    // the window gains focus. Another activation signal, in case
-    // prerenderingchange / visibilitychange / pageshow all miss on
-    // Vivaldi. Dedupe (first event wins) makes repeat focuses safe.
-    window.addEventListener('focus', () => {
-      if (document.visibilityState === 'visible') fireAutoStart('focus');
-    });
-    // Visibility poll backstop (2.4.27, extended 2.4.28): if NO event
-    // fires at all on Vivaldi — no prerenderingchange, no
-    // visibilitychange, no pageshow, no focus — the trigger would
-    // still be dead. Poll for at most 120s (60 checks, 2s apart),
-    // stop on ack. 2.4.27 capped it at 30s, but James waits ~50s on
-    // the previous page for pre-translate to finish — a poll that
-    // starts at pre-load would already be dead when he switches.
-    // The cap must outlive his wait. Bounded, and it only fires when
-    // the page is actually visible.
-    (function () {
-      let checks = 0;
-      const POLL_MAX = 60;
-      const POLL_MS = 2000;
-      const iv = setInterval(() => {
-        if (autoStartAcked || autoStartFiredReason) { clearInterval(iv); return; }
-        checks++;
-        if (checks > POLL_MAX) { clearInterval(iv); return; }
-        if (document.visibilityState === 'visible') fireAutoStart('poll');
-      }, POLL_MS);
-    })();
+    // 2.4.30 trigger cleanup (James): only two triggers fire on a page
+    // switch for a pre-loading browser, per the .28 log — the worker's
+    // tabs.onActivated ('tab-activated') and this script's immediate
+    // fire when it runs on a visible page ('load-visible'). The
+    // prerenderingchange / visibilitychange / pageshow / focus / poll
+    // backstops never fired in the log and are removed: window focus
+    // does not change on a tab switch, a pre-loaded tab is already
+    // complete before activation (so prerender/visibility/pageshow
+    // cannot fire on switch), and the poll never won the race against
+    // load-visible. If this script runs while the page is hidden, it
+    // does not fire at all — the worker's onActivated covers the
+    // switch to that tab. Same-document URL changes are handled by
+    // the URL watcher below, not by this block.
+    if (document.visibilityState === 'visible') fireAutoStart('load-visible');
     // Same-document URL change (reader "next" via history.pushState):
     // the URL changes but the document never reloads, so there is no
     // tabs.onUpdated 'complete' and no fresh content-script injection.
