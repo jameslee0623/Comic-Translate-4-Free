@@ -2708,10 +2708,6 @@ restoreModelDownloadInflight();
 // 2.4.30 (A-D8): same reason for the persisted give-ups — a background
 // restart must not forget a file the watchdog gave up on.
 restoreModelDownloadGaveUp();
-// 2.4.31: same reason for the last-known tab URLs — a background restart
-// must not wipe the onActivated D1 fallback, or the trigger gives up
-// whenever the tab URL is not ready yet.
-restoreLastTabUrl();
 
 // Daily support popup: the first time the user hits the 50/day free limit
 // ON EACH DAY, remind them the free auto-translate limit is reached and
@@ -2945,6 +2941,15 @@ async function restoreLastTabUrl() {
     if (pruned) saveLastTabUrl();
   } catch {}
 }
+// 2.4.32 (T1-1): this call MUST stay after the declarations above.
+// It used to sit ~200 lines earlier (with the other restores), before
+// `let lastTabUrl` / `const LAST_TAB_URL_KEY` — so the storage read
+// evaluated LAST_TAB_URL_KEY while it was still in the temporal dead
+// zone, threw a ReferenceError that the try/catch swallowed, and the
+// restore never ran at all (only the tabs.query seed half worked).
+// A background restart then left the onActivated D1 fallback with no
+// data — the exact failure the 2.4.31 persist was supposed to fix.
+restoreLastTabUrl();
 let predictedNext = new Map();
 let lastLinkClick = new Map(); // tabId -> {text, href, at} (last link click, for learning link text)
 function ensureNextPageRulesLoaded() {
