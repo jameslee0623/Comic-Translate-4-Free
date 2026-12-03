@@ -1470,7 +1470,18 @@ function cropForBlock(rgba, pw, ph, xyxy, bubbleXyxy) {
   const box = xyxy || bubbleXyxy;
   if (!box) return null;
   const [x1, y1, x2, y2] = box;
-  const ex = ((x2 - x1) * 5) / 100, ey = ((y2 - y1) * 5) / 100;
+  // The 5% is capped at 11px per side (2026-12-03): the padding covers
+  // detector box imprecision, which is a fixed few pixels, not proportional
+  // to box size. For a large block 5% is ~30px of blank space per side, and
+  // that blank space shrinks the text in the 224px model input just enough
+  // to flip the decoder into generic filler (repro: a 596x536 profile block
+  // with 30px padding reads as "さすが、そのために…", the same block with
+  // no padding reads the real text). 11px is 5% of the 224px model input,
+  // so a normal bubble keeps its full 5% and a large block gets a tight
+  // crop. (Local const, not module-level: the bench harness extracts this
+  // function verbatim, so anything it uses must live inside it.)
+  const OCR_PAD_MAX_PX = 11;
+  const ex = Math.min(((x2 - x1) * 5) / 100, OCR_PAD_MAX_PX), ey = Math.min(((y2 - y1) * 5) / 100, OCR_PAD_MAX_PX);
   const cx1 = Math.max(0, Math.floor(x1 - ex)), cy1 = Math.max(0, Math.floor(y1 - ey));
   const cx2 = Math.min(pw, Math.ceil(x2 + ex)), cy2 = Math.min(ph, Math.ceil(y2 + ey));
   if (cx2 <= cx1 || cy2 <= cy1) return null;

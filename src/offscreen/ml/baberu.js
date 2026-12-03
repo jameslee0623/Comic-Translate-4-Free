@@ -51,6 +51,22 @@ const CEILING_TOKENS = BABERU_MAX_CHARS - 2;
 const SPLIT_OVERLAP = 0.15;  // fraction of the split axis duplicated at the seam
 const MIN_CHUNK_PX = 40;     // don't split a crop whose split axis is smaller
 const MAX_SPLIT_DEPTH = 2;   // up to 4 leaves -> ~4x256 chars of capacity
+// Pre-split trigger (2026-12-03): a crop is too big for one 224x224 pass
+// when its SHORTER side alone exceeds 2x the model input (2*BABERU_IMG =
+// 448px). Reason: the resize maps the whole crop to 224x224, so a shorter
+// side > 448 means BOTH axes are downscaled by more than 2x, and text that
+// fills the crop renders at less than half its original size in model
+// pixels — below what the vision encoder resolves. The decoder then falls
+// back to its language prior and emits generic filler instead of reading
+// (repro: two ~500-600px character-profile blocks read as "さすが、その
+// ために…" / "がきゃあなたは、それでも、"). One split halves the stacking
+// axis, restoring the scale; recursion (depth<=2) handles larger crops.
+// Normal speech bubbles are far smaller (baseline page's largest block is
+// 282px on its long side), so this does not fire on ordinary bubbles.
+// The size trigger is evaluated from the crop dimensions, which are known
+// before any decode; the single-pass decode below is retained as the guard
+// baseline, so a split still never loses text (see ocrChunked).
+const PRE_SPLIT_MIN_SIDE = 2 * BABERU_IMG; // 448
 
 const MEAN = [0.485, 0.456, 0.406];
 const STD = [0.229, 0.224, 0.225];
@@ -110,11 +126,15 @@ function isContentChar(ch) {
 }
 
 // ---------------------------------------------------------------- chunking
-// v1.1 reads up to ~256 chars natively, so this is now a rare fallback for
-// crops whose text runs past the new ceiling (only extreme cases hit it).
-// To recover the rest we split an oversized crop into two overlapping
-// sub-crops along the axis its text lines STACK on (so concatenating the
-// halves keeps reading order), OCR
+// v1.1 reads up to ~256 chars natively, so the ceiling path below is now a
+// rare fallback for crops whose text runs past the new ceiling (only extreme
+// cases hit it). Since 2026-12-03 the same split machinery also handles
+// OVERSIZED crops (shorter side > 2x the 224px model input): a single pass
+// downscales both axes by >2x, small text falls below readability, and the
+// decoder emits short generic filler that never hits the ceiling — so the
+// ceiling trigger alone never fires there. To recover the rest we split an
+// oversized crop into two overlapping sub-crops along the axis its text
+// lines STACK on (so concatenating the halves keeps reading order), OCR
 // each, and stitch the pieces with the duplicated seam removed.
 
 // Straight rectangle copy of an RGBA buffer (mirrors cropRGBA in
@@ -146,6 +166,66 @@ function splitAxisFor(w, h, lang, forced) {
     return { axis: 'x', rightFirst: true };                    // vertical writing
   }
   return { axis: 'y', rightFirst: false };
+}
+
+// Ink-projection direction detection (2026-12-03). The aspect heuristic in
+// splitAxisFor fails for roughly-square crops: a horizontal Japanese profile
+// block (596x536) is wider than tall, so it is misread as vertical writing
+// and split on x, which cuts every line in half and scrambles the reading
+// order. Read the direction from the image instead: horizontal text has
+// strong ROW structure (ink bands = lines, gaps between), vertical text has
+// strong COLUMN structure. Compare the variance of the per-row ink fraction
+// against the per-column ink fraction; the axis with the stronger structure
+// is the stacking axis. Returns 'y' (horizontal writing, lines stack
+// vertically), 'x' (vertical writing, columns stack horizontally), or null
+// when the two are too close to call. Ink is dark-on-light or light-on-dark
+// depending on the crop's mean luminance, so inverted text still works.
+function projectionAxis(rgba, w, h) {
+  // Mean luminance first, to decide which polarity is the text.
+  let sum = 0;
+  const n = w * h;
+  for (let i = 0; i < n; i++) {
+    sum += (rgba[i * 4] + rgba[i * 4 + 1] + rgba[i * 4 + 2]) / 3;
+  }
+  const darkText = (sum / n) >= 128;
+  const rowInk = new Float64Array(h);
+  const colInk = new Float64Array(w);
+  let total = 0;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      const lum = (rgba[i] + rgba[i + 1] + rgba[i + 2]) / 3;
+      const ink = darkText ? lum < 128 : lum >= 128;
+      if (ink) { rowInk[y]++; colInk[x]++; total++; }
+    }
+  }
+  if (total === 0) return null;
+  const varOf = (arr, m) => {
+    let mean = 0;
+    for (let i = 0; i < m; i++) mean += arr[i];
+    mean /= m;
+    let v = 0;
+    for (let i = 0; i < m; i++) { const d = arr[i] - mean; v += d * d; }
+    return v / m;
+  };
+  // Compare ink FRACTIONS (not raw counts) so a wide crop and a tall crop
+  // are on the same scale. Require a clear margin so noise doesn't flip it.
+  const rv = varOf(rowInk, h) / (w * w);
+  const cv = varOf(colInk, w) / (h * h);
+  if (rv > cv * 1.5) return 'y';
+  if (cv > rv * 1.5) return 'x';
+  return null;
+}
+
+// Stacking axis for a split, preferring the image's own ink structure and
+// falling back to splitAxisFor's aspect heuristic when the projection is
+// ambiguous. `forced` ('x'/'y') still wins outright.
+function stackAxisFor(rgba, w, h, lang, forced) {
+  if (forced === 'x' || forced === 'y') return splitAxisFor(w, h, lang, forced);
+  const proj = projectionAxis(rgba, w, h);
+  if (proj === 'y') return { axis: 'y', rightFirst: false };
+  if (proj === 'x') return { axis: 'x', rightFirst: lang === 'ja' || lang === 'auto' };
+  return splitAxisFor(w, h, lang, forced);
 }
 
 // Comparison key for the seam: case-insensitive, internal whitespace runs
@@ -404,7 +484,8 @@ export class BaberuOCR {
   // a model-side project, not a code change.
 
   // Chunked OCR for crops whose text runs past the model's ~256-char ceiling
-  // (v1.1). Returns { text, chunks, hitCeiling, firstPass, stopped }: `chunks` is
+  // (v1.1), and — since 2026-12-03 — for crops too big for one 224x224 pass.
+  // Returns { text, chunks, hitCeiling, firstPass, stopped }: `chunks` is
   // how many decodes produced `text` (1 = no split), `firstPass` is the plain
   // single-crop decode (the fallback), and `stopped` is 'eos' | 'limit'.
   async ocrChunked(rgba, w, h, opts = {}) {
@@ -415,12 +496,21 @@ export class BaberuOCR {
     // real bubble never reaches).
     const hitCeiling = first.nTok >= CEILING_TOKENS;
     const plain = { text: first.text, chunks: 1, hitCeiling, firstPass: first.text, stopped: first.stopped };
-    if (!hitCeiling || depth >= MAX_SPLIT_DEPTH) return plain;
+    // Split when the decode hit the ceiling (old trigger) OR the crop is
+    // oversized for one 224x224 pass (new trigger, 2026-12-03): a crop whose
+    // shorter side exceeds PRE_SPLIT_MIN_SIDE downscales both axes by >2x,
+    // so small text falls below readability and the decoder emits generic
+    // filler — which is SHORT, so it never hits the ceiling and the old
+    // trigger never fires. The size trigger is evaluated from the crop
+    // dimensions (known before decoding); the single-pass decode above is
+    // retained as the guard baseline, so a split still never loses text.
+    const oversized = Math.min(w, h) > PRE_SPLIT_MIN_SIDE;
+    if ((!hitCeiling && !oversized) || depth >= MAX_SPLIT_DEPTH) return plain;
     // 'auto' source: detect the script from the first-pass decode so the
     // split axis matches the text (vertical Japanese splits on x, everything
     // else on y). Undetectable -> 'ja', the old default.
     const effLang = lang === 'auto' ? (detectBlockLang(first.text) || 'ja') : lang;
-    const { axis: ax, rightFirst } = splitAxisFor(w, h, effLang, axis);
+    const { axis: ax, rightFirst } = stackAxisFor(rgba, w, h, effLang, axis);
     const len = ax === 'x' ? w : h;
     if (len < MIN_CHUNK_PX * 2) return plain; // too small to split usefully
     const mid = Math.round(len / 2), ov = Math.round(len * SPLIT_OVERLAP);
