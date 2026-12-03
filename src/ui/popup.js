@@ -43,7 +43,7 @@ function setProgress(p) {
 // when the only run is elsewhere.
 let ownRunning = false;
 let otherRunning = false;
-let modelsReady = true; // fail-open: only gray out when we positively know models are missing
+let modelsReady = null; // unknown until the first check returns: Translate is held disabled while unknown (2.4.30 D6), and fails open only if the check never completes (background unreachable — the run's own model-ready gate is the backstop)
 // Pure button state, so the harness can test it without a DOM:
 // returns {translateDisabled, cancelDisabled, cancelLabelKey}.
 function computeButtonState(own, other, modelsOk) {
@@ -81,7 +81,14 @@ async function refreshPopupTab() {
 // the run's own model-ready gate waits for the models instead.
 async function refreshModelsReady() {
   const r = await bgMessage({ type: 'ct/get-models' });
-  if (!r || !r.ok || !Array.isArray(r.models)) return;
+  if (!r || !r.ok || !Array.isArray(r.models)) {
+    // Background unreachable (or an old background): the first check never
+    // completes, so fail open — the button must not stay disabled forever.
+    // The run's own model-ready gate is the backstop. Once a check has
+    // returned, an unreachable tick keeps the last known value.
+    if (modelsReady === null) { modelsReady = true; applyButtons(); }
+    return;
+  }
   const ready = r.models.every(g => g.downloaded && !g.sizeMismatch);
   if (ready === modelsReady) return;
   modelsReady = ready;
@@ -151,8 +158,10 @@ async function refreshStatus() {
     lastStatus = s;
     setStatus(STAGE_LABEL[s.stage] || s.stage);
     // While models are still downloading, the status says so — the 3s
-    // tick must not wipe it back to the idle stage label.
-    if (!modelsReady) setStatus(ctMsg('models_downloading_auto') || 'Models are downloading automatically');
+    // tick must not wipe it back to the idle stage label. Only when we
+    // positively know models are missing (not while the check is still
+    // unknown — modelsReady === null).
+    if (modelsReady === false) setStatus(ctMsg('models_downloading_auto') || 'Models are downloading automatically');
     setProgress(s.progress);
     // Never wipe an error here: a failed click shows its error via the
     // message response just before this refresh runs. Only ever set.
@@ -639,6 +648,10 @@ chrome.runtime.onMessage.addListener(msg => {
 
 ctApplyI18n();
 fillLangs();
+// 2.4.30 (D6): apply the button state at once — modelsReady is null
+// (unknown) until the first check returns, so Translate starts disabled
+// instead of enabled while the check is still in flight.
+applyButtons();
 // Models auto-download (2.2.2): no first-run redirect to Settings any
 // more — the install trigger fetches them, and a run that starts before
 // they finish waits for them instead.
@@ -648,8 +661,12 @@ refreshCacheStats();
 // Pro status and the promo banner also refresh on the 3s tick (UI-5):
 // both are cheap storage/local reads, and the quota line / Get Pro row /
 // banner would otherwise go stale while the popup stays open.
+// 2.4.30 (D5): the models gate re-checks on the same tick — a download
+// that finishes while the popup is open must enable Translate without
+// reopening the popup.
 setInterval(() => {
   refreshStatus();
+  refreshModelsReady().catch(() => {});
   refreshPro().catch(() => {});
   refreshPromo().catch(() => {});
 }, 3000);
