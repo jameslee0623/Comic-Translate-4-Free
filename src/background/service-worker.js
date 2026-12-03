@@ -2665,6 +2665,10 @@ restoreModelDownloadInflight();
 // 2.4.30 (A-D8): same reason for the persisted give-ups — a background
 // restart must not forget a file the watchdog gave up on.
 restoreModelDownloadGaveUp();
+// 2.4.31: same reason for the last-known tab URLs — a background restart
+// must not wipe the onActivated D1 fallback, or the trigger gives up
+// whenever the tab URL is not ready yet.
+restoreLastTabUrl();
 
 // Daily support popup: the first time the user hits the 50/day free limit
 // ON EACH DAY, remind them the free auto-translate limit is reached and
@@ -2855,6 +2859,49 @@ const NEXT_PAGE_RULES_KEY = 'ctNextPageRules';
 let nextPageRules = null; // null until loaded
 let nextPageRulesLoad = null;
 let lastTabUrl = new Map();
+// 2.4.31: lastTabUrl was in-memory only — a background restart (constant
+// on Vivaldi Android) wiped it, so the onActivated D1 fallback ("use the
+// last known URL") had no data and the trigger gave up. Persist it under
+// LAST_TAB_URL_KEY on every update, restore it at worker startup, and
+// seed it from chrome.tabs.query so a tab the worker never saw navigate
+// still has a URL to fall back on.
+const LAST_TAB_URL_KEY = 'ctLastTabUrl'; // chrome.storage.local: { [tabId]: url }
+function saveLastTabUrl() {
+  try {
+    const rec = {};
+    for (const [id, url] of lastTabUrl) rec[id] = url;
+    chrome.storage.local.set({ [LAST_TAB_URL_KEY]: rec }).catch(() => {});
+  } catch {}
+}
+async function restoreLastTabUrl() {
+  try {
+    const saved = await chrome.storage.local.get(LAST_TAB_URL_KEY);
+    const rec = (saved && saved[LAST_TAB_URL_KEY]) || {};
+    for (const [id, url] of Object.entries(rec)) {
+      const n = Number(id);
+      if (Number.isFinite(n) && typeof url === 'string' && url && !lastTabUrl.has(n)) lastTabUrl.set(n, url);
+    }
+  } catch {}
+  // Seed from the live tabs: the current URL wins over a stored one,
+  // and a tab the worker never saw navigate still gets an entry.
+  // Prune stored entries for tabs that no longer exist (tab ids can
+  // be reused, so a stale entry could hand the wrong URL to a new tab).
+  try {
+    const tabs = await chrome.tabs.query({});
+    const live = new Set();
+    for (const t of tabs || []) {
+      if (t && t.id != null) {
+        live.add(t.id);
+        if (t.url) lastTabUrl.set(t.id, t.url);
+      }
+    }
+    let pruned = false;
+    for (const id of [...lastTabUrl.keys()]) {
+      if (!live.has(id)) { lastTabUrl.delete(id); pruned = true; }
+    }
+    if (pruned) saveLastTabUrl();
+  } catch {}
+}
 let predictedNext = new Map();
 let lastLinkClick = new Map(); // tabId -> {text, href, at} (last link click, for learning link text)
 function ensureNextPageRulesLoaded() {
@@ -5387,7 +5434,7 @@ async function detectSliced(rgba, w, h, threshold, runId, pxKeys) {
 // Fires the pipeline automatically when an allowed page finishes loading —
 // no button click needed. One run per page load; only for the active tab.
 const autoFired = new Map(); // tabId -> {url, at}
-chrome.tabs.onRemoved.addListener(tabId => { autoFired.delete(tabId); lastTabUrl.delete(tabId); predictedNext.delete(tabId); lastLongPressSrc.delete(tabId); });
+chrome.tabs.onRemoved.addListener(tabId => { autoFired.delete(tabId); lastTabUrl.delete(tabId); predictedNext.delete(tabId); lastLongPressSrc.delete(tabId); saveLastTabUrl(); });
 
 // Auto-download on install (2.2.2): start fetching missing models in the
 // background right after install, so the first run usually finds them
@@ -5464,6 +5511,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
         observeNextPageChange(tabId, oldUrl, newUrl);
       }
       lastTabUrl.set(tabId, newUrl);
+      saveLastTabUrl();
     }
   } catch {}
   // 2.4.30 trigger cleanup (James): the 'complete' -> 'page-load'
