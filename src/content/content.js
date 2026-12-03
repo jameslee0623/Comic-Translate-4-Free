@@ -28,6 +28,7 @@
     let autoStartInFlight = false;
     let autoStartGen = 0;
     // 2.4.27: which trigger fired this page (load-visible /
+    // visibilitychange / prerenderingchange / poll /
     // url-change). One fire per URL generation — the first event to
     // fire wins, the rest are ignored. The reason travels in the
     // AUTO_START message so the worker log shows which event fired.
@@ -105,20 +106,54 @@
       markAutoStartAttempt(reason);
       sendAutoStart(reason);
     }
-    // 2.4.30 trigger cleanup (James): only two triggers fire on a page
-    // switch for a pre-loading browser, per the .28 log — the worker's
-    // tabs.onActivated ('tab-activated') and this script's immediate
-    // fire when it runs on a visible page ('load-visible'). The
-    // prerenderingchange / visibilitychange / pageshow / focus / poll
-    // backstops never fired in the log and are removed: window focus
-    // does not change on a tab switch, a pre-loaded tab is already
-    // complete before activation (so prerender/visibility/pageshow
-    // cannot fire on switch), and the poll never won the race against
-    // load-visible. If this script runs while the page is hidden, it
-    // does not fire at all — the worker's onActivated covers the
-    // switch to that tab. Same-document URL changes are handled by
-    // the URL watcher below, not by this block.
-    if (document.visibilityState === 'visible') fireAutoStart('load-visible');
+    // 2.4.31 regression fix: 2.4.30 removed the activation backstops
+    // (visibilitychange / poll) because the .28 log never showed them
+    // firing — but they never fired because the primary triggers won
+    // the first-event-wins dedupe, not because they were useless. They
+    // are the safety net for a pre-loaded page: when the worker's
+    // onActivated fails (tab URL not ready), nothing else fires and
+    // auto-translate dies for that switch. Restored: the visibilitychange
+    // listener and the bounded poll. NOT restored: window 'focus'
+    // (proven dead — window focus does not change on a tab switch) and
+    // pageshow (the poll covers bfcache activation). The worker's
+    // onActivated stays the primary page-switch trigger.
+    // Pre-loaded page (2.4.12, 2.4.27): Vivaldi (and Chrome) pre-load
+    // the next page in the background — either as a prerender
+    // (document.prerendering true) or in a background tab
+    // (prerendering false, but the document is hidden). Either way the
+    // script runs while the page is hidden, so a load-time AUTO_START
+    // is skipped as "tab not active", and no trigger ever fires when
+    // the user opens it (no reload, no 'complete', no fresh injection,
+    // no URL change — the URL was already the new one at pre-load).
+    if (document.prerendering) {
+      document.addEventListener('prerenderingchange', () => { fireAutoStart('prerenderingchange'); }, { once: true });
+    } else if (document.visibilityState === 'hidden') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') fireAutoStart('visibilitychange');
+      }, { once: true });
+    } else {
+      fireAutoStart('load-visible');
+    }
+    // Visibility poll backstop (2.4.27, extended 2.4.28, restored
+    // 2.4.31): if NO event fires at all on Vivaldi — no
+    // prerenderingchange, no visibilitychange — the trigger would
+    // still be dead. Poll for at most 120s (60 checks, 2s apart),
+    // stop on ack. James waits ~50s on the previous page for
+    // pre-translate to finish — a poll that starts at pre-load would
+    // already be dead when he switches if capped at 30s. The cap must
+    // outlive his wait. Bounded, and it only fires when the page is
+    // actually visible.
+    (function () {
+      let checks = 0;
+      const POLL_MAX = 60;
+      const POLL_MS = 2000;
+      const iv = setInterval(() => {
+        if (autoStartAcked || autoStartFiredReason) { clearInterval(iv); return; }
+        checks++;
+        if (checks > POLL_MAX) { clearInterval(iv); return; }
+        if (document.visibilityState === 'visible') fireAutoStart('poll');
+      }, POLL_MS);
+    })();
     // Same-document URL change (reader "next" via history.pushState):
     // the URL changes but the document never reloads, so there is no
     // tabs.onUpdated 'complete' and no fresh content-script injection.
