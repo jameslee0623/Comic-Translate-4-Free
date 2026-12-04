@@ -794,11 +794,36 @@ async function refreshModels() {
   const downloadGroups = groups => {
     dlAll.dataset.busy = '1'; dlAll.disabled = true;
     dlAll.textContent = ctMsg('downloading_generic') || 'Downloading…';
+    // 2.4.35 (Tier 1 item 23): only the files THIS click adds to
+    // dlInFlight are this click's to prune. A file already in the set
+    // (added by an earlier click, or a download started elsewhere) is
+    // owned by that trigger — its done/error broadcast clears it.
+    // Pruning it here would clear the button while it is still running.
+    const added = [];
     for (const g of groups) for (const f of g.files) {
+      if (!dlInFlight.has(f.id)) added.push(f.id);
       dlInFlight.add(f.id);
       delete dlErrors[f.id];
     }
     chrome.runtime.sendMessage({ type: 'ct/download-all-models', groups: groups.map(g => g.id) }).then(r => {
+      // 2.4.35 (Tier 1 item 23): the worker returns the files it actually
+      // started. Files already downloaded never start (they are not in
+      // the worker's missing set) and emit no ct/model-progress broadcast,
+      // so keeping them in dlInFlight left the button stuck on
+      // "Downloading…" forever for a partially-downloaded group — prune
+      // this click's additions down to the started list. Files the worker
+      // skipped because they are already downloading elsewhere are in
+      // neither started nor skippedGaveUp: they are pruned too, and their
+      // own trigger's broadcast still updates the per-group status line.
+      const started = (r && Array.isArray(r.started)) ? new Set(r.started) : null;
+      if (started) {
+        for (const id of added) if (!started.has(id)) dlInFlight.delete(id);
+        // A started file this click never added (a scope the UI did not
+        // list) still needs tracking, or the button would clear while it
+        // runs. Never re-add an id this click added: if it is gone now, a
+        // done/error broadcast already cleared it before this reply.
+        for (const id of started) if (!added.includes(id) && !dlInFlight.has(id)) dlInFlight.add(id);
+      }
       // 2.4.30 (A-D8): the worker reports the files the give-up still
       // blocks (a permanent 404 — the file is gone). Those never start,
       // so no progress event will ever arrive for them: clear them from
@@ -810,12 +835,19 @@ async function refreshModels() {
         dlErrors[s.id] = s.reason || 'download failed — tap to retry';
         dlInFlight.delete(s.id);
       }
-      if (skipped.length) dlDoneCheck();
+      // Empty scope: nothing started and nothing skipped (zero files, or
+      // every file already downloading elsewhere) — no broadcast will ever
+      // arrive for this click, so check now. dlDoneCheck is a no-op while
+      // anything is still in flight, so this cannot clear the button
+      // early when real downloads are running.
+      dlDoneCheck();
     }).catch(e => {
       // A send failure is surfaced like a download error so the UI never hangs.
-      for (const g of groups) for (const f of g.files) {
-        dlErrors[f.id] = 'sendMessage failed: ' + String((e && e.message) || e);
-        dlInFlight.delete(f.id);
+      // Only this click's additions are cleared — a file already in flight
+      // from an earlier click keeps its owner (see above).
+      for (const id of added) {
+        dlErrors[id] = 'sendMessage failed: ' + String((e && e.message) || e);
+        dlInFlight.delete(id);
       }
       dlDoneCheck();
     });
