@@ -565,15 +565,32 @@ async function runMlViaWorker(msg) {
 // Concurrent restarts share one promise; a creation already in flight is
 // awaited before closing so a fresh document isn't killed mid-start.
 // Failures are swallowed — the next callMlInner ensureMlHost() retries.
+// 2.4.36 M3: takes the requesting runId and passes it to ensureMlHost,
+// so the poll's blocked-kill logic can tell the requester's own
+// in-flight calls (never a reason to wait) from another run's (never
+// kill under it). The old no-arg call made otherRunsMlInFlight
+// (undefined) treat every tracked call as "other", so the 2-blocked-
+// pings kill never fired during a restart and a wedged fresh doc waited
+// the full 60s budget, then threw "ML host is busy".
+// A model download in flight also defers the restart: downloads carry
+// no runId, so T1-11 never tracks them, and closing the doc mid-
+// download would discard download progress. The deferred restart
+// fires from trackMlEnd / the download's own settle (see
+// maybeFireDeferredRestart below).
 let restartingPromise = null;
-export async function restartMlHost() {
+export async function restartMlHost(runId) {
   if (directHandlers()) return;
   if (typeof chrome.offscreen === 'undefined') return;
   if (!restartingPromise) {
+    if (mlDownloadsInFlight > 0) {
+      mlHostRestartPending = true;
+      mlHostRestartPendingRunId = runId;
+      return;
+    }
     restartingPromise = (async () => {
       try { await creatingPromise; } catch {}
       try { await chrome.offscreen.closeDocument(); } catch {}
-      try { await ensureMlHost(); } catch (e) {
+      try { await ensureMlHost(runId); } catch (e) {
         console.warn('[ct] ML host restart failed, next call will retry:', String((e && e.message) || e).slice(0, 120));
       }
     })().finally(() => { restartingPromise = null; });
@@ -591,9 +608,27 @@ export async function restartMlHost() {
 // restart for a call that belongs to no run.
 const mlInFlightByRun = new Map(); // runId -> count
 let mlHostRestartPending = false;
+let mlHostRestartPendingRunId; // run whose timeout requested the deferred restart (2.4.36, M3)
+// 2.4.36 M3: runId-less ML_DOWNLOAD calls in flight. Downloads are
+// never tracked in mlInFlightByRun (no runId), so without this count a
+// deferred restart could close the doc mid-download. Counted in
+// callMlDispatch; a restart defers while it is non-zero.
+let mlDownloadsInFlight = 0;
 function trackMlStart(runId) {
   if (!runId) return;
   mlInFlightByRun.set(runId, (mlInFlightByRun.get(runId) || 0) + 1);
+}
+// Fire a deferred restart once nothing is left to disrupt: no run has
+// a dispatched call left AND no download is in flight. Called from
+// trackMlEnd (last run settles) and from the download's settle in
+// callMlDispatch, so whichever finishes last fires it.
+function maybeFireDeferredRestart() {
+  if (!mlHostRestartPending) return;
+  if (mlInFlightByRun.size !== 0 || mlDownloadsInFlight !== 0) return;
+  mlHostRestartPending = false;
+  const runId = mlHostRestartPendingRunId;
+  mlHostRestartPendingRunId = undefined;
+  restartMlHost(runId).catch(() => {});
 }
 function trackMlEnd(runId) {
   if (!runId) return;
@@ -606,10 +641,7 @@ function trackMlEnd(runId) {
   // left to disrupt. The wait is bounded by the in-flight calls' own
   // callMl timeouts (compute <= 120s; only a concurrent 15-min download
   // can hold it longer — killing that would discard download progress).
-  if (mlHostRestartPending && mlInFlightByRun.size === 0) {
-    mlHostRestartPending = false;
-    restartMlHost().catch(() => {});
-  }
+  maybeFireDeferredRestart();
 }
 function otherRunsMlInFlight(runId) {
   for (const [r, n] of mlInFlightByRun) if (r !== runId && n > 0) return true;
@@ -624,8 +656,12 @@ function otherRunsMlInFlight(runId) {
 function requestMlHostRestart(runId) {
   if (directHandlers()) return;
   if (typeof chrome === 'undefined' || typeof chrome.offscreen === 'undefined') return;
-  if (otherRunsMlInFlight(runId)) { mlHostRestartPending = true; return; }
-  restartMlHost().catch(() => {});
+  if (otherRunsMlInFlight(runId)) {
+    mlHostRestartPending = true;
+    mlHostRestartPendingRunId = runId;
+    return;
+  }
+  restartMlHost(runId).catch(() => {});
 }
 
 // Best-effort abort of a run's in-flight ML work. Used when callMl times out:
@@ -928,6 +964,10 @@ async function callMlDispatch(msg, opts = {}) {
   // timeout in another run sees it as a live caller (and so this run's
   // own timeout sees itself as still counted — "other" excludes self).
   trackMlStart(msg.runId);
+  // 2.4.36 M3: downloads carry no runId, so trackMlStart above never
+  // sees them — count them separately so a restart never closes the
+  // doc mid-download (restartMlHost defers while this is non-zero).
+  if (msg.type === MSG.ML_DOWNLOAD) mlDownloadsInFlight++;
   try {
     return await Promise.race([callMlInner(effMsg), timeoutP]);
   } catch (e) {
@@ -962,6 +1002,12 @@ async function callMlDispatch(msg, opts = {}) {
     // T1-11: un-track last, so a restart deferred by this run's timeout
     // (or another run's) fires only once this call has fully settled.
     trackMlEnd(msg.runId);
+    // 2.4.36 M3: a settling download may be the last thing holding a
+    // deferred restart — fire it now if nothing else is in flight.
+    if (msg.type === MSG.ML_DOWNLOAD) {
+      if (mlDownloadsInFlight > 0) mlDownloadsInFlight--;
+      maybeFireDeferredRestart();
+    }
   }
 }
 
@@ -994,7 +1040,7 @@ if (typeof chrome !== 'undefined' && chrome.alarms && chrome.alarms.onAlarm) {
         await chrome.tabs.sendMessage(entry.tabId, { type: MSG.RUN_PROGRESS, runId: entry.runId, stage: 'error', error: msg, direct: true });
       } catch { /* tab closed — nothing to tell */ }
     }
-    try { await restartMlHost(); } catch {}
+    try { await restartMlHost(entry.runId); } catch {}
   });
 }
 
