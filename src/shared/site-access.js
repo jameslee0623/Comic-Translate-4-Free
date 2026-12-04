@@ -51,14 +51,43 @@ const MULTI_LEVEL_PUBLIC_SUFFIXES = new Set([
   'web.app', 'firebaseapp.com', 'herokuapp.com', 'azurewebsites.net',
   'cloudfront.net', 'appspot.com', 'onrender.com', 'railway.app',
   'fly.dev', 'ngrok.io', 'wordpress.com', 'blogspot.com', 'tumblr.com',
+  // User-content / cloud-storage suffixes (2.4.36, M4): each subdomain
+  // is a different user's content. Without these the grant covered the
+  // whole platform: 'foo.githubusercontent.com' granted
+  // '*.githubusercontent.com', a GCS bucket granted '*.googleapis.com',
+  // an Azure blob account granted '*.windows.net'.
+  'githubusercontent.com', 'bitbucket.io', 'storage.googleapis.com',
+  'blob.core.windows.net', 'r2.dev', 'workers.dev',
   // AWS: 'amazonaws.com' itself is not a PSL entry, but no user site
   // is 'amazonaws.com' either — treating it as a suffix keeps a bucket
   // host's base at its region ('us-east-1.amazonaws.com') instead of
-  // granting all of AWS. 's3.amazonaws.com' is a real 3-label suffix.
+  // granting all of AWS, except for the S3 regional/website forms,
+  // which the patterns below pin to the bucket host itself.
+  // 's3.amazonaws.com' is a real 3-label suffix.
   'amazonaws.com', 's3.amazonaws.com',
   // Registry second-levels sold as domains in their own right.
   'co.com',
 ]);
+
+/**
+ * Region-variable public suffixes (2.4.36, M4): same class as the set
+ * above, but the region label varies, so no single literal entry can
+ * match them — a literal 's3-website-*.amazonaws.com' in the set would
+ * silently never match (the matcher is exact whole-suffix, see
+ * publicSuffixLength). Each pattern is anchored to whole labels and
+ * carries its label count: the trailing `labels` labels of the host
+ * must match in full. Without these the base fell back to the bare
+ * region ('mybucket.s3-website.eu-west-1.amazonaws.com' ->
+ * 'eu-west-1.amazonaws.com'), granting every S3 endpoint and bucket
+ * in the region. Forms: '<bucket>.s3-website-<region>.amazonaws.com'
+ * (hyphen form, older regions), '<bucket>.s3-website.<region>.amazonaws.com'
+ * (dot form, newer regions), '<bucket>.s3.<region>.amazonaws.com'.
+ */
+const MULTI_LEVEL_PUBLIC_SUFFIX_PATTERNS = [
+  { re: /^s3-website-[a-z0-9-]+\.amazonaws\.com$/, labels: 3 },
+  { re: /^s3-website\.[a-z0-9-]+\.amazonaws\.com$/, labels: 4 },
+  { re: /^s3\.[a-z0-9-]+\.amazonaws\.com$/, labels: 4 },
+];
 
 /**
  * Second-level labels that mark a ccTLD registry suffix: when the TLD
@@ -89,6 +118,13 @@ function publicSuffixLength(h) {
     if (n <= best) continue;
     // Exact match (the host IS the suffix) or a longer host ending in it.
     if (h === suffix || (n < parts.length && h.endsWith('.' + suffix))) best = n;
+  }
+  // Region-variable suffixes: the trailing `labels` labels must match
+  // the pattern in full (anchored, whole labels only — a partial-label
+  // match can never widen the grant past the real suffix).
+  for (const { re, labels } of MULTI_LEVEL_PUBLIC_SUFFIX_PATTERNS) {
+    if (labels <= best || labels > parts.length) continue;
+    if (re.test(parts.slice(-labels).join('.'))) best = labels;
   }
   if (best) return best;
   const tld = parts[parts.length - 1];
