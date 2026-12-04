@@ -965,7 +965,24 @@ export class BaberuOCR {
         // depth, or a subtree that returned its clipped-but-correct
         // first pass). The repeat-loop check still applies.
         const clippedHalf = ra.hitCeiling || rb.hitCeiling;
-        const noSeamAgreement = seamDup === 1 && firstHalf.length >= 40 && secondHalf.length >= 40 && !clippedHalf;
+        // The guard also assumes the seam region always contains readable
+        // text. It does not: a split on a paragraph break, a gap between
+        // text blocks, or sparse text legitimately shares nothing at the
+        // seam. plan.profile is the ink profile along the split axis, so
+        // the overlap band can be checked directly — if no row/column in
+        // it carries ink, there is no seam text to agree on and the check
+        // is skipped. When there is no profile (min-side fallback split)
+        // the band cannot be checked and the old behaviour stands.
+        const seamBandHasInk = (() => {
+          if (!plan.profile) return true;
+          const len = ax === 'x' ? w : h;
+          const { mid, ov } = splitRanges(len);
+          for (let i = Math.max(0, mid - ov); i < Math.min(len, mid + ov); i++) {
+            if (plan.profile[i] > INK_BAND_THRESHOLD) return true;
+          }
+          return false;
+        })();
+        const noSeamAgreement = seamDup === 1 && firstHalf.length >= 40 && secondHalf.length >= 40 && !clippedHalf && seamBandHasInk;
         // 'limit' means some piece ran into the MAX_NEW_TOKENS safety cap
         // without EOS — a degenerate (looping) output, worth flagging.
         const stopped = (ra.stopped === 'limit' || rb.stopped === 'limit') ? 'limit' : 'eos';
