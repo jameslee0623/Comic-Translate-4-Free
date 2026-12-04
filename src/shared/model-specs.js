@@ -1,5 +1,15 @@
 // Model inventory: exact HuggingFace artifacts (verified 2026-09-27).
 // Downloaded on first use into IndexedDB ('ct-db'/'models'), never bundled.
+// 2.4.35 (Tier 1-6): every file pins its SHA-256 (spec.sha256), taken
+// from the Hugging Face resolver's X-Linked-ETag header (a HEAD request
+// on the resolve URL — metadata only, the file body is never fetched),
+// 2026-12-04. All six X-Linked-Size values matched spec.bytes exactly.
+// The Distil hash is cross-checked against the repo's own published
+// SHA256SUMS file (musgcab/manga-ocr-nar-small-distil, main), which
+// lists the identical hash for onnx/manga_ocr_nar_small_distil_int8_u8s8.onnx.
+// Downloads verify against the pinned hash, not the server-supplied
+// header alone: a right-size wrong-content file is rejected instead of
+// being cached.
 import { openDb, idbGet, idbPut, idbDel, idbKeys, MSG } from './contracts.js';
 
 const hf = (repo, file) => `https://huggingface.co/${repo}/resolve/main/${file}`;
@@ -9,6 +19,7 @@ export const MODEL_GROUPS = [
     id: 'detector', labelKey: 'model_detector', label: 'Text detector', required: true,
     files: [
       { id: 'detector', file: 'detector-v4-s_int8.onnx', bytes: 11120765,
+        sha256: '5fe9e4f576e49d4e7e8b0e029d6d3cdc252abd4694113e1cae120e62c931ea79',
         url: hf('ogkalu/comic-text-and-bubble-detector', 'detector-v4-s_int8.onnx') },
     ],
   },
@@ -16,6 +27,7 @@ export const MODEL_GROUPS = [
     id: 'inpaint', labelKey: 'model_inpaint', label: 'Manga inpainter', required: true,
     files: [
       { id: 'inpaint', file: 'lama-manga-dynamic.onnx', bytes: 206291843,
+        sha256: 'de31ffa5ba26916b8ea35319f6c12151ff9654d4261bccf0583a69bb095315f9',
         url: hf('ogkalu/lama-manga-onnx-dynamic', 'lama-manga-dynamic.onnx') },
     ],
   },
@@ -28,10 +40,13 @@ export const MODEL_GROUPS = [
       // IDs bump (-v12): the downloader skips files whose cached size
       // matches, and same IDs would silently keep v1.1 weights.
       { id: 'ocr-baberu-vision-v12', file: 'vision_int4.onnx', bytes: 52293486,
+        sha256: '1967ecef502e4c1e1e7c512ea0a2e06396b39ded87a8a9cc77bd7db2e981a361',
         url: hf('genshiai-daichi/baberu-ocr', 'onnx/vision_int4.onnx') },
       { id: 'ocr-baberu-prefill-v12', file: 'decoder_prefill_int8.onnx', bytes: 35133596,
+        sha256: '187a59cb61d3870f1f97c9eb027eb34ff19d023fba801cda113a13870be0b724',
         url: hf('genshiai-daichi/baberu-ocr', 'onnx/decoder_prefill_int8.onnx') },
       { id: 'ocr-baberu-step-v12', file: 'decoder_step_int8.onnx', bytes: 34715466,
+        sha256: '46640b0b3db77f0f0eef660bbe5dc9126a5e0fb49eb2786b2edba7b0371d9769',
         url: hf('genshiai-daichi/baberu-ocr', 'onnx/decoder_step_int8.onnx') },
     ],
   },
@@ -45,6 +60,7 @@ export const MODEL_GROUPS = [
     id: 'ocr-distil', labelKey: 'model_distil', label: 'OCR distil (Japanese test)',
     files: [
       { id: 'ocr-distil-u8s8', file: 'manga_ocr_nar_small_distil_int8_u8s8.onnx', bytes: 31397540,
+        sha256: '9922ea6e35e646c313dc0280d2fe177fc2e602f7a5dde4ab01a93b69deba127b',
         url: hf('muscgab/manga-ocr-nar-small-distil', 'onnx/manga_ocr_nar_small_distil_int8_u8s8.onnx') },
     ],
   },
@@ -98,7 +114,13 @@ export async function getModelStatus(opts = {}) {
       // manifest, not a usable model. Without this the UI shows "✓
       // downloaded" for a model that fails at run time.
       let downloaded = false;
-      const bytesOk = !!rec && rec.bytes === f.bytes;
+      // 2.4.35 (Tier 1-6): a legacy single-record file is only "downloaded"
+      // when its stored bytes actually are the file — the manifest's
+      // rec.bytes is a claim, and a truncated record (claim full size,
+      // data shorter) used to report downloaded=true and fail only at
+      // load time. bytesOk is false for it, so it also sets sizeMismatch.
+      const bytesOk = !!rec && rec.bytes === f.bytes &&
+        (!rec.data || rec.data.byteLength === f.bytes);
       if (rec && bytesOk) {
         if (rec.data) downloaded = true;
         else if (typeof rec.chunks === 'number') downloaded = chunkCount(f.id) >= rec.chunks;
@@ -149,8 +171,16 @@ export async function getModelDownloadState(opts = {}) {
     let done = false, loaded = 0, started = false;
     if (rec && rec.bytes === f.bytes) {
       if (rec.data) {
-        done = true; // legacy single-record format: the data is the file
-        loaded = f.bytes;
+        // 2.4.35 (Tier 1-6): legacy single-record format — the data is
+        // the file only when its length matches the spec. A truncated
+        // record is not done (its bytes are unusable: the downloader
+        // restarts from 0), so loaded is 0, not f.bytes.
+        if (rec.data.byteLength === f.bytes) {
+          done = true; // legacy single-record format: the data is the file
+          loaded = f.bytes;
+        } else {
+          started = true;
+        }
       } else if (typeof rec.chunks === 'number') {
         // Chunked format: trust "done" only when every chunk is present.
         if (chunkCount(f.id) >= rec.chunks) {
@@ -368,16 +398,18 @@ async function contiguousChunks(db, fileId) {
   return { count, bytes, lastBytes };
 }
 
-// Verify reassembled bytes against the X-Linked-ETag SHA-256 from the
-// download response. Returns true (match), false (mismatch), or null
-// (no usable hash — header absent/malformed, or crypto.subtle missing —
-// so the caller proceeds with the size check only). The reassembly holds
-// the whole file in memory once (up to 206 MB); model loading already
-// does exactly that in readChunked, so this adds no new allocation shape.
-async function verifyFileHash(db, fileId, chunkCount, totalBytes, etag) {
-  const clean = String(etag == null ? '' : etag).replace(/["\s]/g, '').toLowerCase();
+// Verify reassembled bytes against the pinned SHA-256 for the file
+// (spec.sha256), falling back to the server-supplied X-Linked-ETag only
+// for a file with no pinned hash. Returns true (match), false
+// (mismatch), or null (no usable hash — neither a pinned hash nor a
+// well-formed etag, or crypto.subtle missing — so the caller proceeds
+// with the size check only). The reassembly holds the whole file in
+// memory once (up to 206 MB); model loading already does exactly that
+// in readChunked, so this adds no new allocation shape.
+async function verifyFileHash(db, fileId, chunkCount, totalBytes, expectedHash) {
+  const clean = String(expectedHash == null ? '' : expectedHash).replace(/["\s]/g, '').toLowerCase();
   if (!/^[0-9a-f]{64}$/.test(clean)) {
-    try { console.warn(`[ct-dl] ${fileId}: X-Linked-ETag absent or not a SHA-256 (${String(etag).slice(0, 40)}), skipping integrity check (size check only)`); } catch {}
+    try { console.warn(`[ct-dl] ${fileId}: no pinned SHA-256 and X-Linked-ETag absent or not a SHA-256 (${String(expectedHash).slice(0, 40)}), skipping integrity check (size check only)`); } catch {}
     return null;
   }
   if (typeof crypto === 'undefined' || !crypto.subtle || !crypto.subtle.digest) {
@@ -404,10 +436,10 @@ async function verifyFileHash(db, fileId, chunkCount, totalBytes, etag) {
 // discarded and the file restarts from 0. Up to 3 attempts per file per
 // call. Permanent errors (401/403/404, Content-Length/Content-Type
 // mismatch) throw at once; 429/5xx wait out Retry-After / the RateLimit
-// reset (3-minute floor when neither is sent) before retrying. A present
-// X-Linked-ETag is verified against the reassembled bytes before the
-// manifest is written. The SW-level unbounded retries are NOT touched
-// here — they are a follow-up (see the audit fix report).
+// reset (3-minute floor when neither is sent) before retrying. The
+// pinned SHA-256 (spec.sha256) is verified against the reassembled
+// bytes before the manifest is written. The SW-level unbounded retries
+// are NOT touched here — they are a follow-up (see the audit fix report).
 export async function downloadFileToIdb(fileId, url, onProgress) {
   const spec = ALL_FILES.find(f => f.id === fileId);
   const db = await openDb();
@@ -419,7 +451,14 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
   if (existing && spec && spec.bytes && existing.bytes === spec.bytes) {
     let intact = true;
     if (existing.data) {
-      intact = true; // legacy single-record: the data is the file
+      // 2.4.35 (Tier 1-6): legacy single-record — the data is the file
+      // only when its length matches the spec. A truncated record
+      // (manifest bytes claim the full size, data shorter) must NOT
+      // short-circuit: it would report success and fail only at load
+      // time. intact=false falls through to a full re-download below
+      // (no chunks exist for a legacy record, so it restarts from 0;
+      // the final manifest put replaces the stale record).
+      intact = existing.data.byteLength === spec.bytes;
     } else if (typeof existing.chunks === 'number') {
       const keys = await idbKeys(db).catch(() => []);
       let n = 0;
@@ -729,12 +768,14 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
       if (attempt >= DOWNLOAD_MAX_ATTEMPTS) throw lastError;
       continue;
     }
-    // Integrity: verify the reassembled bytes against the SHA-256 the
-    // server exposed as X-Linked-ETag, BEFORE the manifest is written.
-    if (etag != null && spec && spec.bytes) {
+    // Integrity: verify the reassembled bytes against the pinned
+    // SHA-256 (spec.sha256; the server's X-Linked-ETag only when a file
+    // has no pinned hash), BEFORE the manifest is written. A right-size
+    // wrong-content file is rejected instead of being cached.
+    if (spec && spec.bytes) {
       let hashOk;
       try {
-        hashOk = await verifyFileHash(db, fileId, idx, loaded, etag);
+        hashOk = await verifyFileHash(db, fileId, idx, loaded, spec.sha256 || etag);
       } catch (e) {
         // Reassembly failed (a chunk went missing): the stored bytes
         // are not trustworthy — drop them and try again.
@@ -749,12 +790,13 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
         await deleteChunksByPrefix(db, fileId);
         await idbDel(db, fileId);
         trustedBytes = 0;
-        lastError = new Error(`downloaded file failed integrity check, retrying ${fileId}`);
+        lastError = new Error(`downloaded file failed integrity check (SHA-256 mismatch) for ${fileId} — the file on the server does not match the pinned hash; the extension may need an update`);
         if (attempt >= DOWNLOAD_MAX_ATTEMPTS) throw lastError;
         continue;
       }
-      // hashOk null = no usable hash (absent/malformed/unavailable):
-      // size check only, already passed. Logged inside verifyFileHash.
+      // hashOk null = no usable hash (no pinned hash and no etag, or
+      // crypto.subtle unavailable): size check only, already passed.
+      // Logged inside verifyFileHash.
     }
     await idbPut(db, { id: fileId, bytes: loaded, chunks: idx, downloadedAt: Date.now() });
     return loaded;
