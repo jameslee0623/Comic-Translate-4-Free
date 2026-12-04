@@ -315,13 +315,79 @@ function killMlWorker() {
   mlWorkerReady = null;
   mlWorkerStartedAt = 0;
   mlWorkerReadyResolved = false;
+  // T1-20: the worker is gone by another path — a pending escalation
+  // for it is moot (its fire-time identity check would no-op anyway).
+  if (mlWorkerEscalation) {
+    clearTimeout(mlWorkerEscalation.timer);
+    mlWorkerEscalation = null;
+  }
+}
+
+// 2.4.35 (T1-20): escalation for a hung SHARED worker. cancelMlRun
+// kills the worker only when the timed-out run is its sole pending
+// caller; otherwise it is left alive, and a hung WASM op runs
+// synchronously on the worker thread, so neither the ML_CANCEL message
+// nor the skip markers can be processed until the op returns. Without
+// escalation, each other run hits its own timeout and also leaves the
+// worker alive — a hung worker wedges permanently until all runs drain.
+// The escalation arms when a shared worker is left alive: after a
+// bounded grace (10s — the op already exceeded its full 30–120s
+// timeout, and a live op processes a cancel at its next stage boundary
+// within seconds, so 10s of silence after the cancel means hung, not
+// slow), if the same worker is still alive and any call pending at arm
+// time is still pending, the worker is terminated and its pending calls
+// fail with an mlTimeout error, so each run retries once on a fresh
+// worker — the same recovery as the timeout path. If the worker
+// answered since (a pending call settled), nothing is killed. One
+// escalation at a time per worker: a later timeout widens the captured
+// set but keeps the original fire time, so a stream of timeouts cannot
+// postpone the kill indefinitely.
+const ML_WORKER_ESCALATION_GRACE_MS = 10 * 1000;
+let mlWorkerEscalation = null; // {timer, worker, callIds:Set}
+function armMlWorkerEscalation() {
+  if (!mlWorker) return;
+  const pending = new Set([...mlPending.keys()]);
+  if (!pending.size) return;
+  if (mlWorkerEscalation && mlWorkerEscalation.worker === mlWorker) {
+    for (const id of pending) mlWorkerEscalation.callIds.add(id);
+    return;
+  }
+  if (mlWorkerEscalation) {
+    clearTimeout(mlWorkerEscalation.timer);
+    mlWorkerEscalation = null;
+  }
+  const worker = mlWorker;
+  const callIds = pending;
+  const timer = setTimeout(() => {
+    mlWorkerEscalation = null;
+    if (mlWorker !== worker) return; // already replaced/killed
+    let stillStuck = false;
+    for (const id of callIds) {
+      if (mlPending.has(id)) { stillStuck = true; break; }
+    }
+    if (!stillStuck) return; // worker answered since arming — alive
+    killMlWorker();
+    // Calls posted after arming fail too: they were queued behind the
+    // hung op on a dead worker and cannot succeed there. mlTimeout so
+    // each run retries once on a fresh worker, as on a timeout.
+    failMlPending((p) => {
+      const err = new Error('ML worker stopped responding — the ML worker was terminated automatically. Try again.');
+      err.mlTimeout = true;
+      if (p && p.type) err.mlType = p.type;
+      return err;
+    });
+  }, ML_WORKER_ESCALATION_GRACE_MS);
+  mlWorkerEscalation = { timer, worker, callIds };
 }
 
 function failMlPending(errFactory) {
   const pend = [...mlPending.values()];
   mlPending.clear();
   for (const p of pend) {
-    try { p.reject(errFactory()); } catch {}
+    // T1-20: the factory receives the pending entry, so the escalation
+    // can mark the failure with that call's type (mlType). Existing
+    // zero-arg factories are unaffected (extra arg ignored).
+    try { p.reject(errFactory(p)); } catch {}
   }
 }
 
@@ -480,7 +546,8 @@ async function runMlViaWorker(msg) {
   if (w !== mlWorker) throw mlWorkerFallbackError();
   const callId = ++mlCallSeq;
   return await new Promise((resolve, reject) => {
-    mlPending.set(callId, { resolve, reject, runId: msg.runId });
+    // T1-20: record the type so the escalation failure can carry it.
+    mlPending.set(callId, { resolve, reject, runId: msg.runId, type: msg.type });
     try {
       w.postMessage({ ...msg, callId });
     } catch (e) {
@@ -602,6 +669,11 @@ function cancelMlRun(runId) {
     const onlyCaller = [...mlPending.values()].every(p => p.runId === runId);
     if (onlyCaller) killMlWorker();
     failMlPendingForRun(runId, () => new Error('ML worker stopped'));
+    // T1-20: shared worker left alive — escalate. A hung WASM op
+    // cannot process the cancel/skip messages just sent, so if the
+    // worker still has not answered for the calls pending now after a
+    // bounded grace, armMlWorkerEscalation terminates it.
+    if (!onlyCaller) armMlWorkerEscalation();
   }
   // T1-11: restart only when this run is the sole caller; otherwise the
   // restart is deferred until other runs' in-flight calls settle.
@@ -947,6 +1019,14 @@ async function callMlInner(msg) {
     } catch (e) {
       if (e && e.mlWorkerFallback) {
         // Fall through to in-process handlers below.
+      } else if (e && e.mlTimeout) {
+        // T1-20: the escalation kill fails pending calls with an
+        // mlTimeout error so the run retries once on a fresh worker.
+        // mlHostError below would rewrite it into a plain 'ML host
+        // error' and drop mlTimeout, so the retry would never happen
+        // and the run would fail outright — rethrow unchanged. The
+        // message is already user-facing.
+        throw e;
       } else {
         // MB-4/MB-7: preserve the worker-OOM provenance through the
         // mlHostError rewrite, so callMl can tell a worker OOM (kill the
