@@ -66,10 +66,12 @@ const MULTI_LEVEL_PUBLIC_SUFFIXES = new Set([
   // Supabase projects). Without these the grant covered the platform.
   'googleusercontent.com', 'supabase.co',
   // AWS: 'amazonaws.com' itself is not a PSL entry, but no user site
-  // is 'amazonaws.com' either — treating it as a suffix keeps a bucket
-  // host's base at its region ('us-east-1.amazonaws.com') instead of
-  // granting all of AWS, except for the S3 regional/website forms,
-  // which the patterns below pin to the bucket host itself.
+  // is 'amazonaws.com' either — treating it as a suffix caps a host's
+  // base at the region ('us-east-1.amazonaws.com') instead of granting
+  // all of AWS. The region pattern below goes one step further: any
+  // '<label>.amazonaws.com' (the region, or any single label) is itself
+  // a suffix, so the region is never a grant base — a non-S3 host like
+  // 'nots3.us-east-1.amazonaws.com' is now its own base (2.4.37, M4-LOW).
   // 's3.amazonaws.com' is a real 3-label suffix.
   'amazonaws.com', 's3.amazonaws.com',
   // Registry second-levels sold as domains in their own right.
@@ -109,6 +111,14 @@ const MULTI_LEVEL_PUBLIC_SUFFIX_PATTERNS = [
   { re: /^s3-accelerate\.dualstack\.amazonaws\.com$/, labels: 4 },
   { re: /^s3-accesspoint\.[a-z0-9-]+\.amazonaws\.com$/, labels: 4 },
   { re: /^s3-accesspoint\.dualstack\.[a-z0-9-]+\.amazonaws\.com$/, labels: 5 },
+  // Region base (2.4.37, M4-LOW): any '<label>.amazonaws.com' is a
+  // suffix, so the region itself ('us-east-1.amazonaws.com') can never
+  // be a grant base. Without this a non-S3 host like
+  // 'nots3.us-east-1.amazonaws.com' fell back to the 'amazonaws.com'
+  // set entry and granted the whole region. The S3 patterns above
+  // (labels 4-5) still win for real S3 endpoint forms; this only
+  // catches hosts no S3 pattern claims. It can only narrow the grant.
+  { re: /^[a-z0-9-]+\.amazonaws\.com$/, labels: 3 },
 ];
 
 /**
