@@ -5877,6 +5877,27 @@ chrome.tabs.onActivated.addListener((activeInfo) => {
 // once set); the claim is keyed by tab+url, so a navigation to a different
 // URL on the same tab is never blocked by it.
 const autoStartPending = new Map(); // tabId -> {url, at}
+// 2.4.37 (L6-LOW-2): the live-run scan for one tab lived in three places
+// (pre-gate guard, post-gate re-check, post-cancel re-check) with the
+// same predicate — one helper, so a later change cannot drift one site.
+// Returns the live run's id, or null. A run with no progress for over
+// 5 min is wedged, not live (2.4.31: the cancel before runPipeline
+// drops it, so it never blocks); cancelled runs stay in the map until
+// their finally deletes them and are not live either. The stale-run
+// line is logged here so all three sites report a wedged run the same
+// way; `label` is the page + trigger tag for that line.
+function findLiveRunOnTab(tabId, label) {
+  for (const [rid, r] of runs) {
+    if (r.tabId === tabId && !r.cancelled) {
+      if (isRunStale(r)) {
+        diagPush('Auto-translate: ignoring stale run on this page (no progress for ' + Math.round((Date.now() - r.lastProgressAt) / 60000) + ' min): ' + label);
+        continue;
+      }
+      return rid;
+    }
+  }
+  return null;
+}
 async function maybeAutoStart(tabId, tab, source, injectFirst) {
   // 2.4.35 (T1-3): claim BEFORE the first await (see the map comment
   // above). No await may sit between this claim and the function entry:
@@ -5941,28 +5962,20 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
       // (Checked against the live runs map — not a recorded run id — so the
       // guard works while the run is in flight, which is when it matters.)
       if (prev && prev.url === url && now - prev.at < 900000) {
-        for (const [inFlightId, r] of runs) {
-          if (r.tabId === tabId && !r.cancelled) {
-            // 2.4.31: a run with no progress for over 5 minutes is wedged,
-            // not live — do not let it block this switch. The cancel below
-            // (before runPipeline starts) drops the wedged run.
-            if (isRunStale(r)) {
-              diagPush('Auto-translate: ignoring stale run on this page (no progress for ' + Math.round((Date.now() - r.lastProgressAt) / 60000) + ' min): ' + url.slice(0, 120) + srcTag);
-              continue;
-            }
-            diagPush('Auto-translate skipped — a run is already going on this page: ' + url.slice(0, 120) + srcTag);
-            // The content script just injected (it sent this auto-start)
-            // and missed the run's early progress: the first send failed
-            // because the script was not there yet, so the pill never
-            // showed — on a fast cache-hit run no later progress ever
-            // comes, so the pill only appears seconds later, if at all.
-            // Re-send the run's current progress now that the script is
-            // listening, so the pill appears at once.
-            if (currentRun && currentRun.runId === inFlightId) {
-              try { setProgress(inFlightId, currentRun.stage, currentRun.progress); } catch {}
-            }
-            return { skipped: 'live-own' };
+        const inFlightId = findLiveRunOnTab(tabId, url.slice(0, 120) + srcTag);
+        if (inFlightId) {
+          diagPush('Auto-translate skipped — a run is already going on this page: ' + url.slice(0, 120) + srcTag);
+          // The content script just injected (it sent this auto-start)
+          // and missed the run's early progress: the first send failed
+          // because the script was not there yet, so the pill never
+          // showed — on a fast cache-hit run no later progress ever
+          // comes, so the pill only appears seconds later, if at all.
+          // Re-send the run's current progress now that the script is
+          // listening, so the pill appears at once.
+          if (currentRun && currentRun.runId === inFlightId) {
+            try { setProgress(inFlightId, currentRun.stage, currentRun.progress); } catch {}
           }
+          return { skipped: 'live-own' };
         }
       }
       // One tab at a time (2.3.85, James): a foreground run on another tab
@@ -6016,20 +6029,8 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
       // start a second foreground run while another tab owns the ML worker.
       // (The earlier guard only ran when an autoFired record existed.)
       {
-        let liveOwn = false, liveOwnId = null;
-        for (const [rid, r] of runs) {
-          if (r.tabId === tabId && !r.cancelled) {
-            // 2.4.31: a run with no progress for over 5 minutes is wedged,
-            // not live — do not let it block this switch. The cancel below
-            // (before runPipeline starts) drops the wedged run.
-            if (isRunStale(r)) {
-              diagPush('Auto-translate: ignoring stale run on this page (no progress for ' + Math.round((Date.now() - r.lastProgressAt) / 60000) + ' min): ' + url.slice(0, 120) + srcTag);
-              continue;
-            }
-            liveOwn = true; liveOwnId = rid; break;
-          }
-        }
-        if (liveOwn) {
+        const liveOwnId = findLiveRunOnTab(tabId, url.slice(0, 120) + srcTag);
+        if (liveOwnId) {
           const cur = autoFired.get(tabId);
           if (cur && cur.url === url) autoFired.delete(tabId);
           diagPush('Auto-translate skipped — a run is already going on this page: ' + url.slice(0, 120) + srcTag);
@@ -6067,20 +6068,8 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
       // Same shape as the post-gate re-check above — a stale run never
       // blocks, and a run on another tab skips too.
       {
-        let liveOwn = false, liveOwnId = null;
-        for (const [rid, r] of runs) {
-          if (r.tabId === tabId && !r.cancelled) {
-            // 2.4.31: a run with no progress for over 5 minutes is wedged,
-            // not live — do not let it block this switch. The cancel above
-            // (before runPipeline starts) drops the wedged run.
-            if (isRunStale(r)) {
-              diagPush('Auto-translate: ignoring stale run on this page (no progress for ' + Math.round((Date.now() - r.lastProgressAt) / 60000) + ' min): ' + url.slice(0, 120) + srcTag);
-              continue;
-            }
-            liveOwn = true; liveOwnId = rid; break;
-          }
-        }
-        if (liveOwn) {
+        const liveOwnId = findLiveRunOnTab(tabId, url.slice(0, 120) + srcTag);
+        if (liveOwnId) {
           const cur = autoFired.get(tabId);
           if (cur && cur.url === url) autoFired.delete(tabId);
           diagPush('Auto-translate skipped — a run is already going on this page: ' + url.slice(0, 120) + srcTag);
