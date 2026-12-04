@@ -51,22 +51,35 @@ const CEILING_TOKENS = BABERU_MAX_CHARS - 2;
 const SPLIT_OVERLAP = 0.15;  // fraction of the split axis duplicated at the seam
 const MIN_CHUNK_PX = 40;     // don't split a crop whose split axis is smaller
 const MAX_SPLIT_DEPTH = 2;   // up to 4 leaves -> ~4x256 chars of capacity
-// Pre-split trigger (2026-12-03): a crop is too big for one 224x224 pass
-// when its SHORTER side alone exceeds 2x the model input (2*BABERU_IMG =
-// 448px). Reason: the resize maps the whole crop to 224x224, so a shorter
-// side > 448 means BOTH axes are downscaled by more than 2x, and text that
-// fills the crop renders at less than half its original size in model
-// pixels — below what the vision encoder resolves. The decoder then falls
-// back to its language prior and emits generic filler instead of reading
-// (repro: two ~500-600px character-profile blocks read as "さすが、その
-// ために…" / "がきゃあなたは、それでも、"). One split halves the stacking
-// axis, restoring the scale; recursion (depth<=2) handles larger crops.
-// Normal speech bubbles are far smaller (baseline page's largest block is
-// 282px on its long side), so this does not fire on ordinary bubbles.
-// The size trigger is evaluated from the crop dimensions, which are known
-// before any decode; the single-pass decode below is retained as the guard
-// baseline, so a split still never loses text (see ocrChunked).
-const PRE_SPLIT_MIN_SIDE = 2 * BABERU_IMG; // 448
+// Pre-split trigger (2026-12-03, reworked 2026-12-04): a crop is too big
+// for one 224x224 pass when its glyphs render too small on the model input,
+// measured PER AXIS from the image itself. Glyph readability is per-axis
+// (glyph_px x 224 / axis_len): the old trigger (min(w,h) > 448) measured the
+// wrong dimension — a 400x900 tall crop has a 4x vertical downscale yet
+// never split, while a 500x500 crop of huge glyphs split pointlessly, and
+// splitting halves the stacking axis, which never reduces min(w,h) when
+// that axis is the long one (a 500x2000 crop splits to 500x1000, then
+// 500x500, still "oversized" with depth-2 exhausted — the fix defeated
+// itself for tall crops).
+//
+// The floor is one ViT patch: the vision encoder emits 16x16 = 256 tokens
+// for a 224x224 input (measured: vision_embeds is [1,256,512]), so each
+// token covers a 14x14 model-pixel patch. A glyph smaller than one patch
+// cannot be resolved as a distinct token at all. The trigger therefore
+// splits while the glyph size along the SPLIT axis is below 14 model px —
+// the axis the split actually improves (a y-split doubles glyph height,
+// an x-split doubles glyph width). Each split doubles the model glyph size
+// on that axis, so depth-2 covers up to a 4x downscale. Normal speech
+// bubbles are far smaller (baseline page's largest block is 282px on its
+// long side, glyphs ~20px -> ~16 model px), so this does not fire on
+// ordinary bubbles.
+// Glyph size is estimated from the ink bands (text lines/columns) in the
+// crop's own ink projection; when no bands can be measured the old
+// min-side rule is kept as a conservative fallback.
+const PRE_SPLIT_MIN_SIDE = 2 * BABERU_IMG; // 448 — fallback only, see preSplitPlan
+const VIT_PATCH_PX = BABERU_IMG / 16; // 14 — one vision token's patch, measured (see above)
+const INK_BAND_THRESHOLD = 0.02; // a text row/col carries >= a few % ink; a gap row ~0%
+const MIN_BAND_PX = 3; // ignore 1-2px speckle bands: they are noise, not glyphs
 
 const MEAN = [0.485, 0.456, 0.406];
 const STD = [0.229, 0.224, 0.225];
@@ -129,8 +142,8 @@ function isContentChar(ch) {
 // v1.1 reads up to ~256 chars natively, so the ceiling path below is now a
 // rare fallback for crops whose text runs past the new ceiling (only extreme
 // cases hit it). Since 2026-12-03 the same split machinery also handles
-// OVERSIZED crops (shorter side > 2x the 224px model input): a single pass
-// downscales both axes by >2x, small text falls below readability, and the
+// OVERSIZED crops (glyphs too small for one 224x224 pass — see preSplitPlan,
+// item 7): a single pass downscales the glyphs below readability, and the
 // decoder emits short generic filler that never hits the ceiling — so the
 // ceiling trigger alone never fires there. To recover the rest we split an
 // oversized crop into two overlapping sub-crops along the axis its text
@@ -168,19 +181,10 @@ function splitAxisFor(w, h, lang, forced) {
   return { axis: 'y', rightFirst: false };
 }
 
-// Ink-projection direction detection (2026-12-03). The aspect heuristic in
-// splitAxisFor fails for roughly-square crops: a horizontal Japanese profile
-// block (596x536) is wider than tall, so it is misread as vertical writing
-// and split on x, which cuts every line in half and scrambles the reading
-// order. Read the direction from the image instead: horizontal text has
-// strong ROW structure (ink bands = lines, gaps between), vertical text has
-// strong COLUMN structure. Compare the variance of the per-row ink fraction
-// against the per-column ink fraction; the axis with the stronger structure
-// is the stacking axis. Returns 'y' (horizontal writing, lines stack
-// vertically), 'x' (vertical writing, columns stack horizontally), or null
-// when the two are too close to call. Ink is dark-on-light or light-on-dark
-// depending on the crop's mean luminance, so inverted text still works.
-function projectionAxis(rgba, w, h) {
+// Ink profile of a crop: per-row and per-column ink FRACTIONS (ink pixels
+// / axis length), the polarity, and the total ink count. One scan serves
+// both the projection direction and the glyph-size estimate below.
+function inkProfiles(rgba, w, h) {
   // Mean luminance first, to decide which polarity is the text.
   let sum = 0;
   const n = w * h;
@@ -188,32 +192,138 @@ function projectionAxis(rgba, w, h) {
     sum += (rgba[i * 4] + rgba[i * 4 + 1] + rgba[i * 4 + 2]) / 3;
   }
   const darkText = (sum / n) >= 128;
-  const rowInk = new Float64Array(h);
-  const colInk = new Float64Array(w);
+  const rowFrac = new Float64Array(h);
+  const colFrac = new Float64Array(w);
   let total = 0;
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
       const i = (y * w + x) * 4;
       const lum = (rgba[i] + rgba[i + 1] + rgba[i + 2]) / 3;
       const ink = darkText ? lum < 128 : lum >= 128;
-      if (ink) { rowInk[y]++; colInk[x]++; total++; }
+      if (ink) { rowFrac[y]++; colFrac[x]++; total++; }
     }
   }
-  if (total === 0) return null;
-  const varOf = (arr, m) => {
-    let mean = 0;
-    for (let i = 0; i < m; i++) mean += arr[i];
-    mean /= m;
-    let v = 0;
-    for (let i = 0; i < m; i++) { const d = arr[i] - mean; v += d * d; }
-    return v / m;
-  };
-  // Compare ink FRACTIONS (not raw counts) so a wide crop and a tall crop
-  // are on the same scale. Require a clear margin so noise doesn't flip it.
-  const rv = varOf(rowInk, h) / (w * w);
-  const cv = varOf(colInk, w) / (h * h);
+  for (let y = 0; y < h; y++) rowFrac[y] /= w;
+  for (let x = 0; x < w; x++) colFrac[x] /= h;
+  return { rowFrac, colFrac, darkText, total };
+}
+
+const varOf = (arr, m) => {
+  let mean = 0;
+  for (let i = 0; i < m; i++) mean += arr[i];
+  mean /= m;
+  let v = 0;
+  for (let i = 0; i < m; i++) { const d = arr[i] - mean; v += d * d; }
+  return v / m;
+};
+
+// Writing direction from ink profiles: horizontal text has strong ROW
+// structure (ink bands = lines, gaps between), vertical text has strong
+// COLUMN structure. Returns 'y' (lines stack vertically), 'x' (columns
+// stack horizontally), or null when the two are too close to call.
+// (Fractions, not raw counts, so a wide crop and a tall crop are on the
+// same scale — identical to the old count/variance form, since
+// var(count/len) = var(count)/len^2.)
+function profileDirection(rowFrac, colFrac, w, h) {
+  // Require a clear margin so noise doesn't flip it.
+  const rv = varOf(rowFrac, h);
+  const cv = varOf(colFrac, w);
   if (rv > cv * 1.5) return 'y';
   if (cv > rv * 1.5) return 'x';
+  return null;
+}
+
+// Ink bands: runs of rows/cols carrying text, from a per-line ink-fraction
+// profile. Returns the band thicknesses in px (1-2px speckle bands
+// dropped: they are noise, not glyphs).
+function inkBands(frac, len) {
+  const bands = [];
+  let start = -1;
+  for (let i = 0; i < len; i++) {
+    if (frac[i] > INK_BAND_THRESHOLD) { if (start < 0) start = i; }
+    else if (start >= 0) {
+      if (i - start >= MIN_BAND_PX) bands.push(i - start);
+      start = -1;
+    }
+  }
+  if (start >= 0 && len - start >= MIN_BAND_PX) bands.push(len - start);
+  return bands;
+}
+
+function quantile(values, q) {
+  if (!values.length) return null;
+  const s = [...values].sort((a, b) => a - b);
+  return s[Math.min(s.length - 1, Math.floor(q * (s.length - 1)))];
+}
+
+// Glyph size measured from the image itself: the 90th percentile of the
+// ink-band thicknesses along each axis. For horizontal writing the row
+// bands are text lines, so their thickness is the glyph height; for
+// vertical writing the column bands are the glyph width. The 90th
+// percentile — not the median — because a real crop's bands are a mix of
+// full text lines and thin fragments (dots, partial overlaps, bubble
+// outlines): on the p07 baseline page the median of a one-line vertical
+// bubble is 4px (fragments) while its glyphs are 18px, so the median
+// split it pointlessly and duplicated the seam. The 90th percentile lands
+// on a real line (p07 blocks 0/12: 23/18px, true ~22-25/18px) while staying
+// below the rare merged band (p04 block 2: 33px, true ~32px; its one
+// 42px merged band stays above the 90th percentile). Returns { h, w,
+// direction } with nulls when unmeasurable (no ink bands — blank crop, or
+// text too faint for the ink threshold).
+export function estimateGlyphPx(rgba, w, h) {
+  const { rowFrac, colFrac, total } = inkProfiles(rgba, w, h);
+  if (total === 0) return { h: null, w: null, direction: null };
+  return {
+    h: quantile(inkBands(rowFrac, h), 0.9),
+    w: quantile(inkBands(colFrac, w), 0.9),
+    direction: profileDirection(rowFrac, colFrac, w, h),
+  };
+}
+
+// Ink-projection direction detection (2026-12-03). The aspect heuristic in
+// splitAxisFor fails for roughly-square crops: a horizontal Japanese profile
+// block (596x536) is wider than tall, so it is misread as vertical writing
+// and split on x, which cuts every line in half and scrambles the reading
+// order. Read the direction from the image instead (see profileDirection).
+// Ink is dark-on-light or light-on-dark depending on the crop's mean
+// luminance, so inverted text still works.
+function projectionAxis(rgba, w, h) {
+  const { rowFrac, colFrac, total } = inkProfiles(rgba, w, h);
+  if (total === 0) return null;
+  return profileDirection(rowFrac, colFrac, w, h);
+}
+
+// Split axis for a PRE-split, decided from the image alone — no decode has
+// run yet, so no text (and no filler) exists to detect a language from.
+// `forced` wins; else the ink projection; else the caller's reliable
+// language setting (an explicit source language, never 'auto'); else the
+// long axis, which always reduces the worst downscale.
+function preSplitAxis(rgba, w, h, lang, forced) {
+  if (forced === 'x' || forced === 'y') return forced;
+  const proj = projectionAxis(rgba, w, h);
+  if (proj) return proj;
+  if (lang !== 'auto') return splitAxisFor(w, h, lang, null).axis;
+  return h >= w ? 'y' : 'x';
+}
+
+// Pre-split decision (item 7): returns { axis } when this crop needs
+// splitting before any decode, else null. The glyph size along the split
+// axis is what matters — a y-split doubles model glyph height, an x-split
+// doubles model glyph width, so the trigger measures the glyph on the axis
+// the split improves and compares it against one ViT patch (14 model px).
+// When glyphs cannot be measured (no ink bands), falls back to the old
+// min-side rule rather than inventing a split.
+function preSplitPlan(rgba, w, h, lang, forced) {
+  const axis = preSplitAxis(rgba, w, h, lang, forced);
+  const len = axis === 'x' ? w : h;
+  if (len < MIN_CHUNK_PX * 2) return null; // too small to split usefully
+  const est = estimateGlyphPx(rgba, w, h);
+  const glyph = axis === 'x' ? est.w : est.h;
+  if (glyph != null) {
+    if (glyph * BABERU_IMG / len >= VIT_PATCH_PX) return null;
+    return { axis };
+  }
+  if (Math.min(w, h) > PRE_SPLIT_MIN_SIDE) return { axis };
   return null;
 }
 
@@ -235,16 +345,111 @@ function stackAxisFor(rgba, w, h, lang, forced) {
 // therefore fall through to the conservative space-join below.
 const overlapNorm = s => s.toUpperCase().replace(/\s+/g, ' ');
 
+// Levenshtein edit distance (two-row DP). Used only on short strings
+// (<= 40 chars) for the seam-overlap measurement below.
+function editDistance(a, b) {
+  let prev = new Array(b.length + 1), cur = new Array(b.length + 1);
+  for (let j = 0; j <= b.length; j++) prev[j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    cur[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+    const t = prev; prev = cur; cur = t;
+  }
+  return prev[b.length];
+}
+
+// Largest k (8..40) such that the last k chars of `a` and the first k chars
+// of `b` are the same text re-read (edit distance within 10% — two reads
+// of the same seam differ by OCR noise, a few chars, not a rewrite).
+// 0 when the seam windows share no such overlap. The 8-char floor is
+// above chance matches of common short words; the 40-char cap is the
+// seam window. This MEASURES the duplicated seam for the guard; it never
+// splices — dropping an unaligned copy could lose text or misorder it
+// (e.g. B starts "the quick brown fox" while A ends "quick brown fox":
+// the "the" belongs before the match, so neither copy is safely droppable).
+function approxSeamDup(a, b) {
+  const A = overlapNorm(a.slice(-40)), B = overlapNorm(b.slice(0, 40));
+  const maxK = Math.min(A.length, B.length, 40);
+  for (let k = maxK; k >= 8; k--) {
+    if (editDistance(A.slice(-k), B.slice(0, k)) <= Math.max(1, Math.floor(k / 10))) return k;
+  }
+  return 0;
+}
+
 // Join two chunk texts, dropping the run the overlapping crops read twice.
 // Conservative: only removes a >=3-char exact (normalised) overlap; if the two
 // crops read the seam differently it keeps both copies rather than losing text.
-function overlapJoin(a, b) {
-  const A = a.replace(/\s+$/, ''), B = b.replace(/^\s+/, '');
+// Returns { text, seamDup }: `seamDup` counts the duplicated seam chars
+// still in `text`, plus the space the join adds when it space-joins, so
+// text.length - seamDup is the split's non-duplicated content length. It is
+// 0 when the exact overlap was removed (no duplication, no space added).
+// The guard discounts seamDup instead of counting duplicated chars as new
+// content — the old length-only guard rewarded exactly that inflation.
+export function stitchHalves(first, second) {
+  const A = first.replace(/\s+$/, ''), B = second.replace(/^\s+/, '');
   const max = Math.min(A.length, B.length, 40);
   for (let n = max; n >= 3; n--) {
-    if (overlapNorm(A.slice(-n)) === overlapNorm(B.slice(0, n))) return A + B.slice(n);
+    if (overlapNorm(A.slice(-n)) === overlapNorm(B.slice(0, n))) {
+      return { text: A + B.slice(n), seamDup: 0 };
+    }
   }
-  return A + ' ' + B;
+  return { text: A + ' ' + B, seamDup: approxSeamDup(A, B) + 1 };
+}
+
+// Fraction of `needle`'s 5-char runs (normalised) that appear in
+// `haystack`. A genuine re-read of the same crop agrees with the first
+// pass on most 5-char runs — only OCR noise differs — while an unrelated
+// hallucination shares only chance short runs. 5 chars is shorter than a
+// word (noise breaks only nearby runs) but long enough that chance matches
+// are rare.
+export function shingleContainment(needle, haystack, n = 5) {
+  const nn = overlapNorm(needle), hh = overlapNorm(haystack);
+  if (nn.length < n) return nn.length === 0 || hh.includes(nn) ? 1 : 0;
+  const seen = new Set();
+  for (let i = 0; i + n <= hh.length; i++) seen.add(hh.slice(i, i + n));
+  let hit = 0, total = 0;
+  for (let i = 0; i + n <= nn.length; i++) { total++; if (seen.has(nn.slice(i, i + n))) hit++; }
+  return total ? hit / total : 0;
+}
+
+// The split must keep at least half the first pass's 5-char runs: a
+// genuine re-read keeps ~3/4 or more, an unrelated hallucination ~1/5 or
+// less. 0.5 sits between, with margin on both sides.
+const PRESERVE_MIN = 0.5;
+
+// A 12-char phrase occurring 3+ times: the decoder's own repetition caps
+// (12 identical content ids, 16 identical symbols) already suppress
+// single-token loops, so a longer phrase looping 3 times is a degenerate
+// decode, not dialogue.
+export function hasRepeatLoop(text) {
+  const n = 12;
+  if (text.length < n * 3) return false;
+  for (let i = 0; i + n <= text.length; i++) {
+    const sub = text.slice(i, i + n);
+    let count = 0, pos = -1;
+    while ((pos = text.indexOf(sub, pos + 1)) !== -1) { if (++count >= 3) return true; }
+  }
+  return false;
+}
+
+// Split a crop into two overlapping halves along `ax`, in storage order
+// (top then bottom, left then right). Callers order the halves for reading
+// at join time — the decode order does not matter, the join order does.
+function splitHalves(rgba, w, h, ax) {
+  const len = ax === 'x' ? w : h;
+  const mid = Math.round(len / 2), ov = Math.round(len * SPLIT_OVERLAP);
+  if (ax === 'x') {
+    return [
+      cropRegion(rgba, w, h, 0, 0, mid + ov, h),
+      cropRegion(rgba, w, h, mid - ov, 0, w, h),
+    ];
+  }
+  return [
+    cropRegion(rgba, w, h, 0, 0, w, mid + ov),
+    cropRegion(rgba, w, h, 0, mid - ov, w, h),
+  ];
 }
 
 export class BaberuOCR {
@@ -487,49 +692,95 @@ export class BaberuOCR {
   // (v1.1), and — since 2026-12-03 — for crops too big for one 224x224 pass.
   // Returns { text, chunks, hitCeiling, firstPass, stopped }: `chunks` is
   // how many decodes produced `text` (1 = no split), `firstPass` is the plain
-  // single-crop decode (the fallback), and `stopped` is 'eos' | 'limit'.
+  // single-crop decode (the fallback; '' on the pre-split path, where no
+  // single-pass decode runs — see item 21), and `stopped` is 'eos' | 'limit'.
+  // Two paths: an oversized crop splits FIRST (dimensions + glyphs are
+  // known before any decode, so the single pass would only return filler);
+  // a ceiling hit splits AFTER the single pass, which is a genuine read
+  // and the guard baseline. A leaf that hits the ceiling at max depth
+  // returns its clipped text, as before.
   async ocrChunked(rgba, w, h, opts = {}) {
     const { lang = 'ja', axis = null, shouldAbort = null, depth = 0 } = opts;
+    // (Item 21) The oversized check runs BEFORE any decode: the crop
+    // dimensions and ink are known beforehand, so a crop whose glyphs are
+    // too small for one 224x224 pass splits first instead of wasting a
+    // decode on a pass known to return filler. The old code decoded first
+    // and recursion re-ran ocrChunked per half, so a depth-2 oversized crop
+    // cost 1 + 2 + 4 = 7 full decodes; now it costs at most 4 (the leaf
+    // decodes). There is no single-pass fallback here by design: the
+    // skipped decode is the known-useless one (filler), and a fallback
+    // decode would cost a 5th decode. `firstPass` is '' to say honestly
+    // that no single-pass decode ran (nothing consumes it — see grep).
+    // `hitCeiling` propagates from the leaves, so a clipped leaf is still
+    // visible to the caller.
+    if (depth < MAX_SPLIT_DEPTH) {
+      const plan = preSplitPlan(rgba, w, h, lang, axis);
+      if (plan) {
+        const ax = plan.axis;
+        const [a, b] = splitHalves(rgba, w, h, ax);
+        if (shouldAbort && shouldAbort()) throw new Error('cancelled');
+        const ra = await this.ocrChunked(a.rgba, a.w, a.h, { lang, axis: ax, shouldAbort, depth: depth + 1 });
+        const rb = await this.ocrChunked(b.rgba, b.w, b.h, { lang, axis: ax, shouldAbort, depth: depth + 1 });
+        // (Item 22) Join order comes from the halves' own text, which the
+        // split made readable — never from a failed single pass's filler.
+        // The old code detected the language from the single pass's generic
+        // filler, so an English/Chinese block misread as Japanese filler
+        // was classified 'ja', and the split then assumed vertical Japanese
+        // writing and cut every line in half. For 'auto', detect from the
+        // halves' combined text (undetectable -> 'ja', the old default);
+        // an explicit source language is the user's setting, not a guess.
+        // Only an x-split of Japanese reads right-to-left.
+        const halvesLang = lang === 'auto' ? (detectBlockLang(ra.text + ' ' + rb.text) || 'ja') : lang;
+        const rightFirst = ax === 'x' && halvesLang === 'ja';
+        // No guard baseline here (no single pass ran — item 21): the
+        // stitched halves are the result. seamDup is measured but has
+        // nothing to compare against on this path.
+        const { text } = stitchHalves(rightFirst ? rb.text : ra.text, rightFirst ? ra.text : rb.text);
+        // 'limit' means some piece ran into the MAX_NEW_TOKENS safety cap
+        // without EOS — a degenerate (looping) output, worth flagging.
+        const stopped = (ra.stopped === 'limit' || rb.stopped === 'limit') ? 'limit' : 'eos';
+        return { text, chunks: ra.chunks + rb.chunks, hitCeiling: ra.hitCeiling || rb.hitCeiling, firstPass: '', stopped };
+      }
+    }
     const first = await this._decode(rgba, w, h, shouldAbort);
     // this late is the symptom, not a natural sentence end. Length is the
     // trigger, not the stop reason (MAX_NEW_TOKENS is only a safety cap that a
     // real bubble never reaches).
     const hitCeiling = first.nTok >= CEILING_TOKENS;
     const plain = { text: first.text, chunks: 1, hitCeiling, firstPass: first.text, stopped: first.stopped };
-    // Split when the decode hit the ceiling (old trigger) OR the crop is
-    // oversized for one 224x224 pass (new trigger, 2026-12-03): a crop whose
-    // shorter side exceeds PRE_SPLIT_MIN_SIDE downscales both axes by >2x,
-    // so small text falls below readability and the decoder emits generic
-    // filler — which is SHORT, so it never hits the ceiling and the old
-    // trigger never fires. The size trigger is evaluated from the crop
-    // dimensions (known before decoding); the single-pass decode above is
-    // retained as the guard baseline, so a split still never loses text.
-    const oversized = Math.min(w, h) > PRE_SPLIT_MIN_SIDE;
-    if ((!hitCeiling && !oversized) || depth >= MAX_SPLIT_DEPTH) return plain;
+    // Split when the decode hit the ceiling: the single pass clipped real
+    // text at ~256 chars, so re-read in overlapping halves. (The oversized
+    // case never reaches here — it takes the pre-split path above, before
+    // any decode — so this path always has a genuine first pass to guard
+    // with, never filler.)
+    if (!hitCeiling || depth >= MAX_SPLIT_DEPTH) return plain;
     // 'auto' source: detect the script from the first-pass decode so the
     // split axis matches the text (vertical Japanese splits on x, everything
-    // else on y). Undetectable -> 'ja', the old default.
+    // else on y). Undetectable -> 'ja', the old default. This decode is a
+    // genuine ~254-char read, not filler, so detecting from it is sound.
     const effLang = lang === 'auto' ? (detectBlockLang(first.text) || 'ja') : lang;
-    const { axis: ax, rightFirst } = stackAxisFor(rgba, w, h, effLang, axis);
+    // rightFirst is exactly what stackAxisFor returned in every branch:
+    // only an x-split of Japanese reads right-to-left.
+    const ax = stackAxisFor(rgba, w, h, effLang, axis).axis;
+    const rightFirst = ax === 'x' && effLang === 'ja';
     const len = ax === 'x' ? w : h;
     if (len < MIN_CHUNK_PX * 2) return plain; // too small to split usefully
-    const mid = Math.round(len / 2), ov = Math.round(len * SPLIT_OVERLAP);
-    let a, b;
-    if (ax === 'x') {
-      a = cropRegion(rgba, w, h, 0, 0, mid + ov, h);
-      b = cropRegion(rgba, w, h, mid - ov, 0, w, h);
-    } else {
-      a = cropRegion(rgba, w, h, 0, 0, w, mid + ov);
-      b = cropRegion(rgba, w, h, 0, mid - ov, w, h);
-    }
-    if (ax === 'x' && rightFirst) { const t = a; a = b; b = t; }
+    const [a, b] = splitHalves(rgba, w, h, ax);
     if (shouldAbort && shouldAbort()) throw new Error('cancelled');
     const ra = await this.ocrChunked(a.rgba, a.w, a.h, { lang: effLang, axis: ax, shouldAbort, depth: depth + 1 });
     const rb = await this.ocrChunked(b.rgba, b.w, b.h, { lang: effLang, axis: ax, shouldAbort, depth: depth + 1 });
-    const text = overlapJoin(ra.text, rb.text);
-    // Splitting must not lose text: if the stitched result isn't longer than the
-    // clipped single-pass decode, keep the simpler result.
-    if (text.length <= first.text.length) return plain;
+    const { text, seamDup } = stitchHalves(rightFirst ? rb.text : ra.text, rightFirst ? ra.text : rb.text);
+    // (Item 8) The split must EARN its place against the first pass — the
+    // old length-only guard (split longer than first) rewarded the worst
+    // failure mode: a hallucinated split is always longer, and a duplicated
+    // seam inflates length. Now the split must (a) beat the first pass on
+    // NEW content — duplicated seam chars (seamDup) don't count, (b)
+    // preserve at least half the first pass's content — a genuine re-read
+    // agrees with the clipped first pass, a hallucination doesn't, and
+    // (c) not loop a phrase. Any failure keeps the clipped-but-correct
+    // first pass.
+    const preservesFirst = shingleContainment(first.text, text) >= PRESERVE_MIN;
+    if (text.length - seamDup <= first.text.length || !preservesFirst || hasRepeatLoop(text)) return plain;
     // 'limit' means some piece ran into the MAX_NEW_TOKENS safety cap without
     // EOS — a degenerate (looping) output, worth flagging in the panel.
     const stopped = (ra.stopped === 'limit' || rb.stopped === 'limit') ? 'limit' : 'eos';
