@@ -6390,7 +6390,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // storage change) and emitDebug stops sending panel messages. The
   // panel is already hidden on the content side; this only persists it.
   if (msg && msg.type === MSG.SET_DEBUG_MODE) {
-    try { updateSettingsField('debugMode', !!msg.on); } catch {}
+    // Best-effort persist (the panel is already hidden on the content
+    // side): updateSettingsField now rejects on failure (2.4.35 Tier 1),
+    // and a bare call here would leave an unhandled rejection — the
+    // surrounding try/catch only catches synchronous throws. Log it.
+    try { updateSettingsField('debugMode', !!msg.on).catch(e => console.warn('[ct] debug-mode persist failed:', e)); } catch {}
     return false;
   }
   // 2.3.15: re-register the content script after a grant change

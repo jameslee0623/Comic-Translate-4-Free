@@ -377,12 +377,26 @@ export async function activateProLicense(key) {
         dodoLog('activate HTTP ' + res.status + ' with no instance id — seat may be held');
         return { ok: false, error: 'bad activation response (no instance id) — the seat could not be released automatically' };
       }
-      const { updateSettingsField } = await import('./settings.js');
+      // Atomic save (2.4.35 Tier 1): ONE storage.set carrying all four
+      // fields, so the activation is all-or-nothing — the old four
+      // sequential updateSettingsField calls could fail mid-sequence
+      // (key saved, proActive not) and, worse, each swallowed its error,
+      // so the failure never surfaced and the UI reported success.
+      // A read-back then proves the write actually persisted before any
+      // success is reported; a failed save returns ok:false, so no seat
+      // is ever burned while looking successful.
+      const { updateSettings, readSettingsRaw } = await import('./settings.js');
       try {
-        await updateSettingsField('proLicenseKey', licenseKey);
-        await updateSettingsField('proInstanceId', String(instanceId));
-        await updateSettingsField('proActive', true);
-        await updateSettingsField('proLastCheck', Date.now());
+        await updateSettings({
+          proLicenseKey: licenseKey,
+          proInstanceId: String(instanceId),
+          proActive: true,
+          proLastCheck: Date.now(),
+        });
+        const saved = await readSettingsRaw();
+        if (saved.proLicenseKey !== licenseKey || saved.proInstanceId !== String(instanceId) || saved.proActive !== true) {
+          throw new Error('activation write did not persist');
+        }
       } catch (e) {
         // Activation already happened server-side, so the seat is in
         // use — but the key was not saved locally, so Pro stays off here.
@@ -453,14 +467,11 @@ export async function validateProLicense(settings) {
   if (lastErr && Date.now() - lastErr < PRO_VALIDATE_ERROR_BACKOFF_MS) {
     return { ok: false, transient: true, backedOff: true, error: 'validate backed off (recent error)' };
   }
-  const { updateSettingsField } = await import('./settings.js');
+  const { updateSettings, updateSettingsField } = await import('./settings.js');
   // Record a transient failure time so later calls back off. Best-effort:
   // if the write itself fails, the check just retries sooner.
   const recordError = async () => {
     try { await updateSettingsField('proLastErrorAt', Date.now()); } catch {}
-  };
-  const clearError = async () => {
-    try { await updateSettingsField('proLastErrorAt', 0); } catch {}
   };
   const transient = async (error) => {
     await recordError();
@@ -491,9 +502,10 @@ export async function validateProLicense(settings) {
     if (res.status === 404) {
       dodoLog('validate HTTP 404 — treating as revoked');
       try {
-        await updateSettingsField('proActive', false);
-        await updateSettingsField('proLastCheck', Date.now());
-        await clearError();
+        // Atomic (2.4.35 Tier 1): revocation is one write, never a
+        // half-saved proActive=false with a stale proLastCheck. The
+        // back-off clear (proLastErrorAt: 0) rides in the same write.
+        await updateSettings({ proActive: false, proLastCheck: Date.now(), proLastErrorAt: 0 });
       } catch (e) {
         dodoLog('validate could not save revocation: ' + String((e && e.message) || e).slice(0, 80));
         return transient('could not save validation result');
@@ -520,9 +532,9 @@ export async function validateProLicense(settings) {
   }
   const valid = data.valid;
   try {
-    await updateSettingsField('proActive', valid);
-    await updateSettingsField('proLastCheck', Date.now());
-    await clearError();
+    // Atomic (2.4.35 Tier 1): proActive + proLastCheck + the back-off
+    // clear (proLastErrorAt: 0) in one write.
+    await updateSettings({ proActive: valid, proLastCheck: Date.now(), proLastErrorAt: 0 });
   } catch (e) {
     dodoLog('validate could not save result: ' + String((e && e.message) || e).slice(0, 80));
     return transient('could not save validation result');
@@ -531,11 +543,12 @@ export async function validateProLicense(settings) {
 }
 
 // Deactivate the stored license (frees an activation slot) and clear it.
-// Always clears locally, even when Dodo cannot confirm the seat was
+// The local clear happens even when Dodo cannot confirm the seat was
 // freed — the intent is to deactivate. Returns { ok: true } on a
 // confirmed release, or { ok: true, warned: <message> } when the seat
-// may still be held on Dodo's side. The options.js caller must show
-// `warned` when present (it currently ignores the return value).
+// may still be held on Dodo's side. When the local clear itself fails,
+// returns { ok: false, error } instead — the license is still stored, so
+// Pro is still on here. The options.js caller must show `warned`/`error`.
 export async function deactivateProLicense(settings) {
   const key = settings && settings.proLicenseKey;
   const instanceId = settings && settings.proInstanceId;
@@ -591,14 +604,16 @@ export async function deactivateProLicense(settings) {
       break;
     }
   }
-  const { updateSettingsField } = await import('./settings.js');
+  const { updateSettings } = await import('./settings.js');
   try {
-    await updateSettingsField('proLicenseKey', '');
-    await updateSettingsField('proInstanceId', '');
-    await updateSettingsField('proActive', false);
-    await updateSettingsField('proLastCheck', 0);
+    // Atomic (2.4.35 Tier 1): the whole local clear is one write, so a
+    // failure cannot leave a half-cleared license behind.
+    await updateSettings({ proLicenseKey: '', proInstanceId: '', proActive: false, proLastCheck: 0 });
   } catch (e) {
     dodoLog('deactivate could not clear local state: ' + String((e && e.message) || e).slice(0, 80));
+    // Do NOT report success: the license is still stored locally, so Pro
+    // is still on here even though Dodo may have freed the seat.
+    return { ok: false, error: 'could not clear the license on this device — Pro is still on here, try deactivating again' };
   }
   return warned ? { ok: true, warned } : { ok: true };
 }

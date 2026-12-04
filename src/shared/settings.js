@@ -234,12 +234,18 @@ export async function readSettingsRaw() {
 // Keep full-patch writes rare (user-initiated saves); hot single-field
 // write-backs should use updateSettingsField() below.
 let settingsWriteChain = Promise.resolve();
+// The returned promise REJECTS when the write fails — callers that report
+// success must see the failure (2.4.35 Tier 1: the old `.catch(()=>{})`
+// here made every settings write look successful while nothing was saved,
+// so a Pro activation could report success with no license stored).
+// The chain itself is kept alive with a caught copy, so one failed write
+// does not poison every later write in this context.
 export function updateSettings(patch) {
   const w = settingsWriteChain.then(async () => {
     const s = await readSettingsRaw();
     await chrome.storage.local.set({ settings: { ...s, ...patch } });
-  }).catch(() => {});
-  settingsWriteChain = w;
+  });
+  settingsWriteChain = w.catch(() => {});
   return w;
 }
 
@@ -259,9 +265,20 @@ export function updateSettingsField(key, value) {
   const w = settingsWriteChain.then(async () => {
     const s = await readSettingsRaw();
     await chrome.storage.local.set({ settings: { ...s, [key]: value } });
-  }).catch(() => {});
-  settingsWriteChain = w;
+  });
+  settingsWriteChain = w.catch(() => {});
   return w;
+}
+
+// Best-effort migration write-back inside getSettings(): a failed persist
+// must not reject getSettings() (every pipeline read goes through it) and
+// must not loop — the stored value is unchanged, so the migration simply
+// retries on the next read. The failure is logged, not silent, so a
+// broken write still shows up in the diagnostic log.
+function bestEffortField(key, value) {
+  updateSettingsField(key, value).catch(e => {
+    try { console.warn('[ct] settings migration write failed (' + key + '): ' + String((e && e.message) || e)); } catch {}
+  });
 }
 
 export async function getSettings() {
@@ -282,7 +299,7 @@ export async function getSettings() {
     // concurrent write (e.g. a Pro activation) between the read and the
     // set must not be reverted by a stale snapshot. Same for every
     // migration write-back below.
-    updateSettingsField('minImageSize', 460);
+    bestEffortField('minImageSize', 460);
   }
   // One-time migration (2026-11-27, 2.4.16): debug mode default is off,
   // but a stored "on" wins over the default, so users who had it on from
@@ -290,9 +307,9 @@ export async function getSettings() {
   // reset from running again, so after this the user can turn debug back
   // on (the switch / 5-click) and it stays on.
   if (stored.settings && !stored.settings._debugModeReset) {
-    if (stored.settings.debugMode === true) { s.debugMode = false; updateSettingsField('debugMode', false); }
+    if (stored.settings.debugMode === true) { s.debugMode = false; bestEffortField('debugMode', false); }
     s._debugModeReset = true;
-    updateSettingsField('_debugModeReset', true);
+    bestEffortField('_debugModeReset', true);
   }
   // One-time migration (2026-09-28): Latin/Russian source languages were
   // removed. A stored sourceLang that's no longer offered falls back to
@@ -303,12 +320,12 @@ export async function getSettings() {
   const offered = new Set(['auto', ...LANGS.map(([code]) => code)]);
   if (s.sourceLang && !offered.has(s.sourceLang)) {
     s.sourceLang = DEFAULT_SETTINGS.sourceLang;
-    updateSettingsField('sourceLang', DEFAULT_SETTINGS.sourceLang);
+    bestEffortField('sourceLang', DEFAULT_SETTINGS.sourceLang);
   }
   // A stored targetLang that's not in the list falls back to the browser language.
   if (s.targetLang && !TARGET_LANGS.some(([code]) => code === s.targetLang)) {
     s.targetLang = browserTargetLang();
-    updateSettingsField('targetLang', s.targetLang);
+    bestEffortField('targetLang', s.targetLang);
   }
   // Prune removed models. Tracks which IDs were pruned so newly added
   // removals are picked up on installs where an earlier prune already ran.
@@ -319,7 +336,7 @@ export async function getSettings() {
     if (pending.length) {
       await pruneModelIds(pending);
       s._prunedModelIds = [...new Set([...doneIds, ...pending])];
-      updateSettingsField('_prunedModelIds', s._prunedModelIds);
+      bestEffortField('_prunedModelIds', s._prunedModelIds);
     }
   } catch { /* best effort */ }
   // Safety-net clamps (mirrors options.js validNum): stored values are
@@ -334,7 +351,7 @@ export async function getSettings() {
   // opening Settings no longer silently converts it on every save.
   if (s.translationBackend === 'local-llm') {
     s.translationBackend = 'google';
-    updateSettingsField('translationBackend', 'google');
+    bestEffortField('translationBackend', 'google');
   }
   // One-time migration (2026-12-01): the Azure Translator backend is
   // retired and removed. A stored 'azure' backend migrates to Google
@@ -342,7 +359,7 @@ export async function getSettings() {
   // instead of landing on an unknown backend string.
   if (s.translationBackend === 'azure') {
     s.translationBackend = 'google';
-    updateSettingsField('translationBackend', 'google');
+    bestEffortField('translationBackend', 'google');
   }
   // 2.2.12: validate the backend too — a corrupt/retired stored value used
   // to pass through, leaving the popup's backend dropdown blank and the

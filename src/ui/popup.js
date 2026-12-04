@@ -115,7 +115,11 @@ function fillLangs() {
 
 async function saveLang(key, value) {
   markDirty(key);
-  await writeSettings({ [key]: value });
+  // writeSettings now rejects on a storage failure (2.4.35 Tier 1) — a
+  // bare await here used to be safe because the write could never fail
+  // visibly; surface the failure instead of an unhandled rejection.
+  try { await writeSettings({ [key]: value }); }
+  catch (e) { $('error').textContent = 'Could not save settings: ' + String((e && e.message) || e).slice(0, 100); }
 }
 
 // All popup settings writes go through this chain. Concurrent
@@ -504,7 +508,11 @@ async function refreshSite(settings) {  const [tab] = await chrome.tabs.query({ 
         if (currentHost === w || currentHost.endsWith('.' + w)) wl2.delete(e);
       }
       const next = { ...(cur || {}), siteWhitelist: [...wl2] };
-      await writeSettings({ siteWhitelist: next.siteWhitelist });
+      // writeSettings now rejects on a storage failure (2.4.35 Tier 1):
+      // surface it and do not refresh the list to a state that was not
+      // saved.
+      try { await writeSettings({ siteWhitelist: next.siteWhitelist }); }
+      catch (e) { $('error').textContent = 'Could not save settings: ' + String((e && e.message) || e).slice(0, 100); return; }
       refreshSite(next);
       try { chrome.runtime.sendMessage({ type: 'ct/sync-auto-start' }).catch(() => {}); } catch {}
     });
@@ -555,7 +563,8 @@ $('translateBtn').onclick = async () => {
 
 $('backend').onchange = e => {
   markDirty('backend');
-  writeSettings({ translationBackend: e.target.value }).catch(() => {});
+  // Surface a failed write (2.4.35 Tier 1) instead of the old silent catch.
+  writeSettings({ translationBackend: e.target.value }).catch(err => { $('error').textContent = 'Could not save settings: ' + String((err && err.message) || err).slice(0, 100); });
 };
 
 // ---- translated page cache (same stats as the Settings page) ----
