@@ -142,8 +142,8 @@ function isContentChar(ch) {
 // v1.1 reads up to ~256 chars natively, so the ceiling path below is now a
 // rare fallback for crops whose text runs past the new ceiling (only extreme
 // cases hit it). Since 2026-12-03 the same split machinery also handles
-// OVERSIZED crops (shorter side > 2x the 224px model input): a single pass
-// downscales both axes by >2x, small text falls below readability, and the
+// OVERSIZED crops (glyphs too small for one 224x224 pass — see preSplitPlan,
+// item 7): a single pass downscales the glyphs below readability, and the
 // decoder emits short generic filler that never hits the ceiling — so the
 // ceiling trigger alone never fires there. To recover the rest we split an
 // oversized crop into two overlapping sub-crops along the axis its text
@@ -348,6 +348,24 @@ function overlapJoin(a, b) {
     if (overlapNorm(A.slice(-n)) === overlapNorm(B.slice(0, n))) return A + B.slice(n);
   }
   return A + ' ' + B;
+}
+
+// Split a crop into two overlapping halves along `ax`, in storage order
+// (top then bottom, left then right). Callers order the halves for reading
+// at join time — the decode order does not matter, the join order does.
+function splitHalves(rgba, w, h, ax) {
+  const len = ax === 'x' ? w : h;
+  const mid = Math.round(len / 2), ov = Math.round(len * SPLIT_OVERLAP);
+  if (ax === 'x') {
+    return [
+      cropRegion(rgba, w, h, 0, 0, mid + ov, h),
+      cropRegion(rgba, w, h, mid - ov, 0, w, h),
+    ];
+  }
+  return [
+    cropRegion(rgba, w, h, 0, 0, w, mid + ov),
+    cropRegion(rgba, w, h, 0, mid - ov, w, h),
+  ];
 }
 
 export class BaberuOCR {
@@ -590,55 +608,74 @@ export class BaberuOCR {
   // (v1.1), and — since 2026-12-03 — for crops too big for one 224x224 pass.
   // Returns { text, chunks, hitCeiling, firstPass, stopped }: `chunks` is
   // how many decodes produced `text` (1 = no split), `firstPass` is the plain
-  // single-crop decode (the fallback), and `stopped` is 'eos' | 'limit'.
+  // single-crop decode (the fallback; '' on the pre-split path, where no
+  // single-pass decode runs — see item 21), and `stopped` is 'eos' | 'limit'.
+  // Two paths: an oversized crop splits FIRST (dimensions + glyphs are
+  // known before any decode, so the single pass would only return filler);
+  // a ceiling hit splits AFTER the single pass, which is a genuine read
+  // and the guard baseline. A leaf that hits the ceiling at max depth
+  // returns its clipped text, as before.
   async ocrChunked(rgba, w, h, opts = {}) {
     const { lang = 'ja', axis = null, shouldAbort = null, depth = 0 } = opts;
+    // (Item 21) The oversized check runs BEFORE any decode: the crop
+    // dimensions and ink are known beforehand, so a crop whose glyphs are
+    // too small for one 224x224 pass splits first instead of wasting a
+    // decode on a pass known to return filler. The old code decoded first
+    // and recursion re-ran ocrChunked per half, so a depth-2 oversized crop
+    // cost 1 + 2 + 4 = 7 full decodes; now it costs at most 4 (the leaf
+    // decodes). There is no single-pass fallback here by design: the
+    // skipped decode is the known-useless one (filler), and a fallback
+    // decode would cost a 5th decode. `firstPass` is '' to say honestly
+    // that no single-pass decode ran (nothing consumes it — see grep).
+    // `hitCeiling` propagates from the leaves, so a clipped leaf is still
+    // visible to the caller.
+    if (depth < MAX_SPLIT_DEPTH) {
+      const plan = preSplitPlan(rgba, w, h, lang, axis);
+      if (plan) {
+        const ax = plan.axis;
+        const [a, b] = splitHalves(rgba, w, h, ax);
+        // Join order: only an x-split of Japanese reads right-to-left.
+        // (Item 22 replaces this filler-era assumption — 'auto' read as
+        // Japanese — with the language detected from the halves' own text.)
+        const rightFirst = ax === 'x' && (lang === 'ja' || lang === 'auto');
+        if (shouldAbort && shouldAbort()) throw new Error('cancelled');
+        const ra = await this.ocrChunked(a.rgba, a.w, a.h, { lang, axis: ax, shouldAbort, depth: depth + 1 });
+        const rb = await this.ocrChunked(b.rgba, b.w, b.h, { lang, axis: ax, shouldAbort, depth: depth + 1 });
+        const text = rightFirst ? overlapJoin(rb.text, ra.text) : overlapJoin(ra.text, rb.text);
+        // 'limit' means some piece ran into the MAX_NEW_TOKENS safety cap
+        // without EOS — a degenerate (looping) output, worth flagging.
+        const stopped = (ra.stopped === 'limit' || rb.stopped === 'limit') ? 'limit' : 'eos';
+        return { text, chunks: ra.chunks + rb.chunks, hitCeiling: ra.hitCeiling || rb.hitCeiling, firstPass: '', stopped };
+      }
+    }
     const first = await this._decode(rgba, w, h, shouldAbort);
     // this late is the symptom, not a natural sentence end. Length is the
     // trigger, not the stop reason (MAX_NEW_TOKENS is only a safety cap that a
     // real bubble never reaches).
     const hitCeiling = first.nTok >= CEILING_TOKENS;
     const plain = { text: first.text, chunks: 1, hitCeiling, firstPass: first.text, stopped: first.stopped };
-    // Split when the decode hit the ceiling (old trigger) OR the crop's
-    // glyphs are too small for one 224x224 pass (pre-split trigger, item 7):
-    // the glyph size along the split axis is measured from the crop's own
-    // ink bands and compared against one ViT patch (14 model px) — see
-    // preSplitPlan. The old min-side rule measured the wrong dimension (a
-    // tall crop never split; a square crop of huge glyphs split
-    // pointlessly), and splitting halves the stacking axis, which never
-    // reduces min(w,h) when that axis is the long one. The size trigger is
-    // evaluated from the crop dimensions and ink, which are known before
-    // decoding; the single-pass decode above is retained as the guard
-    // baseline, so a split still never loses text.
-    const plan = depth < MAX_SPLIT_DEPTH ? preSplitPlan(rgba, w, h, lang, axis) : null;
-    const oversized = plan !== null;
-    if ((!hitCeiling && !oversized) || depth >= MAX_SPLIT_DEPTH) return plain;
+    // Split when the decode hit the ceiling: the single pass clipped real
+    // text at ~256 chars, so re-read in overlapping halves. (The oversized
+    // case never reaches here — it takes the pre-split path above, before
+    // any decode — so this path always has a genuine first pass to guard
+    // with, never filler.)
+    if (!hitCeiling || depth >= MAX_SPLIT_DEPTH) return plain;
     // 'auto' source: detect the script from the first-pass decode so the
     // split axis matches the text (vertical Japanese splits on x, everything
-    // else on y). Undetectable -> 'ja', the old default.
+    // else on y). Undetectable -> 'ja', the old default. This decode is a
+    // genuine ~254-char read, not filler, so detecting from it is sound.
     const effLang = lang === 'auto' ? (detectBlockLang(first.text) || 'ja') : lang;
-    // The oversized split uses the pre-split plan's axis (chosen from the
-    // image, so trigger and split agree); the ceiling-only split keeps the
-    // old axis choice. rightFirst is exactly what stackAxisFor returned in
-    // every branch: only an x-split of Japanese reads right-to-left.
-    const ax = oversized ? plan.axis : stackAxisFor(rgba, w, h, effLang, axis).axis;
+    // rightFirst is exactly what stackAxisFor returned in every branch:
+    // only an x-split of Japanese reads right-to-left.
+    const ax = stackAxisFor(rgba, w, h, effLang, axis).axis;
     const rightFirst = ax === 'x' && effLang === 'ja';
     const len = ax === 'x' ? w : h;
     if (len < MIN_CHUNK_PX * 2) return plain; // too small to split usefully
-    const mid = Math.round(len / 2), ov = Math.round(len * SPLIT_OVERLAP);
-    let a, b;
-    if (ax === 'x') {
-      a = cropRegion(rgba, w, h, 0, 0, mid + ov, h);
-      b = cropRegion(rgba, w, h, mid - ov, 0, w, h);
-    } else {
-      a = cropRegion(rgba, w, h, 0, 0, w, mid + ov);
-      b = cropRegion(rgba, w, h, 0, mid - ov, w, h);
-    }
-    if (ax === 'x' && rightFirst) { const t = a; a = b; b = t; }
+    const [a, b] = splitHalves(rgba, w, h, ax);
     if (shouldAbort && shouldAbort()) throw new Error('cancelled');
     const ra = await this.ocrChunked(a.rgba, a.w, a.h, { lang: effLang, axis: ax, shouldAbort, depth: depth + 1 });
     const rb = await this.ocrChunked(b.rgba, b.w, b.h, { lang: effLang, axis: ax, shouldAbort, depth: depth + 1 });
-    const text = overlapJoin(ra.text, rb.text);
+    const text = rightFirst ? overlapJoin(rb.text, ra.text) : overlapJoin(ra.text, rb.text);
     // Splitting must not lose text: if the stitched result isn't longer than the
     // clipped single-pass decode, keep the simpler result.
     if (text.length <= first.text.length) return plain;
