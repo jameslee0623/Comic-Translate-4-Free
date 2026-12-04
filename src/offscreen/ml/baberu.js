@@ -950,13 +950,18 @@ export class BaberuOCR {
         // split: there is no single-pass text to fall back to (item
         // 21), so '' says honestly that no usable read exists, rather
         // than returning hallucinated text for translation. The seam
-        // check only fires when both halves are >= 40 chars — below
-        // that there is too little text to judge a seam (a genuine
-        // 40-char half re-reads ~18 chars of seam, well above the
-        // 8-char approxSeamDup floor), and short splits keep the old
-        // behaviour. A rejected child returns '' to its parent, which
-        // then stitches the surviving half (short-half exemption), so
-        // a bad subtree does not poison a good sibling.
+        // check only fires when both halves hold >= 8 chars — the
+        // approxSeamDup floor, below which the seam window cannot judge
+        // agreement at all. (The old 40-char gate let two 39-char
+        // hallucinated halves through entirely unguarded.) A genuine
+        // split whose seam text is shorter than 8 chars while ink crosses
+        // the seam can still be rejected — that needs ink in the band but
+        // almost no shared text, which the 30%-of-axis overlap makes
+        // rare — and the paragraph-break exemption above covers the
+        // common genuine no-agreement case. A rejected child returns ''
+        // to its parent, which then stitches the surviving half
+        // (short-half exemption), so a bad subtree does not poison a
+        // good sibling.
         // half is truncated BEFORE its tail — and the seam text lives in
         // the tail. So a clipped half cannot contain the seam, and the
         // guard would reject genuine text and discard the fallback the
@@ -982,7 +987,7 @@ export class BaberuOCR {
           }
           return false;
         })();
-        const noSeamAgreement = seamDup === 1 && firstHalf.length >= 40 && secondHalf.length >= 40 && !clippedHalf && seamBandHasInk;
+        const noSeamAgreement = seamDup === 1 && firstHalf.length >= 8 && secondHalf.length >= 8 && !clippedHalf && seamBandHasInk;
         // 'limit' means some piece ran into the MAX_NEW_TOKENS safety cap
         // without EOS — a degenerate (looping) output, worth flagging.
         const stopped = (ra.stopped === 'limit' || rb.stopped === 'limit') ? 'limit' : 'eos';
