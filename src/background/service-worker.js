@@ -5999,6 +5999,11 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
       // was set after the gate await, so both events passed the dedupe and
       // both started — the second one's cancelRunsForTab then killed the
       // first one's just-started run ('cancelled' in the log).
+      // 2.4.37 (L6-HOLE): ownAt is this trigger's own claim time — the
+      // post-cancel re-check below compares the live record against it,
+      // so a newer same-url claim (orphan recovery, in its claim→start
+      // gap) is recognised as someone else's.
+      const ownAt = now;
       autoFired.set(tabId, { url, at: now });
       // Freemium gate: auto-translate counts against the 50/day free limit
       // unless Pro is active. Manual translate is always free and never gated.
@@ -6067,7 +6072,19 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
       // A live run found here owns the tab: skip instead of starting.
       // Same shape as the post-gate re-check above — a stale run never
       // blocks, and a run on another tab skips too.
+      // 2.4.37 (L6-HOLE): a newer autoFired claim skips the same way.
+      // Recovery claims the page in autoFired BEFORE its own awaits
+      // (clearRunRecord, alarm clears, storage reads), so while this
+      // trigger waited in the cancel await, recovery can have claimed
+      // the page without any live run existing yet — the runs scan
+      // below cannot see a run that has not started. A same-url record
+      // newer than our own claim (ownAt) is that claim.
       {
+        const curClaim = autoFired.get(tabId);
+        if (curClaim && curClaim.url === url && curClaim.at > ownAt) {
+          diagPush('Auto-translate skipped — orphan recovery claimed this page after our trigger: ' + url.slice(0, 120) + srcTag);
+          return { skipped: 'live-own' };
+        }
         const liveOwnId = findLiveRunOnTab(tabId, url.slice(0, 120) + srcTag);
         if (liveOwnId) {
           const cur = autoFired.get(tabId);
@@ -7199,7 +7216,11 @@ async function recoverOrphanedRuns() {
                 // declines to resume — e.g. the page changed — so the
                 // claim lives only in this worker lifetime, where the
                 // resumed run itself is the thing being protected.)
-                if (typeof autoFired !== 'undefined') autoFired.set(rec.tabId, { url: rec.url, at: Date.now() });
+                // 2.4.37 (L6-HOLE): capture our own claim time — the
+                // re-check below must tell our claim from a fresher one
+                // a trigger set while we waited.
+                const resumeClaimAt = Date.now();
+                if (typeof autoFired !== 'undefined') autoFired.set(rec.tabId, { url: rec.url, at: resumeClaimAt });
                 // Clear the dead run's record + keepalive alarm so it is
                 // not recovered again, then start the resumed run.
                 await clearRunRecord(orphanRunId);
@@ -7226,8 +7247,48 @@ async function recoverOrphanedRuns() {
                   }
                   if (keys.length) diagPush(`Resumed run: cleared ${keys.length} pending ML alarm(s) from the dead run.`);
                 } catch {}
-                runPipeline(rec.tabId, { resume: true, resumeCount: resumes, auto: true }).catch(() => {});
-                resumed = true;
+                // 2.4.37 (L6-HOLE): re-check IMMEDIATELY before
+                // runPipeline — the awaits above (clearRunRecord, alarm
+                // clears, storage reads) are the race window: a fresh
+                // trigger may have claimed this page or started a run
+                // while recovery waited. Starting a second runPipeline
+                // on top of it is the exact double-run the first
+                // re-check (above) was meant to eliminate. Same three
+                // conditions as that check (live run, fresh claim,
+                // other-tab run), compared against OUR claim time so
+                // our own claim never trips it. A live run or a fresh
+                // claim supersedes the resume quietly (the live run is
+                // the run the user sees); an other-tab run does too —
+                // the fail path below cannot send anyway (the record
+                // is already cleared, so failOrphanedRun's storage
+                // check returns false), and resuming on top of it
+                // would starve both runs. Either way our own claim is
+                // dropped when it is still ours, so a later re-fire
+                // is not deduped for 2 min by an abandoned claim.
+                let liveNow2 = false;
+                if (typeof runs !== 'undefined') {
+                  for (const [, liveRun] of runs) {
+                    const stale = (typeof isRunStale === 'function') ? isRunStale(liveRun) : false;
+                    if (liveRun.tabId === rec.tabId && !liveRun.cancelled && !stale) { liveNow2 = true; break; }
+                  }
+                }
+                const firedNow2 = (typeof autoFired !== 'undefined') ? autoFired.get(rec.tabId) : undefined;
+                const pendingNow2 = (typeof autoStartPending !== 'undefined') ? autoStartPending.get(rec.tabId) : undefined;
+                const claimedNow2 = !!((firedNow2 && firedNow2.url === rec.url && firedNow2.at > resumeClaimAt) ||
+                  (pendingNow2 && pendingNow2.url === rec.url));
+                const otherNow2 = (typeof foregroundRunState === 'function') ? foregroundRunState(rec.tabId).other : false;
+                if (liveNow2 || claimedNow2 || otherNow2) {
+                  if (liveNow2 || claimedNow2) diagPush('Dead run not resumed — a fresh run already started on this page.');
+                  else diagPush('Dead run not resumed — a run is already going on another tab.');
+                  if (typeof autoFired !== 'undefined') {
+                    const cur2 = autoFired.get(rec.tabId);
+                    if (cur2 && cur2.url === rec.url && cur2.at === resumeClaimAt) autoFired.delete(rec.tabId);
+                  }
+                  superseded = true;
+                } else {
+                  runPipeline(rec.tabId, { resume: true, resumeCount: resumes, auto: true }).catch(() => {});
+                  resumed = true;
+                }
               }
             } else {
               diagPush('A run died mid-translate — not resuming it, the tab is gone or the page changed.');
