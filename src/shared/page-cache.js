@@ -105,22 +105,30 @@ function hex(buf) {
   return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
-// Deterministic content sample of the captured pixels: stride-sampled RGB
-// triples (~16k samples regardless of image size). No canvas needed, so this
-// works in the service worker, the offscreen document, and workers.
-function samplePixels(rgba, w, h) {
-  const data = rgba instanceof Uint8ClampedArray ? rgba : new Uint8ClampedArray(rgba);
-  const stride = Math.max(1, Math.floor((w * h) / 16384));
-  const out = new Uint8Array(Math.ceil(data.length / (stride * 4)) * 3);
-  let j = 0;
-  for (let i = 0; i < data.length; i += stride * 4) {
-    out[j++] = data[i]; out[j++] = data[i + 1]; out[j++] = data[i + 2];
-  }
-  return out.subarray(0, j);
+// Full-image content hash: SHA-256 over EVERY RGBA byte. The old code
+// stride-sampled ~16k pixels regardless of image size — for a 900x16000
+// strip the stride was ~878px, so a whole text bubble could fall between
+// samples and two pages differing only in that bubble hashed identically
+// and served each other's translation. Sampling can only be made safe by
+// tying the stride to the smallest bubble the detector can emit, and the
+// detector emits no minimum box size (RT-DETR boxes are continuous coords
+// after a 640x640 resize), so any stride is a guess. Hashing everything
+// is the only airtight key, and it is cheap: capture is capped at 6.55 MP
+// (CAPTURE_MAX_PIXELS in service-worker.js), so the digest input is at
+// most ~26 MB — ~75ms worst case in Node's WebCrypto, a few ms for a
+// normal ~1 MP page — against a pipeline that takes seconds. The RGBA bytes are hashed
+// directly (no RGB-extraction copy: a JS copy loop over 6.5M pixels cost
+// more than the digest itself). Alpha is 255 for decoded pictures on
+// every capture tier, so including it cannot split one picture into two
+// keys; a picture that differed only in alpha would miss, never
+// false-hit. No canvas needed, so this works in the service worker, the
+// offscreen document, and workers.
+export async function contentDigest(rgba) {
+  return hex(await crypto.subtle.digest('SHA-256', rgba));
 }
 
 export async function buildCacheKey(rgba, w, h, settings) {
-  const digest = await crypto.subtle.digest('SHA-256', samplePixels(rgba, w, h));
+  const hash = await contentDigest(rgba);
   // The file ID is part of the key, not just name + size: a model update
   // can keep both (Baberu v1.1 to v1.2 changed only the IDs), and without
   // the ID a page cached with the old model would serve its old OCR.
@@ -132,15 +140,24 @@ export async function buildCacheKey(rgba, w, h, settings) {
   // key components — without them a toggle flip kept serving the old
   // mode's entry. Prefix bumped v1 -> v2 with them, so pre-toggle entries
   // can never be served again (their toggle state is unknown).
+  // 2.4.35 (Tier-1 item 15): lmStudioModelId is a key component too —
+  // Tier-2 already had it, but the legacy v2 key did not, so switching
+  // LM Studio models served a stale legacy translation as a full hit.
+  // Appended at the END, so baseImageKey's fixed-index mapping of the
+  // first 10 segments is unchanged. Old 10-segment legacy entries can
+  // never match the new 11-segment key: their model is unknown, so they
+  // are dead by design (one re-translation for pages cached only in
+  // legacy form; Tier-1/2 entries are unaffected).
   return [
     'v2',
-    hex(digest),
+    hash,
     `${w}x${h}`,
     settings.sourceLang, settings.targetLang, settings.translationBackend,
     String(settings.detectionThreshold),
     models,
     String(!!settings.ocrDistilTest),
     String(!!settings.bypassInpaint),
+    settings.lmStudioModelId || '',
   ].join('~');
 }
 
@@ -148,7 +165,7 @@ export async function buildCacheKey(rgba, w, h, settings) {
 // blocks). Tier 2 adds the target language + backend. A Tier-1 hit with a
 // new targetLang translates only — skipping detect/OCR/inpaint (minutes).
 export async function buildCacheKeyTier1(rgba, w, h, settings) {
-  const digest = await crypto.subtle.digest('SHA-256', samplePixels(rgba, w, h));
+  const hash = await contentDigest(rgba);
   // The file ID is part of the key, not just name + size: a model update
   // can keep both (Baberu v1.1 to v1.2 changed only the IDs), and without
   // the ID a page cached with the old model would serve its old OCR.
@@ -161,7 +178,7 @@ export async function buildCacheKeyTier1(rgba, w, h, settings) {
   // be served again (their toggle state is unknown).
   return [
     'v2t3',
-    hex(digest),
+    hash,
     `${w}x${h}`,
     settings.sourceLang,
     String(settings.detectionThreshold),
@@ -305,10 +322,13 @@ export async function clearPageCache() {
 export function baseImageKey(id) {
   const seg = String(id).split('~');
   // Legacy v2 keys (v2~hash~WxH~src~target~backend~thr~models~distil~
-  // bypass) map onto the Tier-1 base (v2t3~hash~WxH~src~thr~models~
-  // distil~bypass): without this, a v2 entry counts as a second image
-  // for the same picture. Only the current 10-segment layout is
+  // bypass~lmstudioModel) map onto the Tier-1 base (v2t3~hash~WxH~src~
+  // thr~models~distil~bypass): without this, a v2 entry counts as a
+  // second image for the same picture. Only the current 11-segment
+  // layout (and the old 10-segment one, which maps identically) is
   // normalized; anything else falls through to the generic path below.
+  // The lmStudioModelId segment is the 11th and is dropped here — the
+  // base is the image identity, which is model-independent.
   if (seg[0] === 'v2' && seg.length >= 10) {
     return ['v2t3', seg[1], seg[2], seg[3], seg[6], seg[7], seg[8], seg[9]].join('~');
   }
