@@ -3,8 +3,8 @@
 // inference. Models are read from the shared IndexedDB ('ct-db'/'models').
 // Verified: ort 1.30 threaded WASM runs here with numThreads=1 and no COOP/COEP
 // (chrome-extension: pages get SharedArrayBuffer without crossOriginIsolated).
-import { MSG, openDb, idbGet } from '../shared/contracts.js';
-import { ALL_FILES, downloadFileToIdb, readChunked, ocrEngineForLang, BABERU_VOCAB_ASSET, DISTIL_VOCAB_ASSET } from '../shared/model-specs.js';
+import { MSG, openDb, idbGet, idbPut } from '../shared/contracts.js';
+import { ALL_FILES, downloadFileToIdb, readChunked, verifyBufferHash, ocrEngineForLang, BABERU_VOCAB_ASSET, DISTIL_VOCAB_ASSET } from '../shared/model-specs.js';
 import { Detector } from './ml/detector.js';
 import { BaberuOCR } from './ml/baberu.js';
 import { DistilOCR } from './ml/distil.js';
@@ -544,9 +544,29 @@ async function modelBuffer(id) {
       `cached model "${id}" is ${rec.data.byteLength} bytes but should be ${spec.bytes} — ` +
       `it is the wrong file or a truncated download. Delete it in the popup and download it again.`);
   }
-  if (rec.data) return rec.data; // single-record format (older builds)
-  if (rec.chunks) return readChunked(db, id, rec); // chunked format
-  throw new Error(`cached model "${id}" is corrupt — delete it in the popup and download it again`);
+  const buf = rec.data ? rec.data : (rec.chunks ? await readChunked(db, id, rec) : null);
+  if (!buf) throw new Error(`cached model "${id}" is corrupt — delete it in the popup and download it again`);
+  // 2.4.36 (M2): first-load integrity — a right-size wrong-content file
+  // already in the cache reports "done", so it is never re-downloaded
+  // and the download path's hash check never fires for it. Verify once
+  // here, on the bytes already in memory for ONNX (no extra reassembly),
+  // and stamp the manifest with the hash it passed so later loads skip
+  // the hash. A mismatch fails fast with a clear message instead of
+  // feeding garbage to ONNX. The user deletes it in the popup and
+  // re-downloads; the fresh bytes are hash-checked before caching.
+  if (spec && spec.sha256 && rec.verifiedSha256 !== spec.sha256) {
+    let ok = null;
+    try { ok = await verifyBufferHash(buf, spec.sha256); } catch { ok = false; }
+    if (ok === false) {
+      throw new Error(`cached model "${id}" failed integrity check (SHA-256 mismatch) — it is the wrong file. Delete it in the popup and download it again.`);
+    }
+    if (ok === true) {
+      try { await idbPut(db, { ...rec, verifiedSha256: spec.sha256 }); } catch { /* best effort: re-verified on the next load */ }
+    }
+    // ok null: no usable hash, or crypto.subtle missing — proceed with
+    // the size check only, as before.
+  }
+  return buf;
 }
 
 async function assetText(path) {

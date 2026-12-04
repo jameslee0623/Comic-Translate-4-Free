@@ -129,6 +129,13 @@ export async function getModelStatus(opts = {}) {
       files.push({
         id: f.id, file: f.file, bytes: rec ? rec.bytes : 0,
         expectedBytes: f.bytes, downloaded, bytesOk,
+        // 2.4.36 (M2): whether the cached bytes were verified against the
+        // pinned SHA-256 (once per install — see downloadFileToIdb and
+        // offscreen modelBuffer). Size-only bytesOk cannot tell a
+        // right-size wrong-content file from a good one; this flag can.
+        // downloaded stays size-based: a legacy unverified file is still
+        // usable, it just has not had its one hash check yet.
+        verified: !!rec && rec.verifiedSha256 === f.sha256,
       });
       // SC-5 (2026-12-01): check the mismatch BEFORE the continue — the
       // old order skipped it exactly when it would fire, so sizeMismatch
@@ -422,6 +429,22 @@ async function verifyFileHash(db, fileId, chunkCount, totalBytes, expectedHash) 
   return hex === clean;
 }
 
+// Verify an in-memory buffer against an expected SHA-256 hex string.
+// Same true / false / null contract as verifyFileHash, for callers that
+// already hold the bytes (offscreen modelBuffer hashes the buffer it is
+// about to hand to ONNX, so it pays no extra reassembly). Kept separate
+// from verifyFileHash because that function is extracted standalone by
+// the 2.4.35 harness test (tier1-modelhash.mjs §6) and must stay
+// self-contained; this one is unit-tested the same way in t236-m2.
+export async function verifyBufferHash(buffer, expectedHash) {
+  const clean = String(expectedHash == null ? '' : expectedHash).replace(/["\s]/g, '').toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(clean)) return null;
+  if (typeof crypto === 'undefined' || !crypto.subtle || !crypto.subtle.digest) return null;
+  const digest = await crypto.subtle.digest('SHA-256', buffer);
+  const hex = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
+  return hex === clean;
+}
+
 // Download one file with progress. Runs in the offscreen document (a service
 // worker can be killed mid-download); progress is broadcast to the UI.
 // Bytes stream straight into 8 MB IDB chunks — the file is never held whole
@@ -469,7 +492,56 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
     } else {
       intact = false; // manifest with no chunk count and no data: unverifiable
     }
-    if (intact) return existing.bytes;
+    if (intact) {
+      // 2.4.36 (M2): a right-size cached file used to short-circuit here
+      // with no hash check, so wrong content already in the cache was
+      // never re-verified. Verify once per install/version and stamp the
+      // manifest with the hash it passed (verifiedSha256): a fresh
+      // download already verified the bytes (see the manifest put
+      // below), an older manifest pays one hash here, and later calls
+      // skip it via the flag — hashing a ~50-200 MB file on every load
+      // or status check would be slow. The flag is bound to the pinned
+      // hash, not a bare boolean, so a corrected pin re-verifies.
+      // getModelStatus stays size-only and only surfaces the flag.
+      if (spec.sha256 && existing.verifiedSha256 !== spec.sha256) {
+        let ok = null;
+        try {
+          ok = existing.data
+            ? await verifyBufferHash(existing.data, spec.sha256)
+            : await verifyFileHash(db, fileId, existing.chunks, spec.bytes, spec.sha256);
+        } catch (e) {
+          // Verification itself failed (a chunk went missing, digest
+          // error): the cached bytes are not trustworthy — drop them
+          // and re-download below.
+          try { console.warn(`[ct-dl] ${fileId}: cached verification failed (${String((e && e.message) || e).slice(0, 120)}), re-downloading`); } catch {}
+          ok = false;
+        }
+        if (ok === false) {
+          // Wrong content in the cache: drop it and fall through to a
+          // full re-download. The fresh bytes are hash-checked before
+          // the manifest is written, so a wrong pinned hash surfaces
+          // there (and stops after 2 failures — see hashFailures)
+          // instead of being cached again.
+          await deleteChunksByPrefix(db, fileId);
+          await idbDel(db, fileId);
+        } else {
+          if (ok === true) {
+            // Stamp the flag (best effort — a failed put just means the
+            // next call re-verifies once). A legacy single-record stamp
+            // rewrites the whole record once; chunked stamps are a
+            // small manifest put.
+            try { await idbPut(db, { ...existing, verifiedSha256: spec.sha256 }); } catch { /* re-verified next time */ }
+          }
+          // ok null = no usable hash (no pinned hash, or crypto.subtle
+          // missing): size check only, as before — the flag stays
+          // unset and the next call retries the (cheap, no-reassembly)
+          // check.
+          return existing.bytes;
+        }
+      } else {
+        return existing.bytes;
+      }
+    }
     // Orphaned manifest for the SAME file version: fall through and
     // resume from the chunks that are present (kept, not deleted).
   } else if (existing) {
@@ -490,6 +562,8 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
   let lastError = null;
   let fetchNetworkError = false; // this attempt's fetch threw a TypeError (network/CORS)
   let streamFailures = 0; // consecutive attempts ending in a stream error
+  let hashFailures = 0; // attempts in this call ending in a SHA-256 mismatch (M2 escape hatch)
+  let hashVerified = false; // this call's fresh bytes passed the pinned hash — stamped on the manifest
   let restartFromZero = false; // set after a 2nd consecutive stream error
   // Bytes of stored chunks already proven complete. Only the LAST chunk
   // is ever unverified (see below), so once it is discarded the rest of
@@ -790,6 +864,16 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
         await deleteChunksByPrefix(db, fileId);
         await idbDel(db, fileId);
         trustedBytes = 0;
+        // 2.4.36 (M2): escape hatch — a wrong pinned hash used to make
+        // all 3 attempts re-fetch the whole file (up to 206 MB each)
+        // with no way out. Two hash failures in one call mean the bytes
+        // on the server deterministically mismatch the pin: a transient
+        // corruption would not survive a full re-fetch, so a third
+        // re-fetch cannot help — stop here instead of burning it.
+        hashFailures += 1;
+        if (hashFailures >= 2) {
+          throw new Error(`downloaded file failed integrity check (SHA-256 mismatch) for ${fileId} twice — the file on the server does not match the pinned hash; the extension may need an update`);
+        }
         lastError = new Error(`downloaded file failed integrity check (SHA-256 mismatch) for ${fileId} — the file on the server does not match the pinned hash; the extension may need an update`);
         if (attempt >= DOWNLOAD_MAX_ATTEMPTS) throw lastError;
         continue;
@@ -797,8 +881,15 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
       // hashOk null = no usable hash (no pinned hash and no etag, or
       // crypto.subtle unavailable): size check only, already passed.
       // Logged inside verifyFileHash.
+      hashVerified = hashOk === true;
     }
-    await idbPut(db, { id: fileId, bytes: loaded, chunks: idx, downloadedAt: Date.now() });
+    // 2.4.36 (M2): stamp the hash the fresh bytes passed, so the
+    // early-exit path and the first load skip re-hashing this install.
+    // Only stamped when the hash actually passed (hashVerified) — a
+    // size-only pass (no usable hash) leaves the flag unset.
+    const manifest = { id: fileId, bytes: loaded, chunks: idx, downloadedAt: Date.now() };
+    if (hashVerified && spec && spec.sha256) manifest.verifiedSha256 = spec.sha256;
+    await idbPut(db, manifest);
     return loaded;
   }
   throw lastError || new Error(`download failed for ${fileId}`);
