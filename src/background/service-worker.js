@@ -6082,6 +6082,19 @@ async function fallbackCaptureViaTab(origTabId, imageUrl, quiet) {
   // even though the read took seconds. The retry's 1s wait is included —
   // it is part of getting the pixels.
   const fbT0 = performance.now();
+  // 2.4.35 (Tier 1 #5): the fallback tab must never carry an incognito
+  // picture into a normal tab — the image URL can be signed or
+  // identifying, and a normal tab would keep it in history. Match the
+  // source tab: an incognito source gets an incognito fallback tab.
+  // A live tab the extension runs in is always inspectable via
+  // tabs.get (the pipeline already messages it), so tabs.get only fails
+  // when the tab is gone — and then the run fails downstream anyway
+  // (its render target is gone), so proceeding as before is safe there.
+  let sourceIncognito = false;
+  try {
+    const srcTab = await chrome.tabs.get(origTabId);
+    sourceIncognito = !!srcTab.incognito;
+  } catch { /* tab gone — proceed as before; the run fails downstream */ }
   const notice = (text, sticky) =>
     chrome.tabs.sendMessage(origTabId, { type: MSG.PILL_NOTICE, text, sticky }).catch(() => {});
   // Quiet mode (pre-translate): the job runs in the background, so no pill
@@ -6118,9 +6131,19 @@ async function fallbackCaptureViaTab(origTabId, imageUrl, quiet) {
   const attempt = async () => {
     let newTabId = null;
     try {
-      const newTab = await chrome.tabs.create({ url: imageUrl, active: false });
+      const newTab = await chrome.tabs.create({ url: imageUrl, active: false, ...(sourceIncognito ? { incognito: true } : {}) });
       if (!newTab || newTab.id == null) throw new Error('could not open background tab');
       newTabId = newTab.id;
+      // Verify the browser honoured the incognito request: some browsers
+      // ignore the incognito flag on tabs.create, which would silently
+      // put the incognito picture in a normal tab — the exact leak this
+      // fix closes. If the new tab is not incognito, close it (the
+      // attempt's finally removes newTabId) and fail instead of leaking.
+      if (sourceIncognito) {
+        let createdIncognito = false;
+        try { const t = await chrome.tabs.get(newTabId); createdIncognito = !!(t && t.incognito); } catch { createdIncognito = false; }
+        if (!createdIncognito) throw new Error('could not open an incognito background tab for an incognito picture');
+      }
       // Wait for the image document to finish loading (its <img> is the page).
       // Only a tab whose address is the picture (an http(s) URL) counts as
       // loaded. A new tab starts at about:blank, which is 'complete'
