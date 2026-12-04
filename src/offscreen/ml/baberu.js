@@ -1069,7 +1069,20 @@ export class BaberuOCR {
     const tailCheckable = tail.length >= 32 && tailSpaces / tail.length >= 0.08;
     const preservesTail = !tailCheckable || shingleContainment(tail, text) >= TAIL_PRESERVE_MIN;
     const preservesFirst = shingleContainment(first.text.slice(0, CEILING_RELIABLE_CHARS), text) >= PRESERVE_MIN;
-    if (text.length - seamDup <= first.text.length || !preservesFirst || !preservesTail || hasRepeatLoop(text)) return plain;
+    // "First 128 chars are reliable" is assumed, never checked: if a
+    // crop's first pass garbles early (stylised first line, drop cap,
+    // leading symbols), the trusted prefix is itself wrong and a genuine
+    // re-read is rejected. When the prefix check fails, agreement
+    // between the two halves at the seam is evidence the FIRST pass is
+    // wrong, not the split — two independent re-reads agreeing on the
+    // overlap they both read is not explained by the split being wrong.
+    // The rescue still requires the tail check (when checkable): a
+    // split that agrees at the seam but hallucinates after it is the
+    // L2-M1 case, and the rescue must not reopen it. Length and loop
+    // failures are never rescued.
+    const halvesAgree = seamDup !== 1;
+    const splitTrusted = (preservesFirst && preservesTail) || (!preservesFirst && halvesAgree && preservesTail);
+    if (text.length - seamDup <= first.text.length || !splitTrusted || hasRepeatLoop(text)) return plain;
     // 'limit' means some piece ran into the MAX_NEW_TOKENS safety cap without
     // EOS — a degenerate (looping) output, worth flagging in the panel.
     const stopped = (ra.stopped === 'limit' || rb.stopped === 'limit') ? 'limit' : 'eos';
