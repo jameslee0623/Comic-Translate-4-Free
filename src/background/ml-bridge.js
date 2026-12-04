@@ -829,8 +829,15 @@ function noteMlWaitStart(msg) {
 }
 function noteMlWaitDispatched(msg) {
   if (!msg.runId || !ML_BRIDGE_QUEUE_TYPES.has(msg.type)) return;
-  // Queue time is behind it now: execution bound only.
-  mlWaitDeadlines.set(msg.runId, Date.now() + 2 * mlWaitTimeoutFor(msg));
+  // Queue time is behind it now: execution bound only — but never
+  // shrink the deadline below what a still-queued call for this run
+  // was promised at enqueue (2.4.36, H2): a 120s OCR queued behind a
+  // 30s DETECT was promised now+300s, and dispatching the DETECT used
+  // to overwrite that with now+60s, so after 60s of silence (the
+  // thread blocked on in-process WASM — the timeout cannot fire)
+  // isMlWaitLive went false and isRunStale could declare the live run
+  // wedged. Take the max, so the deadline only ever extends.
+  mlWaitDeadlines.set(msg.runId, Math.max(mlWaitDeadlines.get(msg.runId) || 0, Date.now() + 2 * mlWaitTimeoutFor(msg)));
 }
 function noteMlWaitEnd(msg) {
   if (!msg.runId || !ML_BRIDGE_QUEUE_TYPES.has(msg.type)) return;
@@ -850,7 +857,10 @@ export function isMlWaitLive(runId) {
   const d = mlWaitDeadlines.get(runId);
   if (!d) return false;
   if (Date.now() >= d) {
-    mlWaitDeadlines.delete(runId);
+    // Only clear the record once no wait for this run is still active:
+    // while one is, the wait owns the deadline, and only the wait's
+    // end (noteMlWaitEnd) may drop it (2.4.36, H2).
+    if (!(mlWaitActive.get(runId) > 0)) mlWaitDeadlines.delete(runId);
     return false;
   }
   return true;
