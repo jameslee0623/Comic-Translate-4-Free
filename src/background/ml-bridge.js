@@ -431,6 +431,53 @@ export async function restartMlHost() {
   return restartingPromise;
 }
 
+// ---------------------------------------------------------------- In-flight ML tracking + guarded host restart (2.4.35, T1-11)
+// Dispatched-but-unsettled callMl calls, per run. callMlDispatch tracks
+// itself around the race; the timed-out call is still counted when its
+// timer fires (its finally has not run yet), so "other runs" correctly
+// excludes the caller itself. Runs with no runId (e.g. the inpaint
+// preload ML_ENSURE) are not tracked — they can never be the run a
+// restart is protecting, and counting them as "other" would defer a
+// restart for a call that belongs to no run.
+const mlInFlightByRun = new Map(); // runId -> count
+let mlHostRestartPending = false;
+function trackMlStart(runId) {
+  if (!runId) return;
+  mlInFlightByRun.set(runId, (mlInFlightByRun.get(runId) || 0) + 1);
+}
+function trackMlEnd(runId) {
+  if (!runId) return;
+  const n = (mlInFlightByRun.get(runId) || 0) - 1;
+  if (n > 0) mlInFlightByRun.set(runId, n);
+  else mlInFlightByRun.delete(runId);
+  // A restart deferred below fires once no run has a dispatched call
+  // left: the host was already known-hung (a timeout fired to request
+  // it), and every in-flight call has now settled, so there is nothing
+  // left to disrupt. The wait is bounded by the in-flight calls' own
+  // callMl timeouts (compute <= 120s; only a concurrent 15-min download
+  // can hold it longer — killing that would discard download progress).
+  if (mlHostRestartPending && mlInFlightByRun.size === 0) {
+    mlHostRestartPending = false;
+    restartMlHost().catch(() => {});
+  }
+}
+function otherRunsMlInFlight(runId) {
+  for (const [r, n] of mlInFlightByRun) if (r !== runId && n > 0) return true;
+  return false;
+}
+// Restart the Chrome host only when no OTHER run has a dispatched ML call
+// in flight; otherwise defer until the last one settles (trackMlEnd
+// above). The old code restarted unconditionally, so run A's timeout
+// closed the offscreen document out from under run B's in-flight
+// detect/OCR/inpaint. No-op on Firefox (no offscreen document; the
+// worker kill in cancelMlRun is already guarded by onlyCaller).
+function requestMlHostRestart(runId) {
+  if (directHandlers()) return;
+  if (typeof chrome === 'undefined' || typeof chrome.offscreen === 'undefined') return;
+  if (otherRunsMlInFlight(runId)) { mlHostRestartPending = true; return; }
+  restartMlHost().catch(() => {});
+}
+
 // Best-effort abort of a run's in-flight ML work. Used when callMl times out:
 // the inner op keeps running past the Promise.race, so without this a late
 // completion could still burn CPU / write pixel payloads for a dead run.
@@ -439,6 +486,9 @@ export async function restartMlHost() {
 // forever. Firefox: terminate the worker (next run recreates it). Chrome:
 // close + recreate the offscreen document (next run gets a fresh host).
 // Either way no browser restart is needed.
+// 2.4.35 (T1-11): the Chrome restart is requested, not forced —
+// requestMlHostRestart restarts at once only when this run is the sole
+// caller, and defers until other runs' in-flight calls settle.
 function cancelMlRun(runId) {
   if (!runId) return;
   // MB-1: always tell the worker to cancel this run, even when the
@@ -470,7 +520,9 @@ function cancelMlRun(runId) {
     if (onlyCaller) killMlWorker();
     failMlPendingForRun(runId, () => new Error('ML worker stopped'));
   }
-  restartMlHost().catch(() => {});
+  // T1-11: restart only when this run is the sole caller; otherwise the
+  // restart is deferred until other runs' in-flight calls settle.
+  requestMlHostRestart(runId);
   try {
     const direct = directHandlers();
     if (direct && direct[MSG.ML_CANCEL]) {
@@ -634,6 +686,10 @@ async function callMlDispatch(msg, opts = {}) {
       reject(err);
     }, timeoutMs);
   });
+  // T1-11: mark this call in-flight BEFORE the race starts, so a
+  // timeout in another run sees it as a live caller (and so this run's
+  // own timeout sees itself as still counted — "other" excludes self).
+  trackMlStart(msg.runId);
   try {
     return await Promise.race([callMlInner(effMsg), timeoutP]);
   } catch (e) {
@@ -654,7 +710,9 @@ async function callMlDispatch(msg, opts = {}) {
       } else {
         failMlPendingForRun(msg.runId, () => e);
       }
-      restartMlHost().catch(() => {});
+      // T1-11: same guard as the timeout path — do not restart the doc
+      // out from under another run's in-flight call.
+      requestMlHostRestart(msg.runId);
     }
     throw e;
   } finally {
@@ -663,6 +721,9 @@ async function callMlDispatch(msg, opts = {}) {
       try { await chrome.alarms.clear(alarmName); } catch {}
       try { await chrome.storage.local.remove(storageKey); } catch {}
     }
+    // T1-11: un-track last, so a restart deferred by this run's timeout
+    // (or another run's) fires only once this call has fully settled.
+    trackMlEnd(msg.runId);
   }
 }
 
