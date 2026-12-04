@@ -483,6 +483,17 @@ const CONTENT_SCRIPT_FILES = (typeof window !== 'undefined' && window.document)
 const MSG_TIMEOUT_MS = 5000;
 const DATA_TIMEOUT_MS = 30000;
 
+// Host-permission prompt bound (2.4.35, Tier 1 #24): the permission gate
+// below awaits chrome.permissions.request(), which can sit unsettled
+// forever when the prompt never fires — the run then stalls at the gate
+// with the popup stuck on "Starting…" and no progress. 30s, not the
+// popup's 3s: this is the prompt the user actually answers, so it must
+// allow a human time to read and click; 30s bounds the never-fires
+// stall without failing slow clickers. A timeout leaves promptGranted
+// false and the contains check below decides — a missing host still
+// ends in the gate error with the popup's Grant button, never a stall.
+const PERMISSION_PROMPT_TIMEOUT_MS = 30000;
+
 // Capture timeouts are 10x the tier's measured normal time (James, 2026-11-26):
 // if a tier does not respond within 10x its normal time it is assumed down
 // and the pipeline moves to the next tier. Normals measured on AsuraScans
@@ -4242,9 +4253,13 @@ async function runPipeline(tabId, opts = {}) {
     // "prompt failed" line in every run's log. Auto runs skip straight
     // to the contains check below; if a host is missing, the gate error
     // tells the user to open the popup and tap Grant (a real gesture).
+    // 2.4.35 (Tier 1 #24): the prompt is bounded by
+    // PERMISSION_PROMPT_TIMEOUT_MS via withTimeout — a prompt that never
+    // fires used to stall the run here forever. The timeout rejection is
+    // caught like a prompt failure and the contains check below decides.
     if (!opts.auto) {
       try {
-        promptGranted = await chrome.permissions.request({ origins: [...allOrigins] });
+        promptGranted = await withTimeout(promptForHostPermissions([...allOrigins]), PERMISSION_PROMPT_TIMEOUT_MS, 'host permission prompt');
       } catch (e) { /* prompt failure is covered by the contains check below */ }
     }
     const missingHosts = await checkImageHostPermissions(images);
@@ -6051,6 +6066,18 @@ async function recordMissingHost(imageUrl) {
 // Same rule as the popup's hasOriginAccess: an exact-host grant OR a
 // base-domain grant counts. Fail open: if the hosts cannot be learned or
 // the check itself errors, the run proceeds — the per-image fallback still
+// One host-permission prompt for the gate below, in its own helper so
+// the gate can bound it with withTimeout (2.4.35, Tier 1 #24). Kept as
+// a plain await of permissions.request here: the timeout lives at the
+// call site, not inside the prompt — a late grant (after the timeout)
+// still lands in the browser, it just no longer unblocks this run.
+async function promptForHostPermissions(allOrigins) {
+  let promptGranted = false;
+  try {
+    promptGranted = await chrome.permissions.request({ origins: [...allOrigins] });
+  } catch { /* prompt failure is covered by the contains check below */ }
+  return promptGranted;
+}
 // records failures for the popup grant.
 async function checkImageHostPermissions(images) {
   const hosts = [];
@@ -6082,6 +6109,19 @@ async function fallbackCaptureViaTab(origTabId, imageUrl, quiet) {
   // even though the read took seconds. The retry's 1s wait is included —
   // it is part of getting the pixels.
   const fbT0 = performance.now();
+  // 2.4.35 (Tier 1 #5): the fallback tab must never carry an incognito
+  // picture into a normal tab — the image URL can be signed or
+  // identifying, and a normal tab would keep it in history. Match the
+  // source tab: an incognito source gets an incognito fallback tab.
+  // A live tab the extension runs in is always inspectable via
+  // tabs.get (the pipeline already messages it), so tabs.get only fails
+  // when the tab is gone — and then the run fails downstream anyway
+  // (its render target is gone), so proceeding as before is safe there.
+  let sourceIncognito = false;
+  try {
+    const srcTab = await chrome.tabs.get(origTabId);
+    sourceIncognito = !!srcTab.incognito;
+  } catch { /* tab gone — proceed as before; the run fails downstream */ }
   const notice = (text, sticky) =>
     chrome.tabs.sendMessage(origTabId, { type: MSG.PILL_NOTICE, text, sticky }).catch(() => {});
   // Quiet mode (pre-translate): the job runs in the background, so no pill
@@ -6118,9 +6158,19 @@ async function fallbackCaptureViaTab(origTabId, imageUrl, quiet) {
   const attempt = async () => {
     let newTabId = null;
     try {
-      const newTab = await chrome.tabs.create({ url: imageUrl, active: false });
+      const newTab = await chrome.tabs.create({ url: imageUrl, active: false, ...(sourceIncognito ? { incognito: true } : {}) });
       if (!newTab || newTab.id == null) throw new Error('could not open background tab');
       newTabId = newTab.id;
+      // Verify the browser honoured the incognito request: some browsers
+      // ignore the incognito flag on tabs.create, which would silently
+      // put the incognito picture in a normal tab — the exact leak this
+      // fix closes. If the new tab is not incognito, close it (the
+      // attempt's finally removes newTabId) and fail instead of leaking.
+      if (sourceIncognito) {
+        let createdIncognito = false;
+        try { const t = await chrome.tabs.get(newTabId); createdIncognito = !!(t && t.incognito); } catch { createdIncognito = false; }
+        if (!createdIncognito) throw new Error('could not open an incognito background tab for an incognito picture');
+      }
       // Wait for the image document to finish loading (its <img> is the page).
       // Only a tab whose address is the picture (an http(s) URL) counts as
       // loaded. A new tab starts at about:blank, which is 'complete'
