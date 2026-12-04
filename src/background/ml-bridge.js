@@ -155,6 +155,18 @@ export async function ensureMlHost(runId) {
             // Another run's op may be holding the doc's loop — do not
             // count this toward the kill streak, and never close below.
             blockedStreak = 0;
+          } else if (mlDownloadsInFlight > 0) {
+            // 2.4.37 M3-M1: a download is fetching in the doc — closing
+            // it now would discard the download's progress (up to
+            // ~15 min of fetching; the watchdog retries, but the work
+            // is lost). A download ALONE can never produce 'blocked'
+            // (async fetch leaves the loop free to answer pings), but
+            // a wedged compute op in the same doc can — and this poll
+            // cannot tell the two apart, so never count toward the
+            // kill while a download is in flight. The restart path
+            // (restartMlHost) already defers on this count; the
+            // poll's kill must match it.
+            blockedStreak = 0;
           } else if (++blockedStreak >= ML_HOST_BLOCKED_PINGS_TO_KILL) {
             try { await chrome.offscreen.closeDocument(); } catch {}
             throw new Error('ML host failed to start');
@@ -172,9 +184,17 @@ export async function ensureMlHost(runId) {
       // that only ever said 'blocked' while another run was in flight
       // is busy, not dead — same treatment (no close, no counter).
       if (!otherRunsMlInFlight(runId)) {
-        if (++mlHostSlowStartExhaustions >= ML_HOST_SLOW_START_MAX) {
-          mlHostSlowStartExhaustions = 0;
-          try { await chrome.offscreen.closeDocument(); } catch {}
+        // 2.4.37 M3-M1 (same guard as the blocked-kill above): a doc
+        // with a download in flight has loaded by definition — it is
+        // not slow-starting — so neither count this exhaustion nor
+        // close it. Without this, the blocked-kill guard would only
+        // delay the download loss to the 3rd ~60s poll, when the
+        // slow-start close fired instead.
+        if (mlDownloadsInFlight === 0) {
+          if (++mlHostSlowStartExhaustions >= ML_HOST_SLOW_START_MAX) {
+            mlHostSlowStartExhaustions = 0;
+            try { await chrome.offscreen.closeDocument(); } catch {}
+          }
         }
         throw new Error('ML host is still starting');
       }
