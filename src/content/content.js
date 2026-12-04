@@ -2671,13 +2671,37 @@
                   const mainUid = mainEl.dataset.ctUid || '';
                   const forMain = (!msg.uid && !msg.srcUrl) || (msg.uid && mainUid && msg.uid === mainUid);
                   const mainCur = mainEl.currentSrc || mainEl.src || '';
-                  if (forMain && !/^data:/i.test(mainCur)) {
+                  // 2.4.35 (Tier 1-13): forMain alone does not prove mainEl
+                  // is this render's picture. In the auto path forMain is
+                  // true for whatever is largest now — if the put-back
+                  // failed (target left the page) or replaced a stale
+                  // element that is no longer the main picture, the
+                  // assignment below plastered the translation onto a
+                  // different picture. Only touch mainEl when it IS the
+                  // render's element: the same node the put-back replaced
+                  // (covers the swap-back / currentSrc-lag case 2.4.10 was
+                  // written for), the same picture by real URL (the site
+                  // re-created the img for the same picture — the 2.4.10
+                  // page-13 case), or the uid the render named. The render
+                  // origin prefers msg.srcUrl (the url the worker ran on)
+                  // over the marker, which can be stale on a reused
+                  // element. A put-back failure in the auto path leaves no
+                  // render element to match, so a newly-largest picture is
+                  // left alone and the run reports the miss instead.
+                  const renderOrig = msg.srcUrl ||
+                    (replacedEl && (replacedEl.dataset.ctOriginal || realSrc(replacedEl))) || '';
+                  const isRenderEl = mainEl === replacedEl ||
+                    (!!renderOrig && realSrc(mainEl) === renderOrig) ||
+                    (!!msg.uid && !!mainUid && msg.uid === mainUid);
+                  if (forMain && isRenderEl && !/^data:/i.test(mainCur)) {
                     // 2.4.30 (E-E10): prefer the render message's srcUrl,
                     // else the real src — never the live src, which can
                     // still be a placeholder.
                     storeOriginal(mainEl, msg.srcUrl || realSrc(mainEl));
-                    mainEl.removeAttribute('srcset');
-                    mainEl.src = dataUrl;
+                    // Stick, don't bare-assign: the put-back path uses
+                    // stickReplacedImage so the lazy attributes and the
+                    // picture sources point at the translation too.
+                    stickReplacedImage(mainEl, dataUrl);
                     replaced = true;
                     replacedEl = mainEl;
                   }
