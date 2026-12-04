@@ -2,6 +2,7 @@
 import { BUILD } from '../shared/version.js';
 import { storeUrlForFirefox } from '../shared/contracts.js';
 import { DEFAULT_SETTINGS, NATIVE_LANGS as LANGS, TARGET_LANGS, getSettings, updateSettings } from '../shared/settings.js';
+import { isPublicSuffix } from '../shared/site-access.js';
 import { PRO_FREE_DAILY_LIMIT, DODO_CHECKOUT_URL, DODO_PORTAL_URL, getProUsageCount, proIsActive, proCheckDue, canAutoOrPre, activateProLicense, validateProLicense, deactivateProLicense } from '../shared/pro.js';
 import { readBenchLog, clearBenchLog, formatBenchTable } from '../shared/bench.js';
 const $ = id => document.getElementById(id);
@@ -104,7 +105,11 @@ $('wlAddBtn').onclick = () => {
   // The typed host's origins cover the page and its subdomains (which is
   // where pictures usually live). A picture on an unrelated CDN host is
   // covered by the popup's grant row or the error pill's Allow button.
-  const origins = [`*://${h}/*`, `*://*.${h}/*`];
+  // No subdomain wildcard when the typed host IS a public suffix —
+  // `*://*.co.uk/*` would grant every site under it; the exact host
+  // alone is all a page served from the suffix itself can need.
+  const origins = [`*://${h}/*`];
+  if (!isPublicSuffix(h)) origins.push(`*://*.${h}/*`);
   let req;
   try { req = chrome.permissions.request({ origins }); }
   catch { req = Promise.resolve(false); }

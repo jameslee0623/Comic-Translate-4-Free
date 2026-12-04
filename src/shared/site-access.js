@@ -29,14 +29,94 @@ function isIPv6Literal(h) {
 }
 
 /**
- * Base (parent) domain of a host: the last two DNS labels.
- * 'iumglla.ffaixopsskuh.hath.network' -> 'hath.network'.
- * IP literals and single-label hosts have no parent: returned as-is.
+ * Multi-level public suffixes (a curated subset of the Public Suffix
+ * List): registries and hosting platforms where each user/site gets a
+ * subdomain — the last two labels there are NOT a registrable domain
+ * ('foo.github.io' is its own site, not a subdomain of 'github.io').
+ * Entries are matched as a whole suffix: 'github.io' matches
+ * 'foo.github.io' and 'a.b.github.io', but not 'notgithub.io'.
  *
- * NOTE: naive last-two-labels over-broadens under multi-label public
- * suffixes ('pic.example.co.uk' -> 'co.uk'). Accepted: such image hosts are
- * rare, and the permission prompt always shows the exact pattern being
- * requested, so the user can judge before granting.
+ * This list is deliberately a subset, not the full PSL (which is ~10k
+ * entries and changes over time): the heuristic below covers the whole
+ * class of ccTLD registry suffixes ('co.uk', 'com.au', 'co.jp', …),
+ * and these entries cover the hosting platforms image hosts actually
+ * appear under. Adding an entry is always safe — it only NARROWS the
+ * grant (base = the full host instead of the suffix). Leaving a rare
+ * suffix out (e.g. city suffixes like '*.kawasaki.jp') falls back to
+ * last-two-labels for that host only.
+ */
+const MULTI_LEVEL_PUBLIC_SUFFIXES = new Set([
+  // User-site hosting: every subdomain is a different site.
+  'github.io', 'gitlab.io', 'vercel.app', 'netlify.app', 'pages.dev',
+  'web.app', 'firebaseapp.com', 'herokuapp.com', 'azurewebsites.net',
+  'cloudfront.net', 'appspot.com', 'onrender.com', 'railway.app',
+  'fly.dev', 'ngrok.io', 'wordpress.com', 'blogspot.com', 'tumblr.com',
+  // AWS: 'amazonaws.com' itself is not a PSL entry, but no user site
+  // is 'amazonaws.com' either — treating it as a suffix keeps a bucket
+  // host's base at its region ('us-east-1.amazonaws.com') instead of
+  // granting all of AWS. 's3.amazonaws.com' is a real 3-label suffix.
+  'amazonaws.com', 's3.amazonaws.com',
+  // Registry second-levels sold as domains in their own right.
+  'co.com',
+]);
+
+/**
+ * Second-level labels that mark a ccTLD registry suffix: when the TLD
+ * is a 2-letter country code and the label before it is one of these,
+ * the last two labels are the public suffix ('example.co.uk' ->
+ * suffix 'co.uk', base 'example.co.uk'). Covers co.uk, com.au,
+ * org.uk, ac.jp, ne.jp, co.kr, com.br, co.nz, … without enumerating
+ * every country. A false positive here only narrows the grant (base
+ * gains one label), never widens it.
+ */
+const REGISTRY_SECOND_LEVELS = new Set([
+  'ac', 'co', 'com', 'edu', 'gen', 'go', 'gov', 'idv', 'me', 'mil',
+  'ne', 'net', 'or', 'org',
+]);
+
+/**
+ * Length in labels of the public suffix of a normalised host: 2 for
+ * 'example.co.uk' / 'foo.github.io', 3 for 'x.s3.amazonaws.com', 1
+ * for an ordinary TLD ('example.com', 'hath.network'). Single-label
+ * hosts and IP literals have no suffix (0 — handled by callers).
+ */
+function publicSuffixLength(h) {
+  const parts = h.split('.');
+  if (parts.length < 2) return 0;
+  let best = 0;
+  for (const suffix of MULTI_LEVEL_PUBLIC_SUFFIXES) {
+    const n = suffix.split('.').length;
+    if (n <= best) continue;
+    // Exact match (the host IS the suffix) or a longer host ending in it.
+    if (h === suffix || (n < parts.length && h.endsWith('.' + suffix))) best = n;
+  }
+  if (best) return best;
+  const tld = parts[parts.length - 1];
+  if (tld.length === 2 && REGISTRY_SECOND_LEVELS.has(parts[parts.length - 2])) return 2;
+  return 1;
+}
+
+/**
+ * True when the host IS itself a public suffix ('co.uk', 'github.io'):
+ * there is no registrable domain under it to grant, so no wildcard
+ * over it may ever be requested. IP literals and single-label hosts
+ * are not public suffixes.
+ */
+export function isPublicSuffix(host) {
+  const h = normalizeHost(host);
+  if (!h) return false;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h) || isIPv6Literal(h)) return false;
+  const parts = h.split('.');
+  return parts.length > 1 && parts.length <= publicSuffixLength(h);
+}
+
+/**
+ * Base (registrable) domain of a host: the public suffix plus one label.
+ * 'iumglla.ffaixopsskuh.hath.network' -> 'hath.network'.
+ * 'pic.example.co.uk' -> 'example.co.uk' (NOT 'co.uk').
+ * 'foo.github.io' -> 'foo.github.io' (NOT 'github.io').
+ * IP literals, single-label hosts, and bare public suffixes ('co.uk',
+ * 'github.io') have no parent: returned as-is.
  */
 export function baseDomain(host) {
   const h = normalizeHost(host);
@@ -46,8 +126,10 @@ export function baseDomain(host) {
   // stripped host:port, so only 2+ colons counts as IPv6.
   if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h) || isIPv6Literal(h)) return h;
   const parts = h.split('.');
-  if (parts.length <= 2) return h;
-  return parts.slice(-2).join('.');
+  const suffixLen = publicSuffixLength(h);
+  // Suffix plus one label; when the host is already just that (or is
+  // the bare suffix itself) the slice returns the whole host.
+  return parts.slice(-(suffixLen + 1)).join('.');
 }
 
 /**
@@ -70,6 +152,10 @@ function bracketIPv6(host) {
 export function imageHostOrigins(host) {
   const h = normalizeHost(host);
   if (!h) return [];
+  // A bare public suffix has no registrable parent: never grant a
+  // wildcard over it — `*://*.co.uk/*` would cover every .co.uk site.
+  // Grant the exact host only.
+  if (isPublicSuffix(h)) return [`*://${bracketIPv6(h)}/*`];
   const base = baseDomain(h);
   // 2.2.12: no subdomain wildcard for IP literals — `*://*.192.168.1.5/*`
   // is not a valid pattern (subdomains of an IP cannot exist), and if

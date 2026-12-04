@@ -1,5 +1,5 @@
 // Popup: trigger runs, show progress, backend + language quick-switch, whitelist.
-import { baseDomain, imageHostOrigins, originAccessPatterns, displayHost, hostOf, isSiteAllowed } from '../shared/site-access.js';
+import { baseDomain, imageHostOrigins, originAccessPatterns, displayHost, hostOf, isPublicSuffix, isSiteAllowed } from '../shared/site-access.js';
 import { NATIVE_LANGS as LANGS, TARGET_LANGS, getSettings, updateSettings as writeSettings } from '../shared/settings.js';
 import { PRO_FREE_DAILY_LIMIT, DODO_CHECKOUT_URL, getProUsageCount, proIsActive } from '../shared/pro.js';
 import { PROMO_CALENDAR, getActivePromo } from '../shared/promo.js';
@@ -314,7 +314,12 @@ async function hasOriginAccess(host) {
   return false;
 }
 function requestSiteAccessNow(host) {
-  const origins = [`*://${host}/*`, `*://*.${host}/*`];
+  // Exact host always; the subdomain wildcard only when the host is a
+  // real site, never when it IS a public suffix — `*://*.co.uk/*` /
+  // `*://*.github.io/*` would grant every site under the suffix.
+  // (Picture hosts go through imageHostOrigins, which guards the same.)
+  const origins = [`*://${host}/*`];
+  if (!isPublicSuffix(host)) origins.push(`*://*.${host}/*`);
   // Every picture host gets the base-domain treatment: hosts with random
   // per-visit subdomains (e.g. *.hath.network) would otherwise need a fresh
   // grant on every visit.
