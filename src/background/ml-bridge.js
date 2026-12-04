@@ -1561,7 +1561,16 @@ export async function runChromeGpuInpaint(opts) {
     onProgress = () => {},
     diag = () => {},
     isCancelled = () => false,
-    ensureHost = () => ensureMlHost(),
+    // 2.4.37 M3-M2: thread the runId through — the no-arg call made
+    // otherRunsMlInFlight(undefined) treat every tracked call as
+    // "other", so the poll's blocked-kill never fired during a GPU-
+    // inpaint ensure and a wedged doc burned the full 60s budget,
+    // then threw 'ML host is busy', delaying the WASM downgrade by
+    // ~60s before callMlChecked retried with a proper runId. (The
+    // other no-arg ensureMlHost() sites are NOT misses:
+    // triggerModelDownload and the bench trigger/keepalive have no
+    // requesting run, so undefined is semantically correct there.)
+    ensureHost = () => ensureMlHost(runId),
     sendGpuMessage = (msg) => chrome.runtime.sendMessage(msg),
     cancelGpuMessage = (msg) => { try { const p = chrome.runtime.sendMessage(msg); if (p && p.catch) p.catch(() => {}); } catch {} },
     watchdogInactivityMs = GPU_WATCHDOG_INACTIVITY_MS,
