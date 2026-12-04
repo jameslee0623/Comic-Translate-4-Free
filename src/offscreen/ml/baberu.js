@@ -504,6 +504,14 @@ export function shingleContainment(needle, haystack, n = 5) {
 // genuine re-read keeps ~3/4 or more, an unrelated hallucination ~1/5 or
 // less. 0.5 sits between, with margin on both sides.
 const PRESERVE_MIN = 0.5;
+// Only this prefix of a clipped first pass is reliable: the header
+// documents that the model reads "almost everything" up to ~128 chars
+// and garbles past ~190, so the tail of a ~254-char first pass is
+// noise. The preservation check (item 8) is measured on this prefix,
+// not the whole clipped pass — a genuine re-read of the reliable part
+// keeps most of its runs even when the tail is garbled, while an
+// unrelated hallucination shares ~none of either.
+const CEILING_RELIABLE_CHARS = 128;
 
 // A 12-char phrase occurring 3+ times: the decoder's own repetition caps
 // (12 identical content ids, 16 identical symbols) already suppress
@@ -898,11 +906,13 @@ export class BaberuOCR {
     // failure mode: a hallucinated split is always longer, and a duplicated
     // seam inflates length. Now the split must (a) beat the first pass on
     // NEW content — duplicated seam chars (seamDup) don't count, (b)
-    // preserve at least half the first pass's content — a genuine re-read
-    // agrees with the clipped first pass, a hallucination doesn't, and
-    // (c) not loop a phrase. Any failure keeps the clipped-but-correct
-    // first pass.
-    const preservesFirst = shingleContainment(first.text, text) >= PRESERVE_MIN;
+    // preserve at least half the first pass's RELIABLE PREFIX — the
+    // clipped first pass garbles past ~190 chars, so a genuine re-read
+    // can share fewer than half of the whole pass's 5-char runs even
+    // while agreeing on the part that was actually read well (see
+    // CEILING_RELIABLE_CHARS), and (c) not loop a phrase. Any failure
+    // keeps the clipped-but-correct first pass.
+    const preservesFirst = shingleContainment(first.text.slice(0, CEILING_RELIABLE_CHARS), text) >= PRESERVE_MIN;
     if (text.length - seamDup <= first.text.length || !preservesFirst || hasRepeatLoop(text)) return plain;
     // 'limit' means some piece ran into the MAX_NEW_TOKENS safety cap without
     // EOS — a degenerate (looping) output, worth flagging in the panel.
