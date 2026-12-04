@@ -61,7 +61,7 @@ function disposeAll(out) {
   for (const t of Object.values(out || {})) { try { t.dispose(); } catch {} }
 }
 
-async function loadModel(db, idbGet, readChunked, id) {
+async function loadModel(db, idbGet, idbPut, readChunked, verifyBufferHash, ALL_FILES, id) {
   const rec = await idbGet(db, id);
   if (!rec) throw new Error('model "' + id + '" not in local cache');
   let bytes;
@@ -69,6 +69,26 @@ async function loadModel(db, idbGet, readChunked, id) {
   else if (rec.chunks) bytes = await readChunked(db, id, rec);
   else throw new Error('cached model "' + id + '" is corrupt');
   const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  // 2.4.37 M2-LOW: the bench times the real installed graphs, so it
+  // must validate them like the production load path (offscreen.js
+  // modelBuffer): a right-size wrong-content file would otherwise be
+  // fed straight to ONNX, and the bench would time garbage (or crash
+  // the worker) instead of failing fast. Verify once here, on the
+  // bytes already in memory, and stamp the manifest with the hash it
+  // passed so later production loads skip the hash (once per install).
+  // ok null (no usable hash, or no crypto.subtle) proceeds on the
+  // size check only, as in production.
+  const spec = ALL_FILES.find(f => f.id === id);
+  if (spec && spec.sha256 && rec.verifiedSha256 !== spec.sha256) {
+    let ok = null;
+    try { ok = await verifyBufferHash(u8, spec.sha256); } catch { ok = false; }
+    if (ok === false) {
+      throw new Error(`cached model "${id}" failed integrity check (SHA-256 mismatch) — it is the wrong file. Delete it in the popup and download it again.`);
+    }
+    if (ok === true) {
+      try { await idbPut(db, { ...rec, verifiedSha256: spec.sha256 }); } catch { /* best effort: re-verified on the next load */ }
+    }
+  }
   return ort.InferenceSession.create(u8, { executionProviders: ['wasm'] });
 }
 
@@ -83,12 +103,12 @@ function median(xs) {
 
 async function benchOne(threads, steps, warmup) {
   ort.env.wasm.numThreads = Math.max(1, threads);
-  const { openDb, idbGet } = await import('../shared/contracts.js');
-  const { readChunked } = await import('../shared/model-specs.js');
+  const { openDb, idbGet, idbPut } = await import('../shared/contracts.js');
+  const { readChunked, verifyBufferHash, ALL_FILES } = await import('../shared/model-specs.js');
   const db = await openDb();
-  const vis = await loadModel(db, idbGet, readChunked, VISION_MODEL_ID);
-  const pre = await loadModel(db, idbGet, readChunked, PREFILL_MODEL_ID);
-  const stp = await loadModel(db, idbGet, readChunked, STEP_MODEL_ID);
+  const vis = await loadModel(db, idbGet, idbPut, readChunked, verifyBufferHash, ALL_FILES, VISION_MODEL_ID);
+  const pre = await loadModel(db, idbGet, idbPut, readChunked, verifyBufferHash, ALL_FILES, PREFILL_MODEL_ID);
+  const stp = await loadModel(db, idbGet, idbPut, readChunked, verifyBufferHash, ALL_FILES, STEP_MODEL_ID);
   try {
     // --- vision: dummy pixels [1,3,224,224] ---
     const runVision = async () => {
