@@ -140,8 +140,14 @@ function hex(buf) {
 // failed digest is evicted, never cached.
 const digestCache = new WeakMap();
 export async function contentDigest(rgba) {
-  // WeakMap keys must be objects; a non-object input (never passed by
-  // the callers above) digests uncached rather than throwing.
+  // WeakMap keys must be objects: a non-object input must not reach
+  // digestCache.get/set (either would throw "Invalid value used as weak
+  // map key"). It still goes through crypto.subtle.digest below, which
+  // itself throws TypeError for a non-BufferSource — this guard does
+  // not make non-object input work, it only keeps the failure at the
+  // digest instead of the cache lookup. No caller passes a non-object
+  // (the callers above always pass a Uint8ClampedArray), so this branch
+  // is defensive only and no behaviour changes.
   if (!rgba || (typeof rgba !== 'object' && typeof rgba !== 'function')) {
     return hex(await crypto.subtle.digest('SHA-256', rgba));
   }
