@@ -937,7 +937,21 @@ export class BaberuOCR {
         // nothing to compare against on this path.
         const firstHalf = rightFirst ? rb.text : ra.text;
         const secondHalf = rightFirst ? ra.text : rb.text;
-        const { text, seamDup } = stitchHalves(firstHalf, secondHalf);
+        // The join order comes from language detection, which can
+        // mis-order the halves: a kanji-only Japanese block misdetected
+        // as Chinese joins left-to-right instead of right-to-left, so
+        // the compared ends are the outer ends, not the seam, and a
+        // genuine split is rejected. Try both orders and use the one
+        // that agrees at the seam — the detected order when it agrees,
+        // the reversed order when only it does. When neither agrees the
+        // detected order stands (the guard below decides), so an
+        // exemption (clipped half, empty seam band) never flips the
+        // reading order. A fluent hallucination whose seam happens to
+        // continue plausibly still passes: no seam signal distinguishes
+        // it from genuine text, so that part is not fixable here.
+        const fwd = stitchHalves(firstHalf, secondHalf);
+        const rev = stitchHalves(secondHalf, firstHalf);
+        const { text, seamDup } = (fwd.seamDup === 1 && rev.seamDup !== 1) ? rev : fwd;
         // (Item 8, pre-split guard) The pre-split path is where the
         // decoder is most likely to hallucinate (glyphs too small to
         // read), so it gets the same quality checks as the ceiling
