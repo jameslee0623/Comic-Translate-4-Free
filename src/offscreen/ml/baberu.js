@@ -323,15 +323,21 @@ function bandStats(frac) {
 // end = dark text). Percentiles, not the global min/max: a single dark
 // pixel anywhere (a 1px border, a black speck) would drag a min/max
 // midpoint to ~127.5 and defeat the retry on exactly the realistic crops
-// that always contain black. The range gate (>= 32) keeps blank or merely
-// noisy crops unmeasured: a uniform crop has range 0, JPEG noise in a flat
-// area far less than 32, while faint glyphs at 200 on white span 55. The
+// that always contain black. The range gate (>= 20, on the percentile
+// range) keeps blank or merely noisy crops unmeasured: a uniform crop
+// has range 0, JPEG noise in a flat area far less than 20, while faint
+// glyphs at 230 on white span 25 (faded print / light pencil at contrast
+// 25 is plausible real input). The old gate (>= 32 on the GLOBAL range)
+// excluded exactly that, and the global range was itself noise-sensitive:
+// a few JPEG-noise pixels could push it over 32 and trigger a retry
+// whose midpoint was then set by noise extremes. Percentiles are robust
+// to both.
 // retry is kept only if it actually finds a band; otherwise the first
 // measurement stands. A retry whose bands merge into a blob spanning
 // most of an axis (dense background texture counted as ink) is discarded
 // instead — see bandStats. Returns { h, w, direction, profiles } with
 // nulls when unmeasurable, as before.
-const FAINT_RANGE_MIN = 32;
+const FAINT_RANGE_MIN = 20;
 function measureCrop(rgba, w, h) {
   const read = (profiles) => {
     const row = profiles.total ? bandStats(profiles.rowFrac) : { glyph: null, coverage: 0, maxFrac: 0, count: 0 };
