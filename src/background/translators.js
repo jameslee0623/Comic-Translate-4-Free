@@ -185,12 +185,33 @@ function remainingMs(deadlineAt) {
 // present and is not JSON, the body is a block/error page, not a reply.
 // When the header is absent, still try to parse and report a parse failure
 // as an unreadable reply rather than a bare SyntaxError.
-async function readJsonChecked(resp, backend) {
+// 2.4.37 (H1-LOW-2): a response body read is unbounded — fetch's own
+// timeout only covers the headers, so a trickling/hung body could push
+// the total past the 60s backstop. Race the read against the remaining
+// budget, so the caller-visible wait stays bounded and a body that
+// outlives the budget fails instead of stalling the run. A null
+// deadline means no bound (the old behaviour). The timeout error
+// carries .bodyTimedOut so callers that treat a body read as
+// best-effort (error bodies) can tell it from a read error.
+async function readBodyBudgeted(resp, deadlineAt) {
+  const rem = remainingMs(deadlineAt);
+  if (!Number.isFinite(rem)) return resp.text();
+  if (rem <= 0) throw Object.assign(new Error('response body timed out'), { bodyTimedOut: true });
+  return await Promise.race([
+    resp.text(),
+    new Promise((_, rej) => setTimeout(() => rej(Object.assign(new Error('response body timed out'), { bodyTimedOut: true })), rem)),
+  ]);
+}
+
+async function readJsonChecked(resp, backend, deadlineAt) {
   const ct = (() => { try { return resp.headers && resp.headers.get ? resp.headers.get('Content-Type') : null; } catch { return null; } })();
   if (ct != null && !/json/i.test(String(ct))) {
     throw new Error(`${backend}: unreadable reply (HTTP 200, not JSON — likely a block page)`);
   }
-  const text = await resp.text().catch(() => '');
+  const text = await readBodyBudgeted(resp, deadlineAt).catch((e) => {
+    if (e && e.bodyTimedOut) throw e;
+    return '';
+  });
   try { return JSON.parse(text); }
   catch { throw new Error(`${backend}: unreadable reply (HTTP 200, not JSON — likely a block page)`); }
 }
@@ -595,7 +616,7 @@ async function googleRequest(url, parse, signal, deadlineAt) {
   }
   if (!resp) throw lastErr || new Error('google translate: network error — no response');
   if (!resp.ok) {
-    const body = await resp.text().catch(() => '');
+    const body = await readBodyBudgeted(resp, deadlineAt).catch(() => '');
     const slice = body.slice(0, 160);
     if (resp.status === 429) {
       throw new Error(`google translate: HTTP 429 after retries (unofficial endpoint — Google is rate-limiting right now; wait a few minutes)${slice ? ' — ' + slice : ''}`);
@@ -607,7 +628,7 @@ async function googleRequest(url, parse, signal, deadlineAt) {
     // 400 / 414: the request itself is the problem, not the server.
     throw new Error(`${mapped || `google translate: HTTP ${resp.status} after retries`}${slice ? ' — ' + slice : ''}`);
   }
-  const data = await readJsonChecked(resp, 'google translate');
+  const data = await readJsonChecked(resp, 'google translate', deadlineAt);
   return parse(data);
 }
 
@@ -844,7 +865,9 @@ async function gemini(texts, settings, signal, deadlineAt, promptOverride = null
     if (resp && !resp.ok) {
       // Read the error body once per attempt: it carries the status,
       // the RetryInfo/QuotaFailure details and the message tail.
-      lastBodyText = await resp.text().catch(() => '');
+      // Bounded by the remaining budget (readBodyBudgeted): a trickling
+      // error body must not stall the retry loop past the deadline.
+      lastBodyText = await readBodyBudgeted(resp, deadlineAt).catch(() => '');
       lastParsed = parseErrorBody(lastBodyText);
       if (status === 429) {
         // Daily quota vs per-minute throttle: QuotaFailure.violations[]
@@ -940,7 +963,7 @@ async function gemini(texts, settings, signal, deadlineAt, promptOverride = null
     const slice = (msg || lastBodyText).slice(0, 160);
     throw new Error(`${mapped || `gemini: HTTP ${resp.status} after retries`}${statusWord ? ` (${statusWord})` : ''}${lastParsed && lastParsed.status ? ` (${lastParsed.status})` : ''}${slice ? ' — ' + slice : ''}`);
   }
-  const bodyText = await resp.text();
+  const bodyText = await readBodyBudgeted(resp, deadlineAt);
   // usageMetadata (prompt/output tokens) is diagnostic only — log it
   // when the free tier returns it; never fail on its absence.
   try {
