@@ -2225,8 +2225,20 @@ const MODEL_NETWORK_BACKOFF_MS = 30000;
 
 // Permanent download failures (model-specs.js throws these verbatim):
 // the file is gone from Hugging Face, so no retry in this run will help.
+// The SHA-256 "twice" failure is permanent too: downloadFileToIdb
+// re-fetched the whole file twice inside one call and the bytes on the
+// server mismatched the pinned hash both times — a transient corruption
+// would not survive a full re-fetch, so a restart of the call cannot
+// help. Classifying it here makes modelRestartDecision give up at once
+// and downloadAllMissingModels record a permanent give-up, so a wrong
+// pinned hash costs at most the 2 downloads inside that one call
+// instead of 4 calls x 2. The single-mismatch error (no "twice") stays
+// non-permanent: the in-function retry after it is what proves whether
+// the mismatch is deterministic.
 function isPermanentModelDownloadError(text) {
-  return typeof text === 'string' && text.includes('model file not found on Hugging Face');
+  if (typeof text !== 'string') return false;
+  if (text.includes('model file not found on Hugging Face')) return true;
+  return /SHA-256 mismatch.*twice/.test(text);
 }
 // Transient server-side failures: 429 (rate-limited) or 5xx. The
 // in-function wait already ran inside downloadFileToIdb; the SW must not
@@ -2758,7 +2770,19 @@ async function modelWatchdogTick() {
       // ticks for hours, so 3 stalls spread over a day with progress
       // between them must not strand the file. Only consecutive restarts
       // with no progress in between count toward the cap.
-      if (prev && loaded > prev.loaded) modelWatchdogRestarts.delete(f.id);
+      // 2.4.37 (M2): except when the last recorded error is
+      // deterministic (a permanent failure — e.g. the SHA-256 "twice"
+      // error). A hash-failing download makes full byte progress before
+      // failing, so this reset used to wipe the count every cycle and
+      // the watchdog looped the 2-download cycle forever instead of
+      // giving up. (With that error now classified permanent, the next
+      // decision gives up at once anyway; this guard keeps the count
+      // honest for a deterministic error the decision has not seen
+      // yet. It cannot strand a healthy file: while the error is
+      // recorded, the decision short-circuits on it before the count
+      // is ever consulted.)
+      const lastErr = modelDownloadErrors.get(f.id);
+      if (prev && loaded > prev.loaded && !(lastErr && lastErr.error && isPermanentModelDownloadError(lastErr.error))) modelWatchdogRestarts.delete(f.id);
       modelWatchdogProgress.set(f.id, { loaded, at: Date.now() });
     } else if (Date.now() - prev.at > MODEL_DOWNLOAD_STALL_MS) {
       if (modelDownloadGaveUp.has(f.id)) continue;
