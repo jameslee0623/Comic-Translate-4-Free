@@ -735,10 +735,35 @@ export class BaberuOCR {
         // No guard baseline here (no single pass ran — item 21): the
         // stitched halves are the result. seamDup is measured but has
         // nothing to compare against on this path.
-        const { text } = stitchHalves(rightFirst ? rb.text : ra.text, rightFirst ? ra.text : rb.text);
+        const firstHalf = rightFirst ? rb.text : ra.text;
+        const secondHalf = rightFirst ? ra.text : rb.text;
+        const { text, seamDup } = stitchHalves(firstHalf, secondHalf);
+        // (Item 8, pre-split guard) The pre-split path is where the
+        // decoder is most likely to hallucinate (glyphs too small to
+        // read), so it gets the same quality checks as the ceiling
+        // path, minus the baseline it has none of — reusing the same
+        // helpers (hasRepeatLoop; the seam measurement stitchHalves
+        // already returns). A genuine split re-reads its 30%-of-axis
+        // seam (2 x 15% overlap), so long halves that share nothing
+        // at the seam did not read the same crop; a repeat loop is a
+        // degenerate decode either way. Either failure rejects the
+        // split: there is no single-pass text to fall back to (item
+        // 21), so '' says honestly that no usable read exists, rather
+        // than returning hallucinated text for translation. The seam
+        // check only fires when both halves are >= 40 chars — below
+        // that there is too little text to judge a seam (a genuine
+        // 40-char half re-reads ~18 chars of seam, well above the
+        // 8-char approxSeamDup floor), and short splits keep the old
+        // behaviour. A rejected child returns '' to its parent, which
+        // then stitches the surviving half (short-half exemption), so
+        // a bad subtree does not poison a good sibling.
+        const noSeamAgreement = seamDup === 1 && firstHalf.length >= 40 && secondHalf.length >= 40;
         // 'limit' means some piece ran into the MAX_NEW_TOKENS safety cap
         // without EOS — a degenerate (looping) output, worth flagging.
         const stopped = (ra.stopped === 'limit' || rb.stopped === 'limit') ? 'limit' : 'eos';
+        if (hasRepeatLoop(text) || noSeamAgreement) {
+          return { text: '', chunks: ra.chunks + rb.chunks, hitCeiling: ra.hitCeiling || rb.hitCeiling, firstPass: '', stopped };
+        }
         return { text, chunks: ra.chunks + rb.chunks, hitCeiling: ra.hitCeiling || rb.hitCeiling, firstPass: '', stopped };
       }
     }
