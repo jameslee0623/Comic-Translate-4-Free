@@ -123,8 +123,35 @@ function hex(buf) {
 // keys; a picture that differed only in alpha would miss, never
 // false-hit. No canvas needed, so this works in the service worker, the
 // offscreen document, and workers.
+//
+// 2.4.36 (L7 / item 15): one digest per image per run. The same rgba
+// used to be digested up to 3 times per run — lookupPageCache digested
+// once for the Tier-1 key and again for the legacy key, and
+// writePageCache digested a third time for Tier-1 — ~225ms worst case
+// of redundant hashing. The digest is now memoized per rgba object
+// (WeakMap). Keying on the object is safe here because a changed image
+// is always a new array in this codebase: every capture/resize/crop
+// allocates a fresh Uint8ClampedArray, and nothing writes into the
+// run's rgba in place (the pipeline only reads it; inpaint works on a
+// copy), so the same object always means the same bytes and a new
+// image can never hit an old entry. The WeakMap entry dies with the
+// array, so nothing stale survives into the next run. The in-flight
+// promise is cached too, so concurrent callers share one digest, and a
+// failed digest is evicted, never cached.
+const digestCache = new WeakMap();
 export async function contentDigest(rgba) {
-  return hex(await crypto.subtle.digest('SHA-256', rgba));
+  // WeakMap keys must be objects; a non-object input (never passed by
+  // the callers above) digests uncached rather than throwing.
+  if (!rgba || (typeof rgba !== 'object' && typeof rgba !== 'function')) {
+    return hex(await crypto.subtle.digest('SHA-256', rgba));
+  }
+  let cached = digestCache.get(rgba);
+  if (!cached) {
+    cached = (async () => hex(await crypto.subtle.digest('SHA-256', rgba)))();
+    digestCache.set(rgba, cached);
+    cached.catch(() => { if (digestCache.get(rgba) === cached) digestCache.delete(rgba); });
+  }
+  return cached;
 }
 
 export async function buildCacheKey(rgba, w, h, settings) {
