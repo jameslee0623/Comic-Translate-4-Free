@@ -634,7 +634,9 @@ $('targetLang').onchange = e => saveLang('targetLang', e.target.value);
 
 // Sync with the Settings page (and any other settings writer): re-render when
 // settings change elsewhere. Our own writes echo back through here too, but
-// refreshSettings() only reads, so re-running it is harmless.
+// refreshSettings() only writes when the stored flag mismatches the real
+// permission — and that write converges after one extra pass — so re-running
+// it is harmless.
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'local' && changes.settings) refreshSettings().catch(() => {});
 });
