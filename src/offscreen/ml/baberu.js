@@ -338,16 +338,93 @@ function stackAxisFor(rgba, w, h, lang, forced) {
 // therefore fall through to the conservative space-join below.
 const overlapNorm = s => s.toUpperCase().replace(/\s+/g, ' ');
 
+// Levenshtein edit distance (two-row DP). Used only on short strings
+// (<= 40 chars) for the seam-overlap measurement below.
+function editDistance(a, b) {
+  let prev = new Array(b.length + 1), cur = new Array(b.length + 1);
+  for (let j = 0; j <= b.length; j++) prev[j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    cur[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+    const t = prev; prev = cur; cur = t;
+  }
+  return prev[b.length];
+}
+
+// Largest k (8..40) such that the last k chars of `a` and the first k chars
+// of `b` are the same text re-read (edit distance within 10% — two reads
+// of the same seam differ by OCR noise, a few chars, not a rewrite).
+// 0 when the seam windows share no such overlap. The 8-char floor is
+// above chance matches of common short words; the 40-char cap is the
+// seam window. This MEASURES the duplicated seam for the guard; it never
+// splices — dropping an unaligned copy could lose text or misorder it
+// (e.g. B starts "the quick brown fox" while A ends "quick brown fox":
+// the "the" belongs before the match, so neither copy is safely droppable).
+function approxSeamDup(a, b) {
+  const A = overlapNorm(a.slice(-40)), B = overlapNorm(b.slice(0, 40));
+  const maxK = Math.min(A.length, B.length, 40);
+  for (let k = maxK; k >= 8; k--) {
+    if (editDistance(A.slice(-k), B.slice(0, k)) <= Math.max(1, Math.floor(k / 10))) return k;
+  }
+  return 0;
+}
+
 // Join two chunk texts, dropping the run the overlapping crops read twice.
 // Conservative: only removes a >=3-char exact (normalised) overlap; if the two
 // crops read the seam differently it keeps both copies rather than losing text.
-function overlapJoin(a, b) {
-  const A = a.replace(/\s+$/, ''), B = b.replace(/^\s+/, '');
+// Returns { text, seamDup }: `seamDup` counts the duplicated seam chars
+// still in `text`, plus the space the join adds when it space-joins, so
+// text.length - seamDup is the split's non-duplicated content length. It is
+// 0 when the exact overlap was removed (no duplication, no space added).
+// The guard discounts seamDup instead of counting duplicated chars as new
+// content — the old length-only guard rewarded exactly that inflation.
+export function stitchHalves(first, second) {
+  const A = first.replace(/\s+$/, ''), B = second.replace(/^\s+/, '');
   const max = Math.min(A.length, B.length, 40);
   for (let n = max; n >= 3; n--) {
-    if (overlapNorm(A.slice(-n)) === overlapNorm(B.slice(0, n))) return A + B.slice(n);
+    if (overlapNorm(A.slice(-n)) === overlapNorm(B.slice(0, n))) {
+      return { text: A + B.slice(n), seamDup: 0 };
+    }
   }
-  return A + ' ' + B;
+  return { text: A + ' ' + B, seamDup: approxSeamDup(A, B) + 1 };
+}
+
+// Fraction of `needle`'s 5-char runs (normalised) that appear in
+// `haystack`. A genuine re-read of the same crop agrees with the first
+// pass on most 5-char runs — only OCR noise differs — while an unrelated
+// hallucination shares only chance short runs. 5 chars is shorter than a
+// word (noise breaks only nearby runs) but long enough that chance matches
+// are rare.
+export function shingleContainment(needle, haystack, n = 5) {
+  const nn = overlapNorm(needle), hh = overlapNorm(haystack);
+  if (nn.length < n) return nn.length === 0 || hh.includes(nn) ? 1 : 0;
+  const seen = new Set();
+  for (let i = 0; i + n <= hh.length; i++) seen.add(hh.slice(i, i + n));
+  let hit = 0, total = 0;
+  for (let i = 0; i + n <= nn.length; i++) { total++; if (seen.has(nn.slice(i, i + n))) hit++; }
+  return total ? hit / total : 0;
+}
+
+// The split must keep at least half the first pass's 5-char runs: a
+// genuine re-read keeps ~3/4 or more, an unrelated hallucination ~1/5 or
+// less. 0.5 sits between, with margin on both sides.
+const PRESERVE_MIN = 0.5;
+
+// A 12-char phrase occurring 3+ times: the decoder's own repetition caps
+// (12 identical content ids, 16 identical symbols) already suppress
+// single-token loops, so a longer phrase looping 3 times is a degenerate
+// decode, not dialogue.
+export function hasRepeatLoop(text) {
+  const n = 12;
+  if (text.length < n * 3) return false;
+  for (let i = 0; i + n <= text.length; i++) {
+    const sub = text.slice(i, i + n);
+    let count = 0, pos = -1;
+    while ((pos = text.indexOf(sub, pos + 1)) !== -1) { if (++count >= 3) return true; }
+  }
+  return false;
 }
 
 // Split a crop into two overlapping halves along `ax`, in storage order
@@ -648,7 +725,10 @@ export class BaberuOCR {
         // Only an x-split of Japanese reads right-to-left.
         const halvesLang = lang === 'auto' ? (detectBlockLang(ra.text + ' ' + rb.text) || 'ja') : lang;
         const rightFirst = ax === 'x' && halvesLang === 'ja';
-        const text = rightFirst ? overlapJoin(rb.text, ra.text) : overlapJoin(ra.text, rb.text);
+        // No guard baseline here (no single pass ran — item 21): the
+        // stitched halves are the result. seamDup is measured but has
+        // nothing to compare against on this path.
+        const { text } = stitchHalves(rightFirst ? rb.text : ra.text, rightFirst ? ra.text : rb.text);
         // 'limit' means some piece ran into the MAX_NEW_TOKENS safety cap
         // without EOS — a degenerate (looping) output, worth flagging.
         const stopped = (ra.stopped === 'limit' || rb.stopped === 'limit') ? 'limit' : 'eos';
@@ -682,10 +762,18 @@ export class BaberuOCR {
     if (shouldAbort && shouldAbort()) throw new Error('cancelled');
     const ra = await this.ocrChunked(a.rgba, a.w, a.h, { lang: effLang, axis: ax, shouldAbort, depth: depth + 1 });
     const rb = await this.ocrChunked(b.rgba, b.w, b.h, { lang: effLang, axis: ax, shouldAbort, depth: depth + 1 });
-    const text = rightFirst ? overlapJoin(rb.text, ra.text) : overlapJoin(ra.text, rb.text);
-    // Splitting must not lose text: if the stitched result isn't longer than the
-    // clipped single-pass decode, keep the simpler result.
-    if (text.length <= first.text.length) return plain;
+    const { text, seamDup } = stitchHalves(rightFirst ? rb.text : ra.text, rightFirst ? ra.text : rb.text);
+    // (Item 8) The split must EARN its place against the first pass — the
+    // old length-only guard (split longer than first) rewarded the worst
+    // failure mode: a hallucinated split is always longer, and a duplicated
+    // seam inflates length. Now the split must (a) beat the first pass on
+    // NEW content — duplicated seam chars (seamDup) don't count, (b)
+    // preserve at least half the first pass's content — a genuine re-read
+    // agrees with the clipped first pass, a hallucination doesn't, and
+    // (c) not loop a phrase. Any failure keeps the clipped-but-correct
+    // first pass.
+    const preservesFirst = shingleContainment(first.text, text) >= PRESERVE_MIN;
+    if (text.length - seamDup <= first.text.length || !preservesFirst || hasRepeatLoop(text)) return plain;
     // 'limit' means some piece ran into the MAX_NEW_TOKENS safety cap without
     // EOS — a degenerate (looping) output, worth flagging in the panel.
     const stopped = (ra.stopped === 'limit' || rb.stopped === 'limit') ? 'limit' : 'eos';
