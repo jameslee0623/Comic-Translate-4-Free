@@ -6370,15 +6370,28 @@ async function fallbackCaptureViaTab(origTabId, imageUrl, quiet) {
   // picture into a normal tab — the image URL can be signed or
   // identifying, and a normal tab would keep it in history. Match the
   // source tab: an incognito source gets an incognito fallback tab.
-  // A live tab the extension runs in is always inspectable via
-  // tabs.get (the pipeline already messages it), so tabs.get only fails
-  // when the tab is gone — and then the run fails downstream anyway
-  // (its render target is gone), so proceeding as before is safe there.
+  // 2.4.36: fail closed when the source tab cannot be inspected. The
+  // old code proceeded as non-incognito on a tabs.get failure, on the
+  // theory that tabs.get only fails when the tab is gone and the run
+  // fails downstream anyway — but the fallback tab opens BEFORE that
+  // downstream failure, and tabs.get can fail transiently on a live
+  // incognito tab, so a signed or identifying image URL could have
+  // landed in a normal tab's history. Treating an uninspectable source
+  // as incognito is not a safe alternative either: an incognito tab has
+  // no session cookies, so a normal-tab picture behind a signed URL
+  // would fail to load there. Refuse instead: the throw below fails
+  // the capture with a logged error at every caller (pre-translate
+  // skips with a diag line, the auto 403 fallback logs the reason and
+  // records the image failed, the manual send keeps its 403 pill) —
+  // never a hang, never a silent skip.
   let sourceIncognito = false;
   try {
     const srcTab = await chrome.tabs.get(origTabId);
     sourceIncognito = !!srcTab.incognito;
-  } catch { /* tab gone — proceed as before; the run fails downstream */ }
+  } catch (e) {
+    diagPush('Background tab read refused: could not inspect the source tab (tabs.get failed) — refusing to open the image in a normal tab in case the source is incognito: ' + String((e && e.message) || e).slice(0, 120));
+    throw new Error('could not inspect the source tab — refusing the background-tab read in case the source is incognito');
+  }
   const notice = (text, sticky) =>
     chrome.tabs.sendMessage(origTabId, { type: MSG.PILL_NOTICE, text, sticky }).catch(() => {});
   // Quiet mode (pre-translate): the job runs in the background, so no pill
