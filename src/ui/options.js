@@ -24,9 +24,20 @@ let lastSettings = {};
 
 // --- auto-save: every change persists within ~0.4s, no Save button ---
 let saveTimer = null;
+function showSaveError(e) {
+  // A settings write failed: say so in the page error line instead of
+  // flashing "Saved ✓" or failing silently (2.4.35 Tier 1). The #error
+  // line is cleared again by the next successful save (flashSaved).
+  const msg = 'Could not save settings: ' + String((e && e.message) || e).slice(0, 120);
+  try { console.error('[ct] options save failed:', e); } catch {}
+  const el = $('error');
+  if (el) el.textContent = msg;
+}
 function flashSaved() {
   const el = $('saved');
   el.style.opacity = 1;
+  const errEl = $('error');
+  if (errEl) errEl.textContent = '';
   clearTimeout(flashSaved.t);
   flashSaved.t = setTimeout(() => { el.style.opacity = 0; }, 1200);
 }
@@ -36,8 +47,10 @@ function autoSave() {
   saveTimer = setTimeout(async () => {
     const s = collect();
     if (!s) return; // invalid numerics — field is red, don't save or flash
-    await persistSettings(s);
-    flashSaved();
+    try {
+      await persistSettings(s);
+      flashSaved();
+    } catch (e) { showSaveError(e); }
   }, 400);
 }
 function saveNow() {
@@ -45,7 +58,10 @@ function saveNow() {
   clearTimeout(saveTimer);
   const s = collect();
   if (!s) return Promise.resolve(); // invalid — don't save or flash
-  return persistSettings(s).then(flashSaved);
+  // Surface a failed write via showSaveError and resolve anyway: callers
+  // are fire-and-forget event handlers, and a rejection here would be an
+  // unhandled rejection with no error shown.
+  return persistSettings(s).then(flashSaved).catch(showSaveError);
 }
 
 // Flush any pending debounced save if the page is closed before the timer fires.
@@ -205,7 +221,10 @@ async function load() {
       const fresh = await getSettings();
       const next = { ...(fresh || {}), allowAllSites: has };
       lastSettings = next;
-      await persistSettings(next);
+      // A failed reconcile write is surfaced, not swallowed by the
+      // permissions catch below — the switch would otherwise show a value
+      // storage does not hold.
+      await persistSettings(next).catch(showSaveError);
     }
   } catch { /* permissions API unavailable — leave storage alone */ }
   refreshModels();
@@ -234,7 +253,7 @@ async function load() {
   const resetGeminiBtn = $('resetGeminiSetup');
   if (resetGeminiBtn) resetGeminiBtn.onclick = async () => {
     const s = collect();
-    if (s) { s.geminiSetupDismissed = false; lastSettings = s; await persistSettings(s).catch(() => {}); }
+    if (s) { s.geminiSetupDismissed = false; lastSettings = s; await persistSettings(s).catch(showSaveError); }
     const old = resetGeminiBtn.textContent;
     resetGeminiBtn.textContent = 'Reset ✓';
     setTimeout(() => { resetGeminiBtn.textContent = old; }, 1500);
@@ -270,8 +289,25 @@ async function load() {
 }
 
 // All settings writes go through here.
+// (2.4.35 Tier 1) Two fixes over the old raw `chrome.storage.local.set`:
+//  1. Serialized through updateSettings()'s write chain, so a save can no
+//     longer race — and lose to — a concurrent field write (e.g. a Pro
+//     activation) from this same page context.
+//  2. Pro-managed fields are NEVER written from a form snapshot: collect()
+//     spreads lastSettings, which predates any activation that happened
+//     since the form loaded, so a debounced autoSave firing after an
+//     activation used to revert proActive to false from the stale
+//     snapshot — after the UI already showed "Pro activated". Those
+//     fields are written only by pro.js; a save here preserves whatever
+//     storage currently holds for them (updateSettings merges the patch
+//     over a fresh read).
+// The returned promise rejects on a write failure — callers must surface
+// it (showSaveError), never swallow it.
+const PRO_MANAGED_KEYS = ['proLicenseKey', 'proInstanceId', 'proActive', 'proLastCheck', 'proLastErrorAt'];
 function persistSettings(s) {
-  return chrome.storage.local.set({ settings: s });
+  const patch = { ...s };
+  for (const k of PRO_MANAGED_KEYS) delete patch[k];
+  return updateSettings(patch);
 }
 
 // Pro (freemium): status line, today's usage, license activation.
@@ -337,6 +373,12 @@ async function refreshPro() {
 $('proActivate').onclick = async () => {
   const btn = $('proActivate'), resultEl = $('proResult');
   const key = ($('proKey') || {}).value || '';
+  // Cancel any pending debounced autoSave first (2.4.35 Tier 1): its
+  // collect() snapshot predates the activation, so letting it fire
+  // afterwards would save stale form state over the fresh activation.
+  // (persistSettings also strips Pro fields now, so even a save that
+  // does slip through cannot revert proActive — this is the second guard.)
+  clearTimeout(saveTimer);
   // Like the Gemini connection check: disable the button while checking,
   // show the checking state, then the result.
   if (btn) btn.disabled = true;
@@ -347,19 +389,29 @@ $('proActivate').onclick = async () => {
       resultEl.className = 'check-result ' + (r.ok ? 'ok' : 'err');
       resultEl.textContent = r.ok ? '✓ ' + (ctMsg('pro_activated') || 'Pro activated') : '✗ ' + (r.error || (ctMsg('pro_activation_failed') || 'activation failed'));
     }
-    if (r.ok) { $('proKey').value = ''; refreshPro(); }
+    if (r.ok) {
+      $('proKey').value = '';
+      // Refresh lastSettings from storage so the next autoSave's
+      // collect() starts from the activated state, not the pre-activation
+      // snapshot (the storage onChanged echo does this too; read it
+      // explicitly so the order here does not depend on listener timing).
+      lastSettings = await getSettings().catch(() => lastSettings);
+      refreshPro();
+    }
   } finally { if (btn) btn.disabled = false; }
 };
 $('proDeactivate').onclick = async () => {
   const resultEl = $('proResult');
   const s = await getSettings().catch(() => ({}));
   const r = await deactivateProLicense(s);
-  // deactivateProLicense always clears locally, but returns warned when
-  // Dodo could not confirm the seat was freed — show that warning instead
-  // of a plain success, so the user knows the 2-device limit may still
-  // count the seat.
+  // deactivateProLicense clears locally, but returns warned when Dodo
+  // could not confirm the seat was freed — show that warning instead of
+  // a plain success, so the user knows the 2-device limit may still
+  // count the seat. When the local clear itself failed (r.ok false) the
+  // license is still stored, so report the failure, not a deactivation.
   if (resultEl) {
-    if (r && r.warned) { resultEl.className = 'check-result'; resultEl.textContent = r.warned; }
+    if (r && r.ok === false) { resultEl.className = 'check-result err'; resultEl.textContent = '✗ ' + (r.error || 'deactivation failed'); }
+    else if (r && r.warned) { resultEl.className = 'check-result'; resultEl.textContent = r.warned; }
     else { resultEl.className = 'check-result ok'; resultEl.textContent = ctMsg('pro_deactivated') || 'Pro deactivated'; }
   }
   refreshPro();
@@ -475,7 +527,7 @@ $('geminiSetupClose').onclick = hideGeminiSetupModal;
 $('geminiSetupModal').onclick = e => { if (e.target === $('geminiSetupModal')) hideGeminiSetupModal(); };
 $('geminiSetupDismiss').onclick = async () => {
   const s = collect();
-  if (s) { s.geminiSetupDismissed = true; lastSettings = s; await persistSettings(s); }
+  if (s) { s.geminiSetupDismissed = true; lastSettings = s; await persistSettings(s).catch(showSaveError); }
   hideGeminiSetupModal();
 };
 // Picking Gemini with no key shows the setup steps (programmatic .value
@@ -509,7 +561,10 @@ $('checkLmStudio').onclick = async () => {
   const btn = $('checkLmStudio'), out = $('lmStudioResult');
   btn.disabled = true; out.className = 'check-result'; out.textContent = checkingText();
   try {
-    await persistSettings(collect());
+    // A failed save must not run the check against stale values, and must
+    // not fall through to the finally with no result shown (2.4.35 Tier 1).
+    try { await persistSettings(collect()); }
+    catch (e) { setCheckResult(out, { ok: false, error: 'could not save settings: ' + String((e && e.message) || e).slice(0, 100) }); return; }
     const r = await Promise.race([
       chrome.runtime.sendMessage({ type: 'ct/check-lmstudio' }),
       new Promise((_, rej) => setTimeout(() => rej(new Error('check timed out after 15s — the background may be busy; try again')), 15000)),
@@ -525,7 +580,8 @@ $('checkGemini').onclick = async () => {
   const btn = $('checkGemini'), out = $('geminiResult');
   btn.disabled = true; out.className = 'check-result'; out.textContent = checkingText();
   try {
-    await persistSettings(collect());
+    try { await persistSettings(collect()); }
+    catch (e) { setCheckResult(out, { ok: false, error: 'could not save settings: ' + String((e && e.message) || e).slice(0, 100) }); return; }
     const r = await Promise.race([
       chrome.runtime.sendMessage({ type: 'ct/check-gemini' }),
       new Promise((_, rej) => setTimeout(() => rej(new Error('check timed out after 15s — the background may be busy; try again')), 15000)),
