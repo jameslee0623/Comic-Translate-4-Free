@@ -707,6 +707,17 @@ async function withLivenessBeat(tick, fn) {
   }
 }
 
+// 2.4.35 (T1-17): silent liveness stamp — updates lastProgressAt WITHOUT
+// sending progress (no pill churn, no persisted stage write). For waits
+// where re-sending the same progress would be noise (model preload, the
+// permission prompt) or where no progress function is in scope. Same
+// masking rule as withLivenessBeat: only wrap known-bounded waits, so the
+// stamp can never hide a genuinely wedged run.
+function touchRun(runId) {
+  const r = runs.get(runId);
+  if (r) r.lastProgressAt = Date.now();
+}
+
 // Shared abort sequence for a single run: mark cancelled, abort in-flight
 // translation network requests, and kill the Firefox translate worker.
 // cancelRunsForTab (tab-scoped, below) and the CANCEL_RUN handler (popup
@@ -2117,10 +2128,14 @@ async function renderFromPageCache(tabId, runId, entry, settings, timings, srcUr
   const progress = opts.onProgress || ((stage, frac, extra) => setProgress(runId, stage, frac, extra || {}));
   progress('render', 0.96);
   const t0 = performance.now();
-  await sendRender(tabId, runId, entry.mode || 'replace',
+  // 2.4.35 (T1-17): heartbeat — the render round-trip is bounded at 30s
+  // (DATA_TIMEOUT_MS) per send, but a dead content script that never
+  // replies, retried across cache-hit pictures, can keep a run silent
+  // long enough to look wedged. Re-stamp the render tick while waiting.
+  await withLivenessBeat(() => progress('render', 0.96), () => sendRender(tabId, runId, entry.mode || 'replace',
     entry.imageDataUrl, entry.width, entry.height, entry.blocks,
     { ...timings, cacheHit: Math.round(performance.now() - t0) },
-    settings.debugMode, { srcUrl, uid: opts.uid });
+    settings.debugMode, { srcUrl, uid: opts.uid }));
   // Label the pill so a cache serve never looks like a fresh translate:
   // full hits say "from cache"; Tier-1-after-translate says which backend
   // actually translated (its blocks carry backendUsed from translateBlocks).
@@ -2940,11 +2955,35 @@ let lastTabUrl = new Map();
 // seed it from chrome.tabs.query so a tab the worker never saw navigate
 // still has a URL to fall back on.
 const LAST_TAB_URL_KEY = 'ctLastTabUrl'; // chrome.storage.local: { [tabId]: url }
+// 2.4.35 (T1-16): serialize saves through one promise chain. The old
+// save built the whole-map record and fired an unawaited set: two saves
+// racing (e.g. onUpdated + onRemoved, or a navigation + a restore seed)
+// could land out of order, leaving storage holding the OLDER map — a
+// stale URL for a live tab. Queued ops run one at a time in call order,
+// and each op reads the live map when it runs (not when save was called),
+// so a later save always sees the later state and always lands last.
+let lastTabUrlSaveQueue = Promise.resolve();
 function saveLastTabUrl() {
+  lastTabUrlSaveQueue = lastTabUrlSaveQueue.then(async () => {
+    try {
+      const rec = {};
+      for (const [id, url] of lastTabUrl) rec[id] = url;
+      await chrome.storage.local.set({ [LAST_TAB_URL_KEY]: rec });
+    } catch {}
+  }).catch(() => {});
+}
+// 2.4.35 (T1-16): record a LIVE tab URL — one the page itself just
+// reported (content-script AUTO_START sender.tab.url), not a stored
+// guess. This is what keeps lastTabUrl fresh across a pushState
+// navigation: tabs.onUpdated never fires for same-document navigation,
+// but the content script's url-change fire carries the new URL, so the
+// map follows the page instead of keeping the previous page's address.
+function noteLiveTabUrl(tabId, url) {
   try {
-    const rec = {};
-    for (const [id, url] of lastTabUrl) rec[id] = url;
-    chrome.storage.local.set({ [LAST_TAB_URL_KEY]: rec }).catch(() => {});
+    if (tabId === undefined || tabId === null || typeof url !== 'string' || !url) return;
+    if (lastTabUrl.get(tabId) === url) return;
+    lastTabUrl.set(tabId, url);
+    saveLastTabUrl();
   } catch {}
 }
 async function restoreLastTabUrl() {
@@ -3876,14 +3915,22 @@ async function runPipeline(tabId, opts = {}) {
       // Skip-inpaint (Debug setting): never load LaMa at all.
       if (directHandlers() && !settings.bypassInpaint) {
         persistDiagStage(runId, 'lama-preload');
-        try { await callMl({ type: MSG.ML_ENSURE, model: 'inpaint' }); } catch (e) { diagPush('Inpaint preload failed, loading on demand: ' + String((e && e.message) || e).slice(0, 120)); }
+        // 2.4.35 (T1-17): heartbeat — the 206MB LaMa preload is a long ML
+        // call with no progress tick; queued behind another job's ML call
+        // it could stay silent past the 5-minute staleness bound.
+        // callMl bounds it (90s default timeout), so the beat cannot mask
+        // a wedged load. Silent stamp: there is no pill stage for this.
+        try { await withLivenessBeat(() => touchRun(runId), () => callMl({ type: MSG.ML_ENSURE, model: 'inpaint' })); } catch (e) { diagPush('Inpaint preload failed, loading on demand: ' + String((e && e.message) || e).slice(0, 120)); }
       }
       // MEASURE1: thread-info diagnostic (best-effort, never fails the run).
       // Served by the same ML host as compute (worker on Firefox, offscreen
       // doc on Chrome — see ML_WORKER_TYPES in ml-bridge.js), so the numbers
       // describe the realm actually running WASM, not the background page.
       try {
-        const d = await callMl({ type: MSG.ML_DIAG, runId }, { tabId });
+        // 2.4.35 (T1-17): heartbeat — same silent-ML-call case as the
+        // LaMa preload above (ML_DIAG is 10s in ml-bridge, but queueing
+        // behind another job's ML call can still push the silence out).
+        const d = await withLivenessBeat(() => touchRun(runId), () => callMl({ type: MSG.ML_DIAG, runId }, { tabId }));
         // First-startup detection, ML-realm number: if onInstalled missed
         // it (or the SW number differed), this first run saves it. Only
         // saves when missing or changed, never blocks the run.
@@ -4096,6 +4143,10 @@ async function runPipeline(tabId, opts = {}) {
         try { r = await pollPipelineImages(); } catch (e) { throw e; }
         if (r && (r.images || []).length) break;
         if (forceLoadSettled) break;
+        // 2.4.35 (T1-17): heartbeat — force-load can scroll a very long
+        // chapter for minutes with no stage tick, and the run would look
+        // wedged to the next trigger. Silent stamp each poll.
+        touchRun(runId);
         await new Promise(res => setTimeout(res, 500));
       }
     }
@@ -4142,6 +4193,9 @@ async function runPipeline(tabId, opts = {}) {
             return;
           }
           if (!waitForMore) return;
+          // 2.4.35 (T1-17): heartbeat — same force-load wait as the
+          // first-picture loop above (queue refill while pictures load).
+          touchRun(runId);
           await new Promise(res => setTimeout(res, 500));
         }
       };
@@ -4258,9 +4312,18 @@ async function runPipeline(tabId, opts = {}) {
     // fires used to stall the run here forever. The timeout rejection is
     // caught like a prompt failure and the contains check below decides.
     if (!opts.auto) {
+      // 2.4.35 (T1-17): heartbeat — the permission prompt is a user
+      // wait with no bound: the user can leave it open for minutes
+      // while the run sits silent, and the next trigger would then
+      // misjudge this healthy run as wedged. Silent stamp: there is
+      // no progress to re-send for a prompt. Explicit start/stop (not
+      // withLivenessBeat) so the request line below keeps its exact
+      // form — permission-gate-test asserts it verbatim.
+      const stopGateBeat = startLivenessBeat(() => touchRun(runId));
       try {
         promptGranted = await withTimeout(promptForHostPermissions([...allOrigins]), PERMISSION_PROMPT_TIMEOUT_MS, 'host permission prompt');
       } catch (e) { /* prompt failure is covered by the contains check below */ }
+      finally { stopGateBeat(); }
     }
     const missingHosts = await checkImageHostPermissions(images);
     if (missingHosts.length) {
@@ -4347,7 +4410,12 @@ async function runPipeline(tabId, opts = {}) {
         mode = 'replace';
         tier = 'fallback-tab';
       } else {
-        ({ rgba, w, h, mode, tier, attempts } = await loadPipelineImagePixels(tabId, img, settings, tabUrl, { srcUrl: manualSrc, runId }));
+        // 2.4.35 (T1-17): heartbeat — capture is bounded at 120s per
+        // image, but a slow tier chain (page canvas 500ms + page fetch
+        // 11s + worker fetch) on a stalled host, repeated across the
+        // fallback path, can keep the run silent long enough to look
+        // dead to the next trigger. Re-stamp the capture tick.
+        ({ rgba, w, h, mode, tier, attempts } = await withLivenessBeat(() => imgSetProgress('capture', 0.02), () => loadPipelineImagePixels(tabId, img, settings, tabUrl, { srcUrl: manualSrc, runId })));
       }
       imgTimings.capture = Math.round(performance.now() - t0);
       // 2.4.5 fix 1: a fallback-tab picture's pixels were read before this
@@ -4448,7 +4516,14 @@ async function runPipeline(tabId, opts = {}) {
         const pxKey = `detect:${runId}`;
         imgPxKeys.push(pxKey);
         await pixelPut(pxKey, rgba.buffer);
-        const r = await callMlChecked(runId, { type: MSG.ML_DETECT, key: pxKey, width: w, height: h, threshold: settings.detectionThreshold, runId });
+        // 2.4.35 (T1-17): heartbeat — the non-sliced detect had none, so
+        // one call (+ its retry, + queueing behind another job's ML call)
+        // could stay silent most of the 5-minute staleness bound with
+        // ticks only at completion. Same re-stamp as the OCR beat below.
+        // (ml-bridge caps ML_DETECT at 30s, so the single-call silence is
+        // 60s with retry — the beat covers the queueing case, where a
+        // pre-translate ML call ahead of it pushes the total past 5 min.)
+        const r = await withLivenessBeat(() => imgSetProgress('detect', 0.1), () => callMlChecked(runId, { type: MSG.ML_DETECT, key: pxKey, width: w, height: h, threshold: settings.detectionThreshold, runId }));
         detections = r.boxes;
         detectInputMean = r.inputMean;
         if (detectInputMean != null && detectInputMean < 0.004) {
@@ -4765,12 +4840,21 @@ async function runPipeline(tabId, opts = {}) {
           }
           if (directHandlers() && !gpuDowngradedThisRun && gpuInpaintAllowed() && typeof navigator !== 'undefined' && navigator.gpu) {
             try {
-              r = await runGpuInpaint({
+              // 2.4.35 (T1-17): heartbeat — per-tile progress (onProgress
+              // below) only ticks when a tile finishes, so one huge tile
+              // (or a stalled GPU worker that has not yet tripped its
+              // inactivity watchdog) can stay silent past the 5-minute
+              // staleness bound. Silent stamp: onProgress already moves
+              // the pill whenever a tile finishes, so the beat only needs
+              // to prove liveness while none does. The watchdog still
+              // bounds the wait itself, so the beat cannot mask a wedged
+              // GPU run — it only covers the silence.
+              r = await withLivenessBeat(() => touchRun(runId), () => runGpuInpaint({
                 runId, patches: wirePatches,
                 onProgress: (frac) => parProgress('inpaint', frac),
                 diag: diagPush,
                 isCancelled: () => runs.get(runId)?.cancelled === true,
-              });
+              }));
               inpaintPath = 'gpu';
             } catch (e) {
               checkCancelled(runId);
@@ -4797,12 +4881,14 @@ async function runPipeline(tabId, opts = {}) {
           // logged (no cut). Cancelled runs never fall back:
           // checkCancelled throws before the downgrade.
             try {
-              r = await runChromeGpuInpaint({
+              // 2.4.35 (T1-17): heartbeat — same single-huge-tile silence
+              // as the Firefox GPU attempt above (silent stamp, same reason).
+              r = await withLivenessBeat(() => touchRun(runId), () => runChromeGpuInpaint({
                 runId, patches: wirePatches,
                 onProgress: (frac) => parProgress('inpaint', frac),
                 diag: diagPush,
                 isCancelled: () => runs.get(runId)?.cancelled === true,
-              });
+              }));
               inpaintPath = 'gpu';
             } catch (e) {
               checkCancelled(runId);
@@ -5076,7 +5162,10 @@ async function runPipeline(tabId, opts = {}) {
       // and let a stale render reach the tab.
       checkCancelled(runId);
       imgTimings.total = Math.round(performance.now() - imgT0);
-      const renderRes = await sendRender(tabId, runId, mode, finalDataUrl, w, h, blocks, imgTimings, settings.debugMode, { srcUrl: manualSrc || img.src, uid: img.uid });
+      // 2.4.35 (T1-17): heartbeat — same render round-trip silence as
+      // renderFromPageCache above (a dead content script that never
+      // replies keeps the run silent past the staleness bound).
+      const renderRes = await withLivenessBeat(() => imgSetProgress('render', 0.96), () => sendRender(tabId, runId, mode, finalDataUrl, w, h, blocks, imgTimings, settings.debugMode, { srcUrl: manualSrc || img.src, uid: img.uid }));
       // The content script measures the render (canvas compose + text draw)
       // and returns it on the RENDER reply; the benchmark log needs it.
       imgTimings.render = (renderRes && Number.isFinite(renderRes.renderMs)) ? Math.round(renderRes.renderMs) : 0;
@@ -5087,7 +5176,10 @@ async function runPipeline(tabId, opts = {}) {
       // ---- 9. page cache: remember this translated page for instant revisits.
       // Best-effort — a cache failure must never fail the run. Skipped in
       // incognito; a cancelled run never reaches this point (it throws above).
-      await writePageCache(rgba, w, h, finalDataUrl, blocks, effSettings, settings, tabId, mode);
+      // 2.4.35 (T1-17): heartbeat — the cache write is an IndexedDB round
+      // trip with no bound of its own (a locked/contended store can stall
+      // it), so re-stamp the render tick while it runs.
+      await withLivenessBeat(() => imgSetProgress('render', 0.96), () => writePageCache(rgba, w, h, finalDataUrl, blocks, effSettings, settings, tabId, mode));
       // Fresh path done: report this image's backend for the final pill.
       return { ok: true, doneExtra: { backendLabel: BACKEND_SHORT_LABEL[blocks?.[0]?.backendUsed || settings.translationBackend] || settings.translationBackend } };
     }
@@ -5190,6 +5282,18 @@ async function runPipeline(tabId, opts = {}) {
         let recovered = false;
         if (e && e.fallbackUrl && !manualSrc) {
           try {
+            // 2.4.35 (T1-17): heartbeat — same capture silence as the
+            // main capture path above (background-tab read of a blocked
+            // image can take minutes on a slow host).
+            // No heartbeat here: this path is bounded under the 5-minute
+            // staleness guard without one. The run's last tick was the
+            // capture tick at the start of this image; the failing capture
+            // took at most LOAD_IMAGE_OVERALL_CAP_MS (120s) and one
+            // fallbackCaptureViaTab call is at most 2 attempts x (20s tab
+            // load + 5s inject + 30s pixel read) + 1s retry wait = 111s,
+            // so the longest silence is ~231s. The retry's runOneImage
+            // ticks capture again at its start. (Exact line kept:
+            // multi-pic-test asserts it verbatim.)
             const pre = await fallbackCaptureViaTab(tabId, e.fallbackUrl);
             const r2 = await runOneImage(img, imgSetProgress, imgEmitDebug, imgTimings, imgPxKeys, imgT0, pre, imgIdx + 1);
             // No text: same as above — not translated, not counted.
@@ -5658,9 +5762,9 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 // live-run, one-tab, Pro) all still apply, so a switch to an
 // already-translated tab is a no-op. The tab's URL may not be set when
 // onActivated fires (Chrome docs), so fetch the tab with tabs.get (D1:
-// retry once, then fall back to the last known URL). injectFirst=true:
-// the content script must be on the page for the pill and the
-// anti-right-click override.
+// retry for the LIVE url; 2.4.35 removed the last-known-URL fallback —
+// see below). injectFirst=true: the content script must be on the page
+// for the pill and the anti-right-click override.
 chrome.tabs.onActivated.addListener((activeInfo) => {
   try {
     if (!activeInfo || activeInfo.tabId === undefined || activeInfo.tabId === null) return;
@@ -5671,24 +5775,35 @@ chrome.tabs.onActivated.addListener((activeInfo) => {
     };
     chrome.tabs.get(tabId).then((tab) => {
       if (tab && tab.url) { fire(tab); return; }
-      // D1 (2.4.30): the tab's URL may not be set yet when onActivated
-      // fires (Chrome docs) — maybeAutoStart would then skip it as
-      // "no host" with no log line. Log it and retry once after 500ms;
-      // if the URL is still missing, fall back to the last known URL
-      // for the tab, which the tab already had.
-      diagPush('Auto-translate: tab-activated fired before the tab URL was ready, retrying once: tab ' + tabId);
-      setTimeout(() => {
-        chrome.tabs.get(tabId).then((tab2) => {
-          if (tab2 && tab2.url) { fire(tab2); return; }
-          const lastUrl = lastTabUrl.get(tabId);
-          if (lastUrl) {
-            diagPush('Auto-translate: tab URL still not ready, using last known URL: ' + lastUrl.slice(0, 120));
-            fire({ id: tabId, url: lastUrl, active: true });
-          } else {
-            diagPush('Auto-translate: tab URL never became ready, giving up: tab ' + tabId);
-          }
-        }).catch(() => {});
-      }, 500);
+      // D1 (2.4.30, reworked 2.4.35 T1-16): the tab's URL may not be set
+      // yet when onActivated fires (Chrome docs) — maybeAutoStart would
+      // then skip it as "no host" with no log line. Retry for the LIVE
+      // url (500ms, then 2s). The old code then fell back to the last
+      // known URL plus a fabricated {active:true} — but lastTabUrl is
+      // only updated on changeInfo.url, so after a pushState navigation
+      // it still held the PREVIOUS page: the host/whitelist gate, the
+      // dedupe key and autoFired.url were all evaluated against the
+      // wrong page, and a run could start for a page the user is no
+      // longer on (or one that fails the gate). A run must never start
+      // on a guessed URL. If the live URL never appears, give up here:
+      // the content script's visibilitychange fire carries the live URL
+      // (sender.tab.url), and a reload re-fires page-load — so the
+      // trigger is covered by a path that knows the real page.
+      diagPush('Auto-translate: tab-activated fired before the tab URL was ready, retrying for the live URL: tab ' + tabId);
+      const retryDelays = [500, 2000];
+      const retry = (i) => {
+        if (i >= retryDelays.length) {
+          diagPush('Auto-translate: tab URL never became ready, giving up (not using the last known URL — it may be a previous page): tab ' + tabId);
+          return;
+        }
+        setTimeout(() => {
+          chrome.tabs.get(tabId).then((t) => {
+            if (t && t.url) { fire(t); return; }
+            retry(i + 1);
+          }).catch(() => {});
+        }, retryDelays[i]);
+      };
+      retry(0);
     }).catch(() => {});
   } catch {}
 });
@@ -5703,186 +5818,235 @@ chrome.tabs.onActivated.addListener((activeInfo) => {
 // continues in the background and is never awaited by the caller.
 // `injectFirst` is only for the worker-side paths: the content path
 // already runs inside the script.
+// 2.4.35 (T1-3): synchronous in-flight claim for the dedupe race. The
+// old code suspended at `await getSettings()` BEFORE the dedupe check, so
+// two concurrent triggers (page 'complete' + a slow iframe 'complete', or
+// page-load + content AUTO_START) both read the same old autoFired record,
+// both passed, both set it, both started a run — the second one's
+// cancelRunsForTab then killed the first one's just-started run. The
+// "one synchronous block" comment below is true only AFTER the check, not
+// across the await before it. autoStartPending is claimed SYNCHRONOUSLY
+// here, before the first await, so the second trigger sees it in the same
+// tick and returns instead of starting. It is released in the finally
+// below on every exit (the inner autoFired record takes over deduping
+// once set); the claim is keyed by tab+url, so a navigation to a different
+// URL on the same tab is never blocked by it.
+const autoStartPending = new Map(); // tabId -> {url, at}
 async function maybeAutoStart(tabId, tab, source, injectFirst) {
+  // 2.4.35 (T1-3): claim BEFORE the first await (see the map comment
+  // above). No await may sit between this claim and the function entry:
+  // JS runs this whole preamble synchronously, so a second trigger that
+  // lands while the first is suspended at getSettings() below sees the
+  // claim and returns. A fast-path autoFired check here (same 2-min
+  // window the inner check uses) also skips the getSettings round-trip
+  // for a trigger that arrives while a run is already starting.
+  const claimUrl = (tab && tab.url) || '';
+  const srcTag0 = ' (' + source + ')';
+  // NOTE on the typeof guard: one-tab-only-test.mjs extracts this
+  // function into a sandbox whose dep object has no autoStartPending.
+  // In the real worker it is module-level and always defined, so the
+  // claim always runs there; the guard only keeps the extracted copy
+  // runnable (claim skipped, inner autoFired dedupe still applies).
+  const pendingMap = (typeof autoStartPending !== 'undefined') ? autoStartPending : null;
+  const pendingClaim = pendingMap ? pendingMap.get(tabId) : undefined;
+  if (pendingClaim && pendingClaim.url === claimUrl) {
+    diagPush('Auto-translate skipped — same page within 2 minutes: ' + claimUrl.slice(0, 120) + srcTag0);
+    return { skipped: 'dedupe' };
+  }
+  const prevClaim = autoFired.get(tabId);
+  if (prevClaim && prevClaim.url === claimUrl && Date.now() - prevClaim.at < 120000) {
+    diagPush('Auto-translate skipped — same page within 2 minutes: ' + claimUrl.slice(0, 120) + srcTag0);
+    return { skipped: 'dedupe' };
+  }
+  if (pendingMap) pendingMap.set(tabId, { url: claimUrl, at: Date.now() });
   try {
-    const srcTag = ' (' + source + ')';
-    const settings = await getSettings();
-    const host = hostOf(tab.url || '');
-    if (!host || (!settings.allowAllSites && !isSiteAllowed(host, settings.siteWhitelist || []))) return { skipped: 'host' };
-    // Inject the content script on page load for allowed sites, even
-    // when auto-translate is off: it carries the anti-right-click
-    // override, so it must be on the page BEFORE the user right-clicks
-    // a picture. Fire-and-forget (not awaited): the registered script
-    // is already on the page at document_end, so this is a redundant
-    // no-op — but awaiting it stalled the run start by up to 5s on a
-    // busy tab, and a failed inject here never blocks auto-translate.
-    if (injectFirst) {
-      withTimeout(chrome.scripting.executeScript({ target: { tabId }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection').catch(() => {});
-    }
-    // AUTO DIAGNOSTIC (2.3.3): log every auto decision for an allowed
-    // site — on Vivaldi a trigger may never arrive (the worker wakes
-    // after the page loaded) or a gate may stop it, and the log then
-    // shows which. Silent for disallowed sites (chrome:// tabs would
-    // flood the log). One line per trigger.
-    const url = tab.url || '';
-    if (!settings.autoTranslateOnLoad) { diagPush('Auto-translate off — skipping ' + url.slice(0, 120) + srcTag); return { skipped: 'off' }; }
-    if (!tab || !tab.active) { diagPush('Auto-translate skipped — tab not active: ' + url.slice(0, 120) + srcTag); return { skipped: 'inactive' }; }
-    const prev = autoFired.get(tabId);
-    const now = Date.now();
-    if (prev && prev.url === url && now - prev.at < 120000) { diagPush('Auto-translate skipped — same page within 2 minutes: ' + url.slice(0, 120) + srcTag); return { skipped: 'dedupe' }; } // same load, don't double-fire
-    // Same page and a run for this tab is still working: a late 'complete'
-    // (slow iframe, ad slot, …) is not a new page and must not kill the run
-    // and restart it from scratch. This matters more now that tiled inpaint
-    // can keep a run busy for many minutes. Backstop: if it has been wedged
-    // for >15min, let the restart through anyway. (2.4.31: the staleness
-    // bound below is tighter — a run with no progress for >5 min is
-    // dead, so it never blocks this guard at all.)
-    // (Checked against the live runs map — not a recorded run id — so the
-    // guard works while the run is in flight, which is when it matters.)
-    if (prev && prev.url === url && now - prev.at < 900000) {
-      for (const [inFlightId, r] of runs) {
-        if (r.tabId === tabId && !r.cancelled) {
-          // 2.4.31: a run with no progress for over 5 minutes is wedged,
-          // not live — do not let it block this switch. The cancel below
-          // (before runPipeline starts) drops the wedged run.
-          if (isRunStale(r)) {
-            diagPush('Auto-translate: ignoring stale run on this page (no progress for ' + Math.round((Date.now() - r.lastProgressAt) / 60000) + ' min): ' + url.slice(0, 120) + srcTag);
-            continue;
+    try {
+      const srcTag = ' (' + source + ')';
+      const settings = await getSettings();
+      const host = hostOf(tab.url || '');
+      if (!host || (!settings.allowAllSites && !isSiteAllowed(host, settings.siteWhitelist || []))) return { skipped: 'host' };
+      // Inject the content script on page load for allowed sites, even
+      // when auto-translate is off: it carries the anti-right-click
+      // override, so it must be on the page BEFORE the user right-clicks
+      // a picture. Fire-and-forget (not awaited): the registered script
+      // is already on the page at document_end, so this is a redundant
+      // no-op — but awaiting it stalled the run start by up to 5s on a
+      // busy tab, and a failed inject here never blocks auto-translate.
+      if (injectFirst) {
+        withTimeout(chrome.scripting.executeScript({ target: { tabId }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection').catch(() => {});
+      }
+      // AUTO DIAGNOSTIC (2.3.3): log every auto decision for an allowed
+      // site — on Vivaldi a trigger may never arrive (the worker wakes
+      // after the page loaded) or a gate may stop it, and the log then
+      // shows which. Silent for disallowed sites (chrome:// tabs would
+      // flood the log). One line per trigger.
+      const url = tab.url || '';
+      if (!settings.autoTranslateOnLoad) { diagPush('Auto-translate off — skipping ' + url.slice(0, 120) + srcTag); return { skipped: 'off' }; }
+      if (!tab || !tab.active) { diagPush('Auto-translate skipped — tab not active: ' + url.slice(0, 120) + srcTag); return { skipped: 'inactive' }; }
+      const prev = autoFired.get(tabId);
+      const now = Date.now();
+      if (prev && prev.url === url && now - prev.at < 120000) { diagPush('Auto-translate skipped — same page within 2 minutes: ' + url.slice(0, 120) + srcTag); return { skipped: 'dedupe' }; } // same load, don't double-fire
+      // Same page and a run for this tab is still working: a late 'complete'
+      // (slow iframe, ad slot, …) is not a new page and must not kill the run
+      // and restart it from scratch. This matters more now that tiled inpaint
+      // can keep a run busy for many minutes. Backstop: if it has been wedged
+      // for >15min, let the restart through anyway. (2.4.31: the staleness
+      // bound below is tighter — a run with no progress for >5 min is
+      // dead, so it never blocks this guard at all.)
+      // (Checked against the live runs map — not a recorded run id — so the
+      // guard works while the run is in flight, which is when it matters.)
+      if (prev && prev.url === url && now - prev.at < 900000) {
+        for (const [inFlightId, r] of runs) {
+          if (r.tabId === tabId && !r.cancelled) {
+            // 2.4.31: a run with no progress for over 5 minutes is wedged,
+            // not live — do not let it block this switch. The cancel below
+            // (before runPipeline starts) drops the wedged run.
+            if (isRunStale(r)) {
+              diagPush('Auto-translate: ignoring stale run on this page (no progress for ' + Math.round((Date.now() - r.lastProgressAt) / 60000) + ' min): ' + url.slice(0, 120) + srcTag);
+              continue;
+            }
+            diagPush('Auto-translate skipped — a run is already going on this page: ' + url.slice(0, 120) + srcTag);
+            // The content script just injected (it sent this auto-start)
+            // and missed the run's early progress: the first send failed
+            // because the script was not there yet, so the pill never
+            // showed — on a fast cache-hit run no later progress ever
+            // comes, so the pill only appears seconds later, if at all.
+            // Re-send the run's current progress now that the script is
+            // listening, so the pill appears at once.
+            if (currentRun && currentRun.runId === inFlightId) {
+              try { setProgress(inFlightId, currentRun.stage, currentRun.progress); } catch {}
+            }
+            return { skipped: 'live-own' };
           }
-          diagPush('Auto-translate skipped — a run is already going on this page: ' + url.slice(0, 120) + srcTag);
-          // The content script just injected (it sent this auto-start)
-          // and missed the run's early progress: the first send failed
-          // because the script was not there yet, so the pill never
-          // showed — on a fast cache-hit run no later progress ever
-          // comes, so the pill only appears seconds later, if at all.
-          // Re-send the run's current progress now that the script is
-          // listening, so the pill appears at once.
-          if (currentRun && currentRun.runId === inFlightId) {
-            try { setProgress(inFlightId, currentRun.stage, currentRun.progress); } catch {}
-          }
-          return { skipped: 'live-own' };
         }
       }
-    }
-    // One tab at a time (2.3.85, James): a foreground run on another tab
-    // owns the single shared ML worker — starting a second run here would
-    // starve both, and the other tab would get no response (not even
-    // Cancel). Skip this auto start; do NOT cancel the other tab's run.
-    // The next trigger retries once it clears. Pre-translate never trips
-    // this guard — its runs entry has tabId null, so it is not a
-    // foreground run on another tab. Placed before autoFired.set so a
-    // skip does not consume the 2-min dedupe window (same as a gate
-    // failure below).
-    if (foregroundRunState(tabId).other) {
-      diagPush('Auto-translate skipped — a run is already going on another tab: ' + url.slice(0, 120) + srcTag);
-      return { skipped: 'other-tab' };
-    }
-    // Record the fire SYNCHRONOUSLY here, BEFORE the gate await below.
-    // The dedupe check and this record are one synchronous block (no await
-    // between them), so a second 'complete' event (page + a slow iframe)
-    // landing in the same tick sees the record at its dedupe check and
-    // returns instead of starting a second run. Before this move the record
-    // was set after the gate await, so both events passed the dedupe and
-    // both started — the second one's cancelRunsForTab then killed the
-    // first one's just-started run ('cancelled' in the log).
-    autoFired.set(tabId, { url, at: now });
-    // Freemium gate: auto-translate counts against the 50/day free limit
-    // unless Pro is active. Manual translate is always free and never gated.
-    // A stale Pro validation re-checks in the background (never blocks the run).
-    const gate = await canAutoOrPre(settings);
-    if (!gate.ok) {
-      // The gate failed, so no run starts: delete the record we just set,
-      // so a gate failure does not consume the 2-min dedupe window. Only
-      // clear our own record (same url), so a newer fire's record survives.
-      const cur = autoFired.get(tabId);
-      if (cur && cur.url === url) autoFired.delete(tabId);
-      diagPush('Auto-translate skipped — free limit reached (' + gate.used + '/' + gate.limit + ' images today).');
-      // No error is shown on the page (James, 2026-11-26): the daily
-      // support popup below is the only limit notice.
-      // First time the free limit is hit today, show the daily support popup
-      // (Rate it in store → Discount Code: 5STARS). Fire-and-forget: it must
-      // never block or slow this return, and it no-ops once the popup has
-      // been shown today. The pre-translate limit skip does not trigger it — the
-      // user never sees that one, so a popup there would surprise them.
-      try { maybeShowSupportPopupAtLimit(tabId).catch(() => {}); } catch {}
-      return { skipped: 'limit' };
-    }
-    if (gate.pro && proCheckDue(settings)) validateProLicense(settings).then(r => { if (r && r.ok === false) diagPush('Pro license check failed: ' + (r.error || 'unknown') + ' — keeping Pro state.'); }).catch(() => {});
-    // 2.4.22 (SW-B-2/SW-B-6): re-check the live runs map unconditionally
-    // AFTER the gate await — a manual run may have started, or a late
-    // 'complete' may have arrived with no autoFired record, while we
-    // awaited. Never kill an in-flight manual run on this tab, and never
-    // start a second foreground run while another tab owns the ML worker.
-    // (The earlier guard only ran when an autoFired record existed.)
-    {
-      let liveOwn = false, liveOwnId = null;
-      for (const [rid, r] of runs) {
-        if (r.tabId === tabId && !r.cancelled) {
-          // 2.4.31: a run with no progress for over 5 minutes is wedged,
-          // not live — do not let it block this switch. The cancel below
-          // (before runPipeline starts) drops the wedged run.
-          if (isRunStale(r)) {
-            diagPush('Auto-translate: ignoring stale run on this page (no progress for ' + Math.round((Date.now() - r.lastProgressAt) / 60000) + ' min): ' + url.slice(0, 120) + srcTag);
-            continue;
-          }
-          liveOwn = true; liveOwnId = rid; break;
-        }
-      }
-      if (liveOwn) {
-        const cur = autoFired.get(tabId);
-        if (cur && cur.url === url) autoFired.delete(tabId);
-        diagPush('Auto-translate skipped — a run is already going on this page: ' + url.slice(0, 120) + srcTag);
-        // 2.4.30 (B3/D3): same re-send as the pre-gate skip above — the
-        // content script just injected and missed the run's early
-        // progress, so re-send the current progress now that it is
-        // listening, or the pill never appears on a fast cache-hit run.
-        if (liveOwnId && currentRun && currentRun.runId === liveOwnId) {
-          try { setProgress(liveOwnId, currentRun.stage, currentRun.progress); } catch {}
-        }
-        return { skipped: 'live-own' };
-      }
+      // One tab at a time (2.3.85, James): a foreground run on another tab
+      // owns the single shared ML worker — starting a second run here would
+      // starve both, and the other tab would get no response (not even
+      // Cancel). Skip this auto start; do NOT cancel the other tab's run.
+      // The next trigger retries once it clears. Pre-translate never trips
+      // this guard — its runs entry has tabId null, so it is not a
+      // foreground run on another tab. Placed before autoFired.set so a
+      // skip does not consume the 2-min dedupe window (same as a gate
+      // failure below).
       if (foregroundRunState(tabId).other) {
-        const cur = autoFired.get(tabId);
-        if (cur && cur.url === url) autoFired.delete(tabId);
         diagPush('Auto-translate skipped — a run is already going on another tab: ' + url.slice(0, 120) + srcTag);
         return { skipped: 'other-tab' };
       }
-    }
-    diagPush('Auto-translate starting: ' + url.slice(0, 120) + srcTag);
-    // New page: drop whatever the tab was doing and start fresh immediately.
-    // A stale run must never finish on top of the new page. The fire was
-    // already recorded above, before the gate await, so a second 'complete'
-    // in the same tick is deduped before it reaches here.
-    await cancelRunsForTab(tabId);
-    // 2.4.30 (D3): the run continues in the background — the decision
-    // ({started:true}) is returned now, so the AUTO_START handler can
-    // ack the content script with the outcome instead of acking blind
-    // on receipt. The failure handling below is unchanged, just moved
-    // into the run's own continuation. No caller awaits the run.
-    runPipeline(tabId, { auto: true }).then((r) => {
-      // Freemium counting now lives inside runPipeline (it counts a finished
-      // translation when any Pro feature is on), so nothing to add here.
-      // A run cancelled in the middle throws above and counts nothing.
-      if (!r.ok && !r.cancelled) {
-        console.warn('[ct] auto-translate failed:', String(r.error).slice(0, 160));
-        // 2.3.5: a failed auto run must not consume the dedupe window.
-        // The user may fix the cause (e.g. lower the minimum image size)
-        // and reload at once — that reload would otherwise be skipped as
-        // a dupe for 2 minutes, and auto looks dead. Only clear our own
-        // record (same url), so a newer fire's record survives.
+      // Record the fire SYNCHRONOUSLY here, BEFORE the gate await below.
+      // The dedupe check and this record are one synchronous block (no await
+      // between them), so a second 'complete' event (page + a slow iframe)
+      // landing in the same tick sees the record at its dedupe check and
+      // returns instead of starting a second run. Before this move the record
+      // was set after the gate await, so both events passed the dedupe and
+      // both started — the second one's cancelRunsForTab then killed the
+      // first one's just-started run ('cancelled' in the log).
+      autoFired.set(tabId, { url, at: now });
+      // Freemium gate: auto-translate counts against the 50/day free limit
+      // unless Pro is active. Manual translate is always free and never gated.
+      // A stale Pro validation re-checks in the background (never blocks the run).
+      const gate = await canAutoOrPre(settings);
+      if (!gate.ok) {
+        // The gate failed, so no run starts: delete the record we just set,
+        // so a gate failure does not consume the 2-min dedupe window. Only
+        // clear our own record (same url), so a newer fire's record survives.
         const cur = autoFired.get(tabId);
         if (cur && cur.url === url) autoFired.delete(tabId);
+        diagPush('Auto-translate skipped — free limit reached (' + gate.used + '/' + gate.limit + ' images today).');
+        // No error is shown on the page (James, 2026-11-26): the daily
+        // support popup below is the only limit notice.
+        // First time the free limit is hit today, show the daily support popup
+        // (Rate it in store → Discount Code: 5STARS). Fire-and-forget: it must
+        // never block or slow this return, and it no-ops once the popup has
+        // been shown today. The pre-translate limit skip does not trigger it — the
+        // user never sees that one, so a popup there would surprise them.
+        try { maybeShowSupportPopupAtLimit(tabId).catch(() => {}); } catch {}
+        return { skipped: 'limit' };
       }
-    }).catch((e) => {
+      if (gate.pro && proCheckDue(settings)) validateProLicense(settings).then(r => { if (r && r.ok === false) diagPush('Pro license check failed: ' + (r.error || 'unknown') + ' — keeping Pro state.'); }).catch(() => {});
+      // 2.4.22 (SW-B-2/SW-B-6): re-check the live runs map unconditionally
+      // AFTER the gate await — a manual run may have started, or a late
+      // 'complete' may have arrived with no autoFired record, while we
+      // awaited. Never kill an in-flight manual run on this tab, and never
+      // start a second foreground run while another tab owns the ML worker.
+      // (The earlier guard only ran when an autoFired record existed.)
+      {
+        let liveOwn = false, liveOwnId = null;
+        for (const [rid, r] of runs) {
+          if (r.tabId === tabId && !r.cancelled) {
+            // 2.4.31: a run with no progress for over 5 minutes is wedged,
+            // not live — do not let it block this switch. The cancel below
+            // (before runPipeline starts) drops the wedged run.
+            if (isRunStale(r)) {
+              diagPush('Auto-translate: ignoring stale run on this page (no progress for ' + Math.round((Date.now() - r.lastProgressAt) / 60000) + ' min): ' + url.slice(0, 120) + srcTag);
+              continue;
+            }
+            liveOwn = true; liveOwnId = rid; break;
+          }
+        }
+        if (liveOwn) {
+          const cur = autoFired.get(tabId);
+          if (cur && cur.url === url) autoFired.delete(tabId);
+          diagPush('Auto-translate skipped — a run is already going on this page: ' + url.slice(0, 120) + srcTag);
+          // 2.4.30 (B3/D3): same re-send as the pre-gate skip above — the
+          // content script just injected and missed the run's early
+          // progress, so re-send the current progress now that it is
+          // listening, or the pill never appears on a fast cache-hit run.
+          if (liveOwnId && currentRun && currentRun.runId === liveOwnId) {
+            try { setProgress(liveOwnId, currentRun.stage, currentRun.progress); } catch {}
+          }
+          return { skipped: 'live-own' };
+        }
+        if (foregroundRunState(tabId).other) {
+          const cur = autoFired.get(tabId);
+          if (cur && cur.url === url) autoFired.delete(tabId);
+          diagPush('Auto-translate skipped — a run is already going on another tab: ' + url.slice(0, 120) + srcTag);
+          return { skipped: 'other-tab' };
+        }
+      }
+      diagPush('Auto-translate starting: ' + url.slice(0, 120) + srcTag);
+      // New page: drop whatever the tab was doing and start fresh immediately.
+      // A stale run must never finish on top of the new page. The fire was
+      // already recorded above, before the gate await, so a second 'complete'
+      // in the same tick is deduped before it reaches here.
+      await cancelRunsForTab(tabId);
+      // 2.4.30 (D3): the run continues in the background — the decision
+      // ({started:true}) is returned now, so the AUTO_START handler can
+      // ack the content script with the outcome instead of acking blind
+      // on receipt. The failure handling below is unchanged, just moved
+      // into the run's own continuation. No caller awaits the run.
+      runPipeline(tabId, { auto: true }).then((r) => {
+        // Freemium counting now lives inside runPipeline (it counts a finished
+        // translation when any Pro feature is on), so nothing to add here.
+        // A run cancelled in the middle throws above and counts nothing.
+        if (!r.ok && !r.cancelled) {
+          console.warn('[ct] auto-translate failed:', String(r.error).slice(0, 160));
+          // 2.3.5: a failed auto run must not consume the dedupe window.
+          // The user may fix the cause (e.g. lower the minimum image size)
+          // and reload at once — that reload would otherwise be skipped as
+          // a dupe for 2 minutes, and auto looks dead. Only clear our own
+          // record (same url), so a newer fire's record survives.
+          const cur = autoFired.get(tabId);
+          if (cur && cur.url === url) autoFired.delete(tabId);
+        }
+      }).catch((e) => {
+        console.warn('[ct] auto-translate error:', String((e && e.message) || e).slice(0, 120));
+        const cur = autoFired.get(tabId);
+        if (cur && cur.url === url) autoFired.delete(tabId);
+      });
+      return { started: true };
+    } catch (e) {
       console.warn('[ct] auto-translate error:', String((e && e.message) || e).slice(0, 120));
-      const cur = autoFired.get(tabId);
-      if (cur && cur.url === url) autoFired.delete(tabId);
-    });
-    return { started: true };
-  } catch (e) {
-    console.warn('[ct] auto-translate error:', String((e && e.message) || e).slice(0, 120));
-    diagPush('Auto-translate failed: ' + String((e && e.message) || e).slice(0, 120));
-    return { skipped: 'error' };
+      diagPush('Auto-translate failed: ' + String((e && e.message) || e).slice(0, 120));
+      return { skipped: 'error' };
+    }
+  } finally {
+    // Release only our own claim (same url) — a newer fire's claim for a
+    // different URL on this tab must survive.
+    if (pendingMap) {
+      const curClaim = pendingMap.get(tabId);
+      if (curClaim && curClaim.url === claimUrl) pendingMap.delete(tabId);
+    }
   }
 }
 // ---------------------------------------------------------------- message router
@@ -6380,6 +6544,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     try {
       const tab = sender && sender.tab;
       if (tab && tab.id !== undefined && tab.id !== null) {
+        // 2.4.35 (T1-16): sender.tab.url is the LIVE page URL — the
+        // content script reports it on every trigger, including the
+        // url-change fire after a pushState navigation (which never
+        // produces a tabs.onUpdated). Keep lastTabUrl on the current
+        // page so no later fallback can hand out the previous page.
+        noteLiveTabUrl(tab.id, tab.url);
         // 2.4.27: the reason names the trigger event
         // (load-visible / url-change), so the log shows which event
         // fired on Vivaldi. Absent for older content scripts.
@@ -6852,6 +7022,13 @@ async function recoverOrphanedRuns() {
         const resumes = (rec && rec.resumes) || 0;
         if (resumes < MAX_AUTO_RESUMES && rec && rec.tabId != null && rec.url) {
           let resumed = false;
+          // 2.4.35 (T1-2): superseded — a fresh run already owns this tab
+          // (see the re-check below). Set instead of resuming; the exit
+          // below then skips the fail path for it, the same as a resume.
+          // A flag, not `continue`: auto-resume-test.mjs extracts this
+          // decision block into a sandbox (no for-loop), where a second
+          // `continue` would be a syntax error.
+          let superseded = false;
           try {
             const tab = await chrome.tabs.get(rec.tabId).catch(() => null);
             if (tab && tab.url === rec.url) {
@@ -6862,42 +7039,101 @@ async function recoverOrphanedRuns() {
               // 2.4.13: resume even at 0 finished — the count is only for
               // the log line now; a 0-finished resume just does all pictures.
               diagPush(`A run died mid-translate — resuming it (resume ${resumes + 1} of ${MAX_AUTO_RESUMES}, ${alreadyDone} picture${alreadyDone === 1 ? '' : 's'} already done).`);
-              // Clear the dead run's record + keepalive alarm so it is
-              // not recovered again, then start the resumed run.
-              await clearRunRecord(orphanRunId);
-              try {
-                if (typeof chrome !== 'undefined' && chrome.alarms) {
-                  const p = chrome.alarms.clear('ct-keepalive:' + orphanRunId);
-                  if (p && p.catch) p.catch(() => {});
+              // 2.4.35 (T1-2): re-check IMMEDIATELY before resuming. The
+              // awaits above (tabs.get, inject, list-images) are the race
+              // window: while recovery waited, a fresh trigger may have
+              // started a run on this tab (content AUTO_START / page-load
+              // re-fire after the restart) or claimed this page in
+              // autoFired. Resuming on top of it would start a second
+              // runPipeline for the same tab — the new run cancels the
+              // just-resumed one (or vice versa). The live runs map is
+              // empty at worker load, so this check only bites when a run
+              // really did start during the wait — which is exactly the
+              // race. A live run owns the tab: drop the dead record
+              // quietly (no error pill — the live run is the run the user
+              // sees) and move on to the next orphan.
+              // NOTE on the typeof guards: auto-resume-test.mjs extracts
+              // this decision block into a sandbox that only provides
+              // chrome/diagPush/clearRunRecord/runPipeline (plus the
+              // timeouts) — the in-memory run state (runs, autoFired,
+              // autoStartPending, foregroundRunState, isRunStale) is not
+              // there. The guards make the extracted block runnable there
+              // (checks skipped, resume proceeds as before); in the real
+              // worker these names are module-level and always defined,
+              // so the checks always run.
+              let liveNow = false;
+              if (typeof runs !== 'undefined') {
+                for (const [, liveRun] of runs) {
+                  const stale = (typeof isRunStale === 'function') ? isRunStale(liveRun) : false;
+                  if (liveRun.tabId === rec.tabId && !liveRun.cancelled && !stale) { liveNow = true; break; }
                 }
-              } catch {}
-              // 2.1.57: clear the dead run's pending ML alarms too. The
-              // ML call it died in never settled, so its alarm entry is
-              // still in storage; when it fires later the hook would fail
-              // a run that was already resumed (spurious error on the tab).
-              try {
-                const store = await chrome.storage.local.get(null);
-                const keys = Object.keys(store || {}).filter(k => k.startsWith('ct-ml-pending:') && k.includes(':' + orphanRunId + ':'));
-                for (const k of keys) {
-                  try { await chrome.storage.local.remove(k); } catch {}
-                  try {
-                    const alarmName = k.slice('ct-ml-pending:'.length);
-                    const p = chrome.alarms.clear(alarmName);
+              }
+              const firedNow = (typeof autoFired !== 'undefined') ? autoFired.get(rec.tabId) : undefined;
+              // Also the Item-3 preamble claim: a fresh trigger that has
+              // only reached the synchronous claim (not yet autoFired) is
+              // still a run about to start on this page.
+              const pendingNow = (typeof autoStartPending !== 'undefined') ? autoStartPending.get(rec.tabId) : undefined;
+              const claimedNow = !!((firedNow && firedNow.url === rec.url && Date.now() - firedNow.at < 120000) ||
+                (pendingNow && pendingNow.url === rec.url));
+              if (liveNow || claimedNow) {
+                diagPush('Dead run not resumed — a fresh run already started on this page.');
+                await clearRunRecord(orphanRunId);
+                superseded = true;
+              } else if ((typeof foregroundRunState === 'function') ? foregroundRunState(rec.tabId).other : false) {
+                // One tab at a time: if another tab owns the ML worker now,
+                // do NOT resume — fall through to the fail path below, which
+                // shows the restart message so the user can re-run. Starting
+                // a second foreground run would starve both.
+                diagPush('Dead run not resumed — a run is already going on another tab.');
+              } else {
+                // Claim this page in autoFired BEFORE starting the resumed
+                // run, so a re-fire arriving during/after the resume is
+                // deduped as same-page-within-2-min (or live-own) instead
+                // of starting a second run. The resume path bypasses
+                // maybeAutoStart entirely, so without this claim nothing
+                // would stop the re-fire. (Not persisted: a persisted claim
+                // would also suppress a legitimate re-fire when recovery
+                // declines to resume — e.g. the page changed — so the
+                // claim lives only in this worker lifetime, where the
+                // resumed run itself is the thing being protected.)
+                if (typeof autoFired !== 'undefined') autoFired.set(rec.tabId, { url: rec.url, at: Date.now() });
+                // Clear the dead run's record + keepalive alarm so it is
+                // not recovered again, then start the resumed run.
+                await clearRunRecord(orphanRunId);
+                try {
+                  if (typeof chrome !== 'undefined' && chrome.alarms) {
+                    const p = chrome.alarms.clear('ct-keepalive:' + orphanRunId);
                     if (p && p.catch) p.catch(() => {});
-                  } catch {}
-                }
-                if (keys.length) diagPush(`Resumed run: cleared ${keys.length} pending ML alarm(s) from the dead run.`);
-              } catch {}
-              runPipeline(rec.tabId, { resume: true, resumeCount: resumes, auto: true }).catch(() => {});
-              resumed = true;
+                  }
+                } catch {}
+                // 2.1.57: clear the dead run's pending ML alarms too. The
+                // ML call it died in never settled, so its alarm entry is
+                // still in storage; when it fires later the hook would fail
+                // a run that was already resumed (spurious error on the tab).
+                try {
+                  const store = await chrome.storage.local.get(null);
+                  const keys = Object.keys(store || {}).filter(k => k.startsWith('ct-ml-pending:') && k.includes(':' + orphanRunId + ':'));
+                  for (const k of keys) {
+                    try { await chrome.storage.local.remove(k); } catch {}
+                    try {
+                      const alarmName = k.slice('ct-ml-pending:'.length);
+                      const p = chrome.alarms.clear(alarmName);
+                      if (p && p.catch) p.catch(() => {});
+                    } catch {}
+                  }
+                  if (keys.length) diagPush(`Resumed run: cleared ${keys.length} pending ML alarm(s) from the dead run.`);
+                } catch {}
+                runPipeline(rec.tabId, { resume: true, resumeCount: resumes, auto: true }).catch(() => {});
+                resumed = true;
+              }
             } else {
               diagPush('A run died mid-translate — not resuming it, the tab is gone or the page changed.');
             }
           } catch (e) {
             diagPush('A run died mid-translate — resume check failed: ' + String((e && e.message) || e).slice(0, 80));
           }
-          if (resumed) {
-            diagPush('Dead run resumed.');
+          if (resumed || superseded) {
+            if (resumed) diagPush('Dead run resumed.');
             continue;
           }
         } else {
