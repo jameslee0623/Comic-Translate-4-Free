@@ -51,6 +51,9 @@ const MULTI_LEVEL_PUBLIC_SUFFIXES = new Set([
   'web.app', 'firebaseapp.com', 'herokuapp.com', 'azurewebsites.net',
   'cloudfront.net', 'appspot.com', 'onrender.com', 'railway.app',
   'fly.dev', 'ngrok.io', 'wordpress.com', 'blogspot.com', 'tumblr.com',
+  // Site builders (2.4.37, M4-LOW): same class, lower likelihood as
+  // manga image hosts — each subdomain is a different user's site.
+  'wixsite.com', 'weebly.com',
   // User-content / cloud-storage suffixes (2.4.36, M4): each subdomain
   // is a different user's content. Without these the grant covered the
   // whole platform: 'foo.githubusercontent.com' granted
