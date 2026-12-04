@@ -191,12 +191,19 @@ async function refreshSettings() {
   try {
     const has = await chrome.permissions.contains({ origins: ['<all_urls>'] });
     if (settings && !!settings.allowAllSites !== has) {
-      // Re-read before writing: the object captured above can go stale
-      // during the permissions.contains await. Merge only the reconciled
-      // flag into fresh state so a stale write can't clobber a
-      // concurrent change.
-      const fresh = await getSettings();
-      await chrome.storage.local.set({ settings: { ...(fresh || {}), allowAllSites: has } });
+      // 2.4.36 H3: route through the popup's own settings write chain
+      // (updateSettings, imported as writeSettings — same path options.js
+      // uses) instead of a raw whole-object set. The chain re-reads
+      // fresh at write time and serialises with the popup's other
+      // writes, so a Pro activation landing between this read and the
+      // write is not clobbered. A failed write is surfaced on the
+      // popup's error line instead of being swallowed by the catch
+      // below (a permissions failure still leaves storage alone).
+      try {
+        await writeSettings({ allowAllSites: has });
+      } catch (e) {
+        $('error').textContent = 'Could not save settings: ' + String((e && e.message) || e).slice(0, 100);
+      }
     }
   } catch { /* permissions API unavailable — leave storage alone */ }
   if (settings) {
