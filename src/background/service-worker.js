@@ -6055,6 +6055,51 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
       // already recorded above, before the gate await, so a second 'complete'
       // in the same tick is deduped before it reaches here.
       await cancelRunsForTab(tabId);
+      // 2.4.36: re-check AFTER the cancel await — the post-gate check above
+      // ran before it, and the cancel suspends. While this trigger waited
+      // there, orphan recovery (which passed its own re-check before this
+      // trigger claimed the page) can start a resumed run on this tab; the
+      // cancel snapshot was taken at call time, so it does not cover that
+      // run. Starting a second runPipeline on top of it would interleave
+      // the two runs, and if this run then fails instantly its failure
+      // handler deletes the autoFired record the resumed run relies on.
+      // A live run found here owns the tab: skip instead of starting.
+      // Same shape as the post-gate re-check above — a stale run never
+      // blocks, and a run on another tab skips too.
+      {
+        let liveOwn = false, liveOwnId = null;
+        for (const [rid, r] of runs) {
+          if (r.tabId === tabId && !r.cancelled) {
+            // 2.4.31: a run with no progress for over 5 minutes is wedged,
+            // not live — do not let it block this switch. The cancel above
+            // (before runPipeline starts) drops the wedged run.
+            if (isRunStale(r)) {
+              diagPush('Auto-translate: ignoring stale run on this page (no progress for ' + Math.round((Date.now() - r.lastProgressAt) / 60000) + ' min): ' + url.slice(0, 120) + srcTag);
+              continue;
+            }
+            liveOwn = true; liveOwnId = rid; break;
+          }
+        }
+        if (liveOwn) {
+          const cur = autoFired.get(tabId);
+          if (cur && cur.url === url) autoFired.delete(tabId);
+          diagPush('Auto-translate skipped — a run is already going on this page: ' + url.slice(0, 120) + srcTag);
+          // 2.4.30 (B3/D3): same re-send as the pre-gate skip above — the
+          // content script just injected and missed the run's early
+          // progress, so re-send the current progress now that it is
+          // listening, or the pill never appears on a fast cache-hit run.
+          if (liveOwnId && currentRun && currentRun.runId === liveOwnId) {
+            try { setProgress(liveOwnId, currentRun.stage, currentRun.progress); } catch {}
+          }
+          return { skipped: 'live-own' };
+        }
+        if (foregroundRunState(tabId).other) {
+          const cur = autoFired.get(tabId);
+          if (cur && cur.url === url) autoFired.delete(tabId);
+          diagPush('Auto-translate skipped — a run is already going on another tab: ' + url.slice(0, 120) + srcTag);
+          return { skipped: 'other-tab' };
+        }
+      }
       // 2.4.30 (D3): the run continues in the background — the decision
       // ({started:true}) is returned now, so the AUTO_START handler can
       // ack the content script with the outcome instead of acking blind
