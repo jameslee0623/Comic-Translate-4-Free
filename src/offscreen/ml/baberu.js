@@ -337,7 +337,20 @@ function bandStats(frac) {
 // most of an axis (dense background texture counted as ink) is discarded
 // instead — see bandStats. Returns { h, w, direction, profiles } with
 // nulls when unmeasurable, as before.
+//
+// The retry also runs when the first pass measured something, but only a
+// small fraction of an axis (SPARSE_BAND_COVERAGE): a black title bar, a
+// rule, or a bold word can be the ONLY thing visible at the fixed 128
+// threshold, and the glyph then reflects that element's band thickness,
+// not the faint body text's — a thick title overestimates (no split when
+// the faint body needs one), a thin rule underestimates (spurious split).
+// Sparse bands are a minority element, so the adaptive re-measure runs
+// and the two measurements are merged PER AXIS (the L1-LOW merge): each
+// axis keeps the valid measurement with the greater band coverage, so a
+// good axis the first pass measured is never discarded by a retry that
+// only found the other one.
 const FAINT_RANGE_MIN = 20;
+const SPARSE_BAND_COVERAGE = 0.15;
 function measureCrop(rgba, w, h) {
   const read = (profiles) => {
     const row = profiles.total ? bandStats(profiles.rowFrac) : { glyph: null, coverage: 0, maxFrac: 0, count: 0 };
@@ -345,21 +358,37 @@ function measureCrop(rgba, w, h) {
     const direction = profiles.total ? profileDirection(profiles.rowFrac, profiles.colFrac, w, h) : null;
     return { h: row.glyph, w: col.glyph, direction, profiles, row, col };
   };
+  // Per axis, keep the valid measurement with the greater band coverage
+  // (ties keep the first). A measurement is valid when it found a band
+  // whose largest band is not a merged blob (see bandStats). The retry's
+  // ink is a superset of the first pass's at the same polarity, so it
+  // usually wins on coverage; the first pass wins when the retry flipped
+  // polarity or merged its bands.
+  const pickAxis = (a, b) => {
+    const validA = a.glyph !== null && a.maxFrac <= MAX_GLYPH_BAND_FRAC;
+    const validB = b.glyph !== null && b.maxFrac <= MAX_GLYPH_BAND_FRAC;
+    if (validA && validB) return b.coverage > a.coverage ? b : a;
+    if (validB) return b;
+    if (validA) return a;
+    return { glyph: null, coverage: 0, maxFrac: 0, count: 0 };
+  };
   const first = read(inkProfiles(rgba, w, h));
-  if ((first.h !== null && first.w !== null) || first.profiles.lumP95 - first.profiles.lumP5 < FAINT_RANGE_MIN) {
+  const sparse = first.row.coverage < SPARSE_BAND_COVERAGE || first.col.coverage < SPARSE_BAND_COVERAGE;
+  const needRetry = first.h === null || first.w === null || sparse;
+  if (!needRetry || first.profiles.lumP95 - first.profiles.lumP5 < FAINT_RANGE_MIN) {
     return first;
   }
   const { lumP5, lumP95, lumMean } = first.profiles;
   const retry = read(inkProfiles(rgba, w, h, (lumP5 + lumP95) / 2, (lumP95 - lumMean) < (lumMean - lumP5)));
-  // The retry is kept only if it actually finds a band AND the bands it
-  // found look like glyphs: a percentile threshold can count dense
-  // background texture as ink (halftone dots), which merges into bands
-  // spanning most of the axis — that is not a glyph measurement, so the
-  // retry is discarded wholesale and the first measurement stands.
-  const retryBlob = (retry.h !== null && retry.row.maxFrac > MAX_GLYPH_BAND_FRAC)
-    || (retry.w !== null && retry.col.maxFrac > MAX_GLYPH_BAND_FRAC);
-  if ((retry.h !== null || retry.w !== null) && !retryBlob) return retry;
-  return first;
+  const row = pickAxis(first.row, retry.row);
+  const col = pickAxis(first.col, retry.col);
+  const useRetry = row === retry.row || col === retry.col;
+  return {
+    h: row.glyph, w: col.glyph,
+    direction: useRetry ? retry.direction : first.direction,
+    profiles: useRetry ? retry.profiles : first.profiles,
+    row, col,
+  };
 }
 
 // Glyph size measured from the image itself: the 90th percentile of the
@@ -436,12 +465,17 @@ function preSplitPlan(rgba, w, h, lang, forced, axisProfile = null) {
   // y-split child's row profile IS the parent's row-fraction slice (same
   // rows, same width), so no re-scan. Only when there is no slice, or
   // the slice has no bands (parent split on the min-side fallback),
-  // measure this crop directly.
+  // measure this crop directly. The same applies when the slice's bands
+  // cover only a small fraction of the slice (SPARSE_BAND_COVERAGE):
+  // the parent's threshold was chosen for the parent's ink mix, not the
+  // child's — a slice holding one black title bar and faint body text
+  // would otherwise trust the bar's thickness and never re-measure.
   let glyph, profile;
   if (axisProfile) {
-    glyph = axisGlyphPx(axisProfile);
+    const slice = bandStats(axisProfile);
+    glyph = slice.glyph;
     profile = axisProfile;
-    if (glyph == null) {
+    if (glyph == null || slice.coverage < SPARSE_BAND_COVERAGE) {
       measured = measureCrop(rgba, w, h);
       glyph = axis === 'x' ? measured.w : measured.h;
       profile = axis === 'x' ? measured.profiles.colFrac : measured.profiles.rowFrac;
