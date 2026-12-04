@@ -1668,7 +1668,15 @@ export async function translateBlocks(blocks, settings, onProgress, signal, dead
       const budgetStart = performance.now();
       let attemptSignal = signal;
       let failoverTimer = null;
+      let failoverCancelPoll = null;
       let failoverAttempted = false;
+      // Both timers die together on every exit below (loop-top throw,
+      // post-attempt throw, catch throw, loop end) — a leaked interval
+      // would keep polling (and the worker alive) after failover ends.
+      const clearFailoverTimers = () => {
+        if (failoverTimer) { clearTimeout(failoverTimer); failoverTimer = null; }
+        if (failoverCancelPoll) { clearInterval(failoverCancelPoll); failoverCancelPoll = null; }
+      };
       // A failover that runs past the run deadline needs a fresh signal
       // too: the caller's signal dies at the deadline (the service
       // worker aborts its translate controller at 30s), so an attempt
@@ -1687,6 +1695,16 @@ export async function translateBlocks(blocks, settings, onProgress, signal, dead
         const fc = new AbortController();
         attemptSignal = fc.signal;
         failoverTimer = setTimeout(() => { try { fc.abort(); } catch {} }, failoverBudgetMs);
+        // 2.4.37 (H1-LOW-1): the fresh controller was deaf to a user
+        // cancel — only the budget timer aborted it, so a cancel
+        // mid-attempt left the in-flight attempt running to its own
+        // deadline (up to 15s of wasted work after the user left; the
+        // loop-top check below only fires between attempts). Poll the
+        // run's cancel flag and abort the fresh controller when it
+        // flips; cleared alongside the budget timer on every exit.
+        failoverCancelPoll = setInterval(() => {
+          try { if (isUserCancelled?.()) fc.abort(); } catch {}
+        }, 250);
       }
       // Failover must fit inside its own budget (the remaining wall
       // time, floored at the reserve — see above): a slow middle
@@ -1703,7 +1721,7 @@ export async function translateBlocks(blocks, settings, onProgress, signal, dead
         const remaining = failoverBudgetMs - (performance.now() - budgetStart);
         if (remaining <= 0) break;
         if (isUserCancelled?.()) {
-          if (failoverTimer) clearTimeout(failoverTimer);
+          clearFailoverTimers();
           throw Object.assign(new Error('cancelled'), { cancelled: true });
         }
         failoverAttempted = true;
@@ -1735,7 +1753,7 @@ export async function translateBlocks(blocks, settings, onProgress, signal, dead
           lastFallbackBackend = fb;
           results = await runBackend(fb, lmCap, attemptSig, fbDeadlineAt);
           if (isUserCancelled?.()) {
-            if (failoverTimer) clearTimeout(failoverTimer);
+            clearFailoverTimers();
             throw Object.assign(new Error('cancelled'), { cancelled: true });
           }
           lastErr = null;
@@ -1743,11 +1761,11 @@ export async function translateBlocks(blocks, settings, onProgress, signal, dead
           console.warn(`[ct] backend failover: ${backend} failed, ${fb} succeeded`);
           break;
         } catch (fe) {
-          if (isUserCancelled?.()) throw Object.assign(new Error('cancelled'), { cancelled: true });
+          if (isUserCancelled?.()) { clearFailoverTimers(); throw Object.assign(new Error('cancelled'), { cancelled: true }); }
           lastErr = fe;
         }
       }
-      if (failoverTimer) clearTimeout(failoverTimer);
+      clearFailoverTimers();
       // Keep BOTH errors: the primary's cause and the fallback's cause.
       // The generic "all backends failed or timed out" is only a prefix,
       // never the whole message — the primary error (e.g. a Gemini 401
