@@ -82,11 +82,26 @@ const MULTI_LEVEL_PUBLIC_SUFFIXES = new Set([
  * in the region. Forms: '<bucket>.s3-website-<region>.amazonaws.com'
  * (hyphen form, older regions), '<bucket>.s3-website.<region>.amazonaws.com'
  * (dot form, newer regions), '<bucket>.s3.<region>.amazonaws.com'.
+ * Rarer forms (2.4.37, M4-M1) below: FIPS ('<bucket>.s3-fips.<region>.amazonaws.com',
+ * also with .dualstack), dual-stack ('<bucket>.s3.dualstack.<region>.amazonaws.com'),
+ * Transfer Acceleration ('<bucket>.s3-accelerate.amazonaws.com', also
+ * .dualstack), access points ('<name>-<account>.s3-accesspoint.<region>.amazonaws.com',
+ * also .dualstack) — each had the same region-wide grant without its pattern.
+ * `labels` is the label count of the pattern itself: s3.dualstack.<region>
+ * is 5 labels, not 4 — with 4 the trailing labels never match the regex.
  */
 const MULTI_LEVEL_PUBLIC_SUFFIX_PATTERNS = [
   { re: /^s3-website-[a-z0-9-]+\.amazonaws\.com$/, labels: 3 },
   { re: /^s3-website\.[a-z0-9-]+\.amazonaws\.com$/, labels: 4 },
   { re: /^s3\.[a-z0-9-]+\.amazonaws\.com$/, labels: 4 },
+  // Rarer S3 endpoint forms (2.4.37, M4-M1).
+  { re: /^s3-fips\.[a-z0-9-]+\.amazonaws\.com$/, labels: 4 },
+  { re: /^s3-fips\.dualstack\.[a-z0-9-]+\.amazonaws\.com$/, labels: 5 },
+  { re: /^s3\.dualstack\.[a-z0-9-]+\.amazonaws\.com$/, labels: 5 },
+  { re: /^s3-accelerate\.amazonaws\.com$/, labels: 3 },
+  { re: /^s3-accelerate\.dualstack\.amazonaws\.com$/, labels: 4 },
+  { re: /^s3-accesspoint\.[a-z0-9-]+\.amazonaws\.com$/, labels: 4 },
+  { re: /^s3-accesspoint\.dualstack\.[a-z0-9-]+\.amazonaws\.com$/, labels: 5 },
 ];
 
 /**
