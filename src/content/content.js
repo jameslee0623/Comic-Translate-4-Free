@@ -677,11 +677,33 @@
   // Lazy-load fallback: if the <img> src is a placeholder, try data-src /
   // data-original / data-lazy-src for the real URL. Falls back to `cur`
   // (even a placeholder) when no data-src is present — better than ''.
+  // 2.4.34 (data-src ownership): a translated image keeps its real
+  // original URL in dataset.ctOriginal. stickReplacedImage points the
+  // lazy attributes at the translation (a data: URL) so the render
+  // sticks — a data: lazy value is the translation, not the original,
+  // so it must never be read as the original. A real (http) lazy value
+  // wins over the marker: the element may have been reused for a new
+  // picture while the marker is stale, and then the lazy value is the
+  // new picture's real URL. When no lazy attribute holds a real URL,
+  // prefer the marker over a data: (poisoned) lazy value or the live
+  // placeholder. getAttribute is only consulted when the dataset holds
+  // no real URL, matching the old short-circuit (some callers pass
+  // objects without getAttribute).
   function realSrc(im) {
     const cur = im.currentSrc || im.src || '';
     if (cur && !isPlaceholderUrl(cur)) return cur;
-    return im.dataset.src || im.dataset.original || im.dataset.lazySrc ||
-           im.getAttribute('data-src') || im.getAttribute('data-original') || cur;
+    const dsVals = [im.dataset.src, im.dataset.original, im.dataset.lazySrc];
+    let lazy = dsVals.find(v => v && !/^data:/i.test(v));
+    if (lazy === undefined) {
+      lazy = [im.getAttribute('data-src'), im.getAttribute('data-original')]
+        .find(v => v && !/^data:/i.test(v));
+    }
+    if (lazy === undefined) {
+      if (im.dataset.ctOriginal) return im.dataset.ctOriginal;
+      lazy = dsVals.find(v => v) ||
+        im.getAttribute('data-src') || im.getAttribute('data-original') || '';
+    }
+    return lazy || cur;
   }
 
   function findMainImage() {
