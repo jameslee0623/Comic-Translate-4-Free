@@ -155,16 +155,18 @@ export async function ensureMlHost(runId) {
             // Another run's op may be holding the doc's loop — do not
             // count this toward the kill streak, and never close below.
             blockedStreak = 0;
-          } else if (mlDownloadsInFlight > 0) {
-            // 2.4.37 M3-M1: a download is fetching in the doc — closing
+          } else if (await mlDownloadInFlight()) {
+            // 2.4.37 M3-M1/M3-LOW: a download is fetching in the doc — closing
             // it now would discard the download's progress (up to
             // ~15 min of fetching; the watchdog retries, but the work
             // is lost). A download ALONE can never produce 'blocked'
             // (async fetch leaves the loop free to answer pings), but
             // a wedged compute op in the same doc can — and this poll
             // cannot tell the two apart, so never count toward the
-            // kill while a download is in flight. The restart path
-            // (restartMlHost) already defers on this count; the
+            // kill while a download is in flight. The guard covers
+            // the in-memory count and, after a SW restart, a fresh
+            // persisted download mark (M3-LOW). The restart path
+            // (restartMlHost) already defers on this guard; the
             // poll's kill must match it.
             blockedStreak = 0;
           } else if (++blockedStreak >= ML_HOST_BLOCKED_PINGS_TO_KILL) {
@@ -184,13 +186,15 @@ export async function ensureMlHost(runId) {
       // that only ever said 'blocked' while another run was in flight
       // is busy, not dead — same treatment (no close, no counter).
       if (!otherRunsMlInFlight(runId)) {
-        // 2.4.37 M3-M1 (same guard as the blocked-kill above): a doc
+        // 2.4.37 M3-M1/M3-LOW (same guard as the blocked-kill above): a doc
         // with a download in flight has loaded by definition — it is
         // not slow-starting — so neither count this exhaustion nor
         // close it. Without this, the blocked-kill guard would only
         // delay the download loss to the 3rd ~60s poll, when the
-        // slow-start close fired instead.
-        if (mlDownloadsInFlight === 0) {
+        // slow-start close fired instead. The guard covers the
+        // in-memory count and, after a SW restart, a fresh persisted
+        // download mark.
+        if (!(await mlDownloadInFlight())) {
           if (++mlHostSlowStartExhaustions >= ML_HOST_SLOW_START_MAX) {
             mlHostSlowStartExhaustions = 0;
             try { await chrome.offscreen.closeDocument(); } catch {}
@@ -613,7 +617,16 @@ export async function restartMlHost(runId) {
   if (directHandlers()) return;
   if (typeof chrome.offscreen === 'undefined') return;
   if (!restartingPromise) {
-    if (mlDownloadsInFlight > 0) {
+    // 2.4.37 M3-LOW: the guard also covers a fresh persisted download
+    // mark (a download started before a SW restart — in a fresh SW
+    // the in-memory count is 0, so without this the alarm path's
+    // restart would close the surviving doc mid-download). The
+    // deferred restart fires from the next settle and re-checks the
+    // guard before closing, so the close only happens once the
+    // download is gone; a doc that recovered meanwhile is still
+    // closed — the same cost the in-memory deferral already pays,
+    // and the next call recreates it.
+    if (await mlDownloadInFlight()) {
       mlHostRestartPending = true;
       mlHostRestartPendingRunId = runId;
       return;
@@ -645,6 +658,41 @@ let mlHostRestartPendingRunId; // run whose timeout requested the deferred resta
 // deferred restart could close the doc mid-download. Counted in
 // callMlDispatch; a restart defers while it is non-zero.
 let mlDownloadsInFlight = 0;
+// 2.4.37 M3-LOW: the persisted download mark (service-worker.js,
+// MODEL_DL_INFLIGHT_KEY 'ctModelDlInflight', restored on SW startup
+// by restoreModelDownloadInflight) survives a service-worker restart,
+// unlike the count above. In a fresh SW the in-memory count is 0
+// while a download may still be fetching in the surviving offscreen
+// document, so the alarm path's restart (and this poll's kill) could
+// close it mid-download. A fresh mark — startedAt within the
+// watchdog's 3-minute stall window (service-worker.js
+// MODEL_DOWNLOAD_STALL_MS), the same window that calls a mark stale —
+// means a download may still be live. A stale mark is ignored: the
+// watchdog restarts/clears it, and honouring it forever would block
+// every wedged-doc recovery. Fail-open: any storage error, or no
+// chrome.storage (the Node harness fakes chrome without it), reads as
+// "no download", i.e. today's behaviour.
+const MODEL_DL_INFLIGHT_KEY = 'ctModelDlInflight'; // owner: service-worker.js persistModelDownloadInflight
+const MODEL_DL_STALL_MS = 3 * 60 * 1000; // owner: service-worker.js MODEL_DOWNLOAD_STALL_MS
+async function persistedDownloadInFlight() {
+  try {
+    if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.local || typeof chrome.storage.local.get !== 'function') return false;
+    const saved = await chrome.storage.local.get(MODEL_DL_INFLIGHT_KEY);
+    const rec = (saved && saved[MODEL_DL_INFLIGHT_KEY]) || {};
+    const now = Date.now();
+    for (const startedAt of Object.values(rec)) {
+      if (now - (Number(startedAt) || 0) <= MODEL_DL_STALL_MS) return true;
+    }
+  } catch {}
+  return false;
+}
+// Combined download guard: the in-memory count (this SW lifetime)
+// or a fresh persisted mark (a download started before a SW restart).
+// Used by every close site in this module.
+async function mlDownloadInFlight() {
+  if (mlDownloadsInFlight > 0) return true;
+  return persistedDownloadInFlight();
+}
 function trackMlStart(runId) {
   if (!runId) return;
   mlInFlightByRun.set(runId, (mlInFlightByRun.get(runId) || 0) + 1);
