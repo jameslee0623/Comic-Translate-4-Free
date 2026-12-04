@@ -6934,7 +6934,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         case MSG.DELETE_MODEL: {
           await deleteModelGroup(msg.id);
           // Drop any loaded session built from the deleted bytes.
-          try { await callMl({ type: MSG.ML_RESET, group: msg.id }); } catch { /* offscreen not up */ }
+          // Fire-and-forget, not awaited: the reset now queues behind
+          // in-flight compute (2.4.35 Tier 1 item 19), so awaiting it
+          // here would stall the Settings delete ack for up to the 90s
+          // callMl timeout while a run finishes — the delete itself is
+          // already done above, and only the list refresh waits on this
+          // reply. The reset still runs in queue order (FIFO, behind the
+          // in-flight job and ahead of any later compute), and a host
+          // that is down has no loaded sessions to drop anyway.
+          try { callMl({ type: MSG.ML_RESET, group: msg.id }).catch(() => {}); } catch { /* offscreen not up */ }
           sendResponse({ ok: true });
           break;
         }

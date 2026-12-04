@@ -912,7 +912,10 @@ const handlers = {
   },
 
   // ML_RESET {group} — drop loaded sessions for a model group (used after
-  // model delete / download so stale bytes are never reused).
+  // model delete / download so stale bytes are never reused). Runs through
+  // the compute queue (see ML_COMPUTE_TYPES below), never immediately: a
+  // popup "delete model" during a run must wait for the in-flight compute
+  // to finish instead of disposing the session that run is using.
   async [MSG.ML_RESET]({ group }) {
     await resetGroup(group || '*');
     return { ok: true };
@@ -1380,7 +1383,17 @@ export const mlHandlers = handlers;
 // excluding them changes nothing for Firefox.
 // Serialize ML compute (same ORT guard as the Firefox worker — see
 // ml-worker.js): one inference at a time. ML_CANCEL bypasses the queue.
-const ML_COMPUTE_TYPES = new Set([MSG.ML_ENSURE, MSG.ML_DETECT, MSG.ML_OCR, MSG.ML_INPAINT, MSG.ML_TRANSLATE].filter(Boolean));
+// 2.4.35 Tier 1 item 19: ML_RESET is compute-queue work too. It used to
+// run immediately, concurrent with queued/in-flight compute, so a popup
+// "delete model" during a run disposed the session that run was using and
+// killed its inference — the same hazard the download handler was fixed
+// for in 2.2.12 via staleGroups, reintroduced through a different door.
+// Queued, the reset waits for the in-flight job to finish; the run's next
+// stage then reloads from IndexedDB (or fails cleanly if the model was
+// deleted, which no ordering can avoid — the bytes are gone). ML_DOWNLOAD
+// stays out of the queue on purpose: it only marks staleGroups, it never
+// disposes a session (see ensureModel).
+const ML_COMPUTE_TYPES = new Set([MSG.ML_ENSURE, MSG.ML_DETECT, MSG.ML_OCR, MSG.ML_INPAINT, MSG.ML_TRANSLATE, MSG.ML_RESET].filter(Boolean));
 let mlQueue = Promise.resolve();
 if (typeof document !== 'undefined' && typeof chrome !== 'undefined' && chrome.runtime?.onMessage?.addListener) {
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
