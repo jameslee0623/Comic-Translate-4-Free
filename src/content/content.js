@@ -61,7 +61,16 @@
           settled = true;
           if (gen !== autoStartGen) return;
           if (attempt < MAX_ATTEMPTS) setTimeout(tryOnce, RETRY_DELAY_MS);
-          else autoStartInFlight = false;
+          // 2.4.33 (C1): give-up must re-arm the trigger, not latch it.
+          // The worker never answered (message lost / worker never woke),
+          // so no skip ever arrives to clear the reason. Leaving it set
+          // made every later poll tick and visibilitychange a no-op — the
+          // poll survived (2.4.32 T1-3) but could never fire again. Clear
+          // it so the next poll tick fires a fresh send. Safe if the run
+          // actually started and only the reply was lost: the worker
+          // dedupes the re-fire ('dedupe' within 2 min, then 'live-own'
+          // while the run is live), and that skip re-arms again.
+          else { autoStartInFlight = false; autoStartFiredReason = null; }
         }, ACK_TIMEOUT_MS);
         try {
           chrome.runtime.sendMessage({ type: 'ct/auto-start', reason }, (resp) => {
@@ -84,7 +93,11 @@
             } else if (attempt < MAX_ATTEMPTS) {
               setTimeout(tryOnce, RETRY_DELAY_MS);
             } else {
+              // 2.4.33 (C1): same re-arm as the timeout give-up — a
+              // {ok:false} reply with no skip (worker catch, sender tab
+              // missing) is a lost message, not a terminal answer.
               autoStartInFlight = false;
+              autoStartFiredReason = null;
             }
           });
         } catch (e) {
@@ -92,7 +105,9 @@
           settled = true;
           clearTimeout(timer);
           if (attempt < MAX_ATTEMPTS) setTimeout(tryOnce, RETRY_DELAY_MS);
-          else autoStartInFlight = false;
+          // 2.4.33 (C1): sendMessage threw — re-arm, same as the other
+          // give-up paths, so the poll can fire a fresh send.
+          else { autoStartInFlight = false; autoStartFiredReason = null; }
         }
       }
       tryOnce();
