@@ -29,10 +29,21 @@ export function directHandlers() {
 function mlHostPingState() {
   const direct = directHandlers();
   if (direct) {
-    return direct[MSG.ML_PING]({}).then(
-      (r) => (r && r.ok ? 'ready' : 'loading'),
-      () => 'loading',
-    );
+    // 2.4.36 L4: the direct call can throw synchronously — a missing
+    // ML_PING handler, or a handler that throws before returning a
+    // promise — and unlike mlHostAlive this branch had no try/catch, so
+    // the throw escaped instead of reading as 'loading'. (Currently
+    // unreachable from the exported entry points — ensureMlHost returns
+    // early when direct handlers exist — but the next caller must not
+    // inherit a sync throw from a function whose contract is a state.)
+    try {
+      return direct[MSG.ML_PING]({}).then(
+        (r) => (r && r.ok ? 'ready' : 'loading'),
+        () => 'loading',
+      );
+    } catch {
+      return Promise.resolve('loading');
+    }
   }
   return new Promise((resolve) => {
     let done = false;
