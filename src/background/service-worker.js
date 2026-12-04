@@ -5467,6 +5467,20 @@ async function runPipeline(tabId, opts = {}) {
     // inpaint/timeout/translate errors always notify.
     const branchError = runs.get(runId)?.branchError;
     let quietCancel = (runs.get(runId)?.userCancelled || ((e && e.cancelled) || isCancelled(runId))) && !branchError;
+    // 2.4.37 (L6-LOW-1): mark the run dead SYNCHRONOUSLY at catch entry,
+    // before the awaits below (content-script inject, emitDebug,
+    // sendDiagLog). Until the finally deletes the record, the failed run
+    // still sat in `runs` non-cancelled and non-stale, so a trigger
+    // re-checking in that window skipped once. `cancelled` is the
+    // existing dead marker — every live-run scan already excludes
+    // cancelled runs — and it is set AFTER the reads above captured
+    // branchError/userCancelled, so it cannot flip this run's outcome.
+    // Only `cancelled` is set, never `userCancelled`: this run failed,
+    // it was not cancelled by the user, and the distinction matters to
+    // the branch-error logic. The record itself stays until the finally,
+    // so setProgress/broadcastError below still find its tabId.
+    const deadEntry = runs.get(runId);
+    if (deadEntry) deadEntry.cancelled = true;
     if (quietCancel) {
       setProgress(runId, 'cancelled', 0);
       msg = 'cancelled';
