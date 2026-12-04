@@ -506,10 +506,14 @@ function childAxisProfiles(profile, len) {
 
 // Stacking axis for a split, preferring the image's own ink structure and
 // falling back to splitAxisFor's aspect heuristic when the projection is
-// ambiguous. `forced` ('x'/'y') still wins outright.
-function stackAxisFor(rgba, w, h, lang, forced) {
+// ambiguous. `forced` ('x'/'y') still wins outright. `profiles` (optional)
+// is a precomputed inkProfiles result for this crop — the ceiling path
+// passes its own scan so the axis decision costs no second scan.
+function stackAxisFor(rgba, w, h, lang, forced, profiles = null) {
   if (forced === 'x' || forced === 'y') return splitAxisFor(w, h, lang, forced);
-  const proj = projectionAxis(rgba, w, h);
+  const proj = profiles
+    ? (profiles.total ? profileDirection(profiles.rowFrac, profiles.colFrac, w, h) : null)
+    : projectionAxis(rgba, w, h);
   if (proj === 'y') return { axis: 'y', rightFirst: false };
   if (proj === 'x') return { axis: 'x', rightFirst: lang === 'ja' || lang === 'auto' };
   return splitAxisFor(w, h, lang, forced);
@@ -1030,17 +1034,25 @@ export class BaberuOCR {
     const effLang = lang === 'auto' ? (detectBlockLang(first.text) || 'ja') : lang;
     // rightFirst is exactly what stackAxisFor returned in every branch:
     // only an x-split of Japanese reads right-to-left.
-    const ax = stackAxisFor(rgba, w, h, effLang, axis).axis;
+    // One ink scan serves the axis decision and both children: the
+    // children inherit this node's profile slices along the split axis
+    // (the pre-split path already did this; the ceiling path did a fresh
+    // scan per node). A faint child still re-measures itself — its slice
+    // has no bands at the 128 threshold, which preSplitPlan treats as
+    // "measure directly".
+    const profiles = inkProfiles(rgba, w, h);
+    const ax = stackAxisFor(rgba, w, h, effLang, axis, profiles).axis;
     const rightFirst = ax === 'x' && effLang === 'ja';
     const len = ax === 'x' ? w : h;
     if (len < MIN_CHUNK_PX * 2) return plain; // too small to split usefully
     const [a, b] = splitHalves(rgba, w, h, ax);
+    const [profA, profB] = childAxisProfiles(ax === 'x' ? profiles.colFrac : profiles.rowFrac, len);
     if (shouldAbort && shouldAbort()) throw new Error('cancelled');
-    const ra = await this.ocrChunked(a.rgba, a.w, a.h, { lang: effLang, axis: ax, shouldAbort, depth: depth + 1 });
+    const ra = await this.ocrChunked(a.rgba, a.w, a.h, { lang: effLang, axis: ax, shouldAbort, depth: depth + 1, axisProfile: profA });
     // (Item 21) Check again between halves: a run cancelled while the
     // first half was decoding must not pay for the second half.
     if (shouldAbort && shouldAbort()) throw new Error('cancelled');
-    const rb = await this.ocrChunked(b.rgba, b.w, b.h, { lang: effLang, axis: ax, shouldAbort, depth: depth + 1 });
+    const rb = await this.ocrChunked(b.rgba, b.w, b.h, { lang: effLang, axis: ax, shouldAbort, depth: depth + 1, axisProfile: profB });
     const { text, seamDup } = stitchHalves(rightFirst ? rb.text : ra.text, rightFirst ? ra.text : rb.text);
     // (Item 8) The split must EARN its place against the first pass — the
     // old length-only guard (split longer than first) rewarded the worst
