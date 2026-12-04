@@ -187,20 +187,39 @@ function splitAxisFor(w, h, lang, forced) {
 // `inkThreshold` (default 128) is the luminance cut for ink; `darkText`
 // (default: mean luminance >= 128) says which side of it is the text.
 // Both are overridable for the faint-text re-measure in measureCrop,
-// which derives them from the crop's own luminance range. The range
-// (lumMin/lumMax) and mean are reported so callers can derive that
-// re-measure without another scan.
+// which derives them from the crop's own luminance PERCENTILES (5th/95th),
+// not its global min/max: a single black pixel anywhere in the crop would
+// otherwise drag the midpoint to ~127.5 and the faint text would never
+// count as ink. The percentiles (lumP5/lumP95) and mean are reported so
+// callers can derive that re-measure without another scan. lumMin/lumMax
+// are still reported (global extrema, for the record) but must not drive
+// the threshold.
 function inkProfiles(rgba, w, h, inkThreshold = 128, darkText = null) {
   // Mean luminance first, to decide which polarity is the text.
   let sum = 0, lumMin = 255, lumMax = 0;
+  const hist = new Uint32Array(256);
   const n = w * h;
   for (let i = 0; i < n; i++) {
     const lum = (rgba[i * 4] + rgba[i * 4 + 1] + rgba[i * 4 + 2]) / 3;
     sum += lum;
     if (lum < lumMin) lumMin = lum;
     if (lum > lumMax) lumMax = lum;
+    hist[Math.min(255, Math.floor(lum))]++;
   }
   const lumMean = sum / n;
+  // 5th/95th percentile luminances from the histogram: robust to a few
+  // outlier pixels (a 1px black border is <1% of a crop, a few JPEG-noise
+  // pixels far less), unlike the global extrema.
+  const percentile = (q) => {
+    const target = q * n;
+    let cum = 0;
+    for (let b = 0; b < 256; b++) {
+      cum += hist[b];
+      if (cum >= target) return b;
+    }
+    return 255;
+  };
+  const lumP5 = percentile(0.05), lumP95 = percentile(0.95);
   if (darkText === null) darkText = lumMean >= 128;
   const rowFrac = new Float64Array(h);
   const colFrac = new Float64Array(w);
@@ -215,7 +234,7 @@ function inkProfiles(rgba, w, h, inkThreshold = 128, darkText = null) {
   }
   for (let y = 0; y < h; y++) rowFrac[y] /= w;
   for (let x = 0; x < w; x++) colFrac[x] /= h;
-  return { rowFrac, colFrac, darkText, total, lumMin, lumMax, lumMean };
+  return { rowFrac, colFrac, darkText, total, lumMin, lumMax, lumMean, lumP5, lumP95 };
 }
 
 const varOf = (arr, m) => {
@@ -269,7 +288,27 @@ function quantile(values, q) {
 // Glyph size along one axis from an ink-fraction profile: the 90th
 // percentile of its ink-band thicknesses (see estimateGlyphPx).
 function axisGlyphPx(frac) {
-  return quantile(inkBands(frac, frac.length), 0.9);
+  return bandStats(frac).glyph;
+}
+
+// Band statistics for one ink-fraction profile: the glyph size (90th
+// percentile band thickness), the fraction of the axis covered by bands,
+// the largest band as a fraction of the axis, and the band count. A band
+// covering more than half its axis is not a glyph band — it is a merged
+// blob (background texture counted as ink, a solid bar) — so a
+// measurement whose largest band exceeds that is distrusted by the
+// retry-acceptance rule in measureCrop.
+const MAX_GLYPH_BAND_FRAC = 0.5;
+function bandStats(frac) {
+  const bands = inkBands(frac, frac.length);
+  let total = 0, max = 0;
+  for (const b of bands) { total += b; if (b > max) max = b; }
+  return {
+    glyph: quantile(bands, 0.9),
+    coverage: frac.length ? total / frac.length : 0,
+    maxFrac: frac.length ? max / frac.length : 0,
+    count: bands.length,
+  };
 }
 
 // One shared measurement of a crop: glyph sizes, writing direction, and
@@ -279,29 +318,41 @@ function axisGlyphPx(frac) {
 // so no bands are measurable and the old code silently fell back to the
 // min-side rule — a 400x900 faint crop never split and returned filler.
 // When either axis has no bands, re-measure once with an adaptive
-// threshold — the midpoint of the crop's own luminance range — and the
-// polarity the mean implies (mean nearer the bright end = dark text).
-// The range gate (>= 32) keeps blank or merely noisy crops unmeasured:
-// a uniform crop has range 0, JPEG noise in a flat area far less than
-// 32, while faint glyphs at 200 on white span 55. The retry is kept
-// only if it actually finds a band; otherwise the first measurement
-// stands. Returns { h, w, direction, profiles } with nulls when
-// unmeasurable, as before.
+// threshold — the midpoint of the crop's own 5th/95th luminance
+// percentiles — and the polarity the mean implies (mean nearer the bright
+// end = dark text). Percentiles, not the global min/max: a single dark
+// pixel anywhere (a 1px border, a black speck) would drag a min/max
+// midpoint to ~127.5 and defeat the retry on exactly the realistic crops
+// that always contain black. The range gate (>= 32) keeps blank or merely
+// noisy crops unmeasured: a uniform crop has range 0, JPEG noise in a flat
+// area far less than 32, while faint glyphs at 200 on white span 55. The
+// retry is kept only if it actually finds a band; otherwise the first
+// measurement stands. A retry whose bands merge into a blob spanning
+// most of an axis (dense background texture counted as ink) is discarded
+// instead — see bandStats. Returns { h, w, direction, profiles } with
+// nulls when unmeasurable, as before.
 const FAINT_RANGE_MIN = 32;
 function measureCrop(rgba, w, h) {
   const read = (profiles) => {
-    const glyphH = profiles.total ? axisGlyphPx(profiles.rowFrac) : null;
-    const glyphW = profiles.total ? axisGlyphPx(profiles.colFrac) : null;
+    const row = profiles.total ? bandStats(profiles.rowFrac) : { glyph: null, coverage: 0, maxFrac: 0, count: 0 };
+    const col = profiles.total ? bandStats(profiles.colFrac) : { glyph: null, coverage: 0, maxFrac: 0, count: 0 };
     const direction = profiles.total ? profileDirection(profiles.rowFrac, profiles.colFrac, w, h) : null;
-    return { h: glyphH, w: glyphW, direction, profiles };
+    return { h: row.glyph, w: col.glyph, direction, profiles, row, col };
   };
   const first = read(inkProfiles(rgba, w, h));
-  if ((first.h !== null && first.w !== null) || first.profiles.lumMax - first.profiles.lumMin < FAINT_RANGE_MIN) {
+  if ((first.h !== null && first.w !== null) || first.profiles.lumP95 - first.profiles.lumP5 < FAINT_RANGE_MIN) {
     return first;
   }
-  const { lumMin, lumMax, lumMean } = first.profiles;
-  const retry = read(inkProfiles(rgba, w, h, (lumMin + lumMax) / 2, (lumMax - lumMean) < (lumMean - lumMin)));
-  if (retry.h !== null || retry.w !== null) return retry;
+  const { lumP5, lumP95, lumMean } = first.profiles;
+  const retry = read(inkProfiles(rgba, w, h, (lumP5 + lumP95) / 2, (lumP95 - lumMean) < (lumMean - lumP5)));
+  // The retry is kept only if it actually finds a band AND the bands it
+  // found look like glyphs: a percentile threshold can count dense
+  // background texture as ink (halftone dots), which merges into bands
+  // spanning most of the axis — that is not a glyph measurement, so the
+  // retry is discarded wholesale and the first measurement stands.
+  const retryBlob = (retry.h !== null && retry.row.maxFrac > MAX_GLYPH_BAND_FRAC)
+    || (retry.w !== null && retry.col.maxFrac > MAX_GLYPH_BAND_FRAC);
+  if ((retry.h !== null || retry.w !== null) && !retryBlob) return retry;
   return first;
 }
 
