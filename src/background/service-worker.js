@@ -2929,11 +2929,35 @@ let lastTabUrl = new Map();
 // seed it from chrome.tabs.query so a tab the worker never saw navigate
 // still has a URL to fall back on.
 const LAST_TAB_URL_KEY = 'ctLastTabUrl'; // chrome.storage.local: { [tabId]: url }
+// 2.4.35 (T1-16): serialize saves through one promise chain. The old
+// save built the whole-map record and fired an unawaited set: two saves
+// racing (e.g. onUpdated + onRemoved, or a navigation + a restore seed)
+// could land out of order, leaving storage holding the OLDER map — a
+// stale URL for a live tab. Queued ops run one at a time in call order,
+// and each op reads the live map when it runs (not when save was called),
+// so a later save always sees the later state and always lands last.
+let lastTabUrlSaveQueue = Promise.resolve();
 function saveLastTabUrl() {
+  lastTabUrlSaveQueue = lastTabUrlSaveQueue.then(async () => {
+    try {
+      const rec = {};
+      for (const [id, url] of lastTabUrl) rec[id] = url;
+      await chrome.storage.local.set({ [LAST_TAB_URL_KEY]: rec });
+    } catch {}
+  }).catch(() => {});
+}
+// 2.4.35 (T1-16): record a LIVE tab URL — one the page itself just
+// reported (content-script AUTO_START sender.tab.url), not a stored
+// guess. This is what keeps lastTabUrl fresh across a pushState
+// navigation: tabs.onUpdated never fires for same-document navigation,
+// but the content script's url-change fire carries the new URL, so the
+// map follows the page instead of keeping the previous page's address.
+function noteLiveTabUrl(tabId, url) {
   try {
-    const rec = {};
-    for (const [id, url] of lastTabUrl) rec[id] = url;
-    chrome.storage.local.set({ [LAST_TAB_URL_KEY]: rec }).catch(() => {});
+    if (tabId === undefined || tabId === null || typeof url !== 'string' || !url) return;
+    if (lastTabUrl.get(tabId) === url) return;
+    lastTabUrl.set(tabId, url);
+    saveLastTabUrl();
   } catch {}
 }
 async function restoreLastTabUrl() {
@@ -5643,9 +5667,9 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 // live-run, one-tab, Pro) all still apply, so a switch to an
 // already-translated tab is a no-op. The tab's URL may not be set when
 // onActivated fires (Chrome docs), so fetch the tab with tabs.get (D1:
-// retry once, then fall back to the last known URL). injectFirst=true:
-// the content script must be on the page for the pill and the
-// anti-right-click override.
+// retry for the LIVE url; 2.4.35 removed the last-known-URL fallback —
+// see below). injectFirst=true: the content script must be on the page
+// for the pill and the anti-right-click override.
 chrome.tabs.onActivated.addListener((activeInfo) => {
   try {
     if (!activeInfo || activeInfo.tabId === undefined || activeInfo.tabId === null) return;
@@ -5656,24 +5680,35 @@ chrome.tabs.onActivated.addListener((activeInfo) => {
     };
     chrome.tabs.get(tabId).then((tab) => {
       if (tab && tab.url) { fire(tab); return; }
-      // D1 (2.4.30): the tab's URL may not be set yet when onActivated
-      // fires (Chrome docs) — maybeAutoStart would then skip it as
-      // "no host" with no log line. Log it and retry once after 500ms;
-      // if the URL is still missing, fall back to the last known URL
-      // for the tab, which the tab already had.
-      diagPush('Auto-translate: tab-activated fired before the tab URL was ready, retrying once: tab ' + tabId);
-      setTimeout(() => {
-        chrome.tabs.get(tabId).then((tab2) => {
-          if (tab2 && tab2.url) { fire(tab2); return; }
-          const lastUrl = lastTabUrl.get(tabId);
-          if (lastUrl) {
-            diagPush('Auto-translate: tab URL still not ready, using last known URL: ' + lastUrl.slice(0, 120));
-            fire({ id: tabId, url: lastUrl, active: true });
-          } else {
-            diagPush('Auto-translate: tab URL never became ready, giving up: tab ' + tabId);
-          }
-        }).catch(() => {});
-      }, 500);
+      // D1 (2.4.30, reworked 2.4.35 T1-16): the tab's URL may not be set
+      // yet when onActivated fires (Chrome docs) — maybeAutoStart would
+      // then skip it as "no host" with no log line. Retry for the LIVE
+      // url (500ms, then 2s). The old code then fell back to the last
+      // known URL plus a fabricated {active:true} — but lastTabUrl is
+      // only updated on changeInfo.url, so after a pushState navigation
+      // it still held the PREVIOUS page: the host/whitelist gate, the
+      // dedupe key and autoFired.url were all evaluated against the
+      // wrong page, and a run could start for a page the user is no
+      // longer on (or one that fails the gate). A run must never start
+      // on a guessed URL. If the live URL never appears, give up here:
+      // the content script's visibilitychange fire carries the live URL
+      // (sender.tab.url), and a reload re-fires page-load — so the
+      // trigger is covered by a path that knows the real page.
+      diagPush('Auto-translate: tab-activated fired before the tab URL was ready, retrying for the live URL: tab ' + tabId);
+      const retryDelays = [500, 2000];
+      const retry = (i) => {
+        if (i >= retryDelays.length) {
+          diagPush('Auto-translate: tab URL never became ready, giving up (not using the last known URL — it may be a previous page): tab ' + tabId);
+          return;
+        }
+        setTimeout(() => {
+          chrome.tabs.get(tabId).then((t) => {
+            if (t && t.url) { fire(t); return; }
+            retry(i + 1);
+          }).catch(() => {});
+        }, retryDelays[i]);
+      };
+      retry(0);
     }).catch(() => {});
   } catch {}
 });
@@ -6379,6 +6414,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     try {
       const tab = sender && sender.tab;
       if (tab && tab.id !== undefined && tab.id !== null) {
+        // 2.4.35 (T1-16): sender.tab.url is the LIVE page URL — the
+        // content script reports it on every trigger, including the
+        // url-change fire after a pushState navigation (which never
+        // produces a tabs.onUpdated). Keep lastTabUrl on the current
+        // page so no later fallback can hand out the previous page.
+        noteLiveTabUrl(tab.id, tab.url);
         // 2.4.27: the reason names the trigger event
         // (load-visible / url-change), so the log shows which event
         // fired on Vivaldi. Absent for older content scripts.
