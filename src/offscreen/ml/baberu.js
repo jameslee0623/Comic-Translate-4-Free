@@ -184,14 +184,24 @@ function splitAxisFor(w, h, lang, forced) {
 // Ink profile of a crop: per-row and per-column ink FRACTIONS (ink pixels
 // / axis length), the polarity, and the total ink count. One scan serves
 // both the projection direction and the glyph-size estimate below.
-function inkProfiles(rgba, w, h) {
+// `inkThreshold` (default 128) is the luminance cut for ink; `darkText`
+// (default: mean luminance >= 128) says which side of it is the text.
+// Both are overridable for the faint-text re-measure in measureCrop,
+// which derives them from the crop's own luminance range. The range
+// (lumMin/lumMax) and mean are reported so callers can derive that
+// re-measure without another scan.
+function inkProfiles(rgba, w, h, inkThreshold = 128, darkText = null) {
   // Mean luminance first, to decide which polarity is the text.
-  let sum = 0;
+  let sum = 0, lumMin = 255, lumMax = 0;
   const n = w * h;
   for (let i = 0; i < n; i++) {
-    sum += (rgba[i * 4] + rgba[i * 4 + 1] + rgba[i * 4 + 2]) / 3;
+    const lum = (rgba[i * 4] + rgba[i * 4 + 1] + rgba[i * 4 + 2]) / 3;
+    sum += lum;
+    if (lum < lumMin) lumMin = lum;
+    if (lum > lumMax) lumMax = lum;
   }
-  const darkText = (sum / n) >= 128;
+  const lumMean = sum / n;
+  if (darkText === null) darkText = lumMean >= 128;
   const rowFrac = new Float64Array(h);
   const colFrac = new Float64Array(w);
   let total = 0;
@@ -199,13 +209,13 @@ function inkProfiles(rgba, w, h) {
     for (let x = 0; x < w; x++) {
       const i = (y * w + x) * 4;
       const lum = (rgba[i] + rgba[i + 1] + rgba[i + 2]) / 3;
-      const ink = darkText ? lum < 128 : lum >= 128;
+      const ink = darkText ? lum < inkThreshold : lum >= inkThreshold;
       if (ink) { rowFrac[y]++; colFrac[x]++; total++; }
     }
   }
   for (let y = 0; y < h; y++) rowFrac[y] /= w;
   for (let x = 0; x < w; x++) colFrac[x] /= h;
-  return { rowFrac, colFrac, darkText, total };
+  return { rowFrac, colFrac, darkText, total, lumMin, lumMax, lumMean };
 }
 
 const varOf = (arr, m) => {
@@ -256,6 +266,45 @@ function quantile(values, q) {
   return s[Math.min(s.length - 1, Math.floor(q * (s.length - 1)))];
 }
 
+// Glyph size along one axis from an ink-fraction profile: the 90th
+// percentile of its ink-band thicknesses (see estimateGlyphPx).
+function axisGlyphPx(frac) {
+  return quantile(inkBands(frac, frac.length), 0.9);
+}
+
+// One shared measurement of a crop: glyph sizes, writing direction, and
+// the ink profiles they were read from — one inkProfiles scan, not one
+// per question. Faint text (item 7): at the fixed 128 threshold faint
+// glyphs (light grey on white, grey on black) count as no ink at all,
+// so no bands are measurable and the old code silently fell back to the
+// min-side rule — a 400x900 faint crop never split and returned filler.
+// When either axis has no bands, re-measure once with an adaptive
+// threshold — the midpoint of the crop's own luminance range — and the
+// polarity the mean implies (mean nearer the bright end = dark text).
+// The range gate (>= 32) keeps blank or merely noisy crops unmeasured:
+// a uniform crop has range 0, JPEG noise in a flat area far less than
+// 32, while faint glyphs at 200 on white span 55. The retry is kept
+// only if it actually finds a band; otherwise the first measurement
+// stands. Returns { h, w, direction, profiles } with nulls when
+// unmeasurable, as before.
+const FAINT_RANGE_MIN = 32;
+function measureCrop(rgba, w, h) {
+  const read = (profiles) => {
+    const glyphH = profiles.total ? axisGlyphPx(profiles.rowFrac) : null;
+    const glyphW = profiles.total ? axisGlyphPx(profiles.colFrac) : null;
+    const direction = profiles.total ? profileDirection(profiles.rowFrac, profiles.colFrac, w, h) : null;
+    return { h: glyphH, w: glyphW, direction, profiles };
+  };
+  const first = read(inkProfiles(rgba, w, h));
+  if ((first.h !== null && first.w !== null) || first.profiles.lumMax - first.profiles.lumMin < FAINT_RANGE_MIN) {
+    return first;
+  }
+  const { lumMin, lumMax, lumMean } = first.profiles;
+  const retry = read(inkProfiles(rgba, w, h, (lumMin + lumMax) / 2, (lumMax - lumMean) < (lumMean - lumMin)));
+  if (retry.h !== null || retry.w !== null) return retry;
+  return first;
+}
+
 // Glyph size measured from the image itself: the 90th percentile of the
 // ink-band thicknesses along each axis. For horizontal writing the row
 // bands are text lines, so their thickness is the glyph height; for
@@ -269,15 +318,10 @@ function quantile(values, q) {
 // below the rare merged band (p04 block 2: 33px, true ~32px; its one
 // 42px merged band stays above the 90th percentile). Returns { h, w,
 // direction } with nulls when unmeasurable (no ink bands — blank crop, or
-// text too faint for the ink threshold).
+// text too faint even for the adaptive re-measure in measureCrop).
 export function estimateGlyphPx(rgba, w, h) {
-  const { rowFrac, colFrac, total } = inkProfiles(rgba, w, h);
-  if (total === 0) return { h: null, w: null, direction: null };
-  return {
-    h: quantile(inkBands(rowFrac, h), 0.9),
-    w: quantile(inkBands(colFrac, w), 0.9),
-    direction: profileDirection(rowFrac, colFrac, w, h),
-  };
+  const m = measureCrop(rgba, w, h);
+  return { h: m.h, w: m.w, direction: m.direction };
 }
 
 // Ink-projection direction detection (2026-12-03). The aspect heuristic in
@@ -295,36 +339,78 @@ function projectionAxis(rgba, w, h) {
 
 // Split axis for a PRE-split, decided from the image alone — no decode has
 // run yet, so no text (and no filler) exists to detect a language from.
-// `forced` wins; else the ink projection; else the caller's reliable
-// language setting (an explicit source language, never 'auto'); else the
-// long axis, which always reduces the worst downscale.
-function preSplitAxis(rgba, w, h, lang, forced) {
+// `forced` wins; else the ink projection from the already-measured
+// profiles (no second scan); else the caller's reliable language setting
+// (an explicit source language, never 'auto'); else the long axis, which
+// always reduces the worst downscale.
+function preSplitAxis(profiles, w, h, lang, forced) {
   if (forced === 'x' || forced === 'y') return forced;
-  const proj = projectionAxis(rgba, w, h);
+  const proj = profiles.total ? profileDirection(profiles.rowFrac, profiles.colFrac, w, h) : null;
   if (proj) return proj;
   if (lang !== 'auto') return splitAxisFor(w, h, lang, null).axis;
   return h >= w ? 'y' : 'x';
 }
 
-// Pre-split decision (item 7): returns { axis } when this crop needs
-// splitting before any decode, else null. The glyph size along the split
-// axis is what matters — a y-split doubles model glyph height, an x-split
-// doubles model glyph width, so the trigger measures the glyph on the axis
-// the split improves and compares it against one ViT patch (14 model px).
-// When glyphs cannot be measured (no ink bands), falls back to the old
-// min-side rule rather than inventing a split.
-function preSplitPlan(rgba, w, h, lang, forced) {
-  const axis = preSplitAxis(rgba, w, h, lang, forced);
+// Pre-split decision (item 7): returns { axis, profile } when this crop needs
+// splitting before any decode, else null. `profile` is the ink-fraction
+// profile along the split axis (rowFrac for a y-split, colFrac for an
+// x-split), for the children to slice — see ocrChunked. The glyph size
+// along the split axis is what matters — a y-split doubles model glyph
+// height, an x-split doubles model glyph width, so the trigger measures
+// the glyph on the axis the split improves and compares it against one
+// ViT patch (14 model px). When glyphs cannot be measured (no ink bands),
+// falls back to the old min-side rule rather than inventing a split.
+function preSplitPlan(rgba, w, h, lang, forced, axisProfile = null) {
+  // Axis: forced (from the parent split) needs no measurement at all.
+  // Otherwise one measureCrop serves both the axis decision and the
+  // glyph estimate below — the old code scanned once for the axis
+  // (preSplitAxis -> projectionAxis) and once for the glyphs.
+  let measured = null;
+  let axis;
+  if (forced === 'x' || forced === 'y') {
+    axis = forced;
+  } else {
+    measured = measureCrop(rgba, w, h);
+    axis = preSplitAxis(measured.profiles, w, h, lang, null);
+  }
   const len = axis === 'x' ? w : h;
   if (len < MIN_CHUNK_PX * 2) return null; // too small to split usefully
-  const est = estimateGlyphPx(rgba, w, h);
-  const glyph = axis === 'x' ? est.w : est.h;
+  // Glyph on the split axis: the inherited profile slice is exact — a
+  // y-split child's row profile IS the parent's row-fraction slice (same
+  // rows, same width), so no re-scan. Only when there is no slice, or
+  // the slice has no bands (parent split on the min-side fallback),
+  // measure this crop directly.
+  let glyph, profile;
+  if (axisProfile) {
+    glyph = axisGlyphPx(axisProfile);
+    profile = axisProfile;
+    if (glyph == null) {
+      measured = measureCrop(rgba, w, h);
+      glyph = axis === 'x' ? measured.w : measured.h;
+      profile = axis === 'x' ? measured.profiles.colFrac : measured.profiles.rowFrac;
+    }
+  } else {
+    if (!measured) measured = measureCrop(rgba, w, h);
+    glyph = axis === 'x' ? measured.w : measured.h;
+    profile = axis === 'x' ? measured.profiles.colFrac : measured.profiles.rowFrac;
+  }
   if (glyph != null) {
     if (glyph * BABERU_IMG / len >= VIT_PATCH_PX) return null;
-    return { axis };
+    return { axis, profile };
   }
-  if (Math.min(w, h) > PRE_SPLIT_MIN_SIDE) return { axis };
+  if (Math.min(w, h) > PRE_SPLIT_MIN_SIDE) return { axis, profile: null };
   return null;
+}
+
+// The two halves' axis profiles, sliced from the node's own profile
+// along the split axis. splitHalves cuts the same ranges (see
+// splitRanges), so each slice is exactly the child's profile on that
+// axis — no scan at the child. Null when the node has no profile
+// (min-side fallback split): the child then measures itself.
+function childAxisProfiles(profile, len) {
+  if (!profile) return [null, null];
+  const { mid, ov } = splitRanges(len);
+  return [profile.subarray(0, mid + ov), profile.subarray(mid - ov, len)];
 }
 
 // Stacking axis for a split, preferring the image's own ink structure and
@@ -434,12 +520,21 @@ export function hasRepeatLoop(text) {
   return false;
 }
 
+// Split ranges along one axis: two overlapping halves, each the middle
+// plus SPLIT_OVERLAP on its inner side. Shared by splitHalves and
+// childAxisProfiles so the pixel halves and the profile slices always
+// cut the same ranges.
+function splitRanges(len) {
+  const mid = Math.round(len / 2), ov = Math.round(len * SPLIT_OVERLAP);
+  return { mid, ov };
+}
+
 // Split a crop into two overlapping halves along `ax`, in storage order
 // (top then bottom, left then right). Callers order the halves for reading
 // at join time — the decode order does not matter, the join order does.
 function splitHalves(rgba, w, h, ax) {
   const len = ax === 'x' ? w : h;
-  const mid = Math.round(len / 2), ov = Math.round(len * SPLIT_OVERLAP);
+  const { mid, ov } = splitRanges(len);
   if (ax === 'x') {
     return [
       cropRegion(rgba, w, h, 0, 0, mid + ov, h),
@@ -700,7 +795,7 @@ export class BaberuOCR {
   // and the guard baseline. A leaf that hits the ceiling at max depth
   // returns its clipped text, as before.
   async ocrChunked(rgba, w, h, opts = {}) {
-    const { lang = 'ja', axis = null, shouldAbort = null, depth = 0 } = opts;
+    const { lang = 'ja', axis = null, shouldAbort = null, depth = 0, axisProfile = null } = opts;
     // (Item 21) The oversized check runs BEFORE any decode: the crop
     // dimensions and ink are known beforehand, so a crop whose glyphs are
     // too small for one 224x224 pass splits first instead of wasting a
@@ -714,13 +809,16 @@ export class BaberuOCR {
     // `hitCeiling` propagates from the leaves, so a clipped leaf is still
     // visible to the caller.
     if (depth < MAX_SPLIT_DEPTH) {
-      const plan = preSplitPlan(rgba, w, h, lang, axis);
+      const plan = preSplitPlan(rgba, w, h, lang, axis, axisProfile);
       if (plan) {
         const ax = plan.axis;
         const [a, b] = splitHalves(rgba, w, h, ax);
+        // Each child's axis profile is the slice of this node's profile
+        // over the child's range — exact, no re-scan at the child (item 7).
+        const [profA, profB] = childAxisProfiles(plan.profile, ax === 'x' ? w : h);
         if (shouldAbort && shouldAbort()) throw new Error('cancelled');
-        const ra = await this.ocrChunked(a.rgba, a.w, a.h, { lang, axis: ax, shouldAbort, depth: depth + 1 });
-        const rb = await this.ocrChunked(b.rgba, b.w, b.h, { lang, axis: ax, shouldAbort, depth: depth + 1 });
+        const ra = await this.ocrChunked(a.rgba, a.w, a.h, { lang, axis: ax, shouldAbort, depth: depth + 1, axisProfile: profA });
+        const rb = await this.ocrChunked(b.rgba, b.w, b.h, { lang, axis: ax, shouldAbort, depth: depth + 1, axisProfile: profB });
         // (Item 22) Join order comes from the halves' own text, which the
         // split made readable — never from a failed single pass's filler.
         // The old code detected the language from the single pass's generic
