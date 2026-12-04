@@ -634,13 +634,20 @@ export class BaberuOCR {
       if (plan) {
         const ax = plan.axis;
         const [a, b] = splitHalves(rgba, w, h, ax);
-        // Join order: only an x-split of Japanese reads right-to-left.
-        // (Item 22 replaces this filler-era assumption — 'auto' read as
-        // Japanese — with the language detected from the halves' own text.)
-        const rightFirst = ax === 'x' && (lang === 'ja' || lang === 'auto');
         if (shouldAbort && shouldAbort()) throw new Error('cancelled');
         const ra = await this.ocrChunked(a.rgba, a.w, a.h, { lang, axis: ax, shouldAbort, depth: depth + 1 });
         const rb = await this.ocrChunked(b.rgba, b.w, b.h, { lang, axis: ax, shouldAbort, depth: depth + 1 });
+        // (Item 22) Join order comes from the halves' own text, which the
+        // split made readable — never from a failed single pass's filler.
+        // The old code detected the language from the single pass's generic
+        // filler, so an English/Chinese block misread as Japanese filler
+        // was classified 'ja', and the split then assumed vertical Japanese
+        // writing and cut every line in half. For 'auto', detect from the
+        // halves' combined text (undetectable -> 'ja', the old default);
+        // an explicit source language is the user's setting, not a guess.
+        // Only an x-split of Japanese reads right-to-left.
+        const halvesLang = lang === 'auto' ? (detectBlockLang(ra.text + ' ' + rb.text) || 'ja') : lang;
+        const rightFirst = ax === 'x' && halvesLang === 'ja';
         const text = rightFirst ? overlapJoin(rb.text, ra.text) : overlapJoin(ra.text, rb.text);
         // 'limit' means some piece ran into the MAX_NEW_TOKENS safety cap
         // without EOS — a degenerate (looping) output, worth flagging.
