@@ -492,7 +492,12 @@ const DATA_TIMEOUT_MS = 30000;
 // stall without failing slow clickers. A timeout leaves promptGranted
 // false and the contains check below decides — a missing host still
 // ends in the gate error with the popup's Grant button, never a stall.
+// 2.4.36: a grant that lands just after the 30s timeout still rescues
+// the run — the dialog stays open, so the gate gives the still-pending
+// prompt a bounded grace window to settle. Worst case for a prompt that
+// never fires is 30s + grace = 60s, still bounded, never forever.
 const PERMISSION_PROMPT_TIMEOUT_MS = 30000;
+const PERMISSION_PROMPT_LATE_GRANT_GRACE_MS = 30000;
 
 // Capture timeouts are 10x the tier's measured normal time (James, 2026-11-26):
 // if a tier does not respond within 10x its normal time it is assumed down
@@ -4339,19 +4344,31 @@ async function runPipeline(tabId, opts = {}) {
     // PERMISSION_PROMPT_TIMEOUT_MS via withTimeout — a prompt that never
     // fires used to stall the run here forever. The timeout rejection is
     // caught like a prompt failure and the contains check below decides.
+    // 2.4.36: a grant that lands just after the timeout still rescues
+    // the run — the prompt dialog stays open and its promise stays
+    // pending after the timeout, so the gate gives it a bounded grace
+    // window (PERMISSION_PROMPT_LATE_GRANT_GRACE_MS) to settle before
+    // the gate decides. A prompt that never fires burns the grace and
+    // the gate still fails — the total wait is bounded (30s + grace),
+    // never forever. A grant landing after the gate already failed is
+    // too late: nothing here re-runs a failed run.
+    // No liveness beat here: the whole wait is 60s at most, far under
+    // the 5-minute staleness bound, and the 2.4.35 T1-17 beat (a 60s
+    // interval around a 30s wait) could never tick — dead code, removed.
     if (!opts.auto) {
-      // 2.4.35 (T1-17): heartbeat — the permission prompt is a user
-      // wait with no bound: the user can leave it open for minutes
-      // while the run sits silent, and the next trigger would then
-      // misjudge this healthy run as wedged. Silent stamp: there is
-      // no progress to re-send for a prompt. Explicit start/stop (not
-      // withLivenessBeat) so the request line below keeps its exact
-      // form — permission-gate-test asserts it verbatim.
-      const stopGateBeat = startLivenessBeat(() => touchRun(runId));
+      const promptP = promptForHostPermissions([...allOrigins]);
       try {
-        promptGranted = await withTimeout(promptForHostPermissions([...allOrigins]), PERMISSION_PROMPT_TIMEOUT_MS, 'host permission prompt');
-      } catch (e) { /* prompt failure is covered by the contains check below */ }
-      finally { stopGateBeat(); }
+        promptGranted = await withTimeout(promptP, PERMISSION_PROMPT_TIMEOUT_MS, 'host permission prompt');
+      } catch (e) {
+        // Timeout — the prompt may still be open and the user may still
+        // grant. Wait out the grace window on the same still-pending
+        // prompt promise; a late grant inside it sets promptGranted and
+        // the contains check below passes. A prompt that never fires
+        // never settles, so the grace timeout rejects and the gate fails.
+        try {
+          promptGranted = await withTimeout(promptP, PERMISSION_PROMPT_LATE_GRANT_GRACE_MS, 'late host permission grant');
+        } catch { /* grace expired — prompt never fired; contains check below decides */ }
+      }
     }
     const missingHosts = await checkImageHostPermissions(images);
     if (missingHosts.length) {
@@ -6261,8 +6278,11 @@ async function recordMissingHost(imageUrl) {
 // One host-permission prompt for the gate below, in its own helper so
 // the gate can bound it with withTimeout (2.4.35, Tier 1 #24). Kept as
 // a plain await of permissions.request here: the timeout lives at the
-// call site, not inside the prompt — a late grant (after the timeout)
-// still lands in the browser, it just no longer unblocks this run.
+// call site, not inside the prompt — the promise stays pending after
+// the timeout, so a late grant (inside the 2.4.36 grace window) still
+// unblocks the run; only a grant after the gate already failed is too
+// late. Never rejects: a prompt failure resolves false and the
+// contains check below decides.
 async function promptForHostPermissions(allOrigins) {
   let promptGranted = false;
   try {
