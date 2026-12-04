@@ -536,6 +536,14 @@ async function modelBuffer(id) {
       `cached model "${id}" is ${rec.bytes} bytes but should be ${spec.bytes} — ` +
       `it is the wrong file or a truncated download. Delete it in the popup and download it again.`);
   }
+  // 2.4.35 (Tier 1-6): a legacy single-record file whose manifest claims
+  // the full size but whose stored data is shorter is truncated — fail
+  // here with a clear message instead of feeding a short buffer to ONNX.
+  if (rec.data && spec && spec.bytes && rec.data.byteLength !== spec.bytes) {
+    throw new Error(
+      `cached model "${id}" is ${rec.data.byteLength} bytes but should be ${spec.bytes} — ` +
+      `it is the wrong file or a truncated download. Delete it in the popup and download it again.`);
+  }
   if (rec.data) return rec.data; // single-record format (older builds)
   if (rec.chunks) return readChunked(db, id, rec); // chunked format
   throw new Error(`cached model "${id}" is corrupt — delete it in the popup and download it again`);
