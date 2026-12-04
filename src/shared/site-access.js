@@ -58,10 +58,10 @@ const MULTI_LEVEL_PUBLIC_SUFFIXES = new Set([
   // an Azure blob account granted '*.windows.net'.
   'githubusercontent.com', 'bitbucket.io', 'storage.googleapis.com',
   'blob.core.windows.net', 'r2.dev', 'workers.dev',
-  // User-content suffixes (2.4.37, M4-M2): same class — each
-  // subdomain is a different user's content (Google user content).
-  // Without this the grant covered the whole platform.
-  'googleusercontent.com',
+  // User-content suffixes (2.4.37, M4-M2/M4-M3): same class — each
+  // subdomain is a different user's content (Google user content,
+  // Supabase projects). Without these the grant covered the platform.
+  'googleusercontent.com', 'supabase.co',
   // AWS: 'amazonaws.com' itself is not a PSL entry, but no user site
   // is 'amazonaws.com' either — treating it as a suffix keeps a bucket
   // host's base at its region ('us-east-1.amazonaws.com') instead of
