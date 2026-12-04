@@ -1053,8 +1053,23 @@ export class BaberuOCR {
     // while agreeing on the part that was actually read well (see
     // CEILING_RELIABLE_CHARS), and (c) not loop a phrase. Any failure
     // keeps the clipped-but-correct first pass.
+    // The tail is checked too, at a lower threshold: the split exists to
+    // recover text past the first pass, and a split correct for 128
+    // chars and hallucinated after would otherwise pass all three
+    // checks. The first pass's tail (chars 128..254) is known-noisy, so
+    // the threshold is 0.25, not 0.5 — and the check only runs when the
+    // tail looks like real text at all. A garbled tail of spaceless
+    // random runs cannot validate anything, so it is skipped (the
+    // garbled-tail case keeps passing on the prefix alone); CJK text
+    // has no spaces either, so its tail is never checkable this way and
+    // the check is skipped there too (fail-open).
+    const TAIL_PRESERVE_MIN = 0.25;
+    const tail = first.text.slice(CEILING_RELIABLE_CHARS);
+    const tailSpaces = (tail.match(/ /g) || []).length;
+    const tailCheckable = tail.length >= 32 && tailSpaces / tail.length >= 0.08;
+    const preservesTail = !tailCheckable || shingleContainment(tail, text) >= TAIL_PRESERVE_MIN;
     const preservesFirst = shingleContainment(first.text.slice(0, CEILING_RELIABLE_CHARS), text) >= PRESERVE_MIN;
-    if (text.length - seamDup <= first.text.length || !preservesFirst || hasRepeatLoop(text)) return plain;
+    if (text.length - seamDup <= first.text.length || !preservesFirst || !preservesTail || hasRepeatLoop(text)) return plain;
     // 'limit' means some piece ran into the MAX_NEW_TOKENS safety cap without
     // EOS — a degenerate (looping) output, worth flagging in the panel.
     const stopped = (ra.stopped === 'limit' || rb.stopped === 'limit') ? 'limit' : 'eos';
