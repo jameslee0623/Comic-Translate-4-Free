@@ -876,15 +876,24 @@ async function refreshModels() {
       // skipped because they are already downloading elsewhere are in
       // neither started nor skippedGaveUp: they are pruned too, and their
       // own trigger's broadcast still updates the per-group status line.
-      const started = (r && Array.isArray(r.started)) ? new Set(r.started) : null;
-      if (started) {
-        for (const id of added) if (!started.has(id)) dlInFlight.delete(id);
-        // A started file this click never added (a scope the UI did not
-        // list) still needs tracking, or the button would clear while it
-        // runs. Never re-add an id this click added: if it is gone now, a
-        // done/error broadcast already cleared it before this reply.
-        for (const id of started) if (!added.includes(id) && !dlInFlight.has(id)) dlInFlight.add(id);
-      }
+      // 2.4.36 (L3): a missing started array is no evidence any of this
+      // click's files started — treat it as an empty started list so this
+      // click's additions are pruned instead of sticking the button
+      // forever. The old code skipped pruning entirely when started was
+      // absent (r null, or a reply without the array).
+      const started = (r && Array.isArray(r.started)) ? new Set(r.started) : new Set();
+      for (const id of added) if (!started.has(id)) dlInFlight.delete(id);
+      // Never re-add a started id this click did not add. Such an id was
+      // already in dlInFlight when this click ran, so if it is still there
+      // it needs no re-add — and if it is gone, its done/error broadcast
+      // already fired between the click and this reply (two Options pages,
+      // or a scope this page did not list). Re-adding it resurrects a
+      // finished download with no future broadcast to clear it, and the
+      // button sticks on "Downloading…" again. The other page/trigger
+      // that owns it tracks it in its own dlInFlight; this page must not
+      // hold its button hostage to another page's download. (The old loop
+      // re-added exactly the gone ids: it only added when
+      // !dlInFlight.has(id) — i.e. precisely after the broadcast fired.)
       // 2.4.30 (A-D8): the worker reports the files the give-up still
       // blocks (a permanent 404 — the file is gone). Those never start,
       // so no progress event will ever arrive for them: clear them from
