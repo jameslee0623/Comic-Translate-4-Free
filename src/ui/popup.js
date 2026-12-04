@@ -492,10 +492,19 @@ async function refreshSite(settings) {  const [tab] = await chrome.tabs.query({ 
       // can close the popup and kill this context before the .then() below
       // runs (same hazard as the allow-all-sites checkbox). The intent must
       // already be in storage. Denial rolls it back below.
+      // 2.4.37 H3-LEFTOVER: route through the settings write chain
+      // (updateSettings, imported as writeSettings) instead of a raw
+      // whole-object set built from the popup-open snapshot — the raw
+      // write reverted any settings change since that snapshot (Pro
+      // activation, language/backend change, allowAllSites reconcile),
+      // and the follow-up write below could not repair it (it re-read
+      // cur after the optimistic write landed). The chain re-reads
+      // fresh at write time and serialises with the popup's other
+      // writes. Still un-awaited and issued synchronously in the click
+      // turn: the chain entry runs as a microtask, long before the
+      // permission prompt (which needs user interaction) resolves.
       wl.add(currentHost);
-      chrome.storage.local.set({
-        settings: { ...settings, siteWhitelist: [...wl] },
-      }).catch(() => {});
+      writeSettings({ siteWhitelist: [...wl] }).catch(() => {});
     }
     // Granting host access here (a user gesture) lets auto-translate and
     // full-resolution image fetch work on this site without further clicks.
