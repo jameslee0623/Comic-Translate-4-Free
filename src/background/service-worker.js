@@ -696,6 +696,17 @@ async function withLivenessBeat(tick, fn) {
   }
 }
 
+// 2.4.35 (T1-17): silent liveness stamp — updates lastProgressAt WITHOUT
+// sending progress (no pill churn, no persisted stage write). For waits
+// where re-sending the same progress would be noise (model preload, the
+// permission prompt) or where no progress function is in scope. Same
+// masking rule as withLivenessBeat: only wrap known-bounded waits, so the
+// stamp can never hide a genuinely wedged run.
+function touchRun(runId) {
+  const r = runs.get(runId);
+  if (r) r.lastProgressAt = Date.now();
+}
+
 // Shared abort sequence for a single run: mark cancelled, abort in-flight
 // translation network requests, and kill the Firefox translate worker.
 // cancelRunsForTab (tab-scoped, below) and the CANCEL_RUN handler (popup
@@ -2106,10 +2117,14 @@ async function renderFromPageCache(tabId, runId, entry, settings, timings, srcUr
   const progress = opts.onProgress || ((stage, frac, extra) => setProgress(runId, stage, frac, extra || {}));
   progress('render', 0.96);
   const t0 = performance.now();
-  await sendRender(tabId, runId, entry.mode || 'replace',
+  // 2.4.35 (T1-17): heartbeat — the render round-trip is bounded at 30s
+  // (DATA_TIMEOUT_MS) per send, but a dead content script that never
+  // replies, retried across cache-hit pictures, can keep a run silent
+  // long enough to look wedged. Re-stamp the render tick while waiting.
+  await withLivenessBeat(() => progress('render', 0.96), () => sendRender(tabId, runId, entry.mode || 'replace',
     entry.imageDataUrl, entry.width, entry.height, entry.blocks,
     { ...timings, cacheHit: Math.round(performance.now() - t0) },
-    settings.debugMode, { srcUrl, uid: opts.uid });
+    settings.debugMode, { srcUrl, uid: opts.uid }));
   // Label the pill so a cache serve never looks like a fresh translate:
   // full hits say "from cache"; Tier-1-after-translate says which backend
   // actually translated (its blocks carry backendUsed from translateBlocks).
@@ -3889,14 +3904,22 @@ async function runPipeline(tabId, opts = {}) {
       // Skip-inpaint (Debug setting): never load LaMa at all.
       if (directHandlers() && !settings.bypassInpaint) {
         persistDiagStage(runId, 'lama-preload');
-        try { await callMl({ type: MSG.ML_ENSURE, model: 'inpaint' }); } catch (e) { diagPush('Inpaint preload failed, loading on demand: ' + String((e && e.message) || e).slice(0, 120)); }
+        // 2.4.35 (T1-17): heartbeat — the 206MB LaMa preload is a long ML
+        // call with no progress tick; queued behind another job's ML call
+        // it could stay silent past the 5-minute staleness bound.
+        // callMl bounds it (90s default timeout), so the beat cannot mask
+        // a wedged load. Silent stamp: there is no pill stage for this.
+        try { await withLivenessBeat(() => touchRun(runId), () => callMl({ type: MSG.ML_ENSURE, model: 'inpaint' })); } catch (e) { diagPush('Inpaint preload failed, loading on demand: ' + String((e && e.message) || e).slice(0, 120)); }
       }
       // MEASURE1: thread-info diagnostic (best-effort, never fails the run).
       // Served by the same ML host as compute (worker on Firefox, offscreen
       // doc on Chrome — see ML_WORKER_TYPES in ml-bridge.js), so the numbers
       // describe the realm actually running WASM, not the background page.
       try {
-        const d = await callMl({ type: MSG.ML_DIAG, runId }, { tabId });
+        // 2.4.35 (T1-17): heartbeat — same silent-ML-call case as the
+        // LaMa preload above (ML_DIAG is 10s in ml-bridge, but queueing
+        // behind another job's ML call can still push the silence out).
+        const d = await withLivenessBeat(() => touchRun(runId), () => callMl({ type: MSG.ML_DIAG, runId }, { tabId }));
         // First-startup detection, ML-realm number: if onInstalled missed
         // it (or the SW number differed), this first run saves it. Only
         // saves when missing or changed, never blocks the run.
@@ -4109,6 +4132,10 @@ async function runPipeline(tabId, opts = {}) {
         try { r = await pollPipelineImages(); } catch (e) { throw e; }
         if (r && (r.images || []).length) break;
         if (forceLoadSettled) break;
+        // 2.4.35 (T1-17): heartbeat — force-load can scroll a very long
+        // chapter for minutes with no stage tick, and the run would look
+        // wedged to the next trigger. Silent stamp each poll.
+        touchRun(runId);
         await new Promise(res => setTimeout(res, 500));
       }
     }
@@ -4155,6 +4182,9 @@ async function runPipeline(tabId, opts = {}) {
             return;
           }
           if (!waitForMore) return;
+          // 2.4.35 (T1-17): heartbeat — same force-load wait as the
+          // first-picture loop above (queue refill while pictures load).
+          touchRun(runId);
           await new Promise(res => setTimeout(res, 500));
         }
       };
@@ -4267,9 +4297,18 @@ async function runPipeline(tabId, opts = {}) {
     // to the contains check below; if a host is missing, the gate error
     // tells the user to open the popup and tap Grant (a real gesture).
     if (!opts.auto) {
+      // 2.4.35 (T1-17): heartbeat — the permission prompt is a user
+      // wait with no bound: the user can leave it open for minutes
+      // while the run sits silent, and the next trigger would then
+      // misjudge this healthy run as wedged. Silent stamp: there is
+      // no progress to re-send for a prompt. Explicit start/stop (not
+      // withLivenessBeat) so the request line below keeps its exact
+      // form — permission-gate-test asserts it verbatim.
+      const stopGateBeat = startLivenessBeat(() => touchRun(runId));
       try {
         promptGranted = await chrome.permissions.request({ origins: [...allOrigins] });
       } catch (e) { /* prompt failure is covered by the contains check below */ }
+      finally { stopGateBeat(); }
     }
     const missingHosts = await checkImageHostPermissions(images);
     if (missingHosts.length) {
@@ -4356,7 +4395,12 @@ async function runPipeline(tabId, opts = {}) {
         mode = 'replace';
         tier = 'fallback-tab';
       } else {
-        ({ rgba, w, h, mode, tier, attempts } = await loadPipelineImagePixels(tabId, img, settings, tabUrl, { srcUrl: manualSrc, runId }));
+        // 2.4.35 (T1-17): heartbeat — capture is bounded at 120s per
+        // image, but a slow tier chain (page canvas 500ms + page fetch
+        // 11s + worker fetch) on a stalled host, repeated across the
+        // fallback path, can keep the run silent long enough to look
+        // dead to the next trigger. Re-stamp the capture tick.
+        ({ rgba, w, h, mode, tier, attempts } = await withLivenessBeat(() => imgSetProgress('capture', 0.02), () => loadPipelineImagePixels(tabId, img, settings, tabUrl, { srcUrl: manualSrc, runId })));
       }
       imgTimings.capture = Math.round(performance.now() - t0);
       // 2.4.5 fix 1: a fallback-tab picture's pixels were read before this
@@ -4457,7 +4501,14 @@ async function runPipeline(tabId, opts = {}) {
         const pxKey = `detect:${runId}`;
         imgPxKeys.push(pxKey);
         await pixelPut(pxKey, rgba.buffer);
-        const r = await callMlChecked(runId, { type: MSG.ML_DETECT, key: pxKey, width: w, height: h, threshold: settings.detectionThreshold, runId });
+        // 2.4.35 (T1-17): heartbeat — the non-sliced detect had none, so
+        // one call (+ its retry, + queueing behind another job's ML call)
+        // could stay silent most of the 5-minute staleness bound with
+        // ticks only at completion. Same re-stamp as the OCR beat below.
+        // (ml-bridge caps ML_DETECT at 30s, so the single-call silence is
+        // 60s with retry — the beat covers the queueing case, where a
+        // pre-translate ML call ahead of it pushes the total past 5 min.)
+        const r = await withLivenessBeat(() => imgSetProgress('detect', 0.1), () => callMlChecked(runId, { type: MSG.ML_DETECT, key: pxKey, width: w, height: h, threshold: settings.detectionThreshold, runId }));
         detections = r.boxes;
         detectInputMean = r.inputMean;
         if (detectInputMean != null && detectInputMean < 0.004) {
@@ -4774,12 +4825,21 @@ async function runPipeline(tabId, opts = {}) {
           }
           if (directHandlers() && !gpuDowngradedThisRun && gpuInpaintAllowed() && typeof navigator !== 'undefined' && navigator.gpu) {
             try {
-              r = await runGpuInpaint({
+              // 2.4.35 (T1-17): heartbeat — per-tile progress (onProgress
+              // below) only ticks when a tile finishes, so one huge tile
+              // (or a stalled GPU worker that has not yet tripped its
+              // inactivity watchdog) can stay silent past the 5-minute
+              // staleness bound. Silent stamp: onProgress already moves
+              // the pill whenever a tile finishes, so the beat only needs
+              // to prove liveness while none does. The watchdog still
+              // bounds the wait itself, so the beat cannot mask a wedged
+              // GPU run — it only covers the silence.
+              r = await withLivenessBeat(() => touchRun(runId), () => runGpuInpaint({
                 runId, patches: wirePatches,
                 onProgress: (frac) => parProgress('inpaint', frac),
                 diag: diagPush,
                 isCancelled: () => runs.get(runId)?.cancelled === true,
-              });
+              }));
               inpaintPath = 'gpu';
             } catch (e) {
               checkCancelled(runId);
@@ -4806,12 +4866,14 @@ async function runPipeline(tabId, opts = {}) {
           // logged (no cut). Cancelled runs never fall back:
           // checkCancelled throws before the downgrade.
             try {
-              r = await runChromeGpuInpaint({
+              // 2.4.35 (T1-17): heartbeat — same single-huge-tile silence
+              // as the Firefox GPU attempt above (silent stamp, same reason).
+              r = await withLivenessBeat(() => touchRun(runId), () => runChromeGpuInpaint({
                 runId, patches: wirePatches,
                 onProgress: (frac) => parProgress('inpaint', frac),
                 diag: diagPush,
                 isCancelled: () => runs.get(runId)?.cancelled === true,
-              });
+              }));
               inpaintPath = 'gpu';
             } catch (e) {
               checkCancelled(runId);
@@ -5085,7 +5147,10 @@ async function runPipeline(tabId, opts = {}) {
       // and let a stale render reach the tab.
       checkCancelled(runId);
       imgTimings.total = Math.round(performance.now() - imgT0);
-      const renderRes = await sendRender(tabId, runId, mode, finalDataUrl, w, h, blocks, imgTimings, settings.debugMode, { srcUrl: manualSrc || img.src, uid: img.uid });
+      // 2.4.35 (T1-17): heartbeat — same render round-trip silence as
+      // renderFromPageCache above (a dead content script that never
+      // replies keeps the run silent past the staleness bound).
+      const renderRes = await withLivenessBeat(() => imgSetProgress('render', 0.96), () => sendRender(tabId, runId, mode, finalDataUrl, w, h, blocks, imgTimings, settings.debugMode, { srcUrl: manualSrc || img.src, uid: img.uid }));
       // The content script measures the render (canvas compose + text draw)
       // and returns it on the RENDER reply; the benchmark log needs it.
       imgTimings.render = (renderRes && Number.isFinite(renderRes.renderMs)) ? Math.round(renderRes.renderMs) : 0;
@@ -5096,7 +5161,10 @@ async function runPipeline(tabId, opts = {}) {
       // ---- 9. page cache: remember this translated page for instant revisits.
       // Best-effort — a cache failure must never fail the run. Skipped in
       // incognito; a cancelled run never reaches this point (it throws above).
-      await writePageCache(rgba, w, h, finalDataUrl, blocks, effSettings, settings, tabId, mode);
+      // 2.4.35 (T1-17): heartbeat — the cache write is an IndexedDB round
+      // trip with no bound of its own (a locked/contended store can stall
+      // it), so re-stamp the render tick while it runs.
+      await withLivenessBeat(() => imgSetProgress('render', 0.96), () => writePageCache(rgba, w, h, finalDataUrl, blocks, effSettings, settings, tabId, mode));
       // Fresh path done: report this image's backend for the final pill.
       return { ok: true, doneExtra: { backendLabel: BACKEND_SHORT_LABEL[blocks?.[0]?.backendUsed || settings.translationBackend] || settings.translationBackend } };
     }
@@ -5199,6 +5267,18 @@ async function runPipeline(tabId, opts = {}) {
         let recovered = false;
         if (e && e.fallbackUrl && !manualSrc) {
           try {
+            // 2.4.35 (T1-17): heartbeat — same capture silence as the
+            // main capture path above (background-tab read of a blocked
+            // image can take minutes on a slow host).
+            // No heartbeat here: this path is bounded under the 5-minute
+            // staleness guard without one. The run's last tick was the
+            // capture tick at the start of this image; the failing capture
+            // took at most LOAD_IMAGE_OVERALL_CAP_MS (120s) and one
+            // fallbackCaptureViaTab call is at most 2 attempts x (20s tab
+            // load + 5s inject + 30s pixel read) + 1s retry wait = 111s,
+            // so the longest silence is ~231s. The retry's runOneImage
+            // ticks capture again at its start. (Exact line kept:
+            // multi-pic-test asserts it verbatim.)
             const pre = await fallbackCaptureViaTab(tabId, e.fallbackUrl);
             const r2 = await runOneImage(img, imgSetProgress, imgEmitDebug, imgTimings, imgPxKeys, imgT0, pre, imgIdx + 1);
             // No text: same as above — not translated, not counted.
