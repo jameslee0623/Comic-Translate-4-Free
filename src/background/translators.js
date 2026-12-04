@@ -636,7 +636,8 @@ async function googleOne(t, src, dst, signal, deadlineAt) {
 // bubble in ~15s and leaving the rest of the budget for failover. The
 // run deadline itself is NEVER extended (the min() below), so the run
 // stays bounded by the overall 30s budget; a page needing more than
-// that still times out and fails over with whatever remains.
+// that still times out and fails over with at least the reserved slice
+// (FAILOVER_RESERVE_MS in translateBlocks), not whatever remains.
 const GOOGLE_PER_BUBBLE_MS = 15000;
 async function googlePerText(texts, src, dst, signal, deadlineAt) {
   const out = [];
@@ -1566,14 +1567,17 @@ export async function translateBlocks(blocks, settings, onProgress, signal, dead
     return await googleFree(texts, settings.sourceLang, settings.targetLang, sig, deadlineAt);
   };
   const primaryLmCap = backend === 'lmstudio' ? Math.min(deadlineMs, 15000) : undefined;
-  // Google primary deadline (Tier 1 item 18): the OVERALL run deadline
-  // (start + deadlineMs, normally 30s), not the 15s primary cap. The cap
-  // exists so a dead primary leaves budget for failover — for the Google
-  // per-text path that job is done by the per-bubble 15s budget in
-  // googlePerText (a dead Google fails the first bubble in ~15s, so
-  // failover still gets ~15s), while a healthy Google is no longer cut
-  // off mid-page by the cap. Gemini/LM Studio are single batched
-  // requests and keep the 15s cap (primaryDeadlineAt).
+  // Google primary deadline (Tier 1 item 18, 2.4.36): the OVERALL run
+  // deadline (start + deadlineMs, normally 30s), not the 15s primary
+  // cap — a healthy Google page past 15s must still finish (see
+  // tier1-translators test 1). The 2.4.35 claim that the per-bubble 15s
+  // budget leaves failover ~15s holds only for a DEAD Google (its first
+  // bubble fails in ~15s); a slow Google whose bubbles succeed slowly
+  // burns the full 30s and then fails, leaving failover ~0. Failover's
+  // slice is reserved in the failover block below instead
+  // (FAILOVER_RESERVE_MS), so the primary keeps the full deadline and
+  // failover still gets a usable slice. Gemini/LM Studio are single
+  // batched requests and keep the 15s cap (primaryDeadlineAt).
   const primaryGoogleDeadlineAt = startDateMs + deadlineMs;
   const primaryDeadline = (backend === 'google' || backend === 'local-llm') ? primaryGoogleDeadlineAt : primaryDeadlineAt;
   try {
@@ -1638,28 +1642,54 @@ export async function translateBlocks(blocks, settings, onProgress, signal, dead
       // under the caller's 60s backstop. A user cancel during rescue
       // still stops it via the loop-top check below.
       const rescueMode = signal?.aborted && !isUserCancelled?.();
-      // Failover budget: 20s in rescue mode (fresh signal after the 30s
-      // stall abort), else the full deadline. 20s is 60s backstop − 30s
-      // stall, from TRANSLATE_BACKSTOP_MS in service-worker.js — derived
-      // arithmetic, not a measured value.
-      const failoverBudgetMs = rescueMode ? 20000 : deadlineMs;
-      const budgetStart = rescueMode ? performance.now() : translateStart;
+      // Failover budget (2.4.36 item 18): the remaining wall-time
+      // budget, but never less than FAILOVER_RESERVE_MS. The old code
+      // used the full deadline minus elapsed time, so a slow primary
+      // that failed late — Google at ~30s after several slow bubbles,
+      // or retries burning the budget — left remaining ≈ 0, the loop
+      // below broke at once, and the run threw "translate timed out
+      // after 30s" instead of failing over. The reserve is measured
+      // from the primary failure, so the worst case is deadlineMs +
+      // reserve (30s + 15s = 45s), still under the caller's 60s
+      // backstop. 15s is the slice the failover LM Studio cap
+      // (FAILOVER_LM_DEADLINE_MS) and the per-attempt timeouts already
+      // assume one failover attempt needs; it is halved for a caller
+      // with a smaller budget so the reserve never exceeds half the
+      // budget. A fast-failing primary is unaffected: its remaining
+      // budget is larger than the reserve, so failover keeps the full
+      // remainder as before. budgetStart is the failover start in all
+      // modes now (it used to be the translate start outside rescue
+      // mode, which is the same thing once the budget is expressed as
+      // remaining wall time).
+      const FAILOVER_RESERVE_MS = 15000;
+      const failoverReserveMs = Math.min(FAILOVER_RESERVE_MS, Math.floor(deadlineMs / 2));
+      const remainingWallMs = deadlineMs - (performance.now() - translateStart);
+      const failoverBudgetMs = rescueMode ? 20000 : Math.max(remainingWallMs, failoverReserveMs);
+      const budgetStart = performance.now();
       let attemptSignal = signal;
       let failoverTimer = null;
       let failoverAttempted = false;
-      if (rescueMode) {
-        // Failover rescue timer: waits failoverBudgetMs (20s), then aborts
-        // the fresh failover signal. Needed because the caller's signal
-        // is already dead (it fired the 30s stall abort), so without a
-        // fresh controller + timer, failover would have no bound at all.
-        // 20s comes from the caller's 60s backstop minus the 30s stall
-        // (TRANSLATE_BACKSTOP_MS in service-worker.js), leaving ~10s
-        // slack — derived arithmetic, not a measured value.
+      // A failover that runs past the run deadline needs a fresh signal
+      // too: the caller's signal dies at the deadline (the service
+      // worker aborts its translate controller at 30s), so an attempt
+      // on it would die the moment the deadline passes. Same fresh
+      // controller + timer shape as rescue mode, sized by the failover
+      // budget. A user cancel during the extended failover still stops
+      // it via the loop-top check below (between attempts, as in rescue
+      // mode — the in-flight attempt runs to its own deadline).
+      const needsFreshSignal = rescueMode || failoverBudgetMs > Math.max(0, remainingWallMs);
+      if (needsFreshSignal) {
+        // Failover timer: waits failoverBudgetMs, then aborts the fresh
+        // failover signal. Needed because the caller's signal is either
+        // already dead (rescue mode) or dies at the run deadline, so
+        // without a fresh controller + timer, an extended failover
+        // would have no bound at all.
         const fc = new AbortController();
         attemptSignal = fc.signal;
         failoverTimer = setTimeout(() => { try { fc.abort(); } catch {} }, failoverBudgetMs);
       }
-      // Failover must fit inside the same overall budget: a slow middle
+      // Failover must fit inside its own budget (the remaining wall
+      // time, floored at the reserve — see above): a slow middle
       // backend (a running LM Studio server generating slowly) used to burn
       // the whole deadline, so later backends never got a turn and the
       // overall abort then poisoned their attempts too. Cap each LM Studio
