@@ -625,9 +625,25 @@ async function googleOne(t, src, dst, signal, deadlineAt) {
 // One request per text, in order — the Google path (reverted 2026-11-26,
 // James; see googleFree). Sequential, not pooled: each googleOne carries
 // its own retry loop, so a pool would only add abort-sharing complexity.
+// Per-bubble budget (Tier 1 item 18): each bubble gets its OWN deadline —
+// the run deadline, or 15s from now, whichever is sooner. The old code
+// passed one absolute deadline (the 15s primary cap) to every bubble, so
+// a many-bubble page exhausted the cap partway through and later bubbles
+// failed even though Google was healthy. 15s is not a new number: it is
+// the per-attempt timeout googleRequest/fetchAttempt already grant a
+// single request (min(remaining, 15000)), so one bubble keeps exactly the
+// retry behaviour it had — including a dead Google failing the first
+// bubble in ~15s and leaving the rest of the budget for failover. The
+// run deadline itself is NEVER extended (the min() below), so the run
+// stays bounded by the overall 30s budget; a page needing more than
+// that still times out and fails over with whatever remains.
+const GOOGLE_PER_BUBBLE_MS = 15000;
 async function googlePerText(texts, src, dst, signal, deadlineAt) {
   const out = [];
-  for (let i = 0; i < texts.length; i++) out.push(await googleOne(texts[i], src, dst, signal, deadlineAt));
+  for (let i = 0; i < texts.length; i++) {
+    const bubbleDeadlineAt = deadlineAt == null ? null : Math.min(deadlineAt, Date.now() + GOOGLE_PER_BUBBLE_MS);
+    out.push(await googleOne(texts[i], src, dst, signal, bubbleDeadlineAt));
+  }
   return out;
 }
 
@@ -1550,8 +1566,18 @@ export async function translateBlocks(blocks, settings, onProgress, signal, dead
     return await googleFree(texts, settings.sourceLang, settings.targetLang, sig, deadlineAt);
   };
   const primaryLmCap = backend === 'lmstudio' ? Math.min(deadlineMs, 15000) : undefined;
+  // Google primary deadline (Tier 1 item 18): the OVERALL run deadline
+  // (start + deadlineMs, normally 30s), not the 15s primary cap. The cap
+  // exists so a dead primary leaves budget for failover — for the Google
+  // per-text path that job is done by the per-bubble 15s budget in
+  // googlePerText (a dead Google fails the first bubble in ~15s, so
+  // failover still gets ~15s), while a healthy Google is no longer cut
+  // off mid-page by the cap. Gemini/LM Studio are single batched
+  // requests and keep the 15s cap (primaryDeadlineAt).
+  const primaryGoogleDeadlineAt = startDateMs + deadlineMs;
+  const primaryDeadline = (backend === 'google' || backend === 'local-llm') ? primaryGoogleDeadlineAt : primaryDeadlineAt;
   try {
-    results = await runBackend(backend, primaryLmCap, signal, primaryDeadlineAt);
+    results = await runBackend(backend, primaryLmCap, signal, primaryDeadline);
   } catch (e) {
     // Only a real user cancel skips failover. A timeout-abort is also
     // marked 'cancelled' by the backend helpers, but it must still fail
