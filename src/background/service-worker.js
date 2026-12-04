@@ -489,8 +489,8 @@ const DATA_TIMEOUT_MS = 30000;
 // with the popup stuck on "Starting…" and no progress. 30s, not the
 // popup's 3s: this is the prompt the user actually answers, so it must
 // allow a human time to read and click; 30s bounds the never-fires
-// stall without failing slow clickers. A timeout leaves promptGranted
-// false and the contains check below decides — a missing host still
+// stall without failing slow clickers. A timeout leaves nothing
+// granted and the contains check below decides — a missing host still
 // ends in the gate error with the popup's Grant button, never a stall.
 // 2.4.36: a grant that lands just after the 30s timeout still rescues
 // the run — the dialog stays open, so the gate gives the still-pending
@@ -4357,7 +4357,6 @@ async function runPipeline(tabId, opts = {}) {
         if (h) for (const o of imageHostOrigins(h)) allOrigins.add(o);
       } catch { /* unparsable src — skipped by the contains check below */ }
     }
-    let promptGranted = false;
     // Only prompt from a user gesture (manual Translate). On an auto run
     // permissions.request always fails ("may only be called from a user
     // input handler"), so calling it there is a wasted round-trip and a
@@ -4379,18 +4378,22 @@ async function runPipeline(tabId, opts = {}) {
     // No liveness beat here: the whole wait is 60s at most, far under
     // the 5-minute staleness bound, and the 2.4.35 T1-17 beat (a 60s
     // interval around a 30s wait) could never tick — dead code, removed.
+    // 2.4.37 (L5-LOW): the prompt result used to be assigned to
+    // promptGranted here and never read — the gate decides purely from
+    // the contains check below, so the prompt is awaited for its side
+    // effect (the grant landing) only, and its return value is dropped.
     if (!opts.auto) {
       const promptP = promptForHostPermissions([...allOrigins]);
       try {
-        promptGranted = await withTimeout(promptP, PERMISSION_PROMPT_TIMEOUT_MS, 'host permission prompt');
+        await withTimeout(promptP, PERMISSION_PROMPT_TIMEOUT_MS, 'host permission prompt');
       } catch (e) {
         // Timeout — the prompt may still be open and the user may still
         // grant. Wait out the grace window on the same still-pending
-        // prompt promise; a late grant inside it sets promptGranted and
-        // the contains check below passes. A prompt that never fires
-        // never settles, so the grace timeout rejects and the gate fails.
+        // prompt promise; a late grant inside it lands before the
+        // contains check below, so the check passes. A prompt that never
+        // fires never settles, so the grace timeout rejects and the gate fails.
         try {
-          promptGranted = await withTimeout(promptP, PERMISSION_PROMPT_LATE_GRANT_GRACE_MS, 'late host permission grant');
+          await withTimeout(promptP, PERMISSION_PROMPT_LATE_GRANT_GRACE_MS, 'late host permission grant');
         } catch { /* grace expired — prompt never fired; contains check below decides */ }
       }
     }
