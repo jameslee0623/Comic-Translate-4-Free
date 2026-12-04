@@ -999,10 +999,17 @@ if (typeof chrome !== 'undefined' && chrome.alarms && chrome.alarms.onAlarm) {
 }
 
 // ML compute types that run on the Firefox worker (never in-process):
-// detect, OCR, inpaint, model ensure, cancel. Ping/download/reset stay on
-// the direct/messaging path — they are fast management calls, not WASM
-// compute, and ping must work even when the worker is down.
-const ML_WORKER_TYPES = new Set([MSG.ML_DETECT, MSG.ML_OCR, MSG.ML_INPAINT, MSG.ML_ENSURE, MSG.ML_CANCEL, MSG.ML_DIAG]);
+// detect, OCR, inpaint, model ensure, cancel, reset. Ping/download stay
+// on the direct/messaging path — they are fast management calls, not
+// WASM compute, and ping must work even when the worker is down.
+// 2.4.36 M1: ML_RESET is worker compute too. It used to run on the
+// in-process fallback handlers, which drop the background page's
+// sessions — not the worker's, where compute actually runs — and it
+// never reached the worker at all, so the worker's queue gate (which
+// also lacked it) never saw it. It goes to the worker only when one is
+// already up (see callMlInner): a reset with no worker has no worker
+// sessions to drop, and must not boot one just to reset.
+const ML_WORKER_TYPES = new Set([MSG.ML_DETECT, MSG.ML_OCR, MSG.ML_INPAINT, MSG.ML_ENSURE, MSG.ML_CANCEL, MSG.ML_DIAG, MSG.ML_RESET]);
 // MEASURE1: ML_DIAG must ride with the compute types. Without it, the
 // Firefox direct path would answer from the background page's in-process
 // handlers, and the line would describe the background page's realm —
@@ -1012,7 +1019,14 @@ const ML_WORKER_TYPES = new Set([MSG.ML_DETECT, MSG.ML_OCR, MSG.ML_INPAINT, MSG.
 
 async function callMlInner(msg) {
   const direct = directHandlers();
-  if (direct && ML_WORKER_TYPES.has(msg.type)) {
+  // 2.4.36 M1: ML_RESET goes to the worker only when one is already
+  // up — it must drop the worker's sessions, in queue order behind
+  // in-flight compute. With no worker running there are no worker
+  // sessions to drop, so it falls through to the in-process handlers
+  // below (the old path) instead of booting a worker just to reset.
+  const useWorker = ML_WORKER_TYPES.has(msg.type)
+    && (msg.type !== MSG.ML_RESET || mlWorker);
+  if (direct && useWorker) {
     // Firefox ML goes to the worker (see above). Worker failure
     // (startup, crash, OOM reply) falls back to the in-process handlers
     // — except termination, which only happens on timeout/cancel, where

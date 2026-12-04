@@ -1394,6 +1394,10 @@ export const mlHandlers = handlers;
 // stays out of the queue on purpose: it only marks staleGroups, it never
 // disposes a session (see ensureModel).
 const ML_COMPUTE_TYPES = new Set([MSG.ML_ENSURE, MSG.ML_DETECT, MSG.ML_OCR, MSG.ML_INPAINT, MSG.ML_TRANSLATE, MSG.ML_RESET].filter(Boolean));
+// 2.4.36 M1: shared with the Firefox worker (ml-worker.js uses this
+// same set as its queue gate) so the two hand-maintained copies cannot
+// drift again — the worker's copy was missing ML_RESET.
+export { ML_COMPUTE_TYPES };
 let mlQueue = Promise.resolve();
 if (typeof document !== 'undefined' && typeof chrome !== 'undefined' && chrome.runtime?.onMessage?.addListener) {
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {

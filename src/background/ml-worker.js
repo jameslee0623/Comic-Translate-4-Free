@@ -47,7 +47,12 @@ Promise.all([
   // runs fail. Queueing here makes concurrent runs wait their turn
   // instead of killing each other. ML_CANCEL bypasses the queue: it must
   // run at once to stop the in-flight work, not wait behind it.
-  const ML_COMPUTE = new Set(['ml/ensure', 'ml/detect', 'ml/ocr', 'ml/inpaint', 'ml/translate']);
+  // 2.4.36 M1: the queue gate is the offscreen document's own set
+  // (ML_COMPUTE_TYPES, which includes ML_RESET) — one constant, not two
+  // hand-maintained copies. The local copy was missing 'ml/reset', so a
+  // reset posted to the worker ran immediately, concurrent with queued
+  // compute, and could dispose the session a run was using.
+  const ML_COMPUTE = offscreen.ML_COMPUTE_TYPES;
   // Wait (audit) — the only wait in this file: a promise chain, not a timer.
   // Each compute job awaits the previous one's completion. No event or timeout
   // can replace it: ORT's WASM backend runs one inference at a time (see the
