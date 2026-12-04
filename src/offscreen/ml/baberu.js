@@ -250,25 +250,32 @@ function inkBands(frac, len) {
   return bands;
 }
 
-function median(values) {
+function quantile(values, q) {
   if (!values.length) return null;
   const s = [...values].sort((a, b) => a - b);
-  const m = s.length >> 1;
-  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+  return s[Math.min(s.length - 1, Math.floor(q * (s.length - 1)))];
 }
 
-// Glyph size measured from the image itself: the median ink-band thickness
-// along each axis. For horizontal writing the row bands are text lines, so
-// their thickness is the glyph height; for vertical writing the column
-// bands are the glyph width. The median is robust to a stray rule or
-// speckle band. Returns { h, w, direction } with nulls when unmeasurable
-// (no ink bands — blank crop, or text too faint for the ink threshold).
+// Glyph size measured from the image itself: the 90th percentile of the
+// ink-band thicknesses along each axis. For horizontal writing the row
+// bands are text lines, so their thickness is the glyph height; for
+// vertical writing the column bands are the glyph width. The 90th
+// percentile — not the median — because a real crop's bands are a mix of
+// full text lines and thin fragments (dots, partial overlaps, bubble
+// outlines): on the p07 baseline page the median of a one-line vertical
+// bubble is 4px (fragments) while its glyphs are 18px, so the median
+// split it pointlessly and duplicated the seam. The 90th percentile lands
+// on a real line (p07 blocks 0/12: 23/18px, true ~22-25/18px) while staying
+// below the rare merged band (p04 block 2: 33px, true ~32px; its one
+// 42px merged band stays above the 90th percentile). Returns { h, w,
+// direction } with nulls when unmeasurable (no ink bands — blank crop, or
+// text too faint for the ink threshold).
 export function estimateGlyphPx(rgba, w, h) {
   const { rowFrac, colFrac, total } = inkProfiles(rgba, w, h);
   if (total === 0) return { h: null, w: null, direction: null };
   return {
-    h: median(inkBands(rowFrac, h)),
-    w: median(inkBands(colFrac, w)),
+    h: quantile(inkBands(rowFrac, h), 0.9),
+    w: quantile(inkBands(colFrac, w), 0.9),
     direction: profileDirection(rowFrac, colFrac, w, h),
   };
 }
