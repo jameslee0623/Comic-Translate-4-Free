@@ -526,9 +526,57 @@ export function setMlAlarmRecoveryHook(fn) {
   mlAlarmRecoveryHook = (typeof fn === 'function') ? fn : null;
 }
 
+// ---------------------------------------------------------------- Bridge-side ML queue (2.4.35, T1-9)
+// The Chrome offscreen document and the Firefox worker each serialize ML
+// compute in their own FIFO (offscreen.js mlQueue, ml-worker.js mlQueue):
+// one inference at a time. callMl's per-op timeout used to start when
+// callMl() was entered, so a DETECT queued behind a 120s OCR burned its
+// whole 30s timeout while still queued, fired, restarted the host, and
+// its callMlChecked retry queued behind the same op again. The fix is to
+// serialize here, in the bridge, and start the timeout (and the alarm
+// backup) only when the call is dispatched — queue time is then not
+// charged against the op at all. The host-side queues stay near-empty,
+// so dispatch time ~= execution start time. Only the types the hosts
+// queue are serialized here: ML_CANCEL bypasses (a cancel must not wait
+// behind the op it is trying to stop), and ML_DIAG / ML_DOWNLOAD /
+// ML_PING run unqueued on the hosts, so they run unqueued here too.
+// mlBridgeQueueEntries lists the calls waiting for or holding the slot,
+// oldest first — the T1-12 wait bound sums the calls ahead of a queued
+// call from it.
+const ML_BRIDGE_QUEUE_TYPES = new Set([MSG.ML_ENSURE, MSG.ML_DETECT, MSG.ML_OCR, MSG.ML_INPAINT, MSG.ML_TRANSLATE].filter(Boolean));
+let mlBridgeQueue = Promise.resolve();
+const mlBridgeQueueEntries = []; // {runId, timeoutMs}
+async function withMlBridgeSlot(msg, fn) {
+  const timeoutMs = ML_TIMEOUT_MS[msg.type] || ML_TIMEOUT_DEFAULT_MS;
+  const entry = { runId: msg.runId || null, timeoutMs };
+  let release;
+  const gate = new Promise(r => { release = r; });
+  const prev = mlBridgeQueue;
+  mlBridgeQueue = prev.then(() => gate);
+  mlBridgeQueueEntries.push(entry);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    const i = mlBridgeQueueEntries.indexOf(entry);
+    if (i >= 0) mlBridgeQueueEntries.splice(i, 1);
+    release();
+  }
+}
+
 // Call one ML_* handler. Mirrors the old callOffscreen contract: resolves
 // with the handler's payload, throws a human message on failure.
 export async function callMl(msg, opts = {}) {
+  // T1-9: queued compute waits for the bridge slot BEFORE the timer and
+  // the alarm are armed (see callMlDispatch) — queue time must not
+  // consume the op's timeout.
+  if (ML_BRIDGE_QUEUE_TYPES.has(msg.type)) {
+    return withMlBridgeSlot(msg, () => callMlDispatch(msg, opts));
+  }
+  return callMlDispatch(msg, opts);
+}
+
+async function callMlDispatch(msg, opts = {}) {
   const timeoutMs = ML_TIMEOUT_MS[msg.type] || ML_TIMEOUT_DEFAULT_MS;
   const attempt = nextAttempt(msg);
   const effMsg = attempt > 1 ? { ...msg, attempt } : msg;
