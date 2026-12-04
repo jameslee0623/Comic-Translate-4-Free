@@ -51,22 +51,35 @@ const CEILING_TOKENS = BABERU_MAX_CHARS - 2;
 const SPLIT_OVERLAP = 0.15;  // fraction of the split axis duplicated at the seam
 const MIN_CHUNK_PX = 40;     // don't split a crop whose split axis is smaller
 const MAX_SPLIT_DEPTH = 2;   // up to 4 leaves -> ~4x256 chars of capacity
-// Pre-split trigger (2026-12-03): a crop is too big for one 224x224 pass
-// when its SHORTER side alone exceeds 2x the model input (2*BABERU_IMG =
-// 448px). Reason: the resize maps the whole crop to 224x224, so a shorter
-// side > 448 means BOTH axes are downscaled by more than 2x, and text that
-// fills the crop renders at less than half its original size in model
-// pixels — below what the vision encoder resolves. The decoder then falls
-// back to its language prior and emits generic filler instead of reading
-// (repro: two ~500-600px character-profile blocks read as "さすが、その
-// ために…" / "がきゃあなたは、それでも、"). One split halves the stacking
-// axis, restoring the scale; recursion (depth<=2) handles larger crops.
-// Normal speech bubbles are far smaller (baseline page's largest block is
-// 282px on its long side), so this does not fire on ordinary bubbles.
-// The size trigger is evaluated from the crop dimensions, which are known
-// before any decode; the single-pass decode below is retained as the guard
-// baseline, so a split still never loses text (see ocrChunked).
-const PRE_SPLIT_MIN_SIDE = 2 * BABERU_IMG; // 448
+// Pre-split trigger (2026-12-03, reworked 2026-12-04): a crop is too big
+// for one 224x224 pass when its glyphs render too small on the model input,
+// measured PER AXIS from the image itself. Glyph readability is per-axis
+// (glyph_px x 224 / axis_len): the old trigger (min(w,h) > 448) measured the
+// wrong dimension — a 400x900 tall crop has a 4x vertical downscale yet
+// never split, while a 500x500 crop of huge glyphs split pointlessly, and
+// splitting halves the stacking axis, which never reduces min(w,h) when
+// that axis is the long one (a 500x2000 crop splits to 500x1000, then
+// 500x500, still "oversized" with depth-2 exhausted — the fix defeated
+// itself for tall crops).
+//
+// The floor is one ViT patch: the vision encoder emits 16x16 = 256 tokens
+// for a 224x224 input (measured: vision_embeds is [1,256,512]), so each
+// token covers a 14x14 model-pixel patch. A glyph smaller than one patch
+// cannot be resolved as a distinct token at all. The trigger therefore
+// splits while the glyph size along the SPLIT axis is below 14 model px —
+// the axis the split actually improves (a y-split doubles glyph height,
+// an x-split doubles glyph width). Each split doubles the model glyph size
+// on that axis, so depth-2 covers up to a 4x downscale. Normal speech
+// bubbles are far smaller (baseline page's largest block is 282px on its
+// long side, glyphs ~20px -> ~16 model px), so this does not fire on
+// ordinary bubbles.
+// Glyph size is estimated from the ink bands (text lines/columns) in the
+// crop's own ink projection; when no bands can be measured the old
+// min-side rule is kept as a conservative fallback.
+const PRE_SPLIT_MIN_SIDE = 2 * BABERU_IMG; // 448 — fallback only, see preSplitPlan
+const VIT_PATCH_PX = BABERU_IMG / 16; // 14 — one vision token's patch, measured (see above)
+const INK_BAND_THRESHOLD = 0.02; // a text row/col carries >= a few % ink; a gap row ~0%
+const MIN_BAND_PX = 3; // ignore 1-2px speckle bands: they are noise, not glyphs
 
 const MEAN = [0.485, 0.456, 0.406];
 const STD = [0.229, 0.224, 0.225];
@@ -168,19 +181,10 @@ function splitAxisFor(w, h, lang, forced) {
   return { axis: 'y', rightFirst: false };
 }
 
-// Ink-projection direction detection (2026-12-03). The aspect heuristic in
-// splitAxisFor fails for roughly-square crops: a horizontal Japanese profile
-// block (596x536) is wider than tall, so it is misread as vertical writing
-// and split on x, which cuts every line in half and scrambles the reading
-// order. Read the direction from the image instead: horizontal text has
-// strong ROW structure (ink bands = lines, gaps between), vertical text has
-// strong COLUMN structure. Compare the variance of the per-row ink fraction
-// against the per-column ink fraction; the axis with the stronger structure
-// is the stacking axis. Returns 'y' (horizontal writing, lines stack
-// vertically), 'x' (vertical writing, columns stack horizontally), or null
-// when the two are too close to call. Ink is dark-on-light or light-on-dark
-// depending on the crop's mean luminance, so inverted text still works.
-function projectionAxis(rgba, w, h) {
+// Ink profile of a crop: per-row and per-column ink FRACTIONS (ink pixels
+// / axis length), the polarity, and the total ink count. One scan serves
+// both the projection direction and the glyph-size estimate below.
+function inkProfiles(rgba, w, h) {
   // Mean luminance first, to decide which polarity is the text.
   let sum = 0;
   const n = w * h;
@@ -188,32 +192,131 @@ function projectionAxis(rgba, w, h) {
     sum += (rgba[i * 4] + rgba[i * 4 + 1] + rgba[i * 4 + 2]) / 3;
   }
   const darkText = (sum / n) >= 128;
-  const rowInk = new Float64Array(h);
-  const colInk = new Float64Array(w);
+  const rowFrac = new Float64Array(h);
+  const colFrac = new Float64Array(w);
   let total = 0;
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
       const i = (y * w + x) * 4;
       const lum = (rgba[i] + rgba[i + 1] + rgba[i + 2]) / 3;
       const ink = darkText ? lum < 128 : lum >= 128;
-      if (ink) { rowInk[y]++; colInk[x]++; total++; }
+      if (ink) { rowFrac[y]++; colFrac[x]++; total++; }
     }
   }
-  if (total === 0) return null;
-  const varOf = (arr, m) => {
-    let mean = 0;
-    for (let i = 0; i < m; i++) mean += arr[i];
-    mean /= m;
-    let v = 0;
-    for (let i = 0; i < m; i++) { const d = arr[i] - mean; v += d * d; }
-    return v / m;
-  };
-  // Compare ink FRACTIONS (not raw counts) so a wide crop and a tall crop
-  // are on the same scale. Require a clear margin so noise doesn't flip it.
-  const rv = varOf(rowInk, h) / (w * w);
-  const cv = varOf(colInk, w) / (h * h);
+  for (let y = 0; y < h; y++) rowFrac[y] /= w;
+  for (let x = 0; x < w; x++) colFrac[x] /= h;
+  return { rowFrac, colFrac, darkText, total };
+}
+
+const varOf = (arr, m) => {
+  let mean = 0;
+  for (let i = 0; i < m; i++) mean += arr[i];
+  mean /= m;
+  let v = 0;
+  for (let i = 0; i < m; i++) { const d = arr[i] - mean; v += d * d; }
+  return v / m;
+};
+
+// Writing direction from ink profiles: horizontal text has strong ROW
+// structure (ink bands = lines, gaps between), vertical text has strong
+// COLUMN structure. Returns 'y' (lines stack vertically), 'x' (columns
+// stack horizontally), or null when the two are too close to call.
+// (Fractions, not raw counts, so a wide crop and a tall crop are on the
+// same scale — identical to the old count/variance form, since
+// var(count/len) = var(count)/len^2.)
+function profileDirection(rowFrac, colFrac, w, h) {
+  // Require a clear margin so noise doesn't flip it.
+  const rv = varOf(rowFrac, h);
+  const cv = varOf(colFrac, w);
   if (rv > cv * 1.5) return 'y';
   if (cv > rv * 1.5) return 'x';
+  return null;
+}
+
+// Ink bands: runs of rows/cols carrying text, from a per-line ink-fraction
+// profile. Returns the band thicknesses in px (1-2px speckle bands
+// dropped: they are noise, not glyphs).
+function inkBands(frac, len) {
+  const bands = [];
+  let start = -1;
+  for (let i = 0; i < len; i++) {
+    if (frac[i] > INK_BAND_THRESHOLD) { if (start < 0) start = i; }
+    else if (start >= 0) {
+      if (i - start >= MIN_BAND_PX) bands.push(i - start);
+      start = -1;
+    }
+  }
+  if (start >= 0 && len - start >= MIN_BAND_PX) bands.push(len - start);
+  return bands;
+}
+
+function median(values) {
+  if (!values.length) return null;
+  const s = [...values].sort((a, b) => a - b);
+  const m = s.length >> 1;
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+}
+
+// Glyph size measured from the image itself: the median ink-band thickness
+// along each axis. For horizontal writing the row bands are text lines, so
+// their thickness is the glyph height; for vertical writing the column
+// bands are the glyph width. The median is robust to a stray rule or
+// speckle band. Returns { h, w, direction } with nulls when unmeasurable
+// (no ink bands — blank crop, or text too faint for the ink threshold).
+export function estimateGlyphPx(rgba, w, h) {
+  const { rowFrac, colFrac, total } = inkProfiles(rgba, w, h);
+  if (total === 0) return { h: null, w: null, direction: null };
+  return {
+    h: median(inkBands(rowFrac, h)),
+    w: median(inkBands(colFrac, w)),
+    direction: profileDirection(rowFrac, colFrac, w, h),
+  };
+}
+
+// Ink-projection direction detection (2026-12-03). The aspect heuristic in
+// splitAxisFor fails for roughly-square crops: a horizontal Japanese profile
+// block (596x536) is wider than tall, so it is misread as vertical writing
+// and split on x, which cuts every line in half and scrambles the reading
+// order. Read the direction from the image instead (see profileDirection).
+// Ink is dark-on-light or light-on-dark depending on the crop's mean
+// luminance, so inverted text still works.
+function projectionAxis(rgba, w, h) {
+  const { rowFrac, colFrac, total } = inkProfiles(rgba, w, h);
+  if (total === 0) return null;
+  return profileDirection(rowFrac, colFrac, w, h);
+}
+
+// Split axis for a PRE-split, decided from the image alone — no decode has
+// run yet, so no text (and no filler) exists to detect a language from.
+// `forced` wins; else the ink projection; else the caller's reliable
+// language setting (an explicit source language, never 'auto'); else the
+// long axis, which always reduces the worst downscale.
+function preSplitAxis(rgba, w, h, lang, forced) {
+  if (forced === 'x' || forced === 'y') return forced;
+  const proj = projectionAxis(rgba, w, h);
+  if (proj) return proj;
+  if (lang !== 'auto') return splitAxisFor(w, h, lang, null).axis;
+  return h >= w ? 'y' : 'x';
+}
+
+// Pre-split decision (item 7): returns { axis } when this crop needs
+// splitting before any decode, else null. The glyph size along the split
+// axis is what matters — a y-split doubles model glyph height, an x-split
+// doubles model glyph width, so the trigger measures the glyph on the axis
+// the split improves and compares it against one ViT patch (14 model px).
+// When glyphs cannot be measured (no ink bands), falls back to the old
+// min-side rule rather than inventing a split.
+function preSplitPlan(rgba, w, h, lang, forced) {
+  const axis = preSplitAxis(rgba, w, h, lang, forced);
+  const len = axis === 'x' ? w : h;
+  if (len < MIN_CHUNK_PX * 2) return null; // too small to split usefully
+  const est = estimateGlyphPx(rgba, w, h);
+  const glyph = axis === 'x' ? est.w : est.h;
+  if (glyph != null) {
+    if (glyph * BABERU_IMG / len >= VIT_PATCH_PX) return null;
+    return { axis };
+  }
+  if (Math.min(w, h) > PRE_SPLIT_MIN_SIDE) return { axis };
   return null;
 }
 
@@ -496,21 +599,30 @@ export class BaberuOCR {
     // real bubble never reaches).
     const hitCeiling = first.nTok >= CEILING_TOKENS;
     const plain = { text: first.text, chunks: 1, hitCeiling, firstPass: first.text, stopped: first.stopped };
-    // Split when the decode hit the ceiling (old trigger) OR the crop is
-    // oversized for one 224x224 pass (new trigger, 2026-12-03): a crop whose
-    // shorter side exceeds PRE_SPLIT_MIN_SIDE downscales both axes by >2x,
-    // so small text falls below readability and the decoder emits generic
-    // filler — which is SHORT, so it never hits the ceiling and the old
-    // trigger never fires. The size trigger is evaluated from the crop
-    // dimensions (known before decoding); the single-pass decode above is
-    // retained as the guard baseline, so a split still never loses text.
-    const oversized = Math.min(w, h) > PRE_SPLIT_MIN_SIDE;
+    // Split when the decode hit the ceiling (old trigger) OR the crop's
+    // glyphs are too small for one 224x224 pass (pre-split trigger, item 7):
+    // the glyph size along the split axis is measured from the crop's own
+    // ink bands and compared against one ViT patch (14 model px) — see
+    // preSplitPlan. The old min-side rule measured the wrong dimension (a
+    // tall crop never split; a square crop of huge glyphs split
+    // pointlessly), and splitting halves the stacking axis, which never
+    // reduces min(w,h) when that axis is the long one. The size trigger is
+    // evaluated from the crop dimensions and ink, which are known before
+    // decoding; the single-pass decode above is retained as the guard
+    // baseline, so a split still never loses text.
+    const plan = depth < MAX_SPLIT_DEPTH ? preSplitPlan(rgba, w, h, lang, axis) : null;
+    const oversized = plan !== null;
     if ((!hitCeiling && !oversized) || depth >= MAX_SPLIT_DEPTH) return plain;
     // 'auto' source: detect the script from the first-pass decode so the
     // split axis matches the text (vertical Japanese splits on x, everything
     // else on y). Undetectable -> 'ja', the old default.
     const effLang = lang === 'auto' ? (detectBlockLang(first.text) || 'ja') : lang;
-    const { axis: ax, rightFirst } = stackAxisFor(rgba, w, h, effLang, axis);
+    // The oversized split uses the pre-split plan's axis (chosen from the
+    // image, so trigger and split agree); the ceiling-only split keeps the
+    // old axis choice. rightFirst is exactly what stackAxisFor returned in
+    // every branch: only an x-split of Japanese reads right-to-left.
+    const ax = oversized ? plan.axis : stackAxisFor(rgba, w, h, effLang, axis).axis;
+    const rightFirst = ax === 'x' && effLang === 'ja';
     const len = ax === 'x' ? w : h;
     if (len < MIN_CHUNK_PX * 2) return plain; // too small to split usefully
     const mid = Math.round(len / 2), ov = Math.round(len * SPLIT_OVERLAP);
