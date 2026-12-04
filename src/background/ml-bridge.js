@@ -706,9 +706,82 @@ export async function callMl(msg, opts = {}) {
   // the alarm are armed (see callMlDispatch) — queue time must not
   // consume the op's timeout.
   if (ML_BRIDGE_QUEUE_TYPES.has(msg.type)) {
-    return withMlBridgeSlot(msg, () => callMlDispatch(msg, opts));
+    // T1-12: the bounded-wait clock starts at enqueue (queue time is
+    // part of the wait) and is re-based at dispatch (see
+    // noteMlWaitDispatched inside the slot callback).
+    noteMlWaitStart(msg);
+    try {
+      return await withMlBridgeSlot(msg, () => {
+        noteMlWaitDispatched(msg);
+        return callMlDispatch(msg, opts);
+      });
+    } finally {
+      noteMlWaitEnd(msg);
+    }
   }
   return callMlDispatch(msg, opts);
+}
+
+// ---------------------------------------------------------------- Bounded in-process ML waits (2.4.35, T1-12)
+// When the Firefox worker is unavailable, callMlInner runs WASM
+// in-process on the background page's own thread — the same thread that
+// owns withLivenessBeat's setInterval. The 60s tick cannot fire while
+// the op runs, so lastProgressAt goes stale and the 5-minute killer
+// (isRunStale) could declare the run wedged while ML was progressing.
+// The fix is not a better beat — no timer on that thread can fire while
+// WASM blocks it — but an exemption: a run inside a BOUNDED ML wait is
+// not stale. Each callMlChecked wait is bounded (one call + one retry,
+// each capped by its per-op timeout), and a queued call's wait is
+// bounded by the calls ahead of it in the bridge queue (T1-9), so the
+// deadline below is exact, not a guess: queue-ahead sum at enqueue,
+// execution-only bound at dispatch, cleared at settle. A genuinely
+// wedged run passes its deadline and becomes stale-eligible again, so
+// the guard still catches real wedges — just never a live wait.
+const mlWaitDeadlines = new Map(); // runId -> deadline ms
+const mlWaitActive = new Map(); // runId -> count of entered, unsettled queued-compute callMl calls
+function mlWaitTimeoutFor(msg) {
+  return ML_TIMEOUT_MS[msg.type] || ML_TIMEOUT_DEFAULT_MS;
+}
+function noteMlWaitStart(msg) {
+  if (!msg.runId || !ML_BRIDGE_QUEUE_TYPES.has(msg.type)) return;
+  // Bound: this call's own call+retry (2x timeout) plus the call+retry
+  // of every call already waiting for or holding the bridge slot ahead
+  // of it. Over-counts when a call ahead succeeds on its first attempt
+  // (its retry never happens) — safe direction: a live run stays
+  // exempt a little longer.
+  let bound = 2 * mlWaitTimeoutFor(msg);
+  for (const e of mlBridgeQueueEntries) bound += 2 * e.timeoutMs;
+  const until = Date.now() + bound;
+  mlWaitDeadlines.set(msg.runId, Math.max(mlWaitDeadlines.get(msg.runId) || 0, until));
+  mlWaitActive.set(msg.runId, (mlWaitActive.get(msg.runId) || 0) + 1);
+}
+function noteMlWaitDispatched(msg) {
+  if (!msg.runId || !ML_BRIDGE_QUEUE_TYPES.has(msg.type)) return;
+  // Queue time is behind it now: execution bound only.
+  mlWaitDeadlines.set(msg.runId, Date.now() + 2 * mlWaitTimeoutFor(msg));
+}
+function noteMlWaitEnd(msg) {
+  if (!msg.runId || !ML_BRIDGE_QUEUE_TYPES.has(msg.type)) return;
+  const n = (mlWaitActive.get(msg.runId) || 0) - 1;
+  if (n > 0) mlWaitActive.set(msg.runId, n);
+  else {
+    mlWaitActive.delete(msg.runId);
+    mlWaitDeadlines.delete(msg.runId);
+  }
+}
+// True while this run is inside a bounded ML wait that may block the
+// background page's own thread (Firefox in-process fallback). On Chrome
+// the page thread stays free while the offscreen document computes, so
+// the beat ticks and no exemption is needed — always false there.
+export function isMlWaitLive(runId) {
+  if (!runId || !directHandlers()) return false;
+  const d = mlWaitDeadlines.get(runId);
+  if (!d) return false;
+  if (Date.now() >= d) {
+    mlWaitDeadlines.delete(runId);
+    return false;
+  }
+  return true;
 }
 
 async function callMlDispatch(msg, opts = {}) {
