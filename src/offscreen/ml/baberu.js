@@ -957,7 +957,15 @@ export class BaberuOCR {
         // behaviour. A rejected child returns '' to its parent, which
         // then stitches the surviving half (short-half exemption), so
         // a bad subtree does not poison a good sibling.
-        const noSeamAgreement = seamDup === 1 && firstHalf.length >= 40 && secondHalf.length >= 40;
+        // half is truncated BEFORE its tail — and the seam text lives in
+        // the tail. So a clipped half cannot contain the seam, and the
+        // guard would reject genuine text and discard the fallback the
+        // ceiling path preserved. The seam check is therefore exempt
+        // when either half hit the ceiling (a leaf that clipped at max
+        // depth, or a subtree that returned its clipped-but-correct
+        // first pass). The repeat-loop check still applies.
+        const clippedHalf = ra.hitCeiling || rb.hitCeiling;
+        const noSeamAgreement = seamDup === 1 && firstHalf.length >= 40 && secondHalf.length >= 40 && !clippedHalf;
         // 'limit' means some piece ran into the MAX_NEW_TOKENS safety cap
         // without EOS — a degenerate (looping) output, worth flagging.
         const stopped = (ra.stopped === 'limit' || rb.stopped === 'limit') ? 'limit' : 'eos';
