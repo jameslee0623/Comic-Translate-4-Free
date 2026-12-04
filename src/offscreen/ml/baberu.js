@@ -826,6 +826,9 @@ export class BaberuOCR {
         const [profA, profB] = childAxisProfiles(plan.profile, ax === 'x' ? w : h);
         if (shouldAbort && shouldAbort()) throw new Error('cancelled');
         const ra = await this.ocrChunked(a.rgba, a.w, a.h, { lang, axis: ax, shouldAbort, depth: depth + 1, axisProfile: profA });
+        // (Item 21) Check again between halves: a run cancelled while
+        // the first half was decoding must not pay for the second half.
+        if (shouldAbort && shouldAbort()) throw new Error('cancelled');
         const rb = await this.ocrChunked(b.rgba, b.w, b.h, { lang, axis: ax, shouldAbort, depth: depth + 1, axisProfile: profB });
         // (Item 22) Join order comes from the halves' own text, which the
         // split made readable — never from a failed single pass's filler.
@@ -899,6 +902,9 @@ export class BaberuOCR {
     const [a, b] = splitHalves(rgba, w, h, ax);
     if (shouldAbort && shouldAbort()) throw new Error('cancelled');
     const ra = await this.ocrChunked(a.rgba, a.w, a.h, { lang: effLang, axis: ax, shouldAbort, depth: depth + 1 });
+    // (Item 21) Check again between halves: a run cancelled while the
+    // first half was decoding must not pay for the second half.
+    if (shouldAbort && shouldAbort()) throw new Error('cancelled');
     const rb = await this.ocrChunked(b.rgba, b.w, b.h, { lang: effLang, axis: ax, shouldAbort, depth: depth + 1 });
     const { text, seamDup } = stitchHalves(rightFirst ? rb.text : ra.text, rightFirst ? ra.text : rb.text);
     // (Item 8) The split must EARN its place against the first pass — the
