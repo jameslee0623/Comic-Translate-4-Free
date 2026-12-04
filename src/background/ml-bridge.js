@@ -1168,7 +1168,23 @@ if (typeof chrome !== 'undefined' && chrome.alarms && chrome.alarms.onAlarm) {
 // also lacked it) never saw it. It goes to the worker only when one is
 // already up (see callMlInner): a reset with no worker has no worker
 // sessions to drop, and must not boot one just to reset.
-const ML_WORKER_TYPES = new Set([MSG.ML_DETECT, MSG.ML_OCR, MSG.ML_INPAINT, MSG.ML_ENSURE, MSG.ML_CANCEL, MSG.ML_DIAG, MSG.ML_RESET]);
+const ML_WORKER_TYPES = new Set([
+  // 2.4.37 M1-LOW-2: derived, not hand-maintained. The worker-routed
+  // set is the bridge-queued compute set (ML_BRIDGE_QUEUE_TYPES above
+  // — the bridge's mirror of offscreen.js ML_COMPUTE_TYPES, same six
+  // types) minus reserved ML_TRANSLATE (no sender/handler yet: routing
+  // it to the worker would fail there instead of falling back to the
+  // in-process handlers), plus the two worker-only management types:
+  // ML_CANCEL (must reach the worker to stop its op, but bypasses the
+  // compute queues) and ML_DIAG (must describe the worker realm, but
+  // is not compute). A new compute type added to the bridge queue set
+  // is therefore routed to the worker automatically instead of
+  // drifting. The derived set is exactly the old literal
+  // {DETECT, OCR, INPAINT, ENSURE, CANCEL, DIAG, RESET} — no behaviour
+  // change (verified by t236-m1-test below).
+  ...[...ML_BRIDGE_QUEUE_TYPES].filter((t) => t !== MSG.ML_TRANSLATE),
+  ...[MSG.ML_CANCEL, MSG.ML_DIAG].filter(Boolean),
+]);
 // MEASURE1: ML_DIAG must ride with the compute types. Without it, the
 // Firefox direct path would answer from the background page's in-process
 // handlers, and the line would describe the background page's realm —
