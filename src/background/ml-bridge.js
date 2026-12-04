@@ -12,6 +12,46 @@ export function directHandlers() {
   return (typeof globalThis !== 'undefined' && globalThis.__ctMlHandlers) || null;
 }
 
+// One ping probe with the reason for failure, so ensureMlHost can tell
+// "still loading" from "blocked on WASM" (2.4.35, T1-10). The two look
+// identical as a boolean, but they are different states with different
+// remedies:
+// - 'ready': the doc answered the ping with ok.
+// - 'loading': sendMessage rejected at once — no listener is registered
+//   yet, so the doc's scripts have not run. A slow cold load fails this
+//   way on every probe, and each probe is cheap, so the old 10-try poll
+//   burned through its tries in ~2s on a slow phone and then killed a
+//   doc that was still loading.
+// - 'blocked': the 3s race expired with no reply — a listener IS
+//   registered (the message was accepted) but the doc's event loop never
+//   answered, i.e. it is stuck in synchronous WASM. Only this state
+//   means the doc is wedged rather than slow.
+function mlHostPingState() {
+  const direct = directHandlers();
+  if (direct) {
+    return direct[MSG.ML_PING]({}).then(
+      (r) => (r && r.ok ? 'ready' : 'loading'),
+      () => 'loading',
+    );
+  }
+  return new Promise((resolve) => {
+    let done = false;
+    const to = setTimeout(() => { if (!done) { done = true; resolve('blocked'); } }, 3000);
+    let p;
+    try {
+      p = chrome.runtime.sendMessage({ type: MSG.ML_PING });
+    } catch {
+      clearTimeout(to);
+      resolve('loading');
+      return;
+    }
+    Promise.resolve(p).then(
+      (r) => { if (!done) { done = true; clearTimeout(to); resolve(r && r.ok ? 'ready' : 'loading'); } },
+      () => { if (!done) { done = true; clearTimeout(to); resolve('loading'); } },
+    );
+  });
+}
+
 export async function mlHostAlive() {
   const direct = directHandlers();
   if (direct) {
@@ -23,24 +63,28 @@ export async function mlHostAlive() {
   // Bounded: a doc blocked on hung WASM can never answer a ping, and an
   // unbounded sendMessage would hang ensure/restart with it. A blocked doc
   // reads as dead, so the caller closes + recreates it instead of waiting.
-  try {
-    // Wait — ML_PING reply from the offscreen doc. No event signals "doc alive
-    // but blocked on WASM", and sendMessage has no timeout, so racing it against
-    // a timer is the only way to tell dead from slow. TODO: the 3000ms value has
-    // no source in the code (no measurement or platform limit cited) — verify.
-    const r = await Promise.race([
-      chrome.runtime.sendMessage({ type: MSG.ML_PING }),
-      new Promise((_, rej) => setTimeout(() => rej(new Error('ping timeout')), 3000)),
-    ]);
-    return !!(r && r.ok);
-  } catch { return false; }
+  return (await mlHostPingState()) === 'ready';
 }
+
+// 2.4.35 (T1-10): poll budget and slow-start accounting for ensureMlHost.
+// The doc's load is script parse only (models load later, via ML_ENSURE),
+// so 60s is ~2x the old worst case (~32s) and far past any real script
+// load, even on a weak phone — a doc still loading at 60s is slow, not
+// dead, and is left alive for the next call instead of being killed.
+// ML_HOST_SLOW_START_MAX counts consecutive budget exhaustions with only
+// 'loading' seen: after 3 (~3 minutes of waiting) the doc never loaded at
+// all, so it is treated as broken and closed so the next call recreates
+// it. A single ready ping resets the count.
+const ML_HOST_START_BUDGET_MS = 60 * 1000;
+const ML_HOST_BLOCKED_PINGS_TO_KILL = 2;
+const ML_HOST_SLOW_START_MAX = 3;
+let mlHostSlowStartExhaustions = 0;
 
 // Serializes offscreen-document creation: two concurrent callMl()s can both
 // see !alive and both call createDocument; the second throws "Only a single
 // offscreen document may be created". The loser waits for (or reaps) the winner's document.
 let creatingPromise = null;
-export async function ensureMlHost() {
+export async function ensureMlHost(runId) {
   if (await mlHostAlive()) return;
   if (directHandlers()) return; // Firefox: the host is this page; handlers are ready.
   if (typeof chrome.offscreen === 'undefined') {
@@ -67,24 +111,63 @@ export async function ensureMlHost() {
         if (!/already|only one|single offscreen/i.test(String((e && e.message) || e))) throw e;
       }
       // Poll for readiness: creation resolves before the document's scripts run.
-      // Wait — mlHostAlive() (a ping round-trip) every 200ms, up to 10 tries.
-      // Worst case is ~32 s, not 2 s: each mlHostAlive() can take the full
-      // 3 s ping race, so 10 tries x (3 s ping + 200 ms sleep) ~= 32 s.
-      // No ready event exists: the doc never posts a "loaded" message the
-      // SW could await, so polling the ping is the only readiness signal.
-      // TODO: neither 200ms nor 10 tries is sourced in the code — verify. Better
-      // approach: have offscreen.js post an ML_READY message on load and await
-      // that once instead of polling (also removes the 2s cap on slow loads).
-      for (let i = 0; i < 10; i++) {
-        if (await mlHostAlive()) return;
+      // 2.4.35 (T1-10): the poll is bounded by WALL time (60s), not by a
+      // try count — the old "10 tries" exhausted in ~2s when every ping
+      // failed fast (slow cold load: no listener yet), then closeDocument
+      // killed the still-loading doc, and the next call repeated
+      // create -> poll -> kill forever, so a slow phone never got ML at
+      // all. No ready event exists: the doc never posts a "loaded"
+      // message the SW could await, so polling the ping is the only
+      // readiness signal. (The ML_READY-message idea in the old TODO
+      // would need an offscreen.js change owned by another item.)
+      // - 'loading' (fast reject): the doc is still starting. Keep
+      //   waiting until the budget runs out; never kill it for this.
+      // - 'blocked' (3s race expired): the doc's loop is stuck in WASM.
+      //   Two consecutive blocked probes with no other run's ML call in
+      //   flight (T1-11 tracking — with the T1-9 bridge queue, no other
+      //   dispatched op can be running at ensure time, so a blocked ping
+      //   cannot be another run's legit op) mean the doc is wedged:
+      //   close it so the next call recreates it. While another run IS
+      //   in flight, a blocked ping may be that run's legit op holding
+      //   the loop, so never kill — keep waiting, and on budget
+      //   exhaustion throw 'busy' without closing.
+      const deadline = Date.now() + ML_HOST_START_BUDGET_MS;
+      let blockedStreak = 0;
+      while (Date.now() < deadline) {
+        const state = await mlHostPingState();
+        if (state === 'ready') {
+          mlHostSlowStartExhaustions = 0;
+          return;
+        }
+        if (state === 'blocked') {
+          if (otherRunsMlInFlight(runId)) {
+            // Another run's op may be holding the doc's loop — do not
+            // count this toward the kill streak, and never close below.
+            blockedStreak = 0;
+          } else if (++blockedStreak >= ML_HOST_BLOCKED_PINGS_TO_KILL) {
+            try { await chrome.offscreen.closeDocument(); } catch {}
+            throw new Error('ML host failed to start');
+          }
+        } else {
+          blockedStreak = 0;
+        }
         await new Promise(r => setTimeout(r, 200));
       }
-      // MB-3: a doc that never answers ping is dead, not slow — close it
-      // before throwing, or every later call repeats this ~32 s failure
-      // (createDocument throws "Only a single offscreen document may be
-      // created" for the dead doc, then the poll fails again).
-      try { await chrome.offscreen.closeDocument(); } catch {}
-      throw new Error('ML host failed to start');
+      // Budget exhausted. A doc that only ever said 'loading' is still
+      // starting — leave it alive so the next call finds it ready once
+      // its scripts run. Close it only after ML_HOST_SLOW_START_MAX
+      // consecutive exhaustions: a doc that never loads in ~3 minutes
+      // is broken, not slow, and the next call recreates it. A doc
+      // that only ever said 'blocked' while another run was in flight
+      // is busy, not dead — same treatment (no close, no counter).
+      if (!otherRunsMlInFlight(runId)) {
+        if (++mlHostSlowStartExhaustions >= ML_HOST_SLOW_START_MAX) {
+          mlHostSlowStartExhaustions = 0;
+          try { await chrome.offscreen.closeDocument(); } catch {}
+        }
+        throw new Error('ML host is still starting');
+      }
+      throw new Error('ML host is busy');
     })().finally(() => { creatingPromise = null; });
   }
   await creatingPromise;
@@ -814,7 +897,10 @@ async function callMlInner(msg) {
     if (res.ok === false) throw mlHostError(msg.type, res.error);
     return res;
   }
-  await ensureMlHost();
+  // T1-10: pass this call's runId so the ensure poll can tell a blocked
+  // ping caused by another run's in-flight op (never kill the doc) from
+  // a wedged doc (kill after 2 consecutive blocked probes).
+  await ensureMlHost(msg.runId);
   let res;
   try {
     res = await chrome.runtime.sendMessage(msg);
