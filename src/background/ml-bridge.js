@@ -859,13 +859,22 @@ export function setMlAlarmRecoveryHook(fn) {
 // backup) only when the call is dispatched — queue time is then not
 // charged against the op at all. The host-side queues stay near-empty,
 // so dispatch time ~= execution start time. Only the types the hosts
-// queue are serialized here: ML_CANCEL bypasses (a cancel must not wait
-// behind the op it is trying to stop), and ML_DIAG / ML_DOWNLOAD /
-// ML_PING run unqueued on the hosts, so they run unqueued here too.
+// queue are serialized here — ML_RESET included: the hosts queue it
+// (offscreen.js ML_COMPUTE_TYPES, and the worker's copy of the same
+// set), so a reset submitted after a bridge-queued compute must wait
+// behind it instead of being posted to the worker immediately and
+// executing BEFORE that queued compute (a bridge-level FIFO inversion
+// against the DELETE_MODEL comment's "runs in queue order").
+// Trade-off: the reset now waits behind queued compute, up to the 90s
+// default timeout — the DELETE_MODEL handler already fires it without
+// awaiting, so the delete ack is unaffected. ML_CANCEL bypasses (a
+// cancel must not wait behind the op it is trying to stop), and
+// ML_DIAG / ML_DOWNLOAD / ML_PING run unqueued on the hosts, so they
+// run unqueued here too.
 // mlBridgeQueueEntries lists the calls waiting for or holding the slot,
 // oldest first — the T1-12 wait bound sums the calls ahead of a queued
 // call from it.
-const ML_BRIDGE_QUEUE_TYPES = new Set([MSG.ML_ENSURE, MSG.ML_DETECT, MSG.ML_OCR, MSG.ML_INPAINT, MSG.ML_TRANSLATE].filter(Boolean));
+const ML_BRIDGE_QUEUE_TYPES = new Set([MSG.ML_ENSURE, MSG.ML_DETECT, MSG.ML_OCR, MSG.ML_INPAINT, MSG.ML_TRANSLATE, MSG.ML_RESET].filter(Boolean));
 let mlBridgeQueue = Promise.resolve();
 const mlBridgeQueueEntries = []; // {runId, timeoutMs, until} — until is
 // the call's enqueue-time promise (see withMlBridgeSlot).
