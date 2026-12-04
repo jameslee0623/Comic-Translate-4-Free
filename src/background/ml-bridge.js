@@ -12,6 +12,46 @@ export function directHandlers() {
   return (typeof globalThis !== 'undefined' && globalThis.__ctMlHandlers) || null;
 }
 
+// One ping probe with the reason for failure, so ensureMlHost can tell
+// "still loading" from "blocked on WASM" (2.4.35, T1-10). The two look
+// identical as a boolean, but they are different states with different
+// remedies:
+// - 'ready': the doc answered the ping with ok.
+// - 'loading': sendMessage rejected at once — no listener is registered
+//   yet, so the doc's scripts have not run. A slow cold load fails this
+//   way on every probe, and each probe is cheap, so the old 10-try poll
+//   burned through its tries in ~2s on a slow phone and then killed a
+//   doc that was still loading.
+// - 'blocked': the 3s race expired with no reply — a listener IS
+//   registered (the message was accepted) but the doc's event loop never
+//   answered, i.e. it is stuck in synchronous WASM. Only this state
+//   means the doc is wedged rather than slow.
+function mlHostPingState() {
+  const direct = directHandlers();
+  if (direct) {
+    return direct[MSG.ML_PING]({}).then(
+      (r) => (r && r.ok ? 'ready' : 'loading'),
+      () => 'loading',
+    );
+  }
+  return new Promise((resolve) => {
+    let done = false;
+    const to = setTimeout(() => { if (!done) { done = true; resolve('blocked'); } }, 3000);
+    let p;
+    try {
+      p = chrome.runtime.sendMessage({ type: MSG.ML_PING });
+    } catch {
+      clearTimeout(to);
+      resolve('loading');
+      return;
+    }
+    Promise.resolve(p).then(
+      (r) => { if (!done) { done = true; clearTimeout(to); resolve(r && r.ok ? 'ready' : 'loading'); } },
+      () => { if (!done) { done = true; clearTimeout(to); resolve('loading'); } },
+    );
+  });
+}
+
 export async function mlHostAlive() {
   const direct = directHandlers();
   if (direct) {
@@ -23,24 +63,28 @@ export async function mlHostAlive() {
   // Bounded: a doc blocked on hung WASM can never answer a ping, and an
   // unbounded sendMessage would hang ensure/restart with it. A blocked doc
   // reads as dead, so the caller closes + recreates it instead of waiting.
-  try {
-    // Wait — ML_PING reply from the offscreen doc. No event signals "doc alive
-    // but blocked on WASM", and sendMessage has no timeout, so racing it against
-    // a timer is the only way to tell dead from slow. TODO: the 3000ms value has
-    // no source in the code (no measurement or platform limit cited) — verify.
-    const r = await Promise.race([
-      chrome.runtime.sendMessage({ type: MSG.ML_PING }),
-      new Promise((_, rej) => setTimeout(() => rej(new Error('ping timeout')), 3000)),
-    ]);
-    return !!(r && r.ok);
-  } catch { return false; }
+  return (await mlHostPingState()) === 'ready';
 }
+
+// 2.4.35 (T1-10): poll budget and slow-start accounting for ensureMlHost.
+// The doc's load is script parse only (models load later, via ML_ENSURE),
+// so 60s is ~2x the old worst case (~32s) and far past any real script
+// load, even on a weak phone — a doc still loading at 60s is slow, not
+// dead, and is left alive for the next call instead of being killed.
+// ML_HOST_SLOW_START_MAX counts consecutive budget exhaustions with only
+// 'loading' seen: after 3 (~3 minutes of waiting) the doc never loaded at
+// all, so it is treated as broken and closed so the next call recreates
+// it. A single ready ping resets the count.
+const ML_HOST_START_BUDGET_MS = 60 * 1000;
+const ML_HOST_BLOCKED_PINGS_TO_KILL = 2;
+const ML_HOST_SLOW_START_MAX = 3;
+let mlHostSlowStartExhaustions = 0;
 
 // Serializes offscreen-document creation: two concurrent callMl()s can both
 // see !alive and both call createDocument; the second throws "Only a single
 // offscreen document may be created". The loser waits for (or reaps) the winner's document.
 let creatingPromise = null;
-export async function ensureMlHost() {
+export async function ensureMlHost(runId) {
   if (await mlHostAlive()) return;
   if (directHandlers()) return; // Firefox: the host is this page; handlers are ready.
   if (typeof chrome.offscreen === 'undefined') {
@@ -67,24 +111,63 @@ export async function ensureMlHost() {
         if (!/already|only one|single offscreen/i.test(String((e && e.message) || e))) throw e;
       }
       // Poll for readiness: creation resolves before the document's scripts run.
-      // Wait — mlHostAlive() (a ping round-trip) every 200ms, up to 10 tries.
-      // Worst case is ~32 s, not 2 s: each mlHostAlive() can take the full
-      // 3 s ping race, so 10 tries x (3 s ping + 200 ms sleep) ~= 32 s.
-      // No ready event exists: the doc never posts a "loaded" message the
-      // SW could await, so polling the ping is the only readiness signal.
-      // TODO: neither 200ms nor 10 tries is sourced in the code — verify. Better
-      // approach: have offscreen.js post an ML_READY message on load and await
-      // that once instead of polling (also removes the 2s cap on slow loads).
-      for (let i = 0; i < 10; i++) {
-        if (await mlHostAlive()) return;
+      // 2.4.35 (T1-10): the poll is bounded by WALL time (60s), not by a
+      // try count — the old "10 tries" exhausted in ~2s when every ping
+      // failed fast (slow cold load: no listener yet), then closeDocument
+      // killed the still-loading doc, and the next call repeated
+      // create -> poll -> kill forever, so a slow phone never got ML at
+      // all. No ready event exists: the doc never posts a "loaded"
+      // message the SW could await, so polling the ping is the only
+      // readiness signal. (The ML_READY-message idea in the old TODO
+      // would need an offscreen.js change owned by another item.)
+      // - 'loading' (fast reject): the doc is still starting. Keep
+      //   waiting until the budget runs out; never kill it for this.
+      // - 'blocked' (3s race expired): the doc's loop is stuck in WASM.
+      //   Two consecutive blocked probes with no other run's ML call in
+      //   flight (T1-11 tracking — with the T1-9 bridge queue, no other
+      //   dispatched op can be running at ensure time, so a blocked ping
+      //   cannot be another run's legit op) mean the doc is wedged:
+      //   close it so the next call recreates it. While another run IS
+      //   in flight, a blocked ping may be that run's legit op holding
+      //   the loop, so never kill — keep waiting, and on budget
+      //   exhaustion throw 'busy' without closing.
+      const deadline = Date.now() + ML_HOST_START_BUDGET_MS;
+      let blockedStreak = 0;
+      while (Date.now() < deadline) {
+        const state = await mlHostPingState();
+        if (state === 'ready') {
+          mlHostSlowStartExhaustions = 0;
+          return;
+        }
+        if (state === 'blocked') {
+          if (otherRunsMlInFlight(runId)) {
+            // Another run's op may be holding the doc's loop — do not
+            // count this toward the kill streak, and never close below.
+            blockedStreak = 0;
+          } else if (++blockedStreak >= ML_HOST_BLOCKED_PINGS_TO_KILL) {
+            try { await chrome.offscreen.closeDocument(); } catch {}
+            throw new Error('ML host failed to start');
+          }
+        } else {
+          blockedStreak = 0;
+        }
         await new Promise(r => setTimeout(r, 200));
       }
-      // MB-3: a doc that never answers ping is dead, not slow — close it
-      // before throwing, or every later call repeats this ~32 s failure
-      // (createDocument throws "Only a single offscreen document may be
-      // created" for the dead doc, then the poll fails again).
-      try { await chrome.offscreen.closeDocument(); } catch {}
-      throw new Error('ML host failed to start');
+      // Budget exhausted. A doc that only ever said 'loading' is still
+      // starting — leave it alive so the next call finds it ready once
+      // its scripts run. Close it only after ML_HOST_SLOW_START_MAX
+      // consecutive exhaustions: a doc that never loads in ~3 minutes
+      // is broken, not slow, and the next call recreates it. A doc
+      // that only ever said 'blocked' while another run was in flight
+      // is busy, not dead — same treatment (no close, no counter).
+      if (!otherRunsMlInFlight(runId)) {
+        if (++mlHostSlowStartExhaustions >= ML_HOST_SLOW_START_MAX) {
+          mlHostSlowStartExhaustions = 0;
+          try { await chrome.offscreen.closeDocument(); } catch {}
+        }
+        throw new Error('ML host is still starting');
+      }
+      throw new Error('ML host is busy');
     })().finally(() => { creatingPromise = null; });
   }
   await creatingPromise;
@@ -232,13 +315,79 @@ function killMlWorker() {
   mlWorkerReady = null;
   mlWorkerStartedAt = 0;
   mlWorkerReadyResolved = false;
+  // T1-20: the worker is gone by another path — a pending escalation
+  // for it is moot (its fire-time identity check would no-op anyway).
+  if (mlWorkerEscalation) {
+    clearTimeout(mlWorkerEscalation.timer);
+    mlWorkerEscalation = null;
+  }
+}
+
+// 2.4.35 (T1-20): escalation for a hung SHARED worker. cancelMlRun
+// kills the worker only when the timed-out run is its sole pending
+// caller; otherwise it is left alive, and a hung WASM op runs
+// synchronously on the worker thread, so neither the ML_CANCEL message
+// nor the skip markers can be processed until the op returns. Without
+// escalation, each other run hits its own timeout and also leaves the
+// worker alive — a hung worker wedges permanently until all runs drain.
+// The escalation arms when a shared worker is left alive: after a
+// bounded grace (10s — the op already exceeded its full 30–120s
+// timeout, and a live op processes a cancel at its next stage boundary
+// within seconds, so 10s of silence after the cancel means hung, not
+// slow), if the same worker is still alive and any call pending at arm
+// time is still pending, the worker is terminated and its pending calls
+// fail with an mlTimeout error, so each run retries once on a fresh
+// worker — the same recovery as the timeout path. If the worker
+// answered since (a pending call settled), nothing is killed. One
+// escalation at a time per worker: a later timeout widens the captured
+// set but keeps the original fire time, so a stream of timeouts cannot
+// postpone the kill indefinitely.
+const ML_WORKER_ESCALATION_GRACE_MS = 10 * 1000;
+let mlWorkerEscalation = null; // {timer, worker, callIds:Set}
+function armMlWorkerEscalation() {
+  if (!mlWorker) return;
+  const pending = new Set([...mlPending.keys()]);
+  if (!pending.size) return;
+  if (mlWorkerEscalation && mlWorkerEscalation.worker === mlWorker) {
+    for (const id of pending) mlWorkerEscalation.callIds.add(id);
+    return;
+  }
+  if (mlWorkerEscalation) {
+    clearTimeout(mlWorkerEscalation.timer);
+    mlWorkerEscalation = null;
+  }
+  const worker = mlWorker;
+  const callIds = pending;
+  const timer = setTimeout(() => {
+    mlWorkerEscalation = null;
+    if (mlWorker !== worker) return; // already replaced/killed
+    let stillStuck = false;
+    for (const id of callIds) {
+      if (mlPending.has(id)) { stillStuck = true; break; }
+    }
+    if (!stillStuck) return; // worker answered since arming — alive
+    killMlWorker();
+    // Calls posted after arming fail too: they were queued behind the
+    // hung op on a dead worker and cannot succeed there. mlTimeout so
+    // each run retries once on a fresh worker, as on a timeout.
+    failMlPending((p) => {
+      const err = new Error('ML worker stopped responding — the ML worker was terminated automatically. Try again.');
+      err.mlTimeout = true;
+      if (p && p.type) err.mlType = p.type;
+      return err;
+    });
+  }, ML_WORKER_ESCALATION_GRACE_MS);
+  mlWorkerEscalation = { timer, worker, callIds };
 }
 
 function failMlPending(errFactory) {
   const pend = [...mlPending.values()];
   mlPending.clear();
   for (const p of pend) {
-    try { p.reject(errFactory()); } catch {}
+    // T1-20: the factory receives the pending entry, so the escalation
+    // can mark the failure with that call's type (mlType). Existing
+    // zero-arg factories are unaffected (extra arg ignored).
+    try { p.reject(errFactory(p)); } catch {}
   }
 }
 
@@ -397,7 +546,8 @@ async function runMlViaWorker(msg) {
   if (w !== mlWorker) throw mlWorkerFallbackError();
   const callId = ++mlCallSeq;
   return await new Promise((resolve, reject) => {
-    mlPending.set(callId, { resolve, reject, runId: msg.runId });
+    // T1-20: record the type so the escalation failure can carry it.
+    mlPending.set(callId, { resolve, reject, runId: msg.runId, type: msg.type });
     try {
       w.postMessage({ ...msg, callId });
     } catch (e) {
@@ -431,6 +581,53 @@ export async function restartMlHost() {
   return restartingPromise;
 }
 
+// ---------------------------------------------------------------- In-flight ML tracking + guarded host restart (2.4.35, T1-11)
+// Dispatched-but-unsettled callMl calls, per run. callMlDispatch tracks
+// itself around the race; the timed-out call is still counted when its
+// timer fires (its finally has not run yet), so "other runs" correctly
+// excludes the caller itself. Runs with no runId (e.g. the inpaint
+// preload ML_ENSURE) are not tracked — they can never be the run a
+// restart is protecting, and counting them as "other" would defer a
+// restart for a call that belongs to no run.
+const mlInFlightByRun = new Map(); // runId -> count
+let mlHostRestartPending = false;
+function trackMlStart(runId) {
+  if (!runId) return;
+  mlInFlightByRun.set(runId, (mlInFlightByRun.get(runId) || 0) + 1);
+}
+function trackMlEnd(runId) {
+  if (!runId) return;
+  const n = (mlInFlightByRun.get(runId) || 0) - 1;
+  if (n > 0) mlInFlightByRun.set(runId, n);
+  else mlInFlightByRun.delete(runId);
+  // A restart deferred below fires once no run has a dispatched call
+  // left: the host was already known-hung (a timeout fired to request
+  // it), and every in-flight call has now settled, so there is nothing
+  // left to disrupt. The wait is bounded by the in-flight calls' own
+  // callMl timeouts (compute <= 120s; only a concurrent 15-min download
+  // can hold it longer — killing that would discard download progress).
+  if (mlHostRestartPending && mlInFlightByRun.size === 0) {
+    mlHostRestartPending = false;
+    restartMlHost().catch(() => {});
+  }
+}
+function otherRunsMlInFlight(runId) {
+  for (const [r, n] of mlInFlightByRun) if (r !== runId && n > 0) return true;
+  return false;
+}
+// Restart the Chrome host only when no OTHER run has a dispatched ML call
+// in flight; otherwise defer until the last one settles (trackMlEnd
+// above). The old code restarted unconditionally, so run A's timeout
+// closed the offscreen document out from under run B's in-flight
+// detect/OCR/inpaint. No-op on Firefox (no offscreen document; the
+// worker kill in cancelMlRun is already guarded by onlyCaller).
+function requestMlHostRestart(runId) {
+  if (directHandlers()) return;
+  if (typeof chrome === 'undefined' || typeof chrome.offscreen === 'undefined') return;
+  if (otherRunsMlInFlight(runId)) { mlHostRestartPending = true; return; }
+  restartMlHost().catch(() => {});
+}
+
 // Best-effort abort of a run's in-flight ML work. Used when callMl times out:
 // the inner op keeps running past the Promise.race, so without this a late
 // completion could still burn CPU / write pixel payloads for a dead run.
@@ -439,6 +636,9 @@ export async function restartMlHost() {
 // forever. Firefox: terminate the worker (next run recreates it). Chrome:
 // close + recreate the offscreen document (next run gets a fresh host).
 // Either way no browser restart is needed.
+// 2.4.35 (T1-11): the Chrome restart is requested, not forced —
+// requestMlHostRestart restarts at once only when this run is the sole
+// caller, and defers until other runs' in-flight calls settle.
 function cancelMlRun(runId) {
   if (!runId) return;
   // MB-1: always tell the worker to cancel this run, even when the
@@ -469,8 +669,15 @@ function cancelMlRun(runId) {
     const onlyCaller = [...mlPending.values()].every(p => p.runId === runId);
     if (onlyCaller) killMlWorker();
     failMlPendingForRun(runId, () => new Error('ML worker stopped'));
+    // T1-20: shared worker left alive — escalate. A hung WASM op
+    // cannot process the cancel/skip messages just sent, so if the
+    // worker still has not answered for the calls pending now after a
+    // bounded grace, armMlWorkerEscalation terminates it.
+    if (!onlyCaller) armMlWorkerEscalation();
   }
-  restartMlHost().catch(() => {});
+  // T1-11: restart only when this run is the sole caller; otherwise the
+  // restart is deferred until other runs' in-flight calls settle.
+  requestMlHostRestart(runId);
   try {
     const direct = directHandlers();
     if (direct && direct[MSG.ML_CANCEL]) {
@@ -526,9 +733,130 @@ export function setMlAlarmRecoveryHook(fn) {
   mlAlarmRecoveryHook = (typeof fn === 'function') ? fn : null;
 }
 
+// ---------------------------------------------------------------- Bridge-side ML queue (2.4.35, T1-9)
+// The Chrome offscreen document and the Firefox worker each serialize ML
+// compute in their own FIFO (offscreen.js mlQueue, ml-worker.js mlQueue):
+// one inference at a time. callMl's per-op timeout used to start when
+// callMl() was entered, so a DETECT queued behind a 120s OCR burned its
+// whole 30s timeout while still queued, fired, restarted the host, and
+// its callMlChecked retry queued behind the same op again. The fix is to
+// serialize here, in the bridge, and start the timeout (and the alarm
+// backup) only when the call is dispatched — queue time is then not
+// charged against the op at all. The host-side queues stay near-empty,
+// so dispatch time ~= execution start time. Only the types the hosts
+// queue are serialized here: ML_CANCEL bypasses (a cancel must not wait
+// behind the op it is trying to stop), and ML_DIAG / ML_DOWNLOAD /
+// ML_PING run unqueued on the hosts, so they run unqueued here too.
+// mlBridgeQueueEntries lists the calls waiting for or holding the slot,
+// oldest first — the T1-12 wait bound sums the calls ahead of a queued
+// call from it.
+const ML_BRIDGE_QUEUE_TYPES = new Set([MSG.ML_ENSURE, MSG.ML_DETECT, MSG.ML_OCR, MSG.ML_INPAINT, MSG.ML_TRANSLATE].filter(Boolean));
+let mlBridgeQueue = Promise.resolve();
+const mlBridgeQueueEntries = []; // {runId, timeoutMs}
+async function withMlBridgeSlot(msg, fn) {
+  const timeoutMs = ML_TIMEOUT_MS[msg.type] || ML_TIMEOUT_DEFAULT_MS;
+  const entry = { runId: msg.runId || null, timeoutMs };
+  let release;
+  const gate = new Promise(r => { release = r; });
+  const prev = mlBridgeQueue;
+  mlBridgeQueue = prev.then(() => gate);
+  mlBridgeQueueEntries.push(entry);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    const i = mlBridgeQueueEntries.indexOf(entry);
+    if (i >= 0) mlBridgeQueueEntries.splice(i, 1);
+    release();
+  }
+}
+
 // Call one ML_* handler. Mirrors the old callOffscreen contract: resolves
 // with the handler's payload, throws a human message on failure.
 export async function callMl(msg, opts = {}) {
+  // T1-9: queued compute waits for the bridge slot BEFORE the timer and
+  // the alarm are armed (see callMlDispatch) — queue time must not
+  // consume the op's timeout.
+  if (ML_BRIDGE_QUEUE_TYPES.has(msg.type)) {
+    // T1-12: the bounded-wait clock starts at enqueue (queue time is
+    // part of the wait) and is re-based at dispatch (see
+    // noteMlWaitDispatched inside the slot callback).
+    noteMlWaitStart(msg);
+    try {
+      return await withMlBridgeSlot(msg, () => {
+        noteMlWaitDispatched(msg);
+        return callMlDispatch(msg, opts);
+      });
+    } finally {
+      noteMlWaitEnd(msg);
+    }
+  }
+  return callMlDispatch(msg, opts);
+}
+
+// ---------------------------------------------------------------- Bounded in-process ML waits (2.4.35, T1-12)
+// When the Firefox worker is unavailable, callMlInner runs WASM
+// in-process on the background page's own thread — the same thread that
+// owns withLivenessBeat's setInterval. The 60s tick cannot fire while
+// the op runs, so lastProgressAt goes stale and the 5-minute killer
+// (isRunStale) could declare the run wedged while ML was progressing.
+// The fix is not a better beat — no timer on that thread can fire while
+// WASM blocks it — but an exemption: a run inside a BOUNDED ML wait is
+// not stale. Each callMlChecked wait is bounded (one call + one retry,
+// each capped by its per-op timeout), and a queued call's wait is
+// bounded by the calls ahead of it in the bridge queue (T1-9), so the
+// deadline below is exact, not a guess: queue-ahead sum at enqueue,
+// execution-only bound at dispatch, cleared at settle. A genuinely
+// wedged run passes its deadline and becomes stale-eligible again, so
+// the guard still catches real wedges — just never a live wait.
+const mlWaitDeadlines = new Map(); // runId -> deadline ms
+const mlWaitActive = new Map(); // runId -> count of entered, unsettled queued-compute callMl calls
+function mlWaitTimeoutFor(msg) {
+  return ML_TIMEOUT_MS[msg.type] || ML_TIMEOUT_DEFAULT_MS;
+}
+function noteMlWaitStart(msg) {
+  if (!msg.runId || !ML_BRIDGE_QUEUE_TYPES.has(msg.type)) return;
+  // Bound: this call's own call+retry (2x timeout) plus the call+retry
+  // of every call already waiting for or holding the bridge slot ahead
+  // of it. Over-counts when a call ahead succeeds on its first attempt
+  // (its retry never happens) — safe direction: a live run stays
+  // exempt a little longer.
+  let bound = 2 * mlWaitTimeoutFor(msg);
+  for (const e of mlBridgeQueueEntries) bound += 2 * e.timeoutMs;
+  const until = Date.now() + bound;
+  mlWaitDeadlines.set(msg.runId, Math.max(mlWaitDeadlines.get(msg.runId) || 0, until));
+  mlWaitActive.set(msg.runId, (mlWaitActive.get(msg.runId) || 0) + 1);
+}
+function noteMlWaitDispatched(msg) {
+  if (!msg.runId || !ML_BRIDGE_QUEUE_TYPES.has(msg.type)) return;
+  // Queue time is behind it now: execution bound only.
+  mlWaitDeadlines.set(msg.runId, Date.now() + 2 * mlWaitTimeoutFor(msg));
+}
+function noteMlWaitEnd(msg) {
+  if (!msg.runId || !ML_BRIDGE_QUEUE_TYPES.has(msg.type)) return;
+  const n = (mlWaitActive.get(msg.runId) || 0) - 1;
+  if (n > 0) mlWaitActive.set(msg.runId, n);
+  else {
+    mlWaitActive.delete(msg.runId);
+    mlWaitDeadlines.delete(msg.runId);
+  }
+}
+// True while this run is inside a bounded ML wait that may block the
+// background page's own thread (Firefox in-process fallback). On Chrome
+// the page thread stays free while the offscreen document computes, so
+// the beat ticks and no exemption is needed — always false there.
+export function isMlWaitLive(runId) {
+  if (!runId || !directHandlers()) return false;
+  const d = mlWaitDeadlines.get(runId);
+  if (!d) return false;
+  if (Date.now() >= d) {
+    mlWaitDeadlines.delete(runId);
+    return false;
+  }
+  return true;
+}
+
+async function callMlDispatch(msg, opts = {}) {
   const timeoutMs = ML_TIMEOUT_MS[msg.type] || ML_TIMEOUT_DEFAULT_MS;
   const attempt = nextAttempt(msg);
   const effMsg = attempt > 1 ? { ...msg, attempt } : msg;
@@ -586,6 +914,10 @@ export async function callMl(msg, opts = {}) {
       reject(err);
     }, timeoutMs);
   });
+  // T1-11: mark this call in-flight BEFORE the race starts, so a
+  // timeout in another run sees it as a live caller (and so this run's
+  // own timeout sees itself as still counted — "other" excludes self).
+  trackMlStart(msg.runId);
   try {
     return await Promise.race([callMlInner(effMsg), timeoutP]);
   } catch (e) {
@@ -606,7 +938,9 @@ export async function callMl(msg, opts = {}) {
       } else {
         failMlPendingForRun(msg.runId, () => e);
       }
-      restartMlHost().catch(() => {});
+      // T1-11: same guard as the timeout path — do not restart the doc
+      // out from under another run's in-flight call.
+      requestMlHostRestart(msg.runId);
     }
     throw e;
   } finally {
@@ -615,6 +949,9 @@ export async function callMl(msg, opts = {}) {
       try { await chrome.alarms.clear(alarmName); } catch {}
       try { await chrome.storage.local.remove(storageKey); } catch {}
     }
+    // T1-11: un-track last, so a restart deferred by this run's timeout
+    // (or another run's) fires only once this call has fully settled.
+    trackMlEnd(msg.runId);
   }
 }
 
@@ -682,6 +1019,14 @@ async function callMlInner(msg) {
     } catch (e) {
       if (e && e.mlWorkerFallback) {
         // Fall through to in-process handlers below.
+      } else if (e && e.mlTimeout) {
+        // T1-20: the escalation kill fails pending calls with an
+        // mlTimeout error so the run retries once on a fresh worker.
+        // mlHostError below would rewrite it into a plain 'ML host
+        // error' and drop mlTimeout, so the retry would never happen
+        // and the run would fail outright — rethrow unchanged. The
+        // message is already user-facing.
+        throw e;
       } else {
         // MB-4/MB-7: preserve the worker-OOM provenance through the
         // mlHostError rewrite, so callMl can tell a worker OOM (kill the
@@ -705,7 +1050,10 @@ async function callMlInner(msg) {
     if (res.ok === false) throw mlHostError(msg.type, res.error);
     return res;
   }
-  await ensureMlHost();
+  // T1-10: pass this call's runId so the ensure poll can tell a blocked
+  // ping caused by another run's in-flight op (never kill the doc) from
+  // a wedged doc (kill after 2 consecutive blocked probes).
+  await ensureMlHost(msg.runId);
   let res;
   try {
     res = await chrome.runtime.sendMessage(msg);

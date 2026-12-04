@@ -16,7 +16,7 @@ import { pixelPut, pixelTake, pixelDrop, pixelPruneRun } from '../shared/pixel-b
 import { generateMask, detectContentMaskInBbox } from '../shared/mask.js';
 import { translateBlocks, checkLmStudio, checkGemini, BACKEND_LABEL, BACKEND_SHORT_LABEL, setTranslateLogger } from './translators.js';
 import { detectPageLang } from '../shared/lang-detect.js';
-import { mlHostAlive, ensureMlHost, callMl, cancelMlForRun, runGpuInpaint, cancelGpuInpaint, runChromeGpuInpaint, cancelChromeGpuInpaint, notifyChromeGpuProgress, makeCanvas, canvasToBlob, directHandlers, WEBP_TYPE, WEBP_QUALITY, setMlAlarmRecoveryHook, warmUpMlWorker, setMlWorkerDiagHook } from './ml-bridge.js';
+import { mlHostAlive, ensureMlHost, callMl, cancelMlForRun, runGpuInpaint, cancelGpuInpaint, runChromeGpuInpaint, cancelChromeGpuInpaint, notifyChromeGpuProgress, makeCanvas, canvasToBlob, directHandlers, isMlWaitLive, WEBP_TYPE, WEBP_QUALITY, setMlAlarmRecoveryHook, warmUpMlWorker, setMlWorkerDiagHook } from './ml-bridge.js';
 import {
   initPageCache, buildCacheKey, buildCacheKeyTier1, buildCacheKeyTier2,
   pageCacheGet, pageCachePut,
@@ -634,9 +634,30 @@ const isCancelled = runId => runs.get(runId)?.cancelled;
 // 2.4.31: staleness bound (see the RUN_STALE_MS comment above). A run
 // with no progress update for over 5 minutes is dead and must not
 // block a later run, the menu, or the popup.
+// 2.4.35 (T1-12): except a run inside a live bounded ML wait — on the
+// Firefox in-process fallback, WASM runs on the same thread that owns
+// withLivenessBeat's setInterval, so the beat cannot tick while the op
+// runs and lastProgressAt goes stale even though ML is progressing.
+// isMlWaitLive (ml-bridge.js) reports exactly that bounded wait; such
+// a run is not stale, whatever its lastProgressAt says. A wedged run
+// passes its wait deadline and becomes stale-eligible again. The run
+// id is resolved by identity from the runs map, so the single-arg
+// signature stays as it was (existing harness tests extract this
+// function by that text and eval it standalone). The typeof guards
+// keep the extracted copy working in a sandbox with no runs map or
+// ml-bridge in scope: with no wait state visible there is nothing to
+// exempt, and the predicate degrades to the old behaviour.
 const RUN_STALE_MS = 5 * 60 * 1000;
 function isRunStale(r) {
-  return !!(r && r.lastProgressAt && Date.now() - r.lastProgressAt > RUN_STALE_MS);
+  if (!r || !r.lastProgressAt || Date.now() - r.lastProgressAt <= RUN_STALE_MS) return false;
+  try {
+    if (typeof runs !== 'undefined' && typeof isMlWaitLive === 'function') {
+      for (const [id, v] of runs) {
+        if (v === r && isMlWaitLive(id)) return false;
+      }
+    }
+  } catch { /* standalone extraction: no wait state visible */ }
+  return true;
 }
 function checkCancelled(runId) {
   if (isCancelled(runId)) throw Object.assign(new Error('cancelled'), { cancelled: true });
@@ -694,6 +715,13 @@ async function callMlChecked(runId, msg) {
 // wedged run — it only covers the known-bounded wait. withLivenessBeat
 // starts the beat before fn() runs and stops it in a finally, so a
 // throw or cancel can never leak the interval.
+// 2.4.35 (T1-12): the "bounded" claim above is FALSE on the Firefox
+// in-process fallback — WASM runs on the same thread that owns this
+// setInterval, so the tick cannot fire while the op runs. The beat
+// still works on the worker/Chrome paths; on the in-process path the
+// staleness guard itself exempts the run instead (isRunStale consults
+// isMlWaitLive, ml-bridge.js), so a live in-process run is never
+// declared dead for a silence the beat could not have prevented.
 function startLivenessBeat(tick) {
   const id = setInterval(() => { try { tick(); } catch {} }, 60000);
   return () => { try { clearInterval(id); } catch {} };
