@@ -867,10 +867,18 @@ export function setMlAlarmRecoveryHook(fn) {
 // call from it.
 const ML_BRIDGE_QUEUE_TYPES = new Set([MSG.ML_ENSURE, MSG.ML_DETECT, MSG.ML_OCR, MSG.ML_INPAINT, MSG.ML_TRANSLATE].filter(Boolean));
 let mlBridgeQueue = Promise.resolve();
-const mlBridgeQueueEntries = []; // {runId, timeoutMs}
+const mlBridgeQueueEntries = []; // {runId, timeoutMs, until} — until is
+// the call's enqueue-time promise (see withMlBridgeSlot).
 async function withMlBridgeSlot(msg, fn) {
   const timeoutMs = ML_TIMEOUT_MS[msg.type] || ML_TIMEOUT_DEFAULT_MS;
-  const entry = { runId: msg.runId || null, timeoutMs };
+  // 2.4.37 H2-LOW: per-call deadline — this call's enqueue-time
+  // promise: now + 2x its own timeout + 2x every call ahead of it in
+  // the queue. noteMlWaitDispatched consults the still-queued
+  // entries' stored promises when it re-bases the run deadline at
+  // dispatch, so a finished call's time drops out of the bound.
+  let until = Date.now() + 2 * timeoutMs;
+  for (const e of mlBridgeQueueEntries) until += 2 * e.timeoutMs;
+  const entry = { runId: msg.runId || null, timeoutMs, until };
   let release;
   const gate = new Promise(r => { release = r; });
   const prev = mlBridgeQueue;
@@ -878,7 +886,7 @@ async function withMlBridgeSlot(msg, fn) {
   mlBridgeQueueEntries.push(entry);
   await prev;
   try {
-    return await fn();
+    return await fn(entry);
   } finally {
     const i = mlBridgeQueueEntries.indexOf(entry);
     if (i >= 0) mlBridgeQueueEntries.splice(i, 1);
@@ -898,8 +906,8 @@ export async function callMl(msg, opts = {}) {
     // noteMlWaitDispatched inside the slot callback).
     noteMlWaitStart(msg);
     try {
-      return await withMlBridgeSlot(msg, () => {
-        noteMlWaitDispatched(msg);
+      return await withMlBridgeSlot(msg, (entry) => {
+        noteMlWaitDispatched(msg, entry);
         return callMlDispatch(msg, opts);
       });
     } finally {
@@ -921,7 +929,8 @@ export async function callMl(msg, opts = {}) {
 // each capped by its per-op timeout), and a queued call's wait is
 // bounded by the calls ahead of it in the bridge queue (T1-9), so the
 // deadline below is exact, not a guess: queue-ahead sum at enqueue,
-// execution-only bound at dispatch, cleared at settle. A genuinely
+// execution bound at dispatch (plus the promises of calls still
+// queued for this run — see noteMlWaitDispatched), cleared at settle. A genuinely
 // wedged run passes its deadline and becomes stale-eligible again, so
 // the guard still catches real wedges — just never a live wait.
 const mlWaitDeadlines = new Map(); // runId -> deadline ms
@@ -942,17 +951,33 @@ function noteMlWaitStart(msg) {
   mlWaitDeadlines.set(msg.runId, Math.max(mlWaitDeadlines.get(msg.runId) || 0, until));
   mlWaitActive.set(msg.runId, (mlWaitActive.get(msg.runId) || 0) + 1);
 }
-function noteMlWaitDispatched(msg) {
+function noteMlWaitDispatched(msg, entry) {
   if (!msg.runId || !ML_BRIDGE_QUEUE_TYPES.has(msg.type)) return;
-  // Queue time is behind it now: execution bound only — but never
-  // shrink the deadline below what a still-queued call for this run
-  // was promised at enqueue (2.4.36, H2): a 120s OCR queued behind a
-  // 30s DETECT was promised now+300s, and dispatching the DETECT used
-  // to overwrite that with now+60s, so after 60s of silence (the
-  // thread blocked on in-process WASM — the timeout cannot fire)
-  // isMlWaitLive went false and isRunStale could declare the live run
-  // wedged. Take the max, so the deadline only ever extends.
-  mlWaitDeadlines.set(msg.runId, Math.max(mlWaitDeadlines.get(msg.runId) || 0, Date.now() + 2 * mlWaitTimeoutFor(msg)));
+  // Queue time is behind it now: re-base the deadline at dispatch.
+  // The bound is this call's execution (now + 2x its timeout: one
+  // call + one retry) plus the enqueue-time promises of the calls
+  // still queued for this run — each still-queued call was promised
+  // its own 2x timeout plus 2x every call ahead of it at enqueue,
+  // and that promise is never shorter than its true remaining wait
+  // (the ahead calls' time is already spent or still ahead of it).
+  // Calls ahead of this one have finished, so their time drops out:
+  // the old max() kept the whole enqueue-time promise including 2x
+  // timeout of calls ahead that have already finished — a 30s DETECT
+  // enqueued behind 120s OCR + 120s INPAINT that both finish fast
+  // kept a ~540s deadline though its true bound is ~60s, delaying
+  // isRunStale for a genuinely wedged run by up to ~4 min past its
+  // true bound (2.4.37 H2-LOW). The 2.4.36 H2 case is still covered:
+  // a 120s OCR queued behind a 30s DETECT keeps its stored until
+  // (now+300s at its enqueue), so dispatching the DETECT does not
+  // shrink the deadline below the OCR's promise. No outer max with
+  // the stored deadline: that stored value is the max over enqueue
+  // promises including calls that have since settled, which is
+  // exactly the stale slack being removed.
+  let d = Date.now() + 2 * mlWaitTimeoutFor(msg);
+  for (const e of mlBridgeQueueEntries) {
+    if (e !== entry && e.runId === msg.runId && e.until) d = Math.max(d, e.until);
+  }
+  mlWaitDeadlines.set(msg.runId, d);
 }
 function noteMlWaitEnd(msg) {
   if (!msg.runId || !ML_BRIDGE_QUEUE_TYPES.has(msg.type)) return;
