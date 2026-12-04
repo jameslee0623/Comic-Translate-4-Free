@@ -6847,6 +6847,13 @@ async function recoverOrphanedRuns() {
         const resumes = (rec && rec.resumes) || 0;
         if (resumes < MAX_AUTO_RESUMES && rec && rec.tabId != null && rec.url) {
           let resumed = false;
+          // 2.4.35 (T1-2): superseded — a fresh run already owns this tab
+          // (see the re-check below). Set instead of resuming; the exit
+          // below then skips the fail path for it, the same as a resume.
+          // A flag, not `continue`: auto-resume-test.mjs extracts this
+          // decision block into a sandbox (no for-loop), where a second
+          // `continue` would be a syntax error.
+          let superseded = false;
           try {
             const tab = await chrome.tabs.get(rec.tabId).catch(() => null);
             if (tab && tab.url === rec.url) {
@@ -6857,42 +6864,101 @@ async function recoverOrphanedRuns() {
               // 2.4.13: resume even at 0 finished — the count is only for
               // the log line now; a 0-finished resume just does all pictures.
               diagPush(`A run died mid-translate — resuming it (resume ${resumes + 1} of ${MAX_AUTO_RESUMES}, ${alreadyDone} picture${alreadyDone === 1 ? '' : 's'} already done).`);
-              // Clear the dead run's record + keepalive alarm so it is
-              // not recovered again, then start the resumed run.
-              await clearRunRecord(orphanRunId);
-              try {
-                if (typeof chrome !== 'undefined' && chrome.alarms) {
-                  const p = chrome.alarms.clear('ct-keepalive:' + orphanRunId);
-                  if (p && p.catch) p.catch(() => {});
+              // 2.4.35 (T1-2): re-check IMMEDIATELY before resuming. The
+              // awaits above (tabs.get, inject, list-images) are the race
+              // window: while recovery waited, a fresh trigger may have
+              // started a run on this tab (content AUTO_START / page-load
+              // re-fire after the restart) or claimed this page in
+              // autoFired. Resuming on top of it would start a second
+              // runPipeline for the same tab — the new run cancels the
+              // just-resumed one (or vice versa). The live runs map is
+              // empty at worker load, so this check only bites when a run
+              // really did start during the wait — which is exactly the
+              // race. A live run owns the tab: drop the dead record
+              // quietly (no error pill — the live run is the run the user
+              // sees) and move on to the next orphan.
+              // NOTE on the typeof guards: auto-resume-test.mjs extracts
+              // this decision block into a sandbox that only provides
+              // chrome/diagPush/clearRunRecord/runPipeline (plus the
+              // timeouts) — the in-memory run state (runs, autoFired,
+              // autoStartPending, foregroundRunState, isRunStale) is not
+              // there. The guards make the extracted block runnable there
+              // (checks skipped, resume proceeds as before); in the real
+              // worker these names are module-level and always defined,
+              // so the checks always run.
+              let liveNow = false;
+              if (typeof runs !== 'undefined') {
+                for (const [, liveRun] of runs) {
+                  const stale = (typeof isRunStale === 'function') ? isRunStale(liveRun) : false;
+                  if (liveRun.tabId === rec.tabId && !liveRun.cancelled && !stale) { liveNow = true; break; }
                 }
-              } catch {}
-              // 2.1.57: clear the dead run's pending ML alarms too. The
-              // ML call it died in never settled, so its alarm entry is
-              // still in storage; when it fires later the hook would fail
-              // a run that was already resumed (spurious error on the tab).
-              try {
-                const store = await chrome.storage.local.get(null);
-                const keys = Object.keys(store || {}).filter(k => k.startsWith('ct-ml-pending:') && k.includes(':' + orphanRunId + ':'));
-                for (const k of keys) {
-                  try { await chrome.storage.local.remove(k); } catch {}
-                  try {
-                    const alarmName = k.slice('ct-ml-pending:'.length);
-                    const p = chrome.alarms.clear(alarmName);
+              }
+              const firedNow = (typeof autoFired !== 'undefined') ? autoFired.get(rec.tabId) : undefined;
+              // Also the Item-3 preamble claim: a fresh trigger that has
+              // only reached the synchronous claim (not yet autoFired) is
+              // still a run about to start on this page.
+              const pendingNow = (typeof autoStartPending !== 'undefined') ? autoStartPending.get(rec.tabId) : undefined;
+              const claimedNow = !!((firedNow && firedNow.url === rec.url && Date.now() - firedNow.at < 120000) ||
+                (pendingNow && pendingNow.url === rec.url));
+              if (liveNow || claimedNow) {
+                diagPush('Dead run not resumed — a fresh run already started on this page.');
+                await clearRunRecord(orphanRunId);
+                superseded = true;
+              } else if ((typeof foregroundRunState === 'function') ? foregroundRunState(rec.tabId).other : false) {
+                // One tab at a time: if another tab owns the ML worker now,
+                // do NOT resume — fall through to the fail path below, which
+                // shows the restart message so the user can re-run. Starting
+                // a second foreground run would starve both.
+                diagPush('Dead run not resumed — a run is already going on another tab.');
+              } else {
+                // Claim this page in autoFired BEFORE starting the resumed
+                // run, so a re-fire arriving during/after the resume is
+                // deduped as same-page-within-2-min (or live-own) instead
+                // of starting a second run. The resume path bypasses
+                // maybeAutoStart entirely, so without this claim nothing
+                // would stop the re-fire. (Not persisted: a persisted claim
+                // would also suppress a legitimate re-fire when recovery
+                // declines to resume — e.g. the page changed — so the
+                // claim lives only in this worker lifetime, where the
+                // resumed run itself is the thing being protected.)
+                if (typeof autoFired !== 'undefined') autoFired.set(rec.tabId, { url: rec.url, at: Date.now() });
+                // Clear the dead run's record + keepalive alarm so it is
+                // not recovered again, then start the resumed run.
+                await clearRunRecord(orphanRunId);
+                try {
+                  if (typeof chrome !== 'undefined' && chrome.alarms) {
+                    const p = chrome.alarms.clear('ct-keepalive:' + orphanRunId);
                     if (p && p.catch) p.catch(() => {});
-                  } catch {}
-                }
-                if (keys.length) diagPush(`Resumed run: cleared ${keys.length} pending ML alarm(s) from the dead run.`);
-              } catch {}
-              runPipeline(rec.tabId, { resume: true, resumeCount: resumes, auto: true }).catch(() => {});
-              resumed = true;
+                  }
+                } catch {}
+                // 2.1.57: clear the dead run's pending ML alarms too. The
+                // ML call it died in never settled, so its alarm entry is
+                // still in storage; when it fires later the hook would fail
+                // a run that was already resumed (spurious error on the tab).
+                try {
+                  const store = await chrome.storage.local.get(null);
+                  const keys = Object.keys(store || {}).filter(k => k.startsWith('ct-ml-pending:') && k.includes(':' + orphanRunId + ':'));
+                  for (const k of keys) {
+                    try { await chrome.storage.local.remove(k); } catch {}
+                    try {
+                      const alarmName = k.slice('ct-ml-pending:'.length);
+                      const p = chrome.alarms.clear(alarmName);
+                      if (p && p.catch) p.catch(() => {});
+                    } catch {}
+                  }
+                  if (keys.length) diagPush(`Resumed run: cleared ${keys.length} pending ML alarm(s) from the dead run.`);
+                } catch {}
+                runPipeline(rec.tabId, { resume: true, resumeCount: resumes, auto: true }).catch(() => {});
+                resumed = true;
+              }
             } else {
               diagPush('A run died mid-translate — not resuming it, the tab is gone or the page changed.');
             }
           } catch (e) {
             diagPush('A run died mid-translate — resume check failed: ' + String((e && e.message) || e).slice(0, 80));
           }
-          if (resumed) {
-            diagPush('Dead run resumed.');
+          if (resumed || superseded) {
+            if (resumed) diagPush('Dead run resumed.');
             continue;
           }
         } else {
