@@ -654,6 +654,24 @@ export function stitchHalves(first, second) {
   return { text: A + ' ' + B, seamDup: approxSeamDup(A, B) + 1 };
 }
 
+// Strength of the seam agreement stitchHalves found, in chars. An exact
+// splice reports seamDup 0 for ANY overlap >= 3 chars without its length,
+// so the length is recovered as lenA + lenB - text.length (the exact path
+// adds no space and drops exactly the overlapped chars); an approximate
+// agreement is seamDup - 1 (0 when the halves share nothing). Comparing
+// strengths — not just presence — is what lets a genuine seam beat a short
+// spurious coincidence in the detected order (L1-F1).
+function seamOverlapOf(first, second, stitched) {
+  if (stitched.seamDup === 0) {
+    const A = first.replace(/\s+$/, ''), B = second.replace(/^\s+/, '');
+    return A.length + B.length - stitched.text.length;
+  }
+  return stitched.seamDup - 1;
+}
+export function seamOverlap(first, second) {
+  return seamOverlapOf(first, second, stitchHalves(first, second));
+}
+
 // Fraction of `needle`'s 5-char runs (normalised) that appear in
 // `haystack`. A genuine re-read of the same crop agrees with the first
 // pass on most 5-char runs — only OCR noise differs — while an unrelated
@@ -1021,16 +1039,21 @@ export class BaberuOCR {
         // as Chinese joins left-to-right instead of right-to-left, so
         // the compared ends are the outer ends, not the seam, and a
         // genuine split is rejected. Try both orders and use the one
-        // that agrees at the seam — the detected order when it agrees,
-        // the reversed order when only it does. When neither agrees the
-        // detected order stands (the guard below decides), so an
-        // exemption (clipped half, empty seam band) never flips the
-        // reading order. A fluent hallucination whose seam happens to
-        // continue plausibly still passes: no seam signal distinguishes
-        // it from genuine text, so that part is not fixable here.
+        // with the stronger seam agreement — the detected order on a
+        // tie, the reversed order when its overlap strictly exceeds
+        // the detected order's. The old rule only consulted the
+        // reversed order when the detected order agreed not at all, so
+        // a short spurious agreement (a 3-char outer-end coincidence)
+        // suppressed a genuine seam in the other order (L1-F1). When
+        // neither agrees the detected order stands (the guard below
+        // decides), so an exemption (clipped half, empty seam band)
+        // never flips the reading order. A fluent hallucination whose
+        // seam happens to continue plausibly still passes: no seam
+        // signal distinguishes it from genuine text, so that part is
+        // not fixable here.
         const fwd = stitchHalves(firstHalf, secondHalf);
         const rev = stitchHalves(secondHalf, firstHalf);
-        const { text, seamDup } = (fwd.seamDup === 1 && rev.seamDup !== 1) ? rev : fwd;
+        const { text, seamDup } = seamOverlapOf(secondHalf, firstHalf, rev) > seamOverlapOf(firstHalf, secondHalf, fwd) ? rev : fwd;
         // (Item 8, pre-split guard) The pre-split path is where the
         // decoder is most likely to hallucinate (glyphs too small to
         // read), so it gets the same quality checks as the ceiling
@@ -1107,8 +1130,10 @@ export class BaberuOCR {
     // else on y). Undetectable -> 'ja', the old default. This decode is a
     // genuine ~254-char read, not filler, so detecting from it is sound.
     const effLang = lang === 'auto' ? (detectBlockLang(first.text) || 'ja') : lang;
-    // rightFirst is exactly what stackAxisFor returned in every branch:
-    // only an x-split of Japanese reads right-to-left.
+    // The split AXIS comes from stackAxisFor (see below); the join order
+    // (rightFirst) is decided after the children decode, from the halves'
+    // own text — not from effLang (L1-F2). Only an x-split of Japanese
+    // reads right-to-left.
     // One ink scan serves the axis decision and both children: the
     // children inherit this node's profile slices along the split axis
     // (the pre-split path already did this; the ceiling path did a fresh
@@ -1117,7 +1142,6 @@ export class BaberuOCR {
     // "measure directly".
     const profiles = inkProfiles(rgba, w, h);
     const ax = stackAxisFor(rgba, w, h, effLang, axis, profiles).axis;
-    const rightFirst = ax === 'x' && effLang === 'ja';
     const len = ax === 'x' ? w : h;
     if (len < MIN_CHUNK_PX * 2) return plain; // too small to split usefully
     const [a, b] = splitHalves(rgba, w, h, ax);
@@ -1128,29 +1152,45 @@ export class BaberuOCR {
     // first half was decoding must not pay for the second half.
     if (shouldAbort && shouldAbort()) throw new Error('cancelled');
     const rb = await this.ocrChunked(b.rgba, b.w, b.h, { lang: effLang, axis: ax, shouldAbort, depth: depth + 1, axisProfile: profB });
+    // (L1-F2) The JOIN ORDER for 'auto' comes from the halves' own text,
+    // not the clipped first pass: detectBlockLang(first.text) misdetects
+    // a kanji-only Japanese block as Chinese (its tail garbles past ~190
+    // chars), while the halves' re-read carries the kana that identifies
+    // it as Japanese — the pre-split path already detects from the halves,
+    // so the same crop ordered differently per path whenever both orders
+    // agreed or neither did. effLang still feeds child
+    // decoding above, so only the ordering decision is re-detected here;
+    // an explicit source language is the user's setting, not a guess.
+    const orderLang = lang === 'auto' ? (detectBlockLang(ra.text + ' ' + rb.text) || 'ja') : effLang;
+    const rightFirst = ax === 'x' && orderLang === 'ja';
     // (L1, 2.4.38) The join order comes from language detection, which
     // can mis-order the halves — the same failure the pre-split path
     // already guards with the both-orders seam check (H4-LOW-2): a
     // kanji-only Japanese block misdetected as Chinese joins an
     // x-split left-to-right instead of right-to-left, so the compared
     // ends are the outer ends, not the seam, and a genuine split is
-    // kept in the wrong order. Try both orders and use the one that
-    // agrees at the seam — the detected order when it agrees, the
-    // reversed order when only it does. When neither agrees the
-    // detected order stands, so a no-agreement case never flips the
-    // reading order. The seamDup below is the chosen order's, so the
-    // Item 8 guard and the L2-M2 halves-agree rescue judge the join
-    // that is actually returned.
+    // kept in the wrong order. Try both orders and use the one with
+    // the stronger seam agreement — the detected order on a tie, the
+    // reversed order when its overlap strictly exceeds the detected
+    // order's (L1-F1: the old "flip only when the detected order
+    // agrees not at all" rule let a short spurious agreement suppress
+    // a genuine seam). When neither agrees the detected order stands,
+    // so a no-agreement case never flips the reading order. The
+    // seamDup below is the chosen order's, so the Item 8 guard and
+    // the L2-M2 halves-agree rescue judge the join that is actually
+    // returned.
     const firstHalf = rightFirst ? rb.text : ra.text;
     const secondHalf = rightFirst ? ra.text : rb.text;
     const fwd = stitchHalves(firstHalf, secondHalf);
     const rev = stitchHalves(secondHalf, firstHalf);
-    const { text, seamDup } = (fwd.seamDup === 1 && rev.seamDup !== 1) ? rev : fwd;
+    const { text, seamDup } = seamOverlapOf(secondHalf, firstHalf, rev) > seamOverlapOf(firstHalf, secondHalf, fwd) ? rev : fwd;
     // (Item 8) The split must EARN its place against the first pass — the
     // old length-only guard (split longer than first) rewarded the worst
     // failure mode: a hallucinated split is always longer, and a duplicated
     // seam inflates length. Now the split must (a) beat the first pass on
-    // NEW content — duplicated seam chars (seamDup) don't count, (b)
+    // NEW content — duplicated seam chars don't count (an exact splice
+    // duplicated none; an approximate agreement is uncertain, so only the
+    // added space is discounted — see L1-F3 below), (b)
     // preserve at least half the first pass's RELIABLE PREFIX — the
     // clipped first pass garbles past ~190 chars, so a genuine re-read
     // can share fewer than half of the whole pass's 5-char runs even
@@ -1186,7 +1226,18 @@ export class BaberuOCR {
     // failures are never rescued.
     const halvesAgree = seamDup !== 1;
     const splitTrusted = (preservesFirst && preservesTail) || (!preservesFirst && halvesAgree && preservesTail);
-    if (text.length - seamDup <= first.text.length || !splitTrusted || hasRepeatLoop(text)) return plain;
+    // (L1-F3) The length check discounts only CERTAIN duplication: an
+    // exact splice duplicated nothing (seamDup 0), and no agreement
+    // discounts just the added space (seamDup 1), as before. But an
+    // approximate agreement is uncertain — the seam chars may be real
+    // distinct text (two utterances differing in one particle), not a
+    // duplicated seam — so it discounts only the added space (1), not
+    // the whole approx overlap. Discounting all 11 chars of a spurious
+    // approx agreement rejected a genuine split whose new content was
+    // smaller than the overlap. halvesAgree above still uses seamDup
+    // unchanged, and the preserves checks still guard quality.
+    const lengthSeamDup = seamDup === 0 ? 0 : 1;
+    if (text.length - lengthSeamDup <= first.text.length || !splitTrusted || hasRepeatLoop(text)) return plain;
     // 'limit' means some piece ran into the MAX_NEW_TOKENS safety cap without
     // EOS — a degenerate (looping) output, worth flagging in the panel.
     const stopped = (ra.stopped === 'limit' || rb.stopped === 'limit') ? 'limit' : 'eos';
