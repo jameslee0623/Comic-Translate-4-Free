@@ -1191,19 +1191,28 @@ function editDistance(a, b) {
 // (e.g. B starts "the quick brown fox" while A ends "quick brown fox":
 // the "the" belongs before the match, so neither copy is safely droppable).
 //
-// LONG_APPROX_SEAM: an approx overlap at least this long is treated as
-// duplicated seam content by the length guard, not as distinct text. A
-// near-duplicate of 20+ chars at a seam — within 10% edits, so at most
-// 2 chars differ — is a sentence-length stretch read twice with OCR
-// noise: two distinct utterances essentially never share a 20-char
-// near-identical run at a seam. Short near-duplicates are different:
-// manga dialogue reuses short phrases, names and particles all the
-// time (the F3 case is 10 chars: two utterances differing in one
-// particle), so those discount only the join space. 20 is half the
-// 40-char seam window — above any plausible repeated phrase, below any
-// genuine sentence-length re-read — so both sides have margin (the
-// known cases are 10 and 40).
-const LONG_APPROX_SEAM = 20;
+// Fuzzy occurrences of a run in a haystack (L1-F3/R4): windows of the
+// run's length, edit distance at most the approxSeamDup tolerance for
+// that length (10%, at least 1), scanned non-overlapping — advance by
+// the run length after a match so one occurrence is never counted
+// twice. The length guard uses it to tell a re-read duplication (the
+// run occurs once in the first pass) from two distinct utterances
+// (it occurs twice, differing in a particle or a char).
+function countFuzzyOccurrences(needle, haystack) {
+  const k = needle.length;
+  if (!k || k > haystack.length) return 0;
+  const tol = Math.max(1, Math.floor(k / 10));
+  let count = 0, i = 0;
+  while (i + k <= haystack.length) {
+    if (editDistance(needle, haystack.slice(i, i + k)) <= tol) {
+      count++;
+      i += k;
+    } else {
+      i++;
+    }
+  }
+  return count;
+}
 function approxSeamDup(a, b) {
   const A = overlapNorm(a.slice(-40)), B = overlapNorm(b.slice(0, 40));
   const maxK = Math.min(A.length, B.length, 40);
@@ -1336,8 +1345,11 @@ function chooseJoinOrder(first, second) {
   const mixedKind = (fwd.seamDup === 0) !== (rev.seamDup === 0);
   const approxBeatsExact = mixedKind && fwdOv <= MIXED_KIND_MAX_EXACT
     && revOv >= MIXED_KIND_MIN_APPROX && revOv - fwdOv >= MIXED_KIND_MIN_MARGIN;
-  if ((bothExact && revOv > fwdOv) || (fwdOv === 0 && revOv > 0) || approxBeatsExact) return rev;
-  return fwd;
+  // `flipped` tells the caller which order won: the length guard's
+  // needle is the run at the end of the CHOSEN first half, which is
+  // the second half when the order flipped.
+  if ((bothExact && revOv > fwdOv) || (fwdOv === 0 && revOv > 0) || approxBeatsExact) return { ...rev, flipped: true };
+  return { ...fwd, flipped: false };
 }
 
 // Fraction of `needle`'s 5-char runs (normalised) that appear in
@@ -1875,7 +1887,7 @@ export class BaberuOCR {
     // returned.
     const firstHalf = rightFirst ? rb.text : ra.text;
     const secondHalf = rightFirst ? ra.text : rb.text;
-    const { text, seamDup } = chooseJoinOrder(firstHalf, secondHalf);
+    const { text, seamDup, flipped } = chooseJoinOrder(firstHalf, secondHalf);
     // (Item 8) The split must EARN its place against the first pass — the
     // old length-only guard (split longer than first) rewarded the worst
     // failure mode: a hallucinated split is always longer, and a duplicated
@@ -1918,24 +1930,37 @@ export class BaberuOCR {
     // failures are never rescued.
     const halvesAgree = seamDup !== 1;
     const splitTrusted = (preservesFirst && preservesTail) || (!preservesFirst && halvesAgree && preservesTail);
-    // (L1-F3) The length check discounts only CERTAIN duplication: an
-    // exact splice duplicated nothing (seamDup 0), and no agreement
+    // (L1-F3/R4) The length check discounts only CERTAIN duplication:
+    // an exact splice duplicated nothing (seamDup 0), and no agreement
     // discounts just the added space (seamDup 1), as before. An
     // approximate agreement is uncertain — the seam chars may be real
     // distinct text (two utterances differing in one particle), not a
-    // duplicated seam — so a SHORT approx overlap discounts only the
-    // added space (1), not the whole approx overlap. Discounting all 11
-    // chars of a spurious approx agreement rejected a genuine split
-    // whose new content was smaller than the overlap. But a LONG approx
-    // overlap (>= LONG_APPROX_SEAM) is not distinct text: a 20+ char
-    // near-duplicate at a seam is the same stretch read twice with OCR
-    // noise, so the split adds no new content there and the whole
-    // seamDup is discounted — without this, a seam-duplicated split
-    // (40-char re-read, 1 char different) passes the guard on length
-    // alone (item 8c). halvesAgree above still uses seamDup
-    // unchanged, and the preserves checks still guard quality.
+    // duplicated seam — so the guard asks the first pass: does the
+    // overlapping run occur there once (a re-read duplication — the
+    // whole seamDup is discounted) or twice (two distinct utterances
+    // — only the added space is discounted)? The count is fuzzy, with
+    // the approxSeamDup tolerance, because the two utterances differ
+    // in a particle (the F3 case: へ vs に). This replaces the fixed
+    // 20-char cliff, which had no evidence behind it: a 19-char shared
+    // run between distinct utterances was accepted while the same text
+    // with a 20-char run was rejected, and the whole 11-39 range was
+    // unprobed. halvesAgree above still uses seamDup unchanged, and
+    // the preserves checks still guard quality.
     const approxLen = seamDup === 0 ? 0 : seamDup - 1;
-    const lengthSeamDup = seamDup === 0 ? 0 : (approxLen >= LONG_APPROX_SEAM ? seamDup : 1);
+    let lengthSeamDup;
+    if (seamDup === 0) lengthSeamDup = 0;
+    else if (approxLen === 0) lengthSeamDup = 1;
+    else {
+      // The run is the end of the CHOSEN first half — firstHalf is
+      // the detected order's, which is the second half when the order
+      // flipped (the F3 case: the detected first half is A3, the
+      // chosen first half is B3, and the run sits at B3's end).
+      const joinFirst = flipped ? secondHalf : firstHalf;
+      const needle = overlapNorm(joinFirst.replace(/\s+$/, '')).slice(-approxLen);
+      const occursTwice = needle.length === approxLen
+        && countFuzzyOccurrences(needle, overlapNorm(first.text)) >= 2;
+      lengthSeamDup = occursTwice ? 1 : seamDup;
+    }
     if (text.length - lengthSeamDup <= first.text.length || !splitTrusted || hasRepeatLoop(text)) return plain;
     // 'limit' means some piece ran into the MAX_NEW_TOKENS safety cap without
     // EOS — a degenerate (looping) output, worth flagging in the panel.
