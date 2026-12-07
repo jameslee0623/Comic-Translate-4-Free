@@ -904,7 +904,7 @@ export function setMlAlarmRecoveryHook(fn) {
 // so they can never mix frames.
 function mlMonotonicNow() {
   return (typeof performance !== 'undefined' && typeof performance.now === 'function')
-    ? performance.now() : Date.now();
+    ? performance.now() : /* wall-clock fallback — unsafe under clock jumps; only for realms without performance */ Date.now();
 }
 const ML_BRIDGE_QUEUE_TYPES = new Set([MSG.ML_ENSURE, MSG.ML_DETECT, MSG.ML_OCR, MSG.ML_INPAINT, MSG.ML_TRANSLATE, MSG.ML_RESET].filter(Boolean));
 let mlBridgeQueue = Promise.resolve();
