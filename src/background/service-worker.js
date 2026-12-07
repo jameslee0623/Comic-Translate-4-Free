@@ -2357,6 +2357,41 @@ let modelDownloadInflightPersistedAt = 0; // last chrome.storage.local write of 
 // the newest values without an unbounded queue.
 let modelDownloadInflightPersistRunning = false;
 let modelDownloadInflightPersistDirty = false;
+// 2.4.40 M3-F3: the storage write below had no timeout. With the
+// write held forever (a pathologically wedged storage backend —
+// ordinary failures reject and are handled correctly), no later
+// persist landed — including completion persists — while in-memory
+// marks kept updating. Race each write against a 10 s timeout and
+// treat a timeout like a failure: no stamp, the loop proceeds, and
+// the running flag resets, so the chain unblocks for the SW lifetime.
+// 10 s is far past any healthy local-storage write (normally
+// sub-millisecond to tens of milliseconds) and short enough that a
+// wedged backend costs at most one heartbeat interval.
+// A timed-out write may still land LATE, after a newer write —
+// reintroducing the out-of-order hazard the 2.4.39 serialisation
+// removed. Each issued write carries a generation; if a write
+// settles after a newer generation already landed, re-persist the
+// current snapshot, so the final stored value is always the newest
+// one. A write that never settles simply never triggers this.
+const MODEL_DL_PERSIST_TIMEOUT_MS = 10 * 1000;
+let modelDownloadInflightPersistSeq = 0;
+function raceModelDownloadInflightPersistWrite(promise) {
+  const seq = ++modelDownloadInflightPersistSeq;
+  promise.then(
+    () => {
+      if (seq !== modelDownloadInflightPersistSeq) {
+        modelDownloadInflightPersistDirty = true;
+        persistModelDownloadInflight();
+      }
+    },
+    () => {},
+  ).catch(() => {});
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('model download persist timed out')), MODEL_DL_PERSIST_TIMEOUT_MS);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
 async function persistModelDownloadInflight() {
   // A persist is already running: ask it to run once more when it
   // finishes (re-snapshotting then) and return — the caller is
@@ -2373,8 +2408,8 @@ async function persistModelDownloadInflight() {
         // not the values that were current when it was requested.
         const rec = {};
         for (const [id, v] of modelDownloadInflight) rec[id] = modelDownloadLastActive(v) || Date.now();
-        if (Object.keys(rec).length) await chrome.storage.local.set({ [MODEL_DL_INFLIGHT_KEY]: rec });
-        else await chrome.storage.local.remove(MODEL_DL_INFLIGHT_KEY);
+        if (Object.keys(rec).length) await raceModelDownloadInflightPersistWrite(chrome.storage.local.set({ [MODEL_DL_INFLIGHT_KEY]: rec }));
+        else await raceModelDownloadInflightPersistWrite(chrome.storage.local.remove(MODEL_DL_INFLIGHT_KEY));
         // Stamp ONLY after a successful write. The old code stamped
         // BEFORE the await, so a failed write (caught and swallowed)
         // still suppressed the next heartbeat attempt for up to 60 s.
