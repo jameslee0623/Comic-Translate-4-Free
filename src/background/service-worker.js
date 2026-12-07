@@ -2381,11 +2381,25 @@ function modelDownloadLastActive(inflight) {
 // Same bytes re-broadcast are not progress (a stuck doc replaying one
 // value must not keep the mark alive forever), and a file with no mark
 // never gains one here (a stall branch owns restarting those).
+// 2.4.39 M3-F2: ignore ONLY exact repeats, not decreases. downloadFileToIdb
+// legitimately reports DECREASING loaded inside one ML_DOWNLOAD call —
+// Range ignored (200) or a bad Content-Range restarts from 0
+// (model-specs.js), a second consecutive stream error restarts from 0,
+// and an ordinary resume re-broadcasts a resumeFrom below the previous
+// attempt's peak (its last chunk was discarded). The old strictly-
+// increasing guard (loaded <= lastProgressLoaded) blinded the heartbeat
+// for the whole re-climb back to the old high-water mark — minutes at
+// slow speeds — while the SW's own stall checks still saw the re-climb
+// (modelByteProgress.set is unconditional). Track the last-seen value,
+// not a high-water mark: any broadcast whose loaded DIFFERS from the
+// last broadcast value is progress (up or down). A stuck doc replaying
+// one value still does not count (same value), and a fast-failing retry
+// loop re-broadcasting the same resumeFrom still does not count.
 function noteModelDownloadProgress(fileId, loaded) {
   const inflight = modelDownloadInflight.get(fileId);
   if (!inflight) return;
   if (typeof loaded !== 'number') return;
-  if (inflight.lastProgressLoaded !== undefined && loaded <= inflight.lastProgressLoaded) return;
+  if (inflight.lastProgressLoaded !== undefined && loaded === inflight.lastProgressLoaded) return;
   inflight.lastProgressAt = Date.now();
   inflight.lastProgressLoaded = loaded;
   if (Date.now() - modelDownloadInflightPersistedAt >= MODEL_DL_HEARTBEAT_MS) persistModelDownloadInflight();
