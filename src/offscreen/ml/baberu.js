@@ -1213,6 +1213,27 @@ function approxSeamDup(a, b) {
   return 0;
 }
 
+// Raw end index in s covering the first k normalised chars, for
+// k = 0..overlapNorm(s).length (L1-F1 LOW): overlapNorm collapses
+// each whitespace run to one space, so a normalised length is not a
+// raw length when a run sits inside the overlap — the exact splice
+// must cut B at the raw end of the matched normalised run, not n
+// raw chars in. (Assumes toUpperCase is length-preserving, as it is
+// for the Latin/CJK text the halves hold.)
+function normEndMap(s) {
+  const ends = [0];
+  let i = 0;
+  while (i < s.length) {
+    if (/\s/.test(s[i])) {
+      while (i < s.length && /\s/.test(s[i])) i++;
+    } else {
+      i++;
+    }
+    ends.push(i);
+  }
+  return ends;
+}
+
 // Join two chunk texts, dropping the run the overlapping crops read twice.
 // Conservative: only removes a >=3-char exact (normalised) overlap; if the two
 // crops read the seam differently it keeps both copies rather than losing text.
@@ -1222,12 +1243,19 @@ function approxSeamDup(a, b) {
 // 0 when the exact overlap was removed (no duplication, no space added).
 // The guard discounts seamDup instead of counting duplicated chars as new
 // content — the old length-only guard rewarded exactly that inflation.
+// The exact splice compares NORMALISED lengths (L1-F1 LOW): it used to
+// compare equal-RAW-length slices, so a double space inside the overlap
+// defeated every n — the slices were cut one char out of alignment —
+// and the join kept both copies. Now the match is on the normalised
+// strings and the cut is at B's raw end for the matched run.
 export function stitchHalves(first, second) {
   const A = first.replace(/\s+$/, ''), B = second.replace(/^\s+/, '');
-  const max = Math.min(A.length, B.length, 40);
+  const AN = overlapNorm(A), BN = overlapNorm(B);
+  const endsB = normEndMap(B);
+  const max = Math.min(AN.length, BN.length, 40);
   for (let n = max; n >= 3; n--) {
-    if (overlapNorm(A.slice(-n)) === overlapNorm(B.slice(0, n))) {
-      return { text: A + B.slice(n), seamDup: 0 };
+    if (AN.slice(-n) === BN.slice(0, n)) {
+      return { text: A + B.slice(endsB[n]), seamDup: 0 };
     }
   }
   return { text: A + ' ' + B, seamDup: approxSeamDup(A, B) + 1 };
