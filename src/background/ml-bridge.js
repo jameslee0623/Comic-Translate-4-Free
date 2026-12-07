@@ -664,10 +664,14 @@ let mlDownloadsInFlight = 0;
 // unlike the count above. In a fresh SW the in-memory count is 0
 // while a download may still be fetching in the surviving offscreen
 // document, so the alarm path's restart (and this poll's kill) could
-// close it mid-download. A fresh mark — startedAt within the
+// close it mid-download. A fresh mark — last activity within the
 // watchdog's 3-minute stall window (service-worker.js
 // MODEL_DOWNLOAD_STALL_MS), the same window that calls a mark stale —
-// means a download may still be live. A stale mark is ignored: the
+// means a download may still be live. 2.4.38 M3: the stored value is
+// the last activity, not the start — the SW refreshes it on live byte
+// progress (noteModelDownloadProgress), so a download running past
+// 3 min still reads fresh, while a dead download's mark still goes
+// stale 3 min after its last bytes. A stale mark is ignored: the
 // watchdog restarts/clears it, and honouring it forever would block
 // every wedged-doc recovery. Fail-open: any storage error, or no
 // chrome.storage (the Node harness fakes chrome without it), reads as
@@ -680,8 +684,8 @@ async function persistedDownloadInFlight() {
     const saved = await chrome.storage.local.get(MODEL_DL_INFLIGHT_KEY);
     const rec = (saved && saved[MODEL_DL_INFLIGHT_KEY]) || {};
     const now = Date.now();
-    for (const startedAt of Object.values(rec)) {
-      if (now - (Number(startedAt) || 0) <= MODEL_DL_STALL_MS) return true;
+    for (const lastActiveAt of Object.values(rec)) {
+      if (now - (Number(lastActiveAt) || 0) <= MODEL_DL_STALL_MS) return true;
     }
   } catch {}
   return false;
