@@ -837,6 +837,20 @@ function editDistance(a, b) {
 // splices — dropping an unaligned copy could lose text or misorder it
 // (e.g. B starts "the quick brown fox" while A ends "quick brown fox":
 // the "the" belongs before the match, so neither copy is safely droppable).
+//
+// LONG_APPROX_SEAM: an approx overlap at least this long is treated as
+// duplicated seam content by the length guard, not as distinct text. A
+// near-duplicate of 20+ chars at a seam — within 10% edits, so at most
+// 2 chars differ — is a sentence-length stretch read twice with OCR
+// noise: two distinct utterances essentially never share a 20-char
+// near-identical run at a seam. Short near-duplicates are different:
+// manga dialogue reuses short phrases, names and particles all the
+// time (the F3 case is 10 chars: two utterances differing in one
+// particle), so those discount only the join space. 20 is half the
+// 40-char seam window — above any plausible repeated phrase, below any
+// genuine sentence-length re-read — so both sides have margin (the
+// known cases are 10 and 40).
+const LONG_APPROX_SEAM = 20;
 function approxSeamDup(a, b) {
   const A = overlapNorm(a.slice(-40)), B = overlapNorm(b.slice(0, 40));
   const maxK = Math.min(A.length, B.length, 40);
@@ -1456,15 +1470,22 @@ export class BaberuOCR {
     const splitTrusted = (preservesFirst && preservesTail) || (!preservesFirst && halvesAgree && preservesTail);
     // (L1-F3) The length check discounts only CERTAIN duplication: an
     // exact splice duplicated nothing (seamDup 0), and no agreement
-    // discounts just the added space (seamDup 1), as before. But an
+    // discounts just the added space (seamDup 1), as before. An
     // approximate agreement is uncertain — the seam chars may be real
     // distinct text (two utterances differing in one particle), not a
-    // duplicated seam — so it discounts only the added space (1), not
-    // the whole approx overlap. Discounting all 11 chars of a spurious
-    // approx agreement rejected a genuine split whose new content was
-    // smaller than the overlap. halvesAgree above still uses seamDup
+    // duplicated seam — so a SHORT approx overlap discounts only the
+    // added space (1), not the whole approx overlap. Discounting all 11
+    // chars of a spurious approx agreement rejected a genuine split
+    // whose new content was smaller than the overlap. But a LONG approx
+    // overlap (>= LONG_APPROX_SEAM) is not distinct text: a 20+ char
+    // near-duplicate at a seam is the same stretch read twice with OCR
+    // noise, so the split adds no new content there and the whole
+    // seamDup is discounted — without this, a seam-duplicated split
+    // (40-char re-read, 1 char different) passes the guard on length
+    // alone (item 8c). halvesAgree above still uses seamDup
     // unchanged, and the preserves checks still guard quality.
-    const lengthSeamDup = seamDup === 0 ? 0 : 1;
+    const approxLen = seamDup === 0 ? 0 : seamDup - 1;
+    const lengthSeamDup = seamDup === 0 ? 0 : (approxLen >= LONG_APPROX_SEAM ? seamDup : 1);
     if (text.length - lengthSeamDup <= first.text.length || !splitTrusted || hasRepeatLoop(text)) return plain;
     // 'limit' means some piece ran into the MAX_NEW_TOKENS safety cap without
     // EOS — a degenerate (looping) output, worth flagging in the panel.
