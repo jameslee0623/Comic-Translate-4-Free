@@ -912,7 +912,7 @@ const handlers = {
   // applies. Guarded: a hook failure must never break the download, and
   // the broadcast below still goes out for the popup/options listeners.
   // (This note lives here, above the handler, so the download handler
-  // still marks staleGroups within 2000 chars of its marker — see the
+  // still marks staleGroups within 3000 chars of its marker — see the
   // tier1-offscreen-reset source check, 2.2.12 preserved.)
   async [MSG.ML_DOWNLOAD]({ fileId }) {
     const spec = ALL_FILES.find(f => f.id === fileId);
