@@ -368,8 +368,25 @@ function axisGlyphPx(frac) {
 // mid-grey region (a 500px tone patch on a 900px axis) hid the faint text
 // bands beside it and the crop measured nothing at all. A measurement
 // whose bands are ALL dropped has no glyph (null), exactly as before.
+// The per-band drop has one hole: a texture cut by a real line leaves
+// smaller spans that are still texture — a checkerboard cut by one
+// black line leaves a 100px span that then reads as a glyph (t237
+// l1-low-b: h=100 for a 10px line). So the axis is also discarded
+// whole when ink covers almost all of it: text lines always have gaps
+// (leading between lines, margins between columns), so ink on >= 85%
+// of an axis cannot be lines — it is a region or a texture, and no
+// band inside it is a glyph. A dense real text block stays well under
+// this (lines cover ~a third of the axis at normal leading), and the
+// M2-F4 tone case stays under it too (its tone patch is 56% of the
+// axis, the faint bands beside it a further ~13%).
 const MAX_GLYPH_BAND_FRAC = 0.5;
+const TEXTURE_COVERAGE = 0.85;
 function bandStats(frac) {
+  let inked = 0;
+  for (let i = 0; i < frac.length; i++) if (frac[i] > INK_BAND_THRESHOLD) inked++;
+  if (frac.length && inked / frac.length >= TEXTURE_COVERAGE) {
+    return { glyph: null, coverage: 0, maxFrac: 0, count: 0 };
+  }
   const bands = inkBands(frac, frac.length).filter(b => b <= MAX_GLYPH_BAND_FRAC * frac.length);
   let total = 0, max = 0;
   for (const b of bands) { total += b; if (b > max) max = b; }
