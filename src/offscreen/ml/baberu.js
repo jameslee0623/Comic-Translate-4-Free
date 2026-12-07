@@ -1259,18 +1259,38 @@ export function seamOverlap(first, second) {
 // one. (The first version of this comparison ranked approx against
 // exact directly, and a rev approx 8 beat a fwd exact 6/4, flipping
 // short halves to the wrong order — R1/R2/R3.) So the reversed order
-// wins only in two cases: both orders splice exactly and rev's overlap
+// wins in three cases: both orders splice exactly and rev's overlap
 // is strictly longer (the L1-F1 probes: exact 14 vs 5, exact 34 vs 8),
 // or the detected order agrees not at all and the reversed order agrees
 // somehow, exact or approx (the old rule — and the F3 case, where fwd
-// has nothing and rev has an approx 10). A tie keeps the detected order.
+// has nothing and rev has an approx 10), or the kinds are mixed and
+// rev's approx overlap beats fwd's minimal exact one by a margin (see
+// MIXED_KIND_* below — the P-A case: one noisy char in the true 14-char
+// seam demotes it to approx, while a 5-char outer-end coincidence
+// stays exact). A tie keeps the detected order.
+// A much longer APPROX overlap beats a minimal EXACT one (L1-F1):
+// one noisy char in the true seam is the normal case (it is why
+// approxSeamDup exists), and a 3-5 char outer-end coincidence (common
+// sentence-enders like と言った。) is routine. So when the kinds are
+// mixed — exactly one side splices exactly — the reversed order wins
+// if its overlap is at least 8 chars, the detected order's is at most
+// 5, and the margin is at least 6. The margin is essential: the
+// c094e6a regressions were rev approx 8 beating fwd exact 6/4
+// (margins 2 and 4), so a bare "fwd <= 5 and rev >= 8" would re-flip
+// them. The P-A case has margin 9.
+const MIXED_KIND_MAX_EXACT = 5;
+const MIXED_KIND_MIN_APPROX = 8;
+const MIXED_KIND_MIN_MARGIN = 6;
 function chooseJoinOrder(first, second) {
   const fwd = stitchHalves(first, second);
   const rev = stitchHalves(second, first);
   const fwdOv = seamOverlapOf(first, second, fwd);
   const revOv = seamOverlapOf(second, first, rev);
   const bothExact = fwd.seamDup === 0 && rev.seamDup === 0;
-  if ((bothExact && revOv > fwdOv) || (fwdOv === 0 && revOv > 0)) return rev;
+  const mixedKind = (fwd.seamDup === 0) !== (rev.seamDup === 0);
+  const approxBeatsExact = mixedKind && fwdOv <= MIXED_KIND_MAX_EXACT
+    && revOv >= MIXED_KIND_MIN_APPROX && revOv - fwdOv >= MIXED_KIND_MIN_MARGIN;
+  if ((bothExact && revOv > fwdOv) || (fwdOv === 0 && revOv > 0) || approxBeatsExact) return rev;
   return fwd;
 }
 
