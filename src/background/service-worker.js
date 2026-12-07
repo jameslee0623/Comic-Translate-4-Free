@@ -2193,7 +2193,7 @@ async function renderFromPageCache(tabId, runId, entry, settings, timings, srcUr
 // them mid-stream. Completion is read from IndexedDB, which is the
 // source of truth — never the callMl result, whose 90s timeout fires
 // on slow downloads that are still progressing.
-const modelDownloadInflight = new Map(); // fileId -> { startedAt }
+const modelDownloadInflight = new Map(); // fileId -> { startedAt, lastProgressAt?, lastProgressLoaded? }
 // TODO: 15 min overall cap / 3 min stall have no measured basis in the
 // code — no download-time data for slow connections is recorded anywhere.
 // If a legitimately slow download ever hits the 15-min cap, the number to
@@ -2202,6 +2202,11 @@ const modelDownloadInflight = new Map(); // fileId -> { startedAt }
 // live byte progress (ct/model-progress broadcasts), not chunk flushes.
 const MODEL_DOWNLOAD_WAIT_MS = 15 * 60 * 1000; // overall cap for one run's wait
 const MODEL_DOWNLOAD_STALL_MS = 3 * 60 * 1000; // no progress for this long = dead download, restart it
+// 2.4.38 M3: re-persist a live download's mark at most this often (the
+// progress broadcast fires on every read — persisting each one would
+// hammer storage). 60s leaves 2 min of slack inside the 3-min stall
+// window, so the stored value is never stale while bytes are flowing.
+const MODEL_DL_HEARTBEAT_MS = 60 * 1000;
 
 // Phase-2 (internet audit 3c): live byte progress + restart/give-up state.
 // The offscreen doc broadcasts ct/model-progress {loaded, total} on every
@@ -2337,16 +2342,53 @@ function modelLiveLoaded(fileId, chunkLoaded) {
 // in-function resume makes a duplicate start non-corrupting (same chunk
 // keys, same bytes), so a stale mark only costs bandwidth — and every
 // stale mark self-heals: the stall branches restart a file whose mark is
-// older than 3 min. Restore keeps the original startedAt, so the 3-min
-// window is measured from the real start, not the restart.
-const MODEL_DL_INFLIGHT_KEY = 'ctModelDlInflight'; // chrome.storage.local: { fileId: startedAt }
+// older than 3 min. Restore keeps the persisted last-activity time, so
+// the 3-min window is measured from the download's last bytes, not the
+// restart.
+const MODEL_DL_INFLIGHT_KEY = 'ctModelDlInflight'; // chrome.storage.local: { fileId: lastActivityAt }
+let modelDownloadInflightPersistedAt = 0; // last chrome.storage.local write of the mark record (heartbeat throttle)
 async function persistModelDownloadInflight() {
   try {
     const rec = {};
-    for (const [id, v] of modelDownloadInflight) rec[id] = (v && v.startedAt) || Date.now();
+    for (const [id, v] of modelDownloadInflight) rec[id] = modelDownloadLastActive(v) || Date.now();
+    // Mark the write as issued BEFORE awaiting it: progress broadcasts
+    // can arrive faster than a storage write resolves, and stamping
+    // after the await would let each one fire its own persist.
+    modelDownloadInflightPersistedAt = Date.now();
     if (Object.keys(rec).length) await chrome.storage.local.set({ [MODEL_DL_INFLIGHT_KEY]: rec });
     else await chrome.storage.local.remove(MODEL_DL_INFLIGHT_KEY);
   } catch { /* storage write failed — the in-memory mark still guards this lifetime */ }
+}
+// Last sign of life of a download attempt: live byte progress when any
+// arrived, else the attempt's start. Every staleness check (here, the
+// bridge's persistedDownloadInFlight, waitForModels, the watchdog)
+// reads this, so a progressing download's mark survives its whole run
+// while a dead one's still expires 3 min after its last bytes.
+function modelDownloadLastActive(inflight) {
+  return (inflight && (inflight.lastProgressAt || inflight.startedAt)) || 0;
+}
+// 2.4.38 M3: heartbeat for a live download's persisted mark. The mark
+// is written once at trigger (startedAt) and the bridge treats it as
+// fresh for only 3 min (MODEL_DOWNLOAD_STALL_MS) — but a download can
+// run 15 min, so after a service-worker restart past 3 min the bridge
+// read a stale mark and closed the offscreen doc mid-download. The
+// offscreen doc broadcasts ct/model-progress with the live byte count
+// on every read, so refresh the mark's last-activity time (and
+// re-persist it, throttled to once a minute) while bytes are actually
+// advancing. A download that died sends no more progress, so its mark
+// still goes stale 3 min after its last bytes — the staleness check
+// itself is unchanged, only the timestamp it reads is kept alive.
+// Same bytes re-broadcast are not progress (a stuck doc replaying one
+// value must not keep the mark alive forever), and a file with no mark
+// never gains one here (a stall branch owns restarting those).
+function noteModelDownloadProgress(fileId, loaded) {
+  const inflight = modelDownloadInflight.get(fileId);
+  if (!inflight) return;
+  if (typeof loaded !== 'number') return;
+  if (inflight.lastProgressLoaded !== undefined && loaded <= inflight.lastProgressLoaded) return;
+  inflight.lastProgressAt = Date.now();
+  inflight.lastProgressLoaded = loaded;
+  if (Date.now() - modelDownloadInflightPersistedAt >= MODEL_DL_HEARTBEAT_MS) persistModelDownloadInflight();
 }
 async function restoreModelDownloadInflight() {
   try {
@@ -2510,7 +2552,9 @@ async function downloadAllMissingModels(source, groupIds, includeDistil) {
     if (inflight) {
       // Fresh mark = a live (or just-started) download — never duplicate
       // it. A stale mark = a dead attempt — clear it so the trigger fires.
-      if (Date.now() - (inflight.startedAt || 0) <= MODEL_DOWNLOAD_STALL_MS) continue;
+      // Freshness is last activity (2.4.38 M3), not the start: a download
+      // progressing past 3 min is live, not dead.
+      if (Date.now() - modelDownloadLastActive(inflight) <= MODEL_DOWNLOAD_STALL_MS) continue;
       modelDownloadInflight.delete(f.id);
       persistModelDownloadInflight();
     }
@@ -2574,8 +2618,9 @@ async function waitForModels(runId, includeDistil) {
     // have died silently before the first chunk (host failed, promise
     // never settled). The old code only restarted STARTED files, so an
     // unstarted file spun until the 15-minute timeout. Restart it after
-    // the same stall window (startedAt is when this attempt began); a
-    // duplicate start is harmless (same chunk keys).
+    // the same stall window (last activity is when this attempt last
+    // showed bytes — a file with no progress yet falls back to its
+    // start); a duplicate start is harmless (same chunk keys).
     for (const f of state.missing) {
       // 2.4.30 (A-D1): a started file whose download died (no in-flight
       // mark — the worker was killed, the trigger failed, or a hard error
@@ -2608,7 +2653,7 @@ async function waitForModels(runId, includeDistil) {
         }
         triggerModelDownload(f.id); continue;
       }
-      if (Date.now() - (inflight.startedAt || 0) > MODEL_DOWNLOAD_STALL_MS) {
+      if (Date.now() - modelDownloadLastActive(inflight) > MODEL_DOWNLOAD_STALL_MS) {
         const decision = modelRestartDecision(f.id, restartCounts, gaveUp);
         if (decision === 'gaveup') throw new Error(modelWaitGiveUpMessage(f.id, gaveUp));
         if (decision === 'backoff') continue;
@@ -2736,7 +2781,7 @@ async function modelWatchdogTick() {
         }
         triggerModelDownload(f.id); continue;
       }
-      if (Date.now() - (inflight.startedAt || 0) > MODEL_DOWNLOAD_STALL_MS) {
+      if (Date.now() - modelDownloadLastActive(inflight) > MODEL_DOWNLOAD_STALL_MS) {
         if (modelDownloadGaveUp.has(f.id)) continue;
         const decision = modelRestartDecision(f.id, modelWatchdogRestarts, modelDownloadGaveUp);
         if (decision === 'gaveup') { diagPush('Model download gave up (' + f.id + '): ' + ((modelDownloadGaveUp.get(f.id) || {}).reason || 'too many restarts')); continue; }
@@ -6818,7 +6863,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // their own listeners; this branch does not interfere with them.
   if (msg && msg.type === MSG.MODEL_PROGRESS && msg.fileId) {
     try {
-      if (typeof msg.loaded === 'number') modelByteProgress.set(msg.fileId, { loaded: msg.loaded, at: Date.now() });
+      if (typeof msg.loaded === 'number') {
+        modelByteProgress.set(msg.fileId, { loaded: msg.loaded, at: Date.now() });
+        // 2.4.38 M3: heartbeat — keep the persisted in-flight mark alive
+        // while bytes advance (see noteModelDownloadProgress).
+        noteModelDownloadProgress(msg.fileId, msg.loaded);
+      }
       if (typeof msg.error === 'string' && msg.error) recordModelDownloadError(msg.fileId, msg.error);
       if (msg.done) { modelByteProgress.delete(msg.fileId); modelDownloadErrors.delete(msg.fileId); }
     } catch { /* progress must never break the pipeline */ }
