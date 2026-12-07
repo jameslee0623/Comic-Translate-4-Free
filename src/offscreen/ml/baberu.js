@@ -292,11 +292,48 @@ function inkProfile(rgba, w, h, threshold = 128, darkText = null, range = null) 
 // trusting the bars' 20px). The luminance stats are the crop's own and
 // identical across attempts, so they come from the first profile;
 // total is the larger side's count (only its truthiness is consumed).
-function mergeInkProfiles(a, b) {
+// Junction nick (union LOW): the element-wise max fuses a bar and an
+// abutting faint line into one band (a 20px bar + a 16px faint line
+// reads glyph 36 from the union, vs 16 retry-alone / 20 first-alone).
+// For each union band that strictly exceeds every overlapping side
+// band AND is formed by bands from different sides abutting (one ends
+// where the other starts, ±1px — not overlapping bands, which are
+// genuine shared ink), zero the junction-edge row of the longer
+// adjacent band, restoring the two side bands. A 3px band is never
+// nicked below MIN_BAND_PX: the nick is skipped when the longer band
+// is 3px or shorter.
+function nickAbutments(union, aFrac, bFrac) {
+  const uSpans = inkBandSpans(union, union.length);
+  const aSpans = inkBandSpans(aFrac, aFrac.length);
+  const bSpans = inkBandSpans(bFrac, bFrac.length);
+  for (const u of uSpans) {
+    const uEnd = u.start + u.len;
+    const covering = [];
+    for (const s of aSpans) if (s.start < uEnd && s.start + s.len > u.start) covering.push({ ...s, side: 'a' });
+    for (const s of bSpans) if (s.start < uEnd && s.start + s.len > u.start) covering.push({ ...s, side: 'b' });
+    covering.sort((x, y) => x.start - y.start);
+    if (!covering.length) continue;
+    const longest = Math.max(...covering.map(s => s.len));
+    if (u.len <= longest) continue; // the union band equals a side band
+    for (let i = 0; i + 1 < covering.length; i++) {
+      const s1 = covering[i], s2 = covering[i + 1];
+      if (s1.side === s2.side) continue;
+      const overlap = Math.min(s1.start + s1.len, s2.start + s2.len) - Math.max(s1.start, s2.start);
+      if (overlap < 0 || overlap > 1) continue; // a gap, or genuine shared ink
+      const longer = s1.len >= s2.len ? s1 : s2;
+      if (longer.len <= MIN_BAND_PX) continue;
+      const idx = longer === s1 ? s1.start + s1.len - 1 : s2.start;
+      union[idx] = 0;
+    }
+  }
+}
+export function mergeInkProfiles(a, b) {
   const rowFrac = new Float64Array(a.rowFrac.length);
   const colFrac = new Float64Array(a.colFrac.length);
   for (let i = 0; i < rowFrac.length; i++) rowFrac[i] = Math.max(a.rowFrac[i], b.rowFrac[i]);
   for (let i = 0; i < colFrac.length; i++) colFrac[i] = Math.max(a.colFrac[i], b.colFrac[i]);
+  nickAbutments(rowFrac, a.rowFrac, b.rowFrac);
+  nickAbutments(colFrac, a.colFrac, b.colFrac);
   return { ...a, rowFrac, colFrac, total: Math.max(a.total, b.total) };
 }
 
