@@ -582,6 +582,40 @@ function tailEnd(hist, bg, step) {
   }
   return null;
 }
+// The top bin of the mass below the far extreme on one side of the
+// background (M1-F4, 2.4.40): scan inward from the far extreme, skip
+// the far peak itself (the background mass contiguous with the
+// extreme), then return the first bin below it where the cumulative
+// count reaches TAIL_MIN_PX. That is the top edge of the highest
+// non-background mass on that side — the faint text's top when the
+// mode is a dark element and the far extreme is the white background.
+// Null when no such mass sits on that side.
+function tailTopEnd(hist, bg, step) {
+  let b = step > 0 ? 255 : 0;
+  while (step > 0 ? b > bg : b < bg) {
+    if (hist[b] < TAIL_MIN_PX) break;
+    b -= step;
+  }
+  let cum = 0;
+  for (; step > 0 ? b > bg : b < bg; b -= step) {
+    cum += hist[b];
+    if (cum >= TAIL_MIN_PX) return b;
+  }
+  return null;
+}
+// The first bin from the far extreme inward holding at least
+// TAIL_MIN_PX pixels cumulatively (M1-F4, 2.4.40): the far end of the
+// histogram tail on one side of the background. Null when fewer than
+// TAIL_MIN_PX pixels sit on that side at all.
+function farTailEnd(hist, bg, step) {
+  let cum = 0;
+  const start = step > 0 ? 255 : 0;
+  for (let b = start; step > 0 ? b > bg : b < bg; b -= step) {
+    cum += hist[b];
+    if (cum >= TAIL_MIN_PX) return b;
+  }
+  return null;
+}
 // The centroid of the nearest 8-bin window holding at least TAIL_MIN_PX
 // pixels, scanning outward from the background in one direction (M1-F1,
 // 2.4.40): a diffuse faint tail holds too few pixels per window for a
@@ -782,6 +816,51 @@ function measureCrop(rgba, w, h) {
     const hi = Math.min(255, cand.lum + CLUSTER_BAND_HALF);
     return { threshold: 128, darkText: null, range: [lo, hi] };
   });
+  // (M1-F4, 2.4.40) Two more scored attempts, so the fallback never
+  // has to trust the nearest cluster alone:
+  //  - the cluster-ignoring fallback: the tail end in the first-pass
+  //    direction against the mode (what fallbackThreshold returns when
+  //    no candidate exists). When the nearest candidate is a large
+  //    full-span element (a 40% black bar), this reads the faint text
+  //    beside it instead of the bar. It duplicates the fallback when
+  //    the fallback already took the window/tail end, and is scored
+  //    like any other attempt, so the duplicate is harmless.
+  //  - the tail-band attempt: ink read as the luminance band covering
+  //    the tail mass on either side of the mode (its near edge from
+  //    tailEnd, its far edge from tailTopEnd, widened by
+  //    CLUSTER_BAND_HALF, and kept below the far extreme so the
+  //    background peak itself never counts). When the mode itself is a
+  //    dark element (a 60% black bar), the tail mass between the bar
+  //    and the white background IS the faint text, and this band reads
+  //    it without the bar and without the white — which no half-line
+  //    threshold can do (any threshold below the faint also counts the
+  //    bar, any threshold above it counts the white). A threshold
+  //    between the tail's bottom edge and white was tried first: it
+  //    cuts a diffuse faint band (180-235) partway, fragments it, and
+  //    the fragments out-count the true bands. The dark-side mirror
+  //    is included by the same loop: its band likewise reads only the
+  //    tail mass (a 40% bar's faint text beside it), never the bar.
+  {
+    const { hist, lumMean } = first.profiles;
+    const firstDark = lumMean >= 128;
+    const tailTextEnd = tailEnd(hist, bg, firstDark ? -1 : 1);
+    if (tailTextEnd !== null && Math.abs(tailTextEnd - bg) >= FAINT_RANGE_MIN) {
+      retrySpecs.push({ threshold: (bg + tailTextEnd) / 2, darkText: tailTextEnd < bg, range: null });
+    }
+    for (const step of [1, -1]) {
+      const nearEdge = tailEnd(hist, bg, step);
+      const farEdge = tailTopEnd(hist, bg, step);
+      const farExtreme = farTailEnd(hist, bg, step);
+      if (nearEdge === null || farEdge === null) continue;
+      const top = Math.max(nearEdge, farEdge);
+      const lo = Math.max(0, Math.min(nearEdge, farEdge) - CLUSTER_BAND_HALF);
+      let hi = top + CLUSTER_BAND_HALF;
+      if (farExtreme !== null && farExtreme > top) hi = Math.min(hi, farExtreme - 1);
+      hi = Math.min(255, hi);
+      if (hi < lo) continue;
+      retrySpecs.push({ threshold: 128, darkText: null, range: [lo, hi] });
+    }
+  }
   {
     const fb = fallbackThreshold(first.profiles, candidates);
     if (fb) retrySpecs.push({ threshold: fb.threshold, darkText: fb.darkText, range: null });
