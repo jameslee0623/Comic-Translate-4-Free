@@ -818,6 +818,24 @@ function measureCrop(rgba, w, h) {
     }
     return n;
   };
+  // Total ink pixels inside the text bands on one axis (M2-F3/F5):
+  // the same spans textBands counts, weighted by their ink. Two
+  // attempts can tie on band count while reading very different
+  // amounts of text — a body dominates a caption by pixel mass — so
+  // the mass breaks the tie before the smaller-glyph rule. It must
+  // stay AFTER the band count: a thick title band holds more ink
+  // than the faint body beside it, and mass-before-bands would pick
+  // the title over the body.
+  const textBandMass = (frac, axisLen) => {
+    let n = 0;
+    for (const s of inkBandSpans(frac, frac.length)) {
+      let m = 0;
+      for (let i = s.start; i < s.start + s.len; i++) if (frac[i] > m) m = frac[i];
+      if (m >= 0.85) continue;
+      for (let i = s.start; i < s.start + s.len; i++) n += frac[i] * axisLen;
+    }
+    return n;
+  };
   const scoreOf = (m) => {
     const rowOk = m.row.glyph !== null && m.row.maxFrac <= MAX_GLYPH_BAND_FRAC;
     const colOk = m.col.glyph !== null && m.col.maxFrac <= MAX_GLYPH_BAND_FRAC;
@@ -827,15 +845,33 @@ function measureCrop(rgba, w, h) {
       bands: (rowOk ? textBands(m.profiles.rowFrac) : 0) + (colOk ? textBands(m.profiles.colFrac) : 0),
       fullSpan: (rowOk && maxFracOf(m.profiles.rowFrac) >= 0.85)
         || (colOk && maxFracOf(m.profiles.colFrac) >= 0.85),
+      mass: (rowOk ? textBandMass(m.profiles.rowFrac, m.profiles.colFrac.length) : 0)
+        + (colOk ? textBandMass(m.profiles.colFrac, m.profiles.rowFrac.length) : 0),
       glyph: glyphs.length ? Math.min(...glyphs) : Infinity,
       coverage: (rowOk ? m.row.coverage : 0) + (colOk ? m.col.coverage : 0),
     };
   };
-  const betterScore = (a, b) => a.axes !== b.axes ? a.axes > b.axes
-    : a.bands !== b.bands ? a.bands > b.bands
-    : a.fullSpan !== b.fullSpan ? !a.fullSpan
-    : a.glyph !== b.glyph ? a.glyph < b.glyph
-    : a.coverage > b.coverage;
+  // Two masses within 25% of each other are a tie on mass — the
+  // smaller glyph decides, as before. A mass of 0 against a positive
+  // mass is not a tie: the attempt that reads text beats the one
+  // that reads only bars or background (P11's stripes hold 0
+  // text-band mass).
+  const MASS_TIE_RATIO = 1.25;
+  const massCmp = (a, b) => {
+    if (a === b) return 0;
+    const lo = Math.min(a, b), hi = Math.max(a, b);
+    if (lo === 0 || hi / lo >= MASS_TIE_RATIO) return a > b ? 1 : -1;
+    return 0;
+  };
+  const betterScore = (a, b) => {
+    if (a.axes !== b.axes) return a.axes > b.axes;
+    if (a.bands !== b.bands) return a.bands > b.bands;
+    if (a.fullSpan !== b.fullSpan) return !a.fullSpan;
+    const mc = massCmp(a.mass, b.mass);
+    if (mc !== 0) return mc > 0;
+    if (a.glyph !== b.glyph) return a.glyph < b.glyph;
+    return a.coverage > b.coverage;
+  };
   // A lone band (one band on one axis, none on the other) is text
   // only if its own ink says so (M1-F2 / M2-F2 / M2-F1 LOW). The old
   // test — condemn a lone band only when its rows are ~fully ink —
