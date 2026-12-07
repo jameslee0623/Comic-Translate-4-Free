@@ -2435,6 +2435,37 @@ function noteModelDownloadProgress(fileId, loaded) {
   inflight.lastProgressLoaded = loaded;
   if (Date.now() - modelDownloadInflightPersistedAt >= MODEL_DL_HEARTBEAT_MS) persistModelDownloadInflight();
 }
+// 2.4.39 M3-F1: in-process progress hook for Firefox. The whole M3
+// heartbeat hung on one delivery path: the offscreen doc broadcasts
+// ct/model-progress via chrome.runtime.sendMessage and the SW's
+// MODEL_PROGRESS branch feeds it. On Chrome the offscreen document is
+// a separate frame, so the message reaches the SW listener. On Firefox
+// it cannot: ML_DOWNLOAD is not in ML_WORKER_TYPES, so callMlInner runs
+// it via directHandlers() in-process in the background page — the very
+// frame that owns the SW's onMessage listener — and per MDN the
+// runtime.onMessage event fires in every page EXCEPT the frame that
+// called sendMessage. The SW's own bookkeeping was therefore blind on
+// the main phone browser: noteModelDownloadProgress never ran,
+// lastProgressAt never moved, modelByteProgress was never fed, and the
+// mark still went stale 3 min after trigger. The offscreen ML_DOWNLOAD
+// progress callback also invokes this hook when it exists (see
+// offscreen.js); on Firefox the background page shares globalThis with
+// service-worker.js, so the hook feeds the same two stores the message
+// branch feeds. On Chrome the hook is undefined in the offscreen
+// document's realm, so the message path is the only delivery — and if
+// both ever deliver the same broadcast, the same-value guard in
+// noteModelDownloadProgress (M3-F2) drops the duplicate: the second
+// delivery carries the same loaded value, so it is ignored, and the
+// modelByteProgress.set is idempotent. Best-effort: a hook failure must
+// never break the pipeline, and the message path still works without it.
+function feedModelDownloadProgress(fileId, loaded) {
+  if (typeof loaded !== 'number') return;
+  modelByteProgress.set(fileId, { loaded, at: Date.now() });
+  noteModelDownloadProgress(fileId, loaded);
+}
+try {
+  if (typeof globalThis !== 'undefined') globalThis.__ctModelProgress = feedModelDownloadProgress;
+} catch { /* hook is best-effort; the MODEL_PROGRESS message path still works on Chrome */ }
 async function restoreModelDownloadInflight() {
   try {
     const saved = await chrome.storage.local.get(MODEL_DL_INFLIGHT_KEY);

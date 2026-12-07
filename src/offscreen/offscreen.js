@@ -909,6 +909,20 @@ const handlers = {
       { type: MSG.MODEL_PROGRESS, fileId, ...payload }).catch(() => {});
     try {
       const total = await downloadFileToIdb(spec.id, spec.url, (loaded, totalBytes) => {
+        // 2.4.39 M3-F1: also feed the SW's progress handling directly when
+        // running in-process (Firefox). ML_DOWNLOAD runs via directHandlers()
+        // in the background page there, so the sendMessage below never
+        // reaches the SW's own onMessage listener (self-send exclusion) and
+        // the heartbeat never fired on Firefox. The hook is only set when
+        // service-worker.js shares this globalThis (Firefox background
+        // page); it is undefined in the Chrome offscreen document and in
+        // the Firefox worker realm, where the message path (or nothing —
+        // downloads never run on the worker) applies. Guarded: a hook
+        // failure must never break the download, and the broadcast below
+        // still goes out for the popup/options listeners.
+        try {
+          if (typeof globalThis !== 'undefined' && typeof globalThis.__ctModelProgress === 'function') globalThis.__ctModelProgress(spec.id, loaded);
+        } catch { /* in-process hook is best-effort; the broadcast below still fires */ }
         chrome.runtime.sendMessage({
           type: MSG.MODEL_PROGRESS, id: spec.group, fileId: spec.id,
           loaded, total: totalBytes,
