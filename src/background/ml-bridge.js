@@ -122,8 +122,8 @@ export async function ensureMlHost(runId) {
         if (!/already|only one|single offscreen/i.test(String((e && e.message) || e))) throw e;
       }
       // Poll for readiness: creation resolves before the document's scripts run.
-      // 2.4.35 (T1-10): the poll is bounded by WALL time (60s), not by a
-      // try count — the old "10 tries" exhausted in ~2s when every ping
+      // 2.4.35 (T1-10): the poll is bounded by elapsed time (60s, monotonic
+      // clock — mlMonotonicNow), not by a try count — the old "10 tries"
       // failed fast (slow cold load: no listener yet), then closeDocument
       // killed the still-loading doc, and the next call repeated
       // create -> poll -> kill forever, so a slow phone never got ML at
@@ -142,9 +142,14 @@ export async function ensureMlHost(runId) {
       //   in flight, a blocked ping may be that run's legit op holding
       //   the loop, so never kill — keep waiting, and on budget
       //   exhaustion throw 'busy' without closing.
-      const deadline = Date.now() + ML_HOST_START_BUDGET_MS;
+      // 2.4.39 L2-F1: monotonic deadline — a wall-clock jump (NTP step,
+      // user change) must not end the 60s poll early or extend it. The
+      // value is in-memory only, never persisted or passed to an API
+      // that wants epoch ms. (The local `deadline` is used only by the
+      // while condition below — no other reader needs epoch ms.)
+      const deadline = mlMonotonicNow() + ML_HOST_START_BUDGET_MS;
       let blockedStreak = 0;
-      while (Date.now() < deadline) {
+      while (mlMonotonicNow() < deadline) {
         const state = await mlHostPingState();
         if (state === 'ready') {
           mlHostSlowStartExhaustions = 0;
