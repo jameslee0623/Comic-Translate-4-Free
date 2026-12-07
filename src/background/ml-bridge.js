@@ -874,10 +874,26 @@ export function setMlAlarmRecoveryHook(fn) {
 // mlBridgeQueueEntries lists the calls waiting for or holding the slot,
 // oldest first — the T1-12 wait bound sums the calls ahead of a queued
 // call from it.
+// L2 (2.4.38): wait deadlines run on the monotonic clock, not the wall
+// clock. Date.now() jumps when the system clock is adjusted (NTP step,
+// user change), and the re-base in noteMlWaitDispatched mixed wall-clock
+// frames: a forward jump between enqueue and dispatch made the
+// still-queued calls' stored `until` values look already past, so the
+// max dropped their promised time and a live run's deadline shrank below
+// its true bound; a jump after dispatch could pass a live run's deadline
+// at once. performance.now() never jumps, so a deadline is a fixed
+// offset in elapsed time — a genuinely wedged run still passes it, on
+// the same schedule as before. The Date.now() fallback only runs where
+// performance is absent; all four deadline sites use this one helper,
+// so they can never mix frames.
+function mlMonotonicNow() {
+  return (typeof performance !== 'undefined' && typeof performance.now === 'function')
+    ? performance.now() : Date.now();
+}
 const ML_BRIDGE_QUEUE_TYPES = new Set([MSG.ML_ENSURE, MSG.ML_DETECT, MSG.ML_OCR, MSG.ML_INPAINT, MSG.ML_TRANSLATE, MSG.ML_RESET].filter(Boolean));
 let mlBridgeQueue = Promise.resolve();
 const mlBridgeQueueEntries = []; // {runId, timeoutMs, until} — until is
-// the call's enqueue-time promise (see withMlBridgeSlot).
+// the call's enqueue-time promise, on the monotonic clock (see mlMonotonicNow).
 async function withMlBridgeSlot(msg, fn) {
   const timeoutMs = ML_TIMEOUT_MS[msg.type] || ML_TIMEOUT_DEFAULT_MS;
   // 2.4.37 H2-LOW: per-call deadline — this call's enqueue-time
@@ -885,7 +901,7 @@ async function withMlBridgeSlot(msg, fn) {
   // the queue. noteMlWaitDispatched consults the still-queued
   // entries' stored promises when it re-bases the run deadline at
   // dispatch, so a finished call's time drops out of the bound.
-  let until = Date.now() + 2 * timeoutMs;
+  let until = mlMonotonicNow() + 2 * timeoutMs;
   for (const e of mlBridgeQueueEntries) until += 2 * e.timeoutMs;
   const entry = { runId: msg.runId || null, timeoutMs, until };
   let release;
@@ -942,7 +958,7 @@ export async function callMl(msg, opts = {}) {
 // queued for this run — see noteMlWaitDispatched), cleared at settle. A genuinely
 // wedged run passes its deadline and becomes stale-eligible again, so
 // the guard still catches real wedges — just never a live wait.
-const mlWaitDeadlines = new Map(); // runId -> deadline ms
+const mlWaitDeadlines = new Map(); // runId -> deadline ms (monotonic, see mlMonotonicNow)
 const mlWaitActive = new Map(); // runId -> count of entered, unsettled queued-compute callMl calls
 function mlWaitTimeoutFor(msg) {
   return ML_TIMEOUT_MS[msg.type] || ML_TIMEOUT_DEFAULT_MS;
@@ -956,7 +972,7 @@ function noteMlWaitStart(msg) {
   // exempt a little longer.
   let bound = 2 * mlWaitTimeoutFor(msg);
   for (const e of mlBridgeQueueEntries) bound += 2 * e.timeoutMs;
-  const until = Date.now() + bound;
+  const until = mlMonotonicNow() + bound;
   mlWaitDeadlines.set(msg.runId, Math.max(mlWaitDeadlines.get(msg.runId) || 0, until));
   mlWaitActive.set(msg.runId, (mlWaitActive.get(msg.runId) || 0) + 1);
 }
@@ -981,8 +997,10 @@ function noteMlWaitDispatched(msg, entry) {
   // shrink the deadline below the OCR's promise. No outer max with
   // the stored deadline: that stored value is the max over enqueue
   // promises including calls that have since settled, which is
-  // exactly the stale slack being removed.
-  let d = Date.now() + 2 * mlWaitTimeoutFor(msg);
+  // exactly the stale slack being removed. All values here are
+  // monotonic (mlMonotonicNow, 2.4.38 L2), so a wall-clock jump can
+  // neither shrink the deadline nor pass it early.
+  let d = mlMonotonicNow() + 2 * mlWaitTimeoutFor(msg);
   for (const e of mlBridgeQueueEntries) {
     if (e !== entry && e.runId === msg.runId && e.until) d = Math.max(d, e.until);
   }
@@ -1005,7 +1023,7 @@ export function isMlWaitLive(runId) {
   if (!runId || !directHandlers()) return false;
   const d = mlWaitDeadlines.get(runId);
   if (!d) return false;
-  if (Date.now() >= d) {
+  if (mlMonotonicNow() >= d) {
     // Only clear the record once no wait for this run is still active:
     // while one is, the wait owns the deadline, and only the wait's
     // end (noteMlWaitEnd) may drop it (2.4.36, H2).
