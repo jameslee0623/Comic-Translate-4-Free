@@ -1128,7 +1128,24 @@ export class BaberuOCR {
     // first half was decoding must not pay for the second half.
     if (shouldAbort && shouldAbort()) throw new Error('cancelled');
     const rb = await this.ocrChunked(b.rgba, b.w, b.h, { lang: effLang, axis: ax, shouldAbort, depth: depth + 1, axisProfile: profB });
-    const { text, seamDup } = stitchHalves(rightFirst ? rb.text : ra.text, rightFirst ? ra.text : rb.text);
+    // (L1, 2.4.38) The join order comes from language detection, which
+    // can mis-order the halves — the same failure the pre-split path
+    // already guards with the both-orders seam check (H4-LOW-2): a
+    // kanji-only Japanese block misdetected as Chinese joins an
+    // x-split left-to-right instead of right-to-left, so the compared
+    // ends are the outer ends, not the seam, and a genuine split is
+    // kept in the wrong order. Try both orders and use the one that
+    // agrees at the seam — the detected order when it agrees, the
+    // reversed order when only it does. When neither agrees the
+    // detected order stands, so a no-agreement case never flips the
+    // reading order. The seamDup below is the chosen order's, so the
+    // Item 8 guard and the L2-M2 halves-agree rescue judge the join
+    // that is actually returned.
+    const firstHalf = rightFirst ? rb.text : ra.text;
+    const secondHalf = rightFirst ? ra.text : rb.text;
+    const fwd = stitchHalves(firstHalf, secondHalf);
+    const rev = stitchHalves(secondHalf, firstHalf);
+    const { text, seamDup } = (fwd.seamDup === 1 && rev.seamDup !== 1) ? rev : fwd;
     // (Item 8) The split must EARN its place against the first pass — the
     // old length-only guard (split longer than first) rewarded the worst
     // failure mode: a hallucinated split is always longer, and a duplicated
