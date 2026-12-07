@@ -316,7 +316,9 @@ let mlWorker = null;
 let mlWorkerReady = null; // Promise<Worker> once 'ml-ready' arrives
 // ML worker startup, measured (2026-11-26, item 6 — James: "measure it.
 // Or find a better way. start it from the beginning of the whole pipeline?").
-// mlWorkerStartedAt is when `new Worker(...)` ran; mlWorkerReadyResolved
+// mlWorkerStartedAt is when `new Worker(...)` ran, on the monotonic
+// clock (mlMonotonicNow, 2.4.39 L2-F2 — a wall jump must not fake a
+// hang or hide one); mlWorkerReadyResolved
 // is true once 'ml-ready' arrived. The per-call wait (ML_WORKER_WAIT_MS)
 // is unchanged at 5s — James rejected raising it to 10-15s. What changed
 // is that the wait now bounds only the WAIT, not the worker (see
@@ -470,13 +472,18 @@ export function ensureMlWorker() {
   // (its import hung) — kill it so the next call starts a fresh one.
   // Only applies while it is still not ready: a healthy worker that has
   // been running for 30s must never be killed here.
-  if (mlWorker && !mlWorkerReadyResolved && mlWorkerStartedAt && Date.now() - mlWorkerStartedAt > ML_WORKER_HUNG_MS) {
+  // (No mlWorkerStartedAt truthiness check here: a monotonic start
+  // can legitimately be 0 — worker created at realm start — and 0 is
+  // falsy, so `mlWorkerStartedAt &&` would never kill such a worker.
+  // mlWorker non-null already implies startedAt was assigned at
+  // creation: killMlWorker clears both together.)
+  if (mlWorker && !mlWorkerReadyResolved && mlMonotonicNow() - mlWorkerStartedAt > ML_WORKER_HUNG_MS) {
     killMlWorker();
   }
   if (!mlWorker) {
     const w = new Worker(chrome.runtime.getURL('src/background/ml-worker.js')); // classic worker
     mlWorker = w;
-    mlWorkerStartedAt = Date.now();
+    mlWorkerStartedAt = mlMonotonicNow();
     const startedAt = performance.now();
     // The shared ready promise: resolves when 'ml-ready' arrives, rejects
     // ONLY on a real worker error (onerror). It NEVER rejects on timeout —
@@ -569,7 +576,7 @@ async function runMlViaWorker(msg) {
     // errored (mlWorker cleared by its onerror handler) falls back at
     // once — there is nothing to wait for.
     if (mlWorker && !mlWorkerReadyResolved && mlWorkerReady) {
-      const remain = ML_WORKER_HUNG_MS - (Date.now() - mlWorkerStartedAt);
+      const remain = ML_WORKER_HUNG_MS - (mlMonotonicNow() - mlWorkerStartedAt);
       if (remain > 0) {
         try {
           w = await Promise.race([
