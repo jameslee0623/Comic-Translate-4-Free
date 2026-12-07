@@ -275,20 +275,25 @@ function profileDirection(rowFrac, colFrac, w, h) {
 }
 
 // Ink bands: runs of rows/cols carrying text, from a per-line ink-fraction
-// profile. Returns the band thicknesses in px (1-2px speckle bands
-// dropped: they are noise, not glyphs).
-function inkBands(frac, len) {
-  const bands = [];
+// profile. Returns the band spans { start, len } (1-2px speckle bands
+// dropped: they are noise, not glyphs). inkBands is the thicknesses-only
+// view used by bandStats; the spans are used by the retry scoring in
+// measureCrop, which needs each band's own ink fullness.
+function inkBandSpans(frac, len) {
+  const spans = [];
   let start = -1;
   for (let i = 0; i < len; i++) {
     if (frac[i] > INK_BAND_THRESHOLD) { if (start < 0) start = i; }
     else if (start >= 0) {
-      if (i - start >= MIN_BAND_PX) bands.push(i - start);
+      if (i - start >= MIN_BAND_PX) spans.push({ start, len: i - start });
       start = -1;
     }
   }
-  if (start >= 0 && len - start >= MIN_BAND_PX) bands.push(len - start);
-  return bands;
+  if (start >= 0 && len - start >= MIN_BAND_PX) spans.push({ start, len: len - start });
+  return spans;
+}
+function inkBands(frac, len) {
+  return inkBandSpans(frac, len).map(s => s.len);
 }
 
 function quantile(values, q) {
@@ -353,15 +358,15 @@ function bandStats(frac) {
 // percentile, so the old 5th-percentile gate never opened for it and the
 // text was discarded entirely (M1, 2.4.38). A single dark pixel is under
 // 1% of any real crop, so it cannot move the 1st percentile either. The
-// retry THRESHOLD still uses the 5th percentile when it caught the faint
-// text (a dark element covering 1-5% would drag the 1st percentile to
-// black and the threshold with it — the L1-M1a title bar); only when the
-// 5th percentile missed the faint text entirely does the threshold fall
-// back to the 1st percentile, which is exactly the sparse case the gate
-// just opened for. The old gate (>= 32 on the GLOBAL range) excluded
-// exactly that, and the global range was itself noise-sensitive: a few
-// JPEG-noise pixels could push it over 32 and trigger a retry whose
-// midpoint was then set by noise extremes. Percentiles are robust to both.
+// fallback threshold's text end is the nearest cluster in the first
+// pass's direction when one exists (M1-F1, 2.4.39) — the 5th percentile
+// cannot tell faint text from a dark element, so P5 is never trusted for
+// it — and its background end is the histogram mode, not the 95th
+// percentile (M1-F4). See fallbackThreshold. The old gate (>= 32 on the
+// GLOBAL range) excluded exactly that, and the global range was itself
+// noise-sensitive: a few JPEG-noise pixels could push it over 32 and
+// trigger a retry whose midpoint was then set by noise extremes.
+// Percentiles are robust to both.
 // A retry attempt is kept only if its bands look like text (see the
 // scoring in measureCrop); otherwise the first measurement stands. A
 // retry whose bands merge into a blob spanning most of an axis (dense
@@ -471,6 +476,46 @@ function clusterCandidates(profiles, n) {
   kept.sort((a, b) => Math.abs(a.lum - a.bg) - Math.abs(b.lum - b.bg));
   return kept.slice(0, CLUSTER_MAX_CANDIDATES);
 }
+// The luminance of the 8th pixel out from the background on one side
+// (M1-F4): robust to a few outlier pixels, unlike the global extremum.
+// Null when fewer than TAIL_MIN_PX pixels sit on that side at all.
+const TAIL_MIN_PX = 8;
+function tailEnd(hist, bg, step) {
+  let cum = 0;
+  for (let b = bg + step; step > 0 ? b < 256 : b >= 0; b += step) {
+    cum += hist[b];
+    if (cum >= TAIL_MIN_PX) return b;
+  }
+  return null;
+}
+// The percentile fallback's threshold (M1, reworked 2.4.39). The text
+// end is the nearest cluster in the first pass's direction when one
+// exists (M1-F1) — the 5th percentile cannot tell faint text from a
+// dark element: a black bar covering 1-5% drags P5 to black, so a P5
+// midpoint measures the bar, not the faint text, while the cluster
+// nearest the background IS the faint text — else the 1st percentile
+// for dark text, or the tail end for light text (M1-F4). The background
+// end is the histogram mode, not the 95th percentile, which is only the
+// bright end for dark-on-light crops; on an inverted crop P95 IS the
+// dark background, so a P95 midpoint degenerates to 0. Returns
+// { threshold, darkText } or null when the ends coincide (no usable
+// threshold — the gate already shut uniform crops).
+function fallbackThreshold(profiles, candidates) {
+  const { lumP1, lumP95, lumMean, hist } = profiles;
+  const bg = modeBin(hist);
+  const firstDark = lumMean >= 128;
+  const dirCands = candidates.filter(c => (c.lum < bg) === firstDark);
+  let textEnd = null;
+  if (dirCands.length) textEnd = dirCands[0].lum;
+  else if (firstDark) textEnd = lumP1;
+  else textEnd = tailEnd(hist, bg, 1) ?? lumP95;
+  if (textEnd === null || Math.abs(textEnd - bg) < FAINT_RANGE_MIN) {
+    const tail = tailEnd(hist, bg, firstDark ? -1 : 1);
+    if (tail === null || Math.abs(tail - bg) < FAINT_RANGE_MIN) return null;
+    textEnd = tail;
+  }
+  return { threshold: (bg + textEnd) / 2, darkText: textEnd < bg };
+}
 function measureCrop(rgba, w, h) {
   const read = (profiles) => {
     const row = profiles.total ? bandStats(profiles.rowFrac) : { glyph: null, coverage: 0, maxFrac: 0, count: 0 };
@@ -502,18 +547,27 @@ function measureCrop(rgba, w, h) {
   const needRetry = first.h === null || first.w === null || sparse;
   // The cluster opens the gate too: faint text under 1% of the crop
   // reaches no percentile, but its window still holds a real cluster.
+  // The tail opens it as well (M1-F4): on an inverted crop the faint
+  // text can sit above every percentile (P95 is the black background),
+  // so neither the percentile range nor any cluster range opens the
+  // gate; a real tail of >= TAIL_MIN_PX pixels >= FAINT_RANGE_MIN from
+  // the mode does.
   const candidates = needRetry ? clusterCandidates(first.profiles, w * h) : [];
   const clusterRange = candidates.reduce((m, c) => Math.max(m, Math.abs(c.bg - c.lum)), 0);
-  if (!needRetry || (first.profiles.lumP95 - first.profiles.lumP1 < FAINT_RANGE_MIN && clusterRange < FAINT_RANGE_MIN)) {
+  const bg = modeBin(first.profiles.hist);
+  const tailRange = [tailEnd(first.profiles.hist, bg, -1), tailEnd(first.profiles.hist, bg, 1)]
+    .reduce((m, e) => e === null ? m : Math.max(m, Math.abs(e - bg)), 0);
+  if (!needRetry || (first.profiles.lumP95 - first.profiles.lumP1 < FAINT_RANGE_MIN && clusterRange < FAINT_RANGE_MIN && tailRange < FAINT_RANGE_MIN)) {
     return first;
   }
   // A retry attempt is scored on the bands it produces, not on the
   // threshold that produced it (M2-F1/F5): valid axes first — a
   // threshold that reads glyph-like bands on both axes beats one that
-  // only reads a rule or a background region — then total band count,
-  // then whether its ink fills its rows/cols (a bar or a tone block
-  // fills them; text does not), then the smaller glyph (a thick band is
-  // a bar or the background, not the body text — M2-F4), then coverage.
+  // only reads a rule or a background region — then text-band count
+  // (bars and background regions excluded — see textBands), then
+  // whether its ink fills its rows/cols (a bar or a tone block fills
+  // them; text does not), then the smaller glyph (a thick band is a bar
+  // or the background, not the body text — M2-F4), then coverage.
   // "Greater coverage wins" systematically rewarded the retry for
   // counting non-text ink (the white margin in M2-F1, the stripes in
   // M2-F3), so coverage is only the last tie-break, between attempts
@@ -523,13 +577,28 @@ function measureCrop(rgba, w, h) {
     for (let i = 0; i < arr.length; i++) if (arr[i] > m) m = arr[i];
     return m;
   };
+  // Bands that are real text on one axis: a band whose rows/cols are
+  // ~fully ink is a bar, a rule, or a background region, not a text
+  // line — it must not inflate an attempt's band count. The percentile
+  // fallback counts the title bar as a band and out-counts the
+  // faint-text attempt 2-1, and then q90 lands on the bar (K: h=18
+  // instead of 30). Text bands never fill their rows/cols.
+  const textBands = (frac) => {
+    let n = 0;
+    for (const s of inkBandSpans(frac, frac.length)) {
+      let m = 0;
+      for (let i = s.start; i < s.start + s.len; i++) if (frac[i] > m) m = frac[i];
+      if (m < 0.85) n++;
+    }
+    return n;
+  };
   const scoreOf = (m) => {
     const rowOk = m.row.glyph !== null && m.row.maxFrac <= MAX_GLYPH_BAND_FRAC;
     const colOk = m.col.glyph !== null && m.col.maxFrac <= MAX_GLYPH_BAND_FRAC;
     const glyphs = [m.row.glyph, m.col.glyph].filter(g => g !== null);
     return {
       axes: (rowOk ? 1 : 0) + (colOk ? 1 : 0),
-      bands: (rowOk ? m.row.count : 0) + (colOk ? m.col.count : 0),
+      bands: (rowOk ? textBands(m.profiles.rowFrac) : 0) + (colOk ? textBands(m.profiles.colFrac) : 0),
       fullSpan: (rowOk && maxFracOf(m.profiles.rowFrac) >= 0.85)
         || (colOk && maxFracOf(m.profiles.colFrac) >= 0.85),
       glyph: glyphs.length ? Math.min(...glyphs) : Infinity,
@@ -574,11 +643,8 @@ function measureCrop(rgba, w, h) {
     consider(read(inkProfiles(rgba, w, h, 128, null, [lo, hi])));
   }
   {
-    const { lumP1, lumP5, lumP95, lumMean } = first.profiles;
-    // Threshold low end: the 5th percentile when it caught the faint text,
-    // else the 1st (see the comment above measureCrop).
-    const lumLo = lumP95 - lumP5 >= FAINT_RANGE_MIN ? lumP5 : lumP1;
-    consider(read(inkProfiles(rgba, w, h, (lumLo + lumP95) / 2, (lumP95 - lumMean) < (lumMean - lumLo))));
+    const fb = fallbackThreshold(first.profiles, candidates);
+    if (fb) consider(read(inkProfiles(rgba, w, h, fb.threshold, fb.darkText)));
   }
   if (!best) return first;
   // Merge per axis. Where the first pass measured nothing, a retry axis
