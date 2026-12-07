@@ -122,8 +122,8 @@ export async function ensureMlHost(runId) {
         if (!/already|only one|single offscreen/i.test(String((e && e.message) || e))) throw e;
       }
       // Poll for readiness: creation resolves before the document's scripts run.
-      // 2.4.35 (T1-10): the poll is bounded by WALL time (60s), not by a
-      // try count — the old "10 tries" exhausted in ~2s when every ping
+      // 2.4.35 (T1-10): the poll is bounded by elapsed time (60s, monotonic
+      // clock — mlMonotonicNow), not by a try count — the old "10 tries"
       // failed fast (slow cold load: no listener yet), then closeDocument
       // killed the still-loading doc, and the next call repeated
       // create -> poll -> kill forever, so a slow phone never got ML at
@@ -142,9 +142,14 @@ export async function ensureMlHost(runId) {
       //   in flight, a blocked ping may be that run's legit op holding
       //   the loop, so never kill — keep waiting, and on budget
       //   exhaustion throw 'busy' without closing.
-      const deadline = Date.now() + ML_HOST_START_BUDGET_MS;
+      // 2.4.39 L2-F1: monotonic deadline — a wall-clock jump (NTP step,
+      // user change) must not end the 60s poll early or extend it. The
+      // value is in-memory only, never persisted or passed to an API
+      // that wants epoch ms. (The local `deadline` is used only by the
+      // while condition below — no other reader needs epoch ms.)
+      const deadline = mlMonotonicNow() + ML_HOST_START_BUDGET_MS;
       let blockedStreak = 0;
-      while (Date.now() < deadline) {
+      while (mlMonotonicNow() < deadline) {
         const state = await mlHostPingState();
         if (state === 'ready') {
           mlHostSlowStartExhaustions = 0;
@@ -311,7 +316,9 @@ let mlWorker = null;
 let mlWorkerReady = null; // Promise<Worker> once 'ml-ready' arrives
 // ML worker startup, measured (2026-11-26, item 6 — James: "measure it.
 // Or find a better way. start it from the beginning of the whole pipeline?").
-// mlWorkerStartedAt is when `new Worker(...)` ran; mlWorkerReadyResolved
+// mlWorkerStartedAt is when `new Worker(...)` ran, on the monotonic
+// clock (mlMonotonicNow, 2.4.39 L2-F2 — a wall jump must not fake a
+// hang or hide one); mlWorkerReadyResolved
 // is true once 'ml-ready' arrived. The per-call wait (ML_WORKER_WAIT_MS)
 // is unchanged at 5s — James rejected raising it to 10-15s. What changed
 // is that the wait now bounds only the WAIT, not the worker (see
@@ -465,13 +472,18 @@ export function ensureMlWorker() {
   // (its import hung) — kill it so the next call starts a fresh one.
   // Only applies while it is still not ready: a healthy worker that has
   // been running for 30s must never be killed here.
-  if (mlWorker && !mlWorkerReadyResolved && mlWorkerStartedAt && Date.now() - mlWorkerStartedAt > ML_WORKER_HUNG_MS) {
+  // (No mlWorkerStartedAt truthiness check here: a monotonic start
+  // can legitimately be 0 — worker created at realm start — and 0 is
+  // falsy, so `mlWorkerStartedAt &&` would never kill such a worker.
+  // mlWorker non-null already implies startedAt was assigned at
+  // creation: killMlWorker clears both together.)
+  if (mlWorker && !mlWorkerReadyResolved && mlMonotonicNow() - mlWorkerStartedAt > ML_WORKER_HUNG_MS) {
     killMlWorker();
   }
   if (!mlWorker) {
     const w = new Worker(chrome.runtime.getURL('src/background/ml-worker.js')); // classic worker
     mlWorker = w;
-    mlWorkerStartedAt = Date.now();
+    mlWorkerStartedAt = mlMonotonicNow();
     const startedAt = performance.now();
     // The shared ready promise: resolves when 'ml-ready' arrives, rejects
     // ONLY on a real worker error (onerror). It NEVER rejects on timeout —
@@ -564,7 +576,7 @@ async function runMlViaWorker(msg) {
     // errored (mlWorker cleared by its onerror handler) falls back at
     // once — there is nothing to wait for.
     if (mlWorker && !mlWorkerReadyResolved && mlWorkerReady) {
-      const remain = ML_WORKER_HUNG_MS - (Date.now() - mlWorkerStartedAt);
+      const remain = ML_WORKER_HUNG_MS - (mlMonotonicNow() - mlWorkerStartedAt);
       if (remain > 0) {
         try {
           w = await Promise.race([
@@ -892,7 +904,7 @@ export function setMlAlarmRecoveryHook(fn) {
 // so they can never mix frames.
 function mlMonotonicNow() {
   return (typeof performance !== 'undefined' && typeof performance.now === 'function')
-    ? performance.now() : Date.now();
+    ? performance.now() : /* wall-clock fallback — unsafe under clock jumps; only for realms without performance */ Date.now();
 }
 const ML_BRIDGE_QUEUE_TYPES = new Set([MSG.ML_ENSURE, MSG.ML_DETECT, MSG.ML_OCR, MSG.ML_INPAINT, MSG.ML_TRANSLATE, MSG.ML_RESET].filter(Boolean));
 let mlBridgeQueue = Promise.resolve();
