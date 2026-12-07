@@ -230,7 +230,8 @@ function inkProfiles(rgba, w, h, specs = [{}]) {
   const lumMean = sum / n;
   // 5th/95th percentile luminances from the histogram: robust to a few
   // outlier pixels (a SINGLE pixel — not a border — is <1% of a crop
-  // over 100 px; a 1px border is 2(w+h) pixels, so it CAN move the 1st
+  // over 100 px; a 1px border is 2w+2h-4 pixels — the 2(w+h) count
+  // double-counts the 4 corners — so it CAN move the 1st
   // percentile on a small crop — M1-F3, 2.4.39 — while a few JPEG-noise
   // pixels are far less), unlike the global extrema.
   const percentile = (q) => {
@@ -291,11 +292,48 @@ function inkProfile(rgba, w, h, threshold = 128, darkText = null, range = null) 
 // trusting the bars' 20px). The luminance stats are the crop's own and
 // identical across attempts, so they come from the first profile;
 // total is the larger side's count (only its truthiness is consumed).
-function mergeInkProfiles(a, b) {
+// Junction nick (union LOW): the element-wise max fuses a bar and an
+// abutting faint line into one band (a 20px bar + a 16px faint line
+// reads glyph 36 from the union, vs 16 retry-alone / 20 first-alone).
+// For each union band that strictly exceeds every overlapping side
+// band AND is formed by bands from different sides abutting (one ends
+// where the other starts, ±1px — not overlapping bands, which are
+// genuine shared ink), zero the junction-edge row of the longer
+// adjacent band, restoring the two side bands. A 3px band is never
+// nicked below MIN_BAND_PX: the nick is skipped when the longer band
+// is 3px or shorter.
+function nickAbutments(union, aFrac, bFrac) {
+  const uSpans = inkBandSpans(union, union.length);
+  const aSpans = inkBandSpans(aFrac, aFrac.length);
+  const bSpans = inkBandSpans(bFrac, bFrac.length);
+  for (const u of uSpans) {
+    const uEnd = u.start + u.len;
+    const covering = [];
+    for (const s of aSpans) if (s.start < uEnd && s.start + s.len > u.start) covering.push({ ...s, side: 'a' });
+    for (const s of bSpans) if (s.start < uEnd && s.start + s.len > u.start) covering.push({ ...s, side: 'b' });
+    covering.sort((x, y) => x.start - y.start);
+    if (!covering.length) continue;
+    const longest = Math.max(...covering.map(s => s.len));
+    if (u.len <= longest) continue; // the union band equals a side band
+    for (let i = 0; i + 1 < covering.length; i++) {
+      const s1 = covering[i], s2 = covering[i + 1];
+      if (s1.side === s2.side) continue;
+      const overlap = Math.min(s1.start + s1.len, s2.start + s2.len) - Math.max(s1.start, s2.start);
+      if (overlap < 0 || overlap > 1) continue; // a gap, or genuine shared ink
+      const longer = s1.len >= s2.len ? s1 : s2;
+      if (longer.len <= MIN_BAND_PX) continue;
+      const idx = longer === s1 ? s1.start + s1.len - 1 : s2.start;
+      union[idx] = 0;
+    }
+  }
+}
+export function mergeInkProfiles(a, b) {
   const rowFrac = new Float64Array(a.rowFrac.length);
   const colFrac = new Float64Array(a.colFrac.length);
   for (let i = 0; i < rowFrac.length; i++) rowFrac[i] = Math.max(a.rowFrac[i], b.rowFrac[i]);
   for (let i = 0; i < colFrac.length; i++) colFrac[i] = Math.max(a.colFrac[i], b.colFrac[i]);
+  nickAbutments(rowFrac, a.rowFrac, b.rowFrac);
+  nickAbutments(colFrac, a.colFrac, b.colFrac);
   return { ...a, rowFrac, colFrac, total: Math.max(a.total, b.total) };
 }
 
@@ -367,34 +405,60 @@ function axisGlyphPx(frac) {
 // M2-F4): the old rule discarded the whole axis measurement, so one big
 // mid-grey region (a 500px tone patch on a 900px axis) hid the faint text
 // bands beside it and the crop measured nothing at all. A measurement
-// whose bands are ALL dropped has no glyph (null), exactly as before.
+// whose bands are ALL dropped keeps the LARGEST band instead of measuring
+// nothing (2.4.40, M2-F4): in 2.4.38 the >50% distrust applied only to
+// retry acceptance and the first pass returned the band, so a crop whose
+// ONLY band exceeds 50% of its axis (a 70px title on a 120px crop, a
+// single 500px band on a 900px crop) measured its band — 2.4.39 measured
+// null. The kept band must stay below MAX_KEPT_BAND_FRAC of the axis: a
+// band spanning (nearly) the whole axis is a region, not a glyph, and
+// keeping it would make the first pass report a background region as a
+// glyph and — worse — suppress the retry that could read the faint text
+// beside it (M1-F4: a 60% black bar + white margin reads a 400px col
+// band; kept, w is non-null and no retry runs).
 // The per-band drop has one hole: a texture cut by a real line leaves
 // smaller spans that are still texture — a checkerboard cut by one
 // black line leaves a 100px span that then reads as a glyph (t237
 // l1-low-b: h=100 for a 10px line). So the axis is also discarded
-// whole when ink covers almost all of it: text lines always have gaps
-// (leading between lines, margins between columns), so ink on >= 85%
-// of an axis cannot be lines — it is a region or a texture, and no
-// band inside it is a glyph. A dense real text block stays well under
-// this (lines cover ~a third of the axis at normal leading), and the
-// M2-F4 tone case stays under it too (its tone patch is 56% of the
-// axis, the faint bands beside it a further ~13%).
+// whole when it has no real gap, or when ink covers almost all of it:
+// genuine text always has leading gaps between lines (or margins
+// between columns), so an axis whose longest sub-threshold run is
+// shorter than MIN_BAND_PX cannot hold lines — it is a region or a
+// texture, and no band inside it is a glyph (2.4.40, HIGH: the old
+// >= 85% inked-fraction cutoff sat just above normal leading — 71-83%
+// inked at pitch 1.2-1.4x glyph — so any pitch below ~1.18x glyph
+// tripped it and dense text measured null; the gap rule keeps dense
+// text whose leading gaps are >= 3px). The inked-fraction clause
+// stays, raised to 0.97: a texture cut by a line still inks ~99% of
+// its axis (the line itself is the only gap), so the gap rule alone
+// would keep its spans — the l1-low-b texture is 100% inked and stays
+// discarded — while dense text at 71-88% stays well clear of it. A
+// dense real text block stays well under the old cutoff's rationale,
+// and the M2-F4 tone case stays under it too (its tone patch is 56%
+// of the axis, the faint bands beside it a further ~13%).
 const MAX_GLYPH_BAND_FRAC = 0.5;
-const TEXTURE_COVERAGE = 0.85;
+const MAX_KEPT_BAND_FRAC = 0.85;
+const TEXTURE_COVERAGE = 0.97;
 function bandStats(frac) {
-  let inked = 0;
-  for (let i = 0; i < frac.length; i++) if (frac[i] > INK_BAND_THRESHOLD) inked++;
-  if (frac.length && inked / frac.length >= TEXTURE_COVERAGE) {
+  let inked = 0, longestGap = 0, gap = 0;
+  for (let i = 0; i < frac.length; i++) {
+    if (frac[i] > INK_BAND_THRESHOLD) { inked++; gap = 0; }
+    else if (++gap > longestGap) longestGap = gap;
+  }
+  if (frac.length && (inked / frac.length >= TEXTURE_COVERAGE || longestGap < MIN_BAND_PX)) {
     return { glyph: null, coverage: 0, maxFrac: 0, count: 0 };
   }
-  const bands = inkBands(frac, frac.length).filter(b => b <= MAX_GLYPH_BAND_FRAC * frac.length);
+  const rawBands = inkBands(frac, frac.length);
+  const bands = rawBands.filter(b => b <= MAX_GLYPH_BAND_FRAC * frac.length);
+  const kept = bands.length ? bands
+    : (rawBands.length && Math.max(...rawBands) < MAX_KEPT_BAND_FRAC * frac.length ? [Math.max(...rawBands)] : []);
   let total = 0, max = 0;
-  for (const b of bands) { total += b; if (b > max) max = b; }
+  for (const b of kept) { total += b; if (b > max) max = b; }
   return {
-    glyph: quantile(bands, 0.9),
+    glyph: quantile(kept, 0.9),
     coverage: frac.length ? total / frac.length : 0,
     maxFrac: frac.length ? max / frac.length : 0,
-    count: bands.length,
+    count: kept.length,
   };
 }
 
@@ -424,9 +488,12 @@ function bandStats(frac) {
 // faint text covering under 5% of the crop sits above the 5th
 // percentile, so the old 5th-percentile gate never opened for it and the
 // text was discarded entirely (M1, 2.4.38). A single dark pixel is under
-// 1% of any real crop, so it cannot move the 1st percentile either. The
-// fallback threshold's text end is the nearest cluster in the first
-// pass's direction when one exists (M1-F1, 2.4.39) — the 5th percentile
+// 1% of a crop over 100 px, so it cannot move the 1st percentile either —
+// on a crop of 100 px or fewer 1 px is >= 1% and CAN move it (M1-F3,
+// 2.4.40). The
+// fallback threshold's text end is the nearest text-like mass in the
+// first pass's direction — a cluster candidate, or a sub-cluster window
+// when that is nearer (M1-F1, 2.4.40) — the 5th percentile
 // cannot tell faint text from a dark element, so P5 is never trusted for
 // it — and its background end is the histogram mode, not the 95th
 // percentile (M1-F4). See fallbackThreshold. The old gate (>= 32 on the
@@ -491,6 +558,18 @@ const CLUSTER_MAX_CANDIDATES = 8;
 // threshold past a cluster midpoint counts the background region on the
 // far side as ink; the band keeps only the cluster's own pixels.
 const CLUSTER_BAND_HALF = 12;
+// Background anchor for fallbackThreshold: the histogram peak.
+// On an EXACT count tie the bin farther from 128 wins (M2-F6): the
+// more extreme bin is the more likely background — a near-mid-grey
+// peak is more likely ink or tone — and an exact tie is arbitrary
+// anyway. Limit: this breaks exact ties only. A NEAR-tie between
+// mid-range peaks (e.g. 100 vs 200, counts a few px apart) resolves
+// by count alone — the near-50/50 bright-preference below only
+// covers the extreme bins (0-32 / 223-255) — and a wrong anchor here
+// feeds fallbackThreshold's background end, so a mid-range near-tie
+// can still degenerate the fallback the way M1-F4 did. The
+// tail-derived attempts in measureCrop are the backstop: they do not
+// trust the mode alone.
 function modeBin(hist) {
   let bg = 0, best = -1;
   for (let b = 0; b < 256; b++) {
@@ -555,6 +634,62 @@ function tailEnd(hist, bg, step) {
   }
   return null;
 }
+// The top bin of the mass below the far extreme on one side of the
+// background (M1-F4, 2.4.40): scan inward from the far extreme, skip
+// the far peak itself (the background mass contiguous with the
+// extreme), then return the first bin below it where the cumulative
+// count reaches TAIL_MIN_PX. That is the top edge of the highest
+// non-background mass on that side — the faint text's top when the
+// mode is a dark element and the far extreme is the white background.
+// Null when no such mass sits on that side.
+function tailTopEnd(hist, bg, step) {
+  let b = step > 0 ? 255 : 0;
+  while (step > 0 ? b > bg : b < bg) {
+    if (hist[b] < TAIL_MIN_PX) break;
+    b -= step;
+  }
+  let cum = 0;
+  for (; step > 0 ? b > bg : b < bg; b -= step) {
+    cum += hist[b];
+    if (cum >= TAIL_MIN_PX) return b;
+  }
+  return null;
+}
+// The first bin from the far extreme inward holding at least
+// TAIL_MIN_PX pixels cumulatively (M1-F4, 2.4.40): the far end of the
+// histogram tail on one side of the background. Null when fewer than
+// TAIL_MIN_PX pixels sit on that side at all.
+function farTailEnd(hist, bg, step) {
+  let cum = 0;
+  const start = step > 0 ? 255 : 0;
+  for (let b = start; step > 0 ? b > bg : b < bg; b -= step) {
+    cum += hist[b];
+    if (cum >= TAIL_MIN_PX) return b;
+  }
+  return null;
+}
+// The centroid of the nearest 8-bin window holding at least TAIL_MIN_PX
+// pixels, scanning outward from the background in one direction (M1-F1,
+// 2.4.40): a diffuse faint tail holds too few pixels per window for a
+// cluster candidate, but its nearest window still holds a real mass of
+// text pixels. Same scan shape as clusterCandidates (start
+// FAINT_RANGE_MIN from the mode so the anti-aliased fringe hugging the
+// background is not mistaken for text, stride 4), only the floor is
+// TAIL_MIN_PX instead of the cluster floor. Null when no window on that
+// side holds that many pixels.
+function nearestWindowCentroid(hist, bg, step) {
+  for (let lo = bg + step * FAINT_RANGE_MIN; step < 0 ? lo >= 0 : lo <= 255; lo += step * CLUSTER_STRIDE) {
+    let total = 0, weighted = 0;
+    for (let k = 0; k < CLUSTER_WINDOW; k++) {
+      const b = lo + step * k;
+      if (b < 0 || b > 255) break;
+      total += hist[b];
+      weighted += b * hist[b];
+    }
+    if (total >= TAIL_MIN_PX) return Math.round(weighted / total);
+  }
+  return null;
+}
 // The percentile fallback's threshold (M1, reworked 2.4.39). The text
 // end is the nearest cluster in the first pass's direction when one
 // exists (M1-F1) — the 5th percentile cannot tell faint text from a
@@ -572,10 +707,32 @@ function fallbackThreshold(profiles, candidates) {
   const bg = modeBin(hist);
   const firstDark = lumMean >= 128;
   const dirCands = candidates.filter(c => (c.lum < bg) === firstDark);
+  // The text end is the NEAREST text-like mass in the first-pass
+  // direction, whether it holds a full cluster or only a sub-cluster
+  // window: the nearest in-direction candidate, or the nearest 8-bin
+  // window holding >= TAIL_MIN_PX pixels. A large dark element is a
+  // candidate (a 6% black bar holds far more than the cluster floor),
+  // so "no candidate exists" is the wrong test — in probe D the bar is
+  // the only candidate and the old code trusted it, measuring the bar
+  // (h=60) while the diffuse faint text, nearer the mode but below the
+  // cluster floor, was never read. The window scan finds the faint
+  // text at ~24 bins from the mode; the bar sits ~255 away. When the
+  // candidate is the nearer mass it still wins (a tie keeps it), so
+  // the plain-text, K, D2 and P2 cases are unchanged.
   let textEnd = null;
   if (dirCands.length) textEnd = dirCands[0].lum;
-  else if (firstDark) textEnd = lumP1;
-  else textEnd = tailEnd(hist, bg, 1) ?? lumP95;
+  const windowEnd = nearestWindowCentroid(hist, bg, firstDark ? -1 : 1);
+  if (windowEnd !== null && (textEnd === null || Math.abs(windowEnd - bg) < Math.abs(textEnd - bg))) {
+    textEnd = windowEnd;
+  }
+  if (textEnd === null) {
+    // No candidate and no window: the old percentile/tail fallback.
+    // lumP1 is 0 whenever a dark element covers > 1% of the crop, so
+    // it measures the dark element, not the faint text — but with no
+    // window at all there is no faint text to find either.
+    if (firstDark) textEnd = lumP1;
+    else textEnd = tailEnd(hist, bg, 1) ?? lumP95;
+  }
   if (textEnd === null || Math.abs(textEnd - bg) < FAINT_RANGE_MIN) {
     const tail = tailEnd(hist, bg, firstDark ? -1 : 1);
     if (tail === null || Math.abs(tail - bg) < FAINT_RANGE_MIN) return null;
@@ -644,6 +801,60 @@ function measureCrop(rgba, w, h) {
     for (let i = 0; i < arr.length; i++) if (arr[i] > m) m = arr[i];
     return m;
   };
+  // The bands bandStats keeps on this profile: bands <= 50% of the
+  // axis, or the largest band alone when all would be dropped and it
+  // is below 85% of the axis (see bandStats) — the density/ink tests
+  // below must judge the same bands bandStats kept, not the raw
+  // spans, or a dropped bar would condemn the faint text beside it.
+  const keptBandSpans = (frac) => {
+    const spans = inkBandSpans(frac, frac.length);
+    const kept = spans.filter(s => s.len <= MAX_GLYPH_BAND_FRAC * frac.length);
+    if (kept.length) return kept;
+    if (!spans.length) return [];
+    const largest = Math.max(...spans.map(s => s.len));
+    if (largest >= MAX_KEPT_BAND_FRAC * frac.length) return [];
+    return [spans.find(s => s.len === largest)];
+  };
+  // Longest run of consecutive entries holding >= 2 ink pixels
+  // (M2-F2): a glyph is at most about as wide as it is tall, so a
+  // lone band whose ink runs much wider than the band is thick is a
+  // rule, a dash, or a blob — not a line of glyphs. The >= 2px floor
+  // is the same noise floor as inkSpan: a single stray pixel must
+  // not extend a run. Density cannot separate them — a genuine
+  // single faint line covers 60% of its rows while a 50%-duty dashed
+  // rule covers 50% — and neither can the other axis's inked
+  // fraction: a 30px rule's columns are 100% inked, exactly like a
+  // dense line's. The run width can: the line's runs are its glyphs
+  // (6px on a 10px band, 29px on a 30px dense line, 2px on a 4px
+  // faint band), the rule's runs are its dashes (20px on a 4px band,
+  // 400px on a 30px band) or its whole width.
+  const maxInkRun = (frac, perpLen) => {
+    let best = 0, run = 0;
+    for (let i = 0; i < frac.length; i++) {
+      if (frac[i] * perpLen >= 2) { run++; if (run > best) best = run; }
+      else run = 0;
+    }
+    return best;
+  };
+  // Total ink pixels inside the kept bands (M1-F2).
+  const keptBandInk = (frac, axisLen) => {
+    let n = 0;
+    for (const s of keptBandSpans(frac)) {
+      for (let i = s.start; i < s.start + s.len; i++) n += frac[i] * axisLen;
+    }
+    return n;
+  };
+  // Extent, along the other axis, of the entries holding >= 2 ink
+  // pixels, as a fraction of that axis (M1-F2): a single stray pixel
+  // must not extend the span. A smudge spans a few percent; a text
+  // line spans most of the axis.
+  const inkSpan = (frac, perpLen) => {
+    let first = -1, last = -1;
+    for (let i = 0; i < frac.length; i++) {
+      if (frac[i] * perpLen >= 2) { if (first < 0) first = i; last = i; }
+    }
+    return first < 0 ? 0 : (last - first + 1) / frac.length;
+  };
   // Bands that are real text on one axis: a band whose rows/cols are
   // ~fully ink is a bar, a rule, or a background region, not a text
   // line — it must not inflate an attempt's band count. The percentile
@@ -659,6 +870,24 @@ function measureCrop(rgba, w, h) {
     }
     return n;
   };
+  // Total ink pixels inside the text bands on one axis (M2-F3/F5):
+  // the same spans textBands counts, weighted by their ink. Two
+  // attempts can tie on band count while reading very different
+  // amounts of text — a body dominates a caption by pixel mass — so
+  // the mass breaks the tie before the smaller-glyph rule. It must
+  // stay AFTER the band count: a thick title band holds more ink
+  // than the faint body beside it, and mass-before-bands would pick
+  // the title over the body.
+  const textBandMass = (frac, axisLen) => {
+    let n = 0;
+    for (const s of inkBandSpans(frac, frac.length)) {
+      let m = 0;
+      for (let i = s.start; i < s.start + s.len; i++) if (frac[i] > m) m = frac[i];
+      if (m >= 0.85) continue;
+      for (let i = s.start; i < s.start + s.len; i++) n += frac[i] * axisLen;
+    }
+    return n;
+  };
   const scoreOf = (m) => {
     const rowOk = m.row.glyph !== null && m.row.maxFrac <= MAX_GLYPH_BAND_FRAC;
     const colOk = m.col.glyph !== null && m.col.maxFrac <= MAX_GLYPH_BAND_FRAC;
@@ -668,28 +897,76 @@ function measureCrop(rgba, w, h) {
       bands: (rowOk ? textBands(m.profiles.rowFrac) : 0) + (colOk ? textBands(m.profiles.colFrac) : 0),
       fullSpan: (rowOk && maxFracOf(m.profiles.rowFrac) >= 0.85)
         || (colOk && maxFracOf(m.profiles.colFrac) >= 0.85),
+      mass: (rowOk ? textBandMass(m.profiles.rowFrac, m.profiles.colFrac.length) : 0)
+        + (colOk ? textBandMass(m.profiles.colFrac, m.profiles.rowFrac.length) : 0),
       glyph: glyphs.length ? Math.min(...glyphs) : Infinity,
       coverage: (rowOk ? m.row.coverage : 0) + (colOk ? m.col.coverage : 0),
     };
   };
-  const betterScore = (a, b) => a.axes !== b.axes ? a.axes > b.axes
-    : a.bands !== b.bands ? a.bands > b.bands
-    : a.fullSpan !== b.fullSpan ? !a.fullSpan
-    : a.glyph !== b.glyph ? a.glyph < b.glyph
-    : a.coverage > b.coverage;
-  // A retry axis counts only if it has 2-D text structure (M2-F2): at
-  // least two bands on its own axis, or at least one band on the other
-  // axis, or ink that does not fill its rows/cols. A lone full-width
-  // rule (one band on one axis, nothing on the other, rows ~fully ink)
-  // is not text — but a lone thin text line is, so fullness, not the
-  // band count alone, is what condemns the rule.
+  // Two masses within 25% of each other are a tie on mass — the
+  // smaller glyph decides, as before. A mass of 0 against a positive
+  // mass is not a tie: the attempt that reads text beats the one
+  // that reads only bars or background (P11's stripes hold 0
+  // text-band mass).
+  const MASS_TIE_RATIO = 1.25;
+  const massCmp = (a, b) => {
+    if (a === b) return 0;
+    const lo = Math.min(a, b), hi = Math.max(a, b);
+    if (lo === 0 || hi / lo >= MASS_TIE_RATIO) return a > b ? 1 : -1;
+    return 0;
+  };
+  const betterScore = (a, b) => {
+    if (a.axes !== b.axes) return a.axes > b.axes;
+    if (a.bands !== b.bands) return a.bands > b.bands;
+    if (a.fullSpan !== b.fullSpan) return !a.fullSpan;
+    const mc = massCmp(a.mass, b.mass);
+    if (mc !== 0) return mc > 0;
+    if (a.glyph !== b.glyph) return a.glyph < b.glyph;
+    return a.coverage > b.coverage;
+  };
+  // A lone band (one band on one axis, none on the other) is text
+  // only if its own ink says so (M1-F2 / M2-F2 / M2-F1 LOW). The old
+  // test — condemn a lone band only when its rows are ~fully ink —
+  // let every gapped or short rule through the escape hatch meant to
+  // save lone text lines, and let small contiguous smudges through
+  // too. A lone band is condemned when its ink runs along the other
+  // axis much wider than the band is thick (a rule, a dash, or a
+  // blob — a glyph is at most about as wide as it is tall), or when
+  // it has too little ink over too little of the axis (a tone
+  // fragment / small grey smudge: < max(180, 0.1% of the crop) ink
+  // pixels and < half the axis spanned). A dense single line whose
+  // glyph columns leave < 3px gaps needs no exception here: its
+  // column profile is 94% inked, so bandStats' texture discard wipes
+  // the whole column axis and no column band survives — but its ink
+  // runs are its glyphs (29px on a 30px band), so the run test keeps
+  // it, while a 30px rule's runs are its whole width (400px).
+  // Multi-band cases are exempt: they have bands on the other axis,
+  // so this test never applies.
+  const LONE_BAND_RUN_MULT = 2;
+  const LONE_BAND_MIN_INK = 180;
+  const LONE_BAND_MIN_INK_FRAC = 0.001;
+  const LONE_BAND_MIN_SPAN = 0.5;
+  const loneBandCondemned = (m, axis) => {
+    const a = axis === 'row' ? m.row : m.col;
+    const b = axis === 'row' ? m.col : m.row;
+    if (a.glyph === null || a.count >= 2 || b.count > 0) return false;
+    const aFrac = axis === 'row' ? m.profiles.rowFrac : m.profiles.colFrac;
+    const bFrac = axis === 'row' ? m.profiles.colFrac : m.profiles.rowFrac;
+    const axisLen = axis === 'row' ? m.profiles.colFrac.length : m.profiles.rowFrac.length;
+    const perpLen = axis === 'row' ? m.profiles.rowFrac.length : m.profiles.colFrac.length;
+    // Rule / dash / blob (M2-F2): the ink runs much wider than the
+    // band is thick.
+    const thickness = keptBandSpans(aFrac).reduce((t, s) => Math.max(t, s.len), 0);
+    if (maxInkRun(bFrac, perpLen) > LONE_BAND_RUN_MULT * thickness) return true;
+    // Smudge (M1-F2): too little ink over too little of the axis.
+    const cropPx = m.profiles.rowFrac.length * m.profiles.colFrac.length;
+    const minInk = Math.max(LONE_BAND_MIN_INK, Math.ceil(LONE_BAND_MIN_INK_FRAC * cropPx));
+    if (keptBandInk(aFrac, axisLen) < minInk && inkSpan(bFrac, perpLen) < LONE_BAND_MIN_SPAN) return true;
+    return false;
+  };
   const filterRetry = (m) => {
-    const rowFull = maxFracOf(m.profiles.rowFrac) >= 0.85;
-    const colFull = maxFracOf(m.profiles.colFrac) >= 0.85;
-    const row = m.row.glyph !== null && m.row.count < 2 && m.col.count === 0 && rowFull
-      ? { ...m.row, glyph: null } : m.row;
-    const col = m.col.glyph !== null && m.col.count < 2 && m.row.count === 0 && colFull
-      ? { ...m.col, glyph: null } : m.col;
+    const row = loneBandCondemned(m, 'row') ? { ...m.row, glyph: null } : m.row;
+    const col = loneBandCondemned(m, 'col') ? { ...m.col, glyph: null } : m.col;
     return { ...m, h: row.glyph, w: col.glyph, row, col };
   };
   let best = null, bestScore = null;
@@ -711,6 +988,51 @@ function measureCrop(rgba, w, h) {
     const hi = Math.min(255, cand.lum + CLUSTER_BAND_HALF);
     return { threshold: 128, darkText: null, range: [lo, hi] };
   });
+  // (M1-F4, 2.4.40) Two more scored attempts, so the fallback never
+  // has to trust the nearest cluster alone:
+  //  - the cluster-ignoring fallback: the tail end in the first-pass
+  //    direction against the mode (what fallbackThreshold returns when
+  //    no candidate exists). When the nearest candidate is a large
+  //    full-span element (a 40% black bar), this reads the faint text
+  //    beside it instead of the bar. It duplicates the fallback when
+  //    the fallback already took the window/tail end, and is scored
+  //    like any other attempt, so the duplicate is harmless.
+  //  - the tail-band attempt: ink read as the luminance band covering
+  //    the tail mass on either side of the mode (its near edge from
+  //    tailEnd, its far edge from tailTopEnd, widened by
+  //    CLUSTER_BAND_HALF, and kept below the far extreme so the
+  //    background peak itself never counts). When the mode itself is a
+  //    dark element (a 60% black bar), the tail mass between the bar
+  //    and the white background IS the faint text, and this band reads
+  //    it without the bar and without the white — which no half-line
+  //    threshold can do (any threshold below the faint also counts the
+  //    bar, any threshold above it counts the white). A threshold
+  //    between the tail's bottom edge and white was tried first: it
+  //    cuts a diffuse faint band (180-235) partway, fragments it, and
+  //    the fragments out-count the true bands. The dark-side mirror
+  //    is included by the same loop: its band likewise reads only the
+  //    tail mass (a 40% bar's faint text beside it), never the bar.
+  {
+    const { hist, lumMean } = first.profiles;
+    const firstDark = lumMean >= 128;
+    const tailTextEnd = tailEnd(hist, bg, firstDark ? -1 : 1);
+    if (tailTextEnd !== null && Math.abs(tailTextEnd - bg) >= FAINT_RANGE_MIN) {
+      retrySpecs.push({ threshold: (bg + tailTextEnd) / 2, darkText: tailTextEnd < bg, range: null });
+    }
+    for (const step of [1, -1]) {
+      const nearEdge = tailEnd(hist, bg, step);
+      const farEdge = tailTopEnd(hist, bg, step);
+      const farExtreme = farTailEnd(hist, bg, step);
+      if (nearEdge === null || farEdge === null) continue;
+      const top = Math.max(nearEdge, farEdge);
+      const lo = Math.max(0, Math.min(nearEdge, farEdge) - CLUSTER_BAND_HALF);
+      let hi = top + CLUSTER_BAND_HALF;
+      if (farExtreme !== null && farExtreme > top) hi = Math.min(hi, farExtreme - 1);
+      hi = Math.min(255, hi);
+      if (hi < lo) continue;
+      retrySpecs.push({ threshold: 128, darkText: null, range: [lo, hi] });
+    }
+  }
   {
     const fb = fallbackThreshold(first.profiles, candidates);
     if (fb) retrySpecs.push({ threshold: fb.threshold, darkText: fb.darkText, range: null });
@@ -726,19 +1048,25 @@ function measureCrop(rgba, w, h) {
   // coverage no longer rewards non-text ink.
   const rowOk = best.row.glyph !== null && best.row.maxFrac <= MAX_GLYPH_BAND_FRAC;
   const colOk = best.col.glyph !== null && best.col.maxFrac <= MAX_GLYPH_BAND_FRAC;
-  const mergeAxis = (f, b, otherOk, profFrac) => {
+  const mergeAxis = (f, b, otherOk, profFrac, otherProfFrac) => {
     const validF = f.glyph !== null && f.maxFrac <= MAX_GLYPH_BAND_FRAC;
     const validB = b.glyph !== null && b.maxFrac <= MAX_GLYPH_BAND_FRAC;
     if (validF && validB) return pickAxis(f, b);
     if (validB) {
-      if (otherOk || maxFracOf(profFrac) < 0.85) return b;
+      // A lone retry band counts only if its ink runs are glyph-wide
+      // (same test as filterRetry — see loneBandCondemned): the raw
+      // profile maximum is the wrong test here, because a band
+      // bandStats dropped still inflates it, and a 30px rule's other
+      // axis is 100% inked, exactly like a dense line's.
+      const thickness = keptBandSpans(profFrac).reduce((t, s) => Math.max(t, s.len), 0);
+      if (otherOk || maxInkRun(otherProfFrac, profFrac.length) <= LONE_BAND_RUN_MULT * thickness) return b;
       return { glyph: null, coverage: 0, maxFrac: 0, count: 0 };
     }
     if (validF) return f;
     return { glyph: null, coverage: 0, maxFrac: 0, count: 0 };
   };
-  const row = mergeAxis(first.row, best.row, colOk, best.profiles.rowFrac);
-  const col = mergeAxis(first.col, best.col, rowOk, best.profiles.colFrac);
+  const row = mergeAxis(first.row, best.row, colOk, best.profiles.rowFrac, best.profiles.colFrac);
+  const col = mergeAxis(first.col, best.col, rowOk, best.profiles.colFrac, best.profiles.rowFrac);
   const useRetry = row === best.row || col === best.col;
   // The profile handed down is the UNION of the first pass and the
   // winning retry (mergeInkProfiles): the retry's narrow band omits
@@ -915,26 +1243,68 @@ function editDistance(a, b) {
 // (e.g. B starts "the quick brown fox" while A ends "quick brown fox":
 // the "the" belongs before the match, so neither copy is safely droppable).
 //
-// LONG_APPROX_SEAM: an approx overlap at least this long is treated as
-// duplicated seam content by the length guard, not as distinct text. A
-// near-duplicate of 20+ chars at a seam — within 10% edits, so at most
-// 2 chars differ — is a sentence-length stretch read twice with OCR
-// noise: two distinct utterances essentially never share a 20-char
-// near-identical run at a seam. Short near-duplicates are different:
-// manga dialogue reuses short phrases, names and particles all the
-// time (the F3 case is 10 chars: two utterances differing in one
-// particle), so those discount only the join space. 20 is half the
-// 40-char seam window — above any plausible repeated phrase, below any
-// genuine sentence-length re-read — so both sides have margin (the
-// known cases are 10 and 40).
-const LONG_APPROX_SEAM = 20;
+// Fuzzy occurrences of a run in a haystack (L1-F3/R4): windows of the
+// run's length, edit distance at most the approxSeamDup tolerance for
+// that length (10%, at least 1), scanned non-overlapping — advance by
+// the run length after a match so one occurrence is never counted
+// twice. The length guard uses it to tell a re-read duplication (the
+// run occurs once in the first pass) from two distinct utterances
+// (it occurs twice, differing in a particle or a char).
+function countFuzzyOccurrences(needle, haystack) {
+  const k = needle.length;
+  if (!k || k > haystack.length) return 0;
+  const tol = Math.max(1, Math.floor(k / 10));
+  let count = 0, i = 0;
+  while (i + k <= haystack.length) {
+    if (editDistance(needle, haystack.slice(i, i + k)) <= tol) {
+      count++;
+      i += k;
+    } else {
+      i++;
+    }
+  }
+  return count;
+}
 function approxSeamDup(a, b) {
   const A = overlapNorm(a.slice(-40)), B = overlapNorm(b.slice(0, 40));
   const maxK = Math.min(A.length, B.length, 40);
   for (let k = maxK; k >= 8; k--) {
     if (editDistance(A.slice(-k), B.slice(0, k)) <= Math.max(1, Math.floor(k / 10))) return k;
   }
+  // A true overlap longer than the 40-char window misaligns the
+  // anchored windows by the excess, so the aligned loop never
+  // matches it (a 45-char overlap reads as 0). Slide the 40-char
+  // window along B: for shift s the window covers the overlap's last
+  // 40 chars when s is the excess, so a match at shift s is an
+  // overlap of 40 + s chars. Largest shift first, as in the aligned
+  // loop. Tolerance 4 is the k=40 tolerance (10% of the window).
+  const AN = overlapNorm(a), BN = overlapNorm(b);
+  const minLen = Math.min(AN.length, BN.length);
+  for (let s = minLen - 40; s >= 1; s--) {
+    if (editDistance(AN.slice(-40), BN.slice(s, s + 40)) <= 4) return 40 + s;
+  }
   return 0;
+}
+
+// Raw end index in s covering the first k normalised chars, for
+// k = 0..overlapNorm(s).length (L1-F1 LOW): overlapNorm collapses
+// each whitespace run to one space, so a normalised length is not a
+// raw length when a run sits inside the overlap — the exact splice
+// must cut B at the raw end of the matched normalised run, not n
+// raw chars in. (Assumes toUpperCase is length-preserving, as it is
+// for the Latin/CJK text the halves hold.)
+function normEndMap(s) {
+  const ends = [0];
+  let i = 0;
+  while (i < s.length) {
+    if (/\s/.test(s[i])) {
+      while (i < s.length && /\s/.test(s[i])) i++;
+    } else {
+      i++;
+    }
+    ends.push(i);
+  }
+  return ends;
 }
 
 // Join two chunk texts, dropping the run the overlapping crops read twice.
@@ -946,12 +1316,25 @@ function approxSeamDup(a, b) {
 // 0 when the exact overlap was removed (no duplication, no space added).
 // The guard discounts seamDup instead of counting duplicated chars as new
 // content — the old length-only guard rewarded exactly that inflation.
+// The exact splice compares NORMALISED lengths (L1-F1 LOW): it used to
+// compare equal-RAW-length slices, so a double space inside the overlap
+// defeated every n — the slices were cut one char out of alignment —
+// and the join kept both copies. Now the match is on the normalised
+// strings and the cut is at B's raw end for the matched run.
 export function stitchHalves(first, second) {
   const A = first.replace(/\s+$/, ''), B = second.replace(/^\s+/, '');
-  const max = Math.min(A.length, B.length, 40);
+  const AN = overlapNorm(A), BN = overlapNorm(B);
+  const endsB = normEndMap(B);
+  // No 40-char cap on the exact loop (L1-F1): the windows it
+  // compared were anchored at the ends, so for a true overlap above
+  // 40 they were misaligned by the excess and never matched — a
+  // 41-char overlap read as 40 (via the approx path's shift
+  // tolerance) and a 45-char one as 0. Comparing up to the full
+  // overlap costs O(N^2) char comparisons (~33k for N=256), fine.
+  const max = Math.min(AN.length, BN.length);
   for (let n = max; n >= 3; n--) {
-    if (overlapNorm(A.slice(-n)) === overlapNorm(B.slice(0, n))) {
-      return { text: A + B.slice(n), seamDup: 0 };
+    if (AN.slice(-n) === BN.slice(0, n)) {
+      return { text: A + B.slice(endsB[n]), seamDup: 0 };
     }
   }
   return { text: A + ' ' + B, seamDup: approxSeamDup(A, B) + 1 };
@@ -983,19 +1366,42 @@ export function seamOverlap(first, second) {
 // one. (The first version of this comparison ranked approx against
 // exact directly, and a rev approx 8 beat a fwd exact 6/4, flipping
 // short halves to the wrong order — R1/R2/R3.) So the reversed order
-// wins only in two cases: both orders splice exactly and rev's overlap
+// wins in three cases: both orders splice exactly and rev's overlap
 // is strictly longer (the L1-F1 probes: exact 14 vs 5, exact 34 vs 8),
 // or the detected order agrees not at all and the reversed order agrees
 // somehow, exact or approx (the old rule — and the F3 case, where fwd
-// has nothing and rev has an approx 10). A tie keeps the detected order.
+// has nothing and rev has an approx 10), or the kinds are mixed and
+// rev's approx overlap beats fwd's minimal exact one by a margin (see
+// MIXED_KIND_* below — the P-A case: one noisy char in the true 14-char
+// seam demotes it to approx, while a 5-char outer-end coincidence
+// stays exact). A tie keeps the detected order.
+// A much longer APPROX overlap beats a minimal EXACT one (L1-F1):
+// one noisy char in the true seam is the normal case (it is why
+// approxSeamDup exists), and a 3-5 char outer-end coincidence (common
+// sentence-enders like と言った。) is routine. So when the kinds are
+// mixed — exactly one side splices exactly — the reversed order wins
+// if its overlap is at least 8 chars, the detected order's is at most
+// 5, and the margin is at least 6. The margin is essential: the
+// c094e6a regressions were rev approx 8 beating fwd exact 6/4
+// (margins 2 and 4), so a bare "fwd <= 5 and rev >= 8" would re-flip
+// them. The P-A case has margin 9.
+const MIXED_KIND_MAX_EXACT = 5;
+const MIXED_KIND_MIN_APPROX = 8;
+const MIXED_KIND_MIN_MARGIN = 6;
 function chooseJoinOrder(first, second) {
   const fwd = stitchHalves(first, second);
   const rev = stitchHalves(second, first);
   const fwdOv = seamOverlapOf(first, second, fwd);
   const revOv = seamOverlapOf(second, first, rev);
   const bothExact = fwd.seamDup === 0 && rev.seamDup === 0;
-  if ((bothExact && revOv > fwdOv) || (fwdOv === 0 && revOv > 0)) return rev;
-  return fwd;
+  const mixedKind = (fwd.seamDup === 0) !== (rev.seamDup === 0);
+  const approxBeatsExact = mixedKind && fwdOv <= MIXED_KIND_MAX_EXACT
+    && revOv >= MIXED_KIND_MIN_APPROX && revOv - fwdOv >= MIXED_KIND_MIN_MARGIN;
+  // `flipped` tells the caller which order won: the length guard's
+  // needle is the run at the end of the CHOSEN first half, which is
+  // the second half when the order flipped.
+  if ((bothExact && revOv > fwdOv) || (fwdOv === 0 && revOv > 0) || approxBeatsExact) return { ...rev, flipped: true };
+  return { ...fwd, flipped: false };
 }
 
 // Fraction of `needle`'s 5-char runs (normalised) that appear in
@@ -1462,17 +1868,17 @@ export class BaberuOCR {
     // has no bands at the 128 threshold, which preSplitPlan treats as
     // "measure directly".
     const profiles = inkProfile(rgba, w, h);
-    const ax = stackAxisFor(rgba, w, h, effLang, axis, profiles).axis;
+    let ax = stackAxisFor(rgba, w, h, effLang, axis, profiles).axis;
     const len = ax === 'x' ? w : h;
     if (len < MIN_CHUNK_PX * 2) return plain; // too small to split usefully
     const [a, b] = splitHalves(rgba, w, h, ax);
     const [profA, profB] = childAxisProfiles(ax === 'x' ? profiles.colFrac : profiles.rowFrac, len);
     if (shouldAbort && shouldAbort()) throw new Error('cancelled');
-    const ra = await this.ocrChunked(a.rgba, a.w, a.h, { lang: effLang, axis: ax, shouldAbort, depth: depth + 1, axisProfile: profA });
+    let ra = await this.ocrChunked(a.rgba, a.w, a.h, { lang: effLang, axis: ax, shouldAbort, depth: depth + 1, axisProfile: profA });
     // (Item 21) Check again between halves: a run cancelled while the
     // first half was decoding must not pay for the second half.
     if (shouldAbort && shouldAbort()) throw new Error('cancelled');
-    const rb = await this.ocrChunked(b.rgba, b.w, b.h, { lang: effLang, axis: ax, shouldAbort, depth: depth + 1, axisProfile: profB });
+    let rb = await this.ocrChunked(b.rgba, b.w, b.h, { lang: effLang, axis: ax, shouldAbort, depth: depth + 1, axisProfile: profB });
     // (L1-F2) The JOIN ORDER for 'auto' comes from the halves' own text,
     // not the clipped first pass: detectBlockLang(first.text) misdetects
     // a kanji-only Japanese block as Chinese (its tail garbles past ~190
@@ -1483,6 +1889,37 @@ export class BaberuOCR {
     // decoding above, so only the ordering decision is re-detected here;
     // an explicit source language is the user's setting, not a guess.
     const orderLang = lang === 'auto' ? (detectBlockLang(ra.text + ' ' + rb.text) || 'ja') : effLang;
+    // (L1-F2, F7) The split AXIS still followed the first pass: when
+    // the ink projection is null the axis falls back to
+    // splitAxisFor(effLang), and effLang can misdetect (kanji-only
+    // Japanese as Chinese), so the children decode on the wrong axis
+    // even though the halves' own language is known by then. When the
+    // axis came from that fallback — not from ink projection, not
+    // forced — and the halves' language would split on the other axis,
+    // re-split there and re-decode both halves once. The re-split
+    // children get the new axis's profile slices from this node's
+    // profiles, and orderLang as their language, so they decode as
+    // the halves' language, not the misdetected one. One re-split
+    // only: the children get an explicit language, so their own
+    // ceiling path cannot re-split again. rightFirst, the join, and
+    // the guards below are then recomputed from the new halves (ax,
+    // ra, rb are rebound). The axis is splitAxisFor(orderLang)'s, not
+    // blindly the other one: a language change that prefers the same
+    // axis (zh-CN to ko) must not flip the split.
+    const proj = profiles.total ? profileDirection(profiles.rowFrac, profiles.colFrac, w, h) : null;
+    const axForOrder = splitAxisFor(w, h, orderLang, null).axis;
+    if (axis == null && lang === 'auto' && proj === null && axForOrder !== ax) {
+      const lenNew = axForOrder === 'x' ? w : h;
+      if (lenNew >= MIN_CHUNK_PX * 2) {
+        const [a2, b2] = splitHalves(rgba, w, h, axForOrder);
+        const [profA2, profB2] = childAxisProfiles(axForOrder === 'x' ? profiles.colFrac : profiles.rowFrac, lenNew);
+        if (shouldAbort && shouldAbort()) throw new Error('cancelled');
+        const ra2 = await this.ocrChunked(a2.rgba, a2.w, a2.h, { lang: orderLang, axis: axForOrder, shouldAbort, depth: depth + 1, axisProfile: profA2 });
+        if (shouldAbort && shouldAbort()) throw new Error('cancelled');
+        const rb2 = await this.ocrChunked(b2.rgba, b2.w, b2.h, { lang: orderLang, axis: axForOrder, shouldAbort, depth: depth + 1, axisProfile: profB2 });
+        ax = axForOrder; ra = ra2; rb = rb2;
+      }
+    }
     const rightFirst = ax === 'x' && orderLang === 'ja';
     // (L1, 2.4.38) The join order comes from language detection, which
     // can mis-order the halves — the same failure the pre-split path
@@ -1502,7 +1939,7 @@ export class BaberuOCR {
     // returned.
     const firstHalf = rightFirst ? rb.text : ra.text;
     const secondHalf = rightFirst ? ra.text : rb.text;
-    const { text, seamDup } = chooseJoinOrder(firstHalf, secondHalf);
+    const { text, seamDup, flipped } = chooseJoinOrder(firstHalf, secondHalf);
     // (Item 8) The split must EARN its place against the first pass — the
     // old length-only guard (split longer than first) rewarded the worst
     // failure mode: a hallucinated split is always longer, and a duplicated
@@ -1545,24 +1982,37 @@ export class BaberuOCR {
     // failures are never rescued.
     const halvesAgree = seamDup !== 1;
     const splitTrusted = (preservesFirst && preservesTail) || (!preservesFirst && halvesAgree && preservesTail);
-    // (L1-F3) The length check discounts only CERTAIN duplication: an
-    // exact splice duplicated nothing (seamDup 0), and no agreement
+    // (L1-F3/R4) The length check discounts only CERTAIN duplication:
+    // an exact splice duplicated nothing (seamDup 0), and no agreement
     // discounts just the added space (seamDup 1), as before. An
     // approximate agreement is uncertain — the seam chars may be real
     // distinct text (two utterances differing in one particle), not a
-    // duplicated seam — so a SHORT approx overlap discounts only the
-    // added space (1), not the whole approx overlap. Discounting all 11
-    // chars of a spurious approx agreement rejected a genuine split
-    // whose new content was smaller than the overlap. But a LONG approx
-    // overlap (>= LONG_APPROX_SEAM) is not distinct text: a 20+ char
-    // near-duplicate at a seam is the same stretch read twice with OCR
-    // noise, so the split adds no new content there and the whole
-    // seamDup is discounted — without this, a seam-duplicated split
-    // (40-char re-read, 1 char different) passes the guard on length
-    // alone (item 8c). halvesAgree above still uses seamDup
-    // unchanged, and the preserves checks still guard quality.
+    // duplicated seam — so the guard asks the first pass: does the
+    // overlapping run occur there once (a re-read duplication — the
+    // whole seamDup is discounted) or twice (two distinct utterances
+    // — only the added space is discounted)? The count is fuzzy, with
+    // the approxSeamDup tolerance, because the two utterances differ
+    // in a particle (the F3 case: へ vs に). This replaces the fixed
+    // 20-char cliff, which had no evidence behind it: a 19-char shared
+    // run between distinct utterances was accepted while the same text
+    // with a 20-char run was rejected, and the whole 11-39 range was
+    // unprobed. halvesAgree above still uses seamDup unchanged, and
+    // the preserves checks still guard quality.
     const approxLen = seamDup === 0 ? 0 : seamDup - 1;
-    const lengthSeamDup = seamDup === 0 ? 0 : (approxLen >= LONG_APPROX_SEAM ? seamDup : 1);
+    let lengthSeamDup;
+    if (seamDup === 0) lengthSeamDup = 0;
+    else if (approxLen === 0) lengthSeamDup = 1;
+    else {
+      // The run is the end of the CHOSEN first half — firstHalf is
+      // the detected order's, which is the second half when the order
+      // flipped (the F3 case: the detected first half is A3, the
+      // chosen first half is B3, and the run sits at B3's end).
+      const joinFirst = flipped ? secondHalf : firstHalf;
+      const needle = overlapNorm(joinFirst.replace(/\s+$/, '')).slice(-approxLen);
+      const occursTwice = needle.length === approxLen
+        && countFuzzyOccurrences(needle, overlapNorm(first.text)) >= 2;
+      lengthSeamDup = occursTwice ? 1 : seamDup;
+    }
     if (text.length - lengthSeamDup <= first.text.length || !splitTrusted || hasRepeatLoop(text)) return plain;
     // 'limit' means some piece ran into the MAX_NEW_TOKENS safety cap without
     // EOS — a degenerate (looping) output, worth flagging in the panel.
