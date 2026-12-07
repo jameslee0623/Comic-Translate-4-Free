@@ -1210,6 +1210,18 @@ function approxSeamDup(a, b) {
   for (let k = maxK; k >= 8; k--) {
     if (editDistance(A.slice(-k), B.slice(0, k)) <= Math.max(1, Math.floor(k / 10))) return k;
   }
+  // A true overlap longer than the 40-char window misaligns the
+  // anchored windows by the excess, so the aligned loop never
+  // matches it (a 45-char overlap reads as 0). Slide the 40-char
+  // window along B: for shift s the window covers the overlap's last
+  // 40 chars when s is the excess, so a match at shift s is an
+  // overlap of 40 + s chars. Largest shift first, as in the aligned
+  // loop. Tolerance 4 is the k=40 tolerance (10% of the window).
+  const AN = overlapNorm(a), BN = overlapNorm(b);
+  const minLen = Math.min(AN.length, BN.length);
+  for (let s = minLen - 40; s >= 1; s--) {
+    if (editDistance(AN.slice(-40), BN.slice(s, s + 40)) <= 4) return 40 + s;
+  }
   return 0;
 }
 
@@ -1252,7 +1264,13 @@ export function stitchHalves(first, second) {
   const A = first.replace(/\s+$/, ''), B = second.replace(/^\s+/, '');
   const AN = overlapNorm(A), BN = overlapNorm(B);
   const endsB = normEndMap(B);
-  const max = Math.min(AN.length, BN.length, 40);
+  // No 40-char cap on the exact loop (L1-F1): the windows it
+  // compared were anchored at the ends, so for a true overlap above
+  // 40 they were misaligned by the excess and never matched — a
+  // 41-char overlap read as 40 (via the approx path's shift
+  // tolerance) and a 45-char one as 0. Comparing up to the full
+  // overlap costs O(N^2) char comparisons (~33k for N=256), fine.
+  const max = Math.min(AN.length, BN.length);
   for (let n = max; n >= 3; n--) {
     if (AN.slice(-n) === BN.slice(0, n)) {
       return { text: A + B.slice(endsB[n]), seamDup: 0 };
