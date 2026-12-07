@@ -1130,8 +1130,10 @@ export class BaberuOCR {
     // else on y). Undetectable -> 'ja', the old default. This decode is a
     // genuine ~254-char read, not filler, so detecting from it is sound.
     const effLang = lang === 'auto' ? (detectBlockLang(first.text) || 'ja') : lang;
-    // rightFirst is exactly what stackAxisFor returned in every branch:
-    // only an x-split of Japanese reads right-to-left.
+    // The split AXIS comes from stackAxisFor (see below); the join order
+    // (rightFirst) is decided after the children decode, from the halves'
+    // own text — not from effLang (L1-F2). Only an x-split of Japanese
+    // reads right-to-left.
     // One ink scan serves the axis decision and both children: the
     // children inherit this node's profile slices along the split axis
     // (the pre-split path already did this; the ceiling path did a fresh
@@ -1140,7 +1142,6 @@ export class BaberuOCR {
     // "measure directly".
     const profiles = inkProfiles(rgba, w, h);
     const ax = stackAxisFor(rgba, w, h, effLang, axis, profiles).axis;
-    const rightFirst = ax === 'x' && effLang === 'ja';
     const len = ax === 'x' ? w : h;
     if (len < MIN_CHUNK_PX * 2) return plain; // too small to split usefully
     const [a, b] = splitHalves(rgba, w, h, ax);
@@ -1151,6 +1152,17 @@ export class BaberuOCR {
     // first half was decoding must not pay for the second half.
     if (shouldAbort && shouldAbort()) throw new Error('cancelled');
     const rb = await this.ocrChunked(b.rgba, b.w, b.h, { lang: effLang, axis: ax, shouldAbort, depth: depth + 1, axisProfile: profB });
+    // (L1-F2) The JOIN ORDER for 'auto' comes from the halves' own text,
+    // not the clipped first pass: detectBlockLang(first.text) misdetects
+    // a kanji-only Japanese block as Chinese (its tail garbles past ~190
+    // chars), while the halves' re-read carries the kana that identifies
+    // it as Japanese — the pre-split path already detects from the halves,
+    // so the same crop ordered differently per path whenever both orders
+    // agreed or neither did. effLang still feeds child
+    // decoding above, so only the ordering decision is re-detected here;
+    // an explicit source language is the user's setting, not a guess.
+    const orderLang = lang === 'auto' ? (detectBlockLang(ra.text + ' ' + rb.text) || 'ja') : effLang;
+    const rightFirst = ax === 'x' && orderLang === 'ja';
     // (L1, 2.4.38) The join order comes from language detection, which
     // can mis-order the halves — the same failure the pre-split path
     // already guards with the both-orders seam check (H4-LOW-2): a
