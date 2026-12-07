@@ -654,6 +654,24 @@ export function stitchHalves(first, second) {
   return { text: A + ' ' + B, seamDup: approxSeamDup(A, B) + 1 };
 }
 
+// Strength of the seam agreement stitchHalves found, in chars. An exact
+// splice reports seamDup 0 for ANY overlap >= 3 chars without its length,
+// so the length is recovered as lenA + lenB - text.length (the exact path
+// adds no space and drops exactly the overlapped chars); an approximate
+// agreement is seamDup - 1 (0 when the halves share nothing). Comparing
+// strengths — not just presence — is what lets a genuine seam beat a short
+// spurious coincidence in the detected order (L1-F1).
+function seamOverlapOf(first, second, stitched) {
+  if (stitched.seamDup === 0) {
+    const A = first.replace(/\s+$/, ''), B = second.replace(/^\s+/, '');
+    return A.length + B.length - stitched.text.length;
+  }
+  return stitched.seamDup - 1;
+}
+export function seamOverlap(first, second) {
+  return seamOverlapOf(first, second, stitchHalves(first, second));
+}
+
 // Fraction of `needle`'s 5-char runs (normalised) that appear in
 // `haystack`. A genuine re-read of the same crop agrees with the first
 // pass on most 5-char runs — only OCR noise differs — while an unrelated
@@ -1021,16 +1039,21 @@ export class BaberuOCR {
         // as Chinese joins left-to-right instead of right-to-left, so
         // the compared ends are the outer ends, not the seam, and a
         // genuine split is rejected. Try both orders and use the one
-        // that agrees at the seam — the detected order when it agrees,
-        // the reversed order when only it does. When neither agrees the
-        // detected order stands (the guard below decides), so an
-        // exemption (clipped half, empty seam band) never flips the
-        // reading order. A fluent hallucination whose seam happens to
-        // continue plausibly still passes: no seam signal distinguishes
-        // it from genuine text, so that part is not fixable here.
+        // with the stronger seam agreement — the detected order on a
+        // tie, the reversed order when its overlap strictly exceeds
+        // the detected order's. The old rule only consulted the
+        // reversed order when the detected order agreed not at all, so
+        // a short spurious agreement (a 3-char outer-end coincidence)
+        // suppressed a genuine seam in the other order (L1-F1). When
+        // neither agrees the detected order stands (the guard below
+        // decides), so an exemption (clipped half, empty seam band)
+        // never flips the reading order. A fluent hallucination whose
+        // seam happens to continue plausibly still passes: no seam
+        // signal distinguishes it from genuine text, so that part is
+        // not fixable here.
         const fwd = stitchHalves(firstHalf, secondHalf);
         const rev = stitchHalves(secondHalf, firstHalf);
-        const { text, seamDup } = (fwd.seamDup === 1 && rev.seamDup !== 1) ? rev : fwd;
+        const { text, seamDup } = seamOverlapOf(secondHalf, firstHalf, rev) > seamOverlapOf(firstHalf, secondHalf, fwd) ? rev : fwd;
         // (Item 8, pre-split guard) The pre-split path is where the
         // decoder is most likely to hallucinate (glyphs too small to
         // read), so it gets the same quality checks as the ceiling
@@ -1134,18 +1157,21 @@ export class BaberuOCR {
     // kanji-only Japanese block misdetected as Chinese joins an
     // x-split left-to-right instead of right-to-left, so the compared
     // ends are the outer ends, not the seam, and a genuine split is
-    // kept in the wrong order. Try both orders and use the one that
-    // agrees at the seam — the detected order when it agrees, the
-    // reversed order when only it does. When neither agrees the
-    // detected order stands, so a no-agreement case never flips the
-    // reading order. The seamDup below is the chosen order's, so the
-    // Item 8 guard and the L2-M2 halves-agree rescue judge the join
-    // that is actually returned.
+    // kept in the wrong order. Try both orders and use the one with
+    // the stronger seam agreement — the detected order on a tie, the
+    // reversed order when its overlap strictly exceeds the detected
+    // order's (L1-F1: the old "flip only when the detected order
+    // agrees not at all" rule let a short spurious agreement suppress
+    // a genuine seam). When neither agrees the detected order stands,
+    // so a no-agreement case never flips the reading order. The
+    // seamDup below is the chosen order's, so the Item 8 guard and
+    // the L2-M2 halves-agree rescue judge the join that is actually
+    // returned.
     const firstHalf = rightFirst ? rb.text : ra.text;
     const secondHalf = rightFirst ? ra.text : rb.text;
     const fwd = stitchHalves(firstHalf, secondHalf);
     const rev = stitchHalves(secondHalf, firstHalf);
-    const { text, seamDup } = (fwd.seamDup === 1 && rev.seamDup !== 1) ? rev : fwd;
+    const { text, seamDup } = seamOverlapOf(secondHalf, firstHalf, rev) > seamOverlapOf(firstHalf, secondHalf, fwd) ? rev : fwd;
     // (Item 8) The split must EARN its place against the first pass — the
     // old length-only guard (split longer than first) rewarded the worst
     // failure mode: a hallucinated split is always longer, and a duplicated
