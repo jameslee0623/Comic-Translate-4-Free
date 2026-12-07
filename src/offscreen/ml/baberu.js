@@ -195,14 +195,27 @@ function splitAxisFor(w, h, lang, forced) {
 // callers can derive that re-measure without another scan. lumMin/lumMax
 // are still reported (global extrema, for the record) but must not drive
 // the threshold.
-// `inkRange` (optional [lo, hi]) replaces the half-line threshold with a
-// luminance BAND: only pixels whose luminance falls inside the band
-// count as ink (2.4.39, M2-F1/F3). A half-line threshold past a cluster
-// midpoint counts everything on the far side of the cluster as ink — the
-// white margin past a grey-paper cluster, the tone past a faint cluster —
-// which is exactly the flipped-polarity failure; the band keeps only
-// pixels near the cluster's own luminance.
-function inkProfiles(rgba, w, h, inkThreshold = 128, darkText = null, inkRange = null) {
+// One ink profile per spec, from ONE shared scan: the histogram/mean
+// pass and the pixel pass run once however many specs there are — the
+// specs differ only in the ink predicate, so each pixel's luminance is
+// computed once and tested against every predicate. A spec is
+// { threshold, darkText, range } with the old defaults (128, null,
+// null); `range` (optional [lo, hi]) replaces the half-line threshold
+// with a luminance BAND: only pixels whose luminance falls inside the
+// band count as ink (2.4.39, M2-F1/F3). A half-line threshold past a
+// cluster midpoint counts everything on the far side of the cluster as
+// ink — the white margin past a grey-paper cluster, the tone past a
+// faint cluster — which is exactly the flipped-polarity failure; the
+// band keeps only pixels near the cluster's own luminance. The
+// histogram and luminance stats are the crop's own, so they are shared
+// (one object) across the returned profiles; each profile has its own
+// rowFrac/colFrac/total/darkText. The faint-text retry in measureCrop
+// scores one attempt per cluster candidate plus the percentile
+// fallback, and each attempt used to cost its own full scan (a faint
+// depth-2 tree cost 3 scans for 1 + 1 candidate + 1 fallback); now the
+// whole retry is one call here, so the tree costs 2 (R5).
+function inkProfiles(rgba, w, h, specs = [{}]) {
+  if (!specs.length) return [];
   // Mean luminance first, to decide which polarity is the text.
   let sum = 0, lumMin = 255, lumMax = 0;
   const hist = new Uint32Array(256);
@@ -230,23 +243,42 @@ function inkProfiles(rgba, w, h, inkThreshold = 128, darkText = null, inkRange =
     return 255;
   };
   const lumP1 = percentile(0.01), lumP5 = percentile(0.05), lumP95 = percentile(0.95);
-  if (darkText === null) darkText = lumMean >= 128;
-  const rowFrac = new Float64Array(h);
-  const colFrac = new Float64Array(w);
-  let total = 0;
+  // One resolved predicate per spec (darkText null means "from the
+  // crop's mean", as before) and one output profile per spec.
+  const resolved = specs.map(s => ({
+    darkText: s.darkText ?? null,
+    threshold: s.threshold ?? 128,
+    range: s.range ?? null,
+  }));
+  for (const r of resolved) if (r.darkText === null) r.darkText = lumMean >= 128;
+  const outs = resolved.map(r => ({
+    rowFrac: new Float64Array(h), colFrac: new Float64Array(w),
+    darkText: r.darkText, total: 0,
+    lumMin, lumMax, lumMean, lumP1, lumP5, lumP95, hist,
+  }));
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
       const i = (y * w + x) * 4;
       const lum = (rgba[i] + rgba[i + 1] + rgba[i + 2]) / 3;
-      const ink = inkRange
-        ? (lum >= inkRange[0] && lum <= inkRange[1])
-        : (darkText ? lum < inkThreshold : lum >= inkThreshold);
-      if (ink) { rowFrac[y]++; colFrac[x]++; total++; }
+      for (let k = 0; k < resolved.length; k++) {
+        const r = resolved[k];
+        const ink = r.range
+          ? (lum >= r.range[0] && lum <= r.range[1])
+          : (r.darkText ? lum < r.threshold : lum >= r.threshold);
+        if (ink) { outs[k].rowFrac[y]++; outs[k].colFrac[x]++; outs[k].total++; }
+      }
     }
   }
-  for (let y = 0; y < h; y++) rowFrac[y] /= w;
-  for (let x = 0; x < w; x++) colFrac[x] /= h;
-  return { rowFrac, colFrac, darkText, total, lumMin, lumMax, lumMean, lumP1, lumP5, lumP95, hist };
+  for (const o of outs) {
+    for (let y = 0; y < h; y++) o.rowFrac[y] /= w;
+    for (let x = 0; x < w; x++) o.colFrac[x] /= h;
+  }
+  return outs;
+}
+
+// Single-profile convenience over inkProfiles (one scan, one profile).
+function inkProfile(rgba, w, h, threshold = 128, darkText = null, range = null) {
+  return inkProfiles(rgba, w, h, [{ threshold, darkText, range }])[0];
 }
 
 const varOf = (arr, m) => {
@@ -542,7 +574,7 @@ function measureCrop(rgba, w, h) {
     if (validA) return a;
     return { glyph: null, coverage: 0, maxFrac: 0, count: 0 };
   };
-  const first = read(inkProfiles(rgba, w, h));
+  const first = read(inkProfile(rgba, w, h));
   const sparse = first.row.coverage < SPARSE_BAND_COVERAGE || first.col.coverage < SPARSE_BAND_COVERAGE;
   const needRetry = first.h === null || first.w === null || sparse;
   // The cluster opens the gate too: faint text under 1% of the crop
@@ -637,15 +669,18 @@ function measureCrop(rgba, w, h) {
   // more scored attempt, not the default the cluster overrides
   // (M2-F5): it wins only if its bands score better than every cluster
   // attempt, and it is the only attempt when no cluster exists.
-  for (const cand of candidates) {
+  // All attempts share ONE inkProfiles call (R5): they differ only in
+  // the ink predicate, so one scan serves the whole retry.
+  const retrySpecs = candidates.map(cand => {
     const lo = Math.max(0, cand.lum - CLUSTER_BAND_HALF);
     const hi = Math.min(255, cand.lum + CLUSTER_BAND_HALF);
-    consider(read(inkProfiles(rgba, w, h, 128, null, [lo, hi])));
-  }
+    return { threshold: 128, darkText: null, range: [lo, hi] };
+  });
   {
     const fb = fallbackThreshold(first.profiles, candidates);
-    if (fb) consider(read(inkProfiles(rgba, w, h, fb.threshold, fb.darkText)));
+    if (fb) retrySpecs.push({ threshold: fb.threshold, darkText: fb.darkText, range: null });
   }
+  for (const profile of inkProfiles(rgba, w, h, retrySpecs)) consider(read(profile));
   if (!best) return first;
   // Merge per axis. Where the first pass measured nothing, a retry axis
   // is trusted only if it reads text structure: bands on the other axis
@@ -705,7 +740,7 @@ export function estimateGlyphPx(rgba, w, h) {
 // Ink is dark-on-light or light-on-dark depending on the crop's mean
 // luminance, so inverted text still works.
 function projectionAxis(rgba, w, h) {
-  const { rowFrac, colFrac, total } = inkProfiles(rgba, w, h);
+  const { rowFrac, colFrac, total } = inkProfile(rgba, w, h);
   if (total === 0) return null;
   return profileDirection(rowFrac, colFrac, w, h);
 }
@@ -1384,7 +1419,7 @@ export class BaberuOCR {
     // scan per node). A faint child still re-measures itself — its slice
     // has no bands at the 128 threshold, which preSplitPlan treats as
     // "measure directly".
-    const profiles = inkProfiles(rgba, w, h);
+    const profiles = inkProfile(rgba, w, h);
     const ax = stackAxisFor(rgba, w, h, effLang, axis, profiles).axis;
     const len = ax === 'x' ? w : h;
     if (len < MIN_CHUNK_PX * 2) return plain; // too small to split usefully
