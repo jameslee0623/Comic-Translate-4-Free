@@ -2466,6 +2466,42 @@ function feedModelDownloadProgress(fileId, loaded) {
 try {
   if (typeof globalThis !== 'undefined') globalThis.__ctModelProgress = feedModelDownloadProgress;
 } catch { /* hook is best-effort; the MODEL_PROGRESS message path still works on Chrome */ }
+// 2.4.40 M3-F1: completion/error hooks for Firefox. The progress hook
+// above (2.4.39 M3-F1) only fires while bytes arrive: announce({done})
+// and announce({error}) in offscreen.js are sendMessage-only, so on
+// Firefox the SW's MODEL_PROGRESS branch never sees a download end and
+// modelByteProgress / modelDownloadErrors linger after a hook-only
+// download completes. The sweeps that would clean them (waitForModels,
+// modelWatchdogTick) both early-return when nothing is missing, so
+// cleanup only happened if a later iteration ran while another file was
+// still missing, or on SW restart. The concrete harm: a stale permanent
+// error (e.g. SHA-twice) recorded before a later successful attempt
+// made downloadAllMissingModels mark the file gave-up and skip it if
+// the user deleted the model and re-downloaded in the same SW lifetime.
+// The done hook deletes both maps (mirroring the MODEL_PROGRESS branch's
+// `if (msg.done)` arm); the error hook records the failure (mirroring
+// the branch's error arm, including the 15-min-timeout case, where the
+// trigger deliberately does NOT record an error). The trigger's own
+// promise handlers still own the in-flight mark — these hooks only
+// touch the byte/error maps, so a hook firing and a trigger handler
+// firing for the same file are idempotent deletes / same-text records
+// (recordModelDownloadError logs a distinct text once). Best-effort,
+// like the progress hook: a hook failure must never break the pipeline.
+function feedModelDownloadDone(fileId) {
+  if (!fileId) return;
+  modelByteProgress.delete(fileId);
+  modelDownloadErrors.delete(fileId);
+}
+function feedModelDownloadError(fileId, err) {
+  if (!fileId) return;
+  recordModelDownloadError(fileId, err);
+}
+try {
+  if (typeof globalThis !== 'undefined') {
+    globalThis.__ctModelDone = feedModelDownloadDone;
+    globalThis.__ctModelError = feedModelDownloadError;
+  }
+} catch { /* hooks are best-effort; the MODEL_PROGRESS message path still works on Chrome */ }
 async function restoreModelDownloadInflight() {
   try {
     const saved = await chrome.storage.local.get(MODEL_DL_INFLIGHT_KEY);
@@ -2536,7 +2572,17 @@ function triggerModelDownload(fileId) {
     () => callMl({ type: MSG.ML_DOWNLOAD, fileId }),
     (e) => { modelDownloadInflight.delete(fileId); persistModelDownloadInflight(); throw e; },
   );
-  p.then(() => { modelDownloadInflight.delete(fileId); persistModelDownloadInflight(); }, (e) => {
+  p.then(() => {
+    modelDownloadInflight.delete(fileId);
+    // 2.4.40 M3-F1 (minimum alternative, alongside the done hook
+    // above): a successful attempt clears the byte/error maps too, so
+    // a stale error from an earlier attempt cannot survive into a
+    // later re-download in this SW lifetime. Idempotent with the done
+    // hook and with the MODEL_PROGRESS branch's done arm.
+    modelByteProgress.delete(fileId);
+    modelDownloadErrors.delete(fileId);
+    persistModelDownloadInflight();
+  }, (e) => {
     // 2.3.4: a hard failure (the worker replied with an error) means the
     // download is really dead — clear the mark at once so the next run
     // start or watchdog tick restarts it immediately. The old code only
