@@ -521,6 +521,18 @@ const CLUSTER_MAX_CANDIDATES = 8;
 // threshold past a cluster midpoint counts the background region on the
 // far side as ink; the band keeps only the cluster's own pixels.
 const CLUSTER_BAND_HALF = 12;
+// Background anchor for fallbackThreshold: the histogram peak.
+// On an EXACT count tie the bin farther from 128 wins (M2-F6): the
+// more extreme bin is the more likely background — a near-mid-grey
+// peak is more likely ink or tone — and an exact tie is arbitrary
+// anyway. Limit: this breaks exact ties only. A NEAR-tie between
+// mid-range peaks (e.g. 100 vs 200, counts a few px apart) resolves
+// by count alone — the near-50/50 bright-preference below only
+// covers the extreme bins (0-32 / 223-255) — and a wrong anchor here
+// feeds fallbackThreshold's background end, so a mid-range near-tie
+// can still degenerate the fallback the way M1-F4 did. The
+// tail-derived attempts in measureCrop are the backstop: they do not
+// trust the mode alone.
 function modeBin(hist) {
   let bg = 0, best = -1;
   for (let b = 0; b < 256; b++) {
