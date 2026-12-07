@@ -230,7 +230,8 @@ function inkProfiles(rgba, w, h, specs = [{}]) {
   const lumMean = sum / n;
   // 5th/95th percentile luminances from the histogram: robust to a few
   // outlier pixels (a SINGLE pixel — not a border — is <1% of a crop
-  // over 100 px; a 1px border is 2(w+h) pixels, so it CAN move the 1st
+  // over 100 px; a 1px border is 2w+2h-4 pixels — the 2(w+h) count
+  // double-counts the 4 corners — so it CAN move the 1st
   // percentile on a small crop — M1-F3, 2.4.39 — while a few JPEG-noise
   // pixels are far less), unlike the global extrema.
   const percentile = (q) => {
@@ -450,7 +451,9 @@ function bandStats(frac) {
 // faint text covering under 5% of the crop sits above the 5th
 // percentile, so the old 5th-percentile gate never opened for it and the
 // text was discarded entirely (M1, 2.4.38). A single dark pixel is under
-// 1% of any real crop, so it cannot move the 1st percentile either. The
+// 1% of a crop over 100 px, so it cannot move the 1st percentile either —
+// on a crop of 100 px or fewer 1 px is >= 1% and CAN move it (M1-F3,
+// 2.4.40). The
 // fallback threshold's text end is the nearest text-like mass in the
 // first pass's direction — a cluster candidate, or a sub-cluster window
 // when that is nearer (M1-F1, 2.4.40) — the 5th percentile
