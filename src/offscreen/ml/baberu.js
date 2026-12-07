@@ -187,10 +187,11 @@ function splitAxisFor(w, h, lang, forced) {
 // `inkThreshold` (default 128) is the luminance cut for ink; `darkText`
 // (default: mean luminance >= 128) says which side of it is the text.
 // Both are overridable for the faint-text re-measure in measureCrop,
-// which derives them from the crop's own luminance PERCENTILES (5th/95th),
-// not its global min/max: a single black pixel anywhere in the crop would
-// otherwise drag the midpoint to ~127.5 and the faint text would never
-// count as ink. The percentiles (lumP5/lumP95) and mean are reported so
+// which derives them from the crop's own luminance PERCENTILES (1st/5th
+// /95th) and its HISTOGRAM, not its global min/max: a single black
+// pixel anywhere in the crop would otherwise drag the midpoint to
+// ~127.5 and the faint text would never count as ink. The percentiles
+// (lumP1/lumP5/lumP95), the histogram, and the mean are reported so
 // callers can derive that re-measure without another scan. lumMin/lumMax
 // are still reported (global extrema, for the record) but must not drive
 // the threshold.
@@ -219,7 +220,7 @@ function inkProfiles(rgba, w, h, inkThreshold = 128, darkText = null) {
     }
     return 255;
   };
-  const lumP5 = percentile(0.05), lumP95 = percentile(0.95);
+  const lumP1 = percentile(0.01), lumP5 = percentile(0.05), lumP95 = percentile(0.95);
   if (darkText === null) darkText = lumMean >= 128;
   const rowFrac = new Float64Array(h);
   const colFrac = new Float64Array(w);
@@ -234,7 +235,7 @@ function inkProfiles(rgba, w, h, inkThreshold = 128, darkText = null) {
   }
   for (let y = 0; y < h; y++) rowFrac[y] /= w;
   for (let x = 0; x < w; x++) colFrac[x] /= h;
-  return { rowFrac, colFrac, darkText, total, lumMin, lumMax, lumMean, lumP5, lumP95 };
+  return { rowFrac, colFrac, darkText, total, lumMin, lumMax, lumMean, lumP1, lumP5, lumP95, hist };
 }
 
 const varOf = (arr, m) => {
@@ -318,20 +319,32 @@ function bandStats(frac) {
 // so no bands are measurable and the old code silently fell back to the
 // min-side rule — a 400x900 faint crop never split and returned filler.
 // When either axis has no bands, re-measure once with an adaptive
-// threshold — the midpoint of the crop's own 5th/95th luminance
-// percentiles — and the polarity the mean implies (mean nearer the bright
+// threshold — the midpoint of the background and the nearest real
+// luminance cluster (see nearestCluster), falling back to the midpoint
+// of the crop's own 5th/95th luminance percentiles when no cluster is
+// found — and the polarity the mean implies (mean nearer the bright
 // end = dark text). Percentiles, not the global min/max: a single dark
 // pixel anywhere (a 1px border, a black speck) would drag a min/max
 // midpoint to ~127.5 and defeat the retry on exactly the realistic crops
-// that always contain black. The range gate (>= 20, on the percentile
-// range) keeps blank or merely noisy crops unmeasured: a uniform crop
-// has range 0, JPEG noise in a flat area far less than 20, while faint
-// glyphs at 230 on white span 25 (faded print / light pencil at contrast
-// 25 is plausible real input). The old gate (>= 32 on the GLOBAL range)
-// excluded exactly that, and the global range was itself noise-sensitive:
-// a few JPEG-noise pixels could push it over 32 and trigger a retry
-// whose midpoint was then set by noise extremes. Percentiles are robust
-// to both.
+// that always contain black. The range gate (>= 20, on the 1st/95th
+// percentile range) keeps blank or merely noisy crops unmeasured: a
+// uniform crop has range 0, JPEG noise in a flat area far less than 20,
+// while faint glyphs at 230 on white span 25 (faded print / light pencil
+// at contrast 25 is plausible real input). The 1st percentile — not the
+// 5th — is the gate's low end: faint text covering under 5% of the crop
+// sits above the 5th percentile, so the old 5th-percentile gate never
+// opened for it and the text was discarded entirely (M1, 2.4.38). A
+// single dark pixel is under 1% of any real crop, so it cannot move the
+// 1st percentile either. The retry THRESHOLD still uses the 5th
+// percentile when it caught the faint text (a dark element covering
+// 1-5% would drag the 1st percentile to black and the threshold with
+// it — the L1-M1a title bar); only when the 5th percentile missed the
+// faint text entirely does the threshold fall back to the 1st
+// percentile, which is exactly the sparse case the gate just opened
+// for. The old gate (>= 32 on the GLOBAL range) excluded exactly that,
+// and the global range was itself noise-sensitive: a few JPEG-noise
+// pixels could push it over 32 and trigger a retry whose midpoint was
+// then set by noise extremes. Percentiles are robust to both.
 // retry is kept only if it actually finds a band; otherwise the first
 // measurement stands. A retry whose bands merge into a blob spanning
 // most of an axis (dense background texture counted as ink) is discarded
@@ -351,6 +364,53 @@ function bandStats(frac) {
 // only found the other one.
 const FAINT_RANGE_MIN = 20;
 const SPARSE_BAND_COVERAGE = 0.15;
+// The luminance cluster nearest the background that holds a real mass
+// of pixels (M2, 2.4.38). The background is the mode bin; the text is
+// the first 8-bin window away from it — toward the darker side when the
+// mean is below the background, toward the lighter side otherwise —
+// holding at least CLUSTER_MIN pixels. A single dark pixel, a 1px
+// border, or a few JPEG-noise pixels never reach CLUSTER_MIN; a real
+// glyph band does even when it covers under 1% of the crop (so this
+// also completes M1's sub-1% tail). The peak bin in the window is the
+// cluster's luminance; the retry threshold is the midpoint of the
+// background and that luminance, so it separates the FAINT band from
+// the background — not the darkest element from the background. A
+// plain percentile midpoint cannot do that: a black element covering
+// 5% or more drags the 5th percentile to black, the midpoint lands at
+// ~127.5, and the retry only re-measures the black element while the
+// faint body stays invisible. The nearest cluster is the faint band
+// itself, because it sits between the background and the dark element.
+// The scan starts FAINT_RANGE_MIN away from the background: the
+// anti-aliased fringe and JPEG noise hug the background, and a
+// threshold inside that fringe would count background noise as ink;
+// a cluster nearer than that is below the contrast the gate measures
+// anyway. Returns { lum, bg, darkText } or null when no window holds
+// a real cluster.
+const CLUSTER_WINDOW = 8;
+const CLUSTER_MIN_FRAC = 0.002;
+function nearestCluster(profiles, n) {
+  const { hist, lumMean } = profiles;
+  let bg = 0, best = -1;
+  for (let b = 0; b < 256; b++) {
+    if (hist[b] > best || (hist[b] === best && Math.abs(b - 128) > Math.abs(bg - 128))) {
+      best = hist[b]; bg = b;
+    }
+  }
+  const darkText = lumMean < bg;
+  const minCount = Math.max(64, Math.ceil(CLUSTER_MIN_FRAC * n));
+  const step = darkText ? -1 : 1;
+  for (let lo = bg + step * FAINT_RANGE_MIN; darkText ? lo >= 0 : lo <= 255; lo += step * CLUSTER_WINDOW) {
+    let total = 0, peakBin = -1, peakCount = -1;
+    for (let k = 0; k < CLUSTER_WINDOW; k++) {
+      const b = lo + step * k;
+      if (b < 0 || b > 255) break;
+      total += hist[b];
+      if (hist[b] > peakCount) { peakCount = hist[b]; peakBin = b; }
+    }
+    if (total >= minCount) return { lum: peakBin, bg, darkText };
+  }
+  return null;
+}
 function measureCrop(rgba, w, h) {
   const read = (profiles) => {
     const row = profiles.total ? bandStats(profiles.rowFrac) : { glyph: null, coverage: 0, maxFrac: 0, count: 0 };
@@ -375,11 +435,26 @@ function measureCrop(rgba, w, h) {
   const first = read(inkProfiles(rgba, w, h));
   const sparse = first.row.coverage < SPARSE_BAND_COVERAGE || first.col.coverage < SPARSE_BAND_COVERAGE;
   const needRetry = first.h === null || first.w === null || sparse;
-  if (!needRetry || first.profiles.lumP95 - first.profiles.lumP5 < FAINT_RANGE_MIN) {
+  // The cluster opens the gate too: faint text under 1% of the crop
+  // reaches no percentile, but its window still holds a real cluster.
+  const cluster = needRetry ? nearestCluster(first.profiles, w * h) : null;
+  const clusterRange = cluster ? Math.abs(cluster.bg - cluster.lum) : 0;
+  if (!needRetry || (first.profiles.lumP95 - first.profiles.lumP1 < FAINT_RANGE_MIN && clusterRange < FAINT_RANGE_MIN)) {
     return first;
   }
-  const { lumP5, lumP95, lumMean } = first.profiles;
-  const retry = read(inkProfiles(rgba, w, h, (lumP5 + lumP95) / 2, (lumP95 - lumMean) < (lumMean - lumP5)));
+  // Threshold: the nearest cluster when one was found (it separates the
+  // faint band from the background even when a dark element covers 5%
+  // or more — M2), else the percentile midpoint (M1's fallback).
+  let retry;
+  if (cluster && clusterRange >= FAINT_RANGE_MIN) {
+    retry = read(inkProfiles(rgba, w, h, (cluster.bg + cluster.lum) / 2, cluster.darkText));
+  } else {
+    const { lumP1, lumP5, lumP95, lumMean } = first.profiles;
+    // Threshold low end: the 5th percentile when it caught the faint text,
+    // else the 1st (see the comment above measureCrop).
+    const lumLo = lumP95 - lumP5 >= FAINT_RANGE_MIN ? lumP5 : lumP1;
+    retry = read(inkProfiles(rgba, w, h, (lumLo + lumP95) / 2, (lumP95 - lumMean) < (lumMean - lumLo)));
+  }
   const row = pickAxis(first.row, retry.row);
   const col = pickAxis(first.col, retry.col);
   const useRetry = row === retry.row || col === retry.col;
@@ -1053,7 +1128,24 @@ export class BaberuOCR {
     // first half was decoding must not pay for the second half.
     if (shouldAbort && shouldAbort()) throw new Error('cancelled');
     const rb = await this.ocrChunked(b.rgba, b.w, b.h, { lang: effLang, axis: ax, shouldAbort, depth: depth + 1, axisProfile: profB });
-    const { text, seamDup } = stitchHalves(rightFirst ? rb.text : ra.text, rightFirst ? ra.text : rb.text);
+    // (L1, 2.4.38) The join order comes from language detection, which
+    // can mis-order the halves — the same failure the pre-split path
+    // already guards with the both-orders seam check (H4-LOW-2): a
+    // kanji-only Japanese block misdetected as Chinese joins an
+    // x-split left-to-right instead of right-to-left, so the compared
+    // ends are the outer ends, not the seam, and a genuine split is
+    // kept in the wrong order. Try both orders and use the one that
+    // agrees at the seam — the detected order when it agrees, the
+    // reversed order when only it does. When neither agrees the
+    // detected order stands, so a no-agreement case never flips the
+    // reading order. The seamDup below is the chosen order's, so the
+    // Item 8 guard and the L2-M2 halves-agree rescue judge the join
+    // that is actually returned.
+    const firstHalf = rightFirst ? rb.text : ra.text;
+    const secondHalf = rightFirst ? ra.text : rb.text;
+    const fwd = stitchHalves(firstHalf, secondHalf);
+    const rev = stitchHalves(secondHalf, firstHalf);
+    const { text, seamDup } = (fwd.seamDup === 1 && rev.seamDup !== 1) ? rev : fwd;
     // (Item 8) The split must EARN its place against the first pass — the
     // old length-only guard (split longer than first) rewarded the worst
     // failure mode: a hallucinated split is always longer, and a duplicated
