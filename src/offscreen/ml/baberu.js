@@ -195,7 +195,14 @@ function splitAxisFor(w, h, lang, forced) {
 // callers can derive that re-measure without another scan. lumMin/lumMax
 // are still reported (global extrema, for the record) but must not drive
 // the threshold.
-function inkProfiles(rgba, w, h, inkThreshold = 128, darkText = null) {
+// `inkRange` (optional [lo, hi]) replaces the half-line threshold with a
+// luminance BAND: only pixels whose luminance falls inside the band
+// count as ink (2.4.39, M2-F1/F3). A half-line threshold past a cluster
+// midpoint counts everything on the far side of the cluster as ink — the
+// white margin past a grey-paper cluster, the tone past a faint cluster —
+// which is exactly the flipped-polarity failure; the band keeps only
+// pixels near the cluster's own luminance.
+function inkProfiles(rgba, w, h, inkThreshold = 128, darkText = null, inkRange = null) {
   // Mean luminance first, to decide which polarity is the text.
   let sum = 0, lumMin = 255, lumMax = 0;
   const hist = new Uint32Array(256);
@@ -209,8 +216,10 @@ function inkProfiles(rgba, w, h, inkThreshold = 128, darkText = null) {
   }
   const lumMean = sum / n;
   // 5th/95th percentile luminances from the histogram: robust to a few
-  // outlier pixels (a 1px black border is <1% of a crop, a few JPEG-noise
-  // pixels far less), unlike the global extrema.
+  // outlier pixels (a SINGLE pixel — not a border — is <1% of a crop
+  // over 100 px; a 1px border is 2(w+h) pixels, so it CAN move the 1st
+  // percentile on a small crop — M1-F3, 2.4.39 — while a few JPEG-noise
+  // pixels are far less), unlike the global extrema.
   const percentile = (q) => {
     const target = q * n;
     let cum = 0;
@@ -229,7 +238,9 @@ function inkProfiles(rgba, w, h, inkThreshold = 128, darkText = null) {
     for (let x = 0; x < w; x++) {
       const i = (y * w + x) * 4;
       const lum = (rgba[i] + rgba[i + 1] + rgba[i + 2]) / 3;
-      const ink = darkText ? lum < inkThreshold : lum >= inkThreshold;
+      const ink = inkRange
+        ? (lum >= inkRange[0] && lum <= inkRange[1])
+        : (darkText ? lum < inkThreshold : lum >= inkThreshold);
       if (ink) { rowFrac[y]++; colFrac[x]++; total++; }
     }
   }
@@ -296,12 +307,15 @@ function axisGlyphPx(frac) {
 // percentile band thickness), the fraction of the axis covered by bands,
 // the largest band as a fraction of the axis, and the band count. A band
 // covering more than half its axis is not a glyph band — it is a merged
-// blob (background texture counted as ink, a solid bar) — so a
-// measurement whose largest band exceeds that is distrusted by the
-// retry-acceptance rule in measureCrop.
+// blob (background texture counted as ink, a solid bar, a tone region) —
+// so it is DROPPED individually and the remaining bands are kept (2.4.39,
+// M2-F4): the old rule discarded the whole axis measurement, so one big
+// mid-grey region (a 500px tone patch on a 900px axis) hid the faint text
+// bands beside it and the crop measured nothing at all. A measurement
+// whose bands are ALL dropped has no glyph (null), exactly as before.
 const MAX_GLYPH_BAND_FRAC = 0.5;
 function bandStats(frac) {
-  const bands = inkBands(frac, frac.length);
+  const bands = inkBands(frac, frac.length).filter(b => b <= MAX_GLYPH_BAND_FRAC * frac.length);
   let total = 0, max = 0;
   for (const b of bands) { total += b; if (b > max) max = b; }
   return {
