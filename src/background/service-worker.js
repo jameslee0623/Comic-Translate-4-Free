@@ -2347,17 +2347,48 @@ function modelLiveLoaded(fileId, chunkLoaded) {
 // restart.
 const MODEL_DL_INFLIGHT_KEY = 'ctModelDlInflight'; // chrome.storage.local: { fileId: lastActivityAt }
 let modelDownloadInflightPersistedAt = 0; // last chrome.storage.local write of the mark record (heartbeat throttle)
+// 2.4.39 M3-F3: serialisation state for persistModelDownloadInflight
+// (below). A persist already running (or queued behind one) must not
+// start a second concurrent write: overlapping persists used to resolve
+// out of order, so storage could end up holding the older snapshot —
+// a newer lastProgressAt overwritten by an older one, or a just-deleted
+// mark resurrected. At most one follow-up is queued (dirty flag); it
+// re-snapshots the map at write time, so coalesced callers still land
+// the newest values without an unbounded queue.
+let modelDownloadInflightPersistRunning = false;
+let modelDownloadInflightPersistDirty = false;
 async function persistModelDownloadInflight() {
+  // A persist is already running: ask it to run once more when it
+  // finishes (re-snapshotting then) and return — the caller is
+  // fire-and-forget everywhere, and the in-memory mark it guards is
+  // already updated, so nothing waits on this.
+  if (modelDownloadInflightPersistRunning) { modelDownloadInflightPersistDirty = true; return; }
+  modelDownloadInflightPersistRunning = true;
   try {
-    const rec = {};
-    for (const [id, v] of modelDownloadInflight) rec[id] = modelDownloadLastActive(v) || Date.now();
-    // Mark the write as issued BEFORE awaiting it: progress broadcasts
-    // can arrive faster than a storage write resolves, and stamping
-    // after the await would let each one fire its own persist.
-    modelDownloadInflightPersistedAt = Date.now();
-    if (Object.keys(rec).length) await chrome.storage.local.set({ [MODEL_DL_INFLIGHT_KEY]: rec });
-    else await chrome.storage.local.remove(MODEL_DL_INFLIGHT_KEY);
-  } catch { /* storage write failed — the in-memory mark still guards this lifetime */ }
+    for (;;) {
+      modelDownloadInflightPersistDirty = false;
+      try {
+        // Snapshot the map at write time, not at call time: a persist
+        // queued behind an in-flight one must write the newest values,
+        // not the values that were current when it was requested.
+        const rec = {};
+        for (const [id, v] of modelDownloadInflight) rec[id] = modelDownloadLastActive(v) || Date.now();
+        if (Object.keys(rec).length) await chrome.storage.local.set({ [MODEL_DL_INFLIGHT_KEY]: rec });
+        else await chrome.storage.local.remove(MODEL_DL_INFLIGHT_KEY);
+        // Stamp ONLY after a successful write. The old code stamped
+        // BEFORE the await, so a failed write (caught and swallowed)
+        // still suppressed the next heartbeat attempt for up to 60 s.
+        // With no stamp, the next progress broadcast retries at once.
+        modelDownloadInflightPersistedAt = Date.now();
+      } catch { /* storage write failed — the in-memory mark still guards this lifetime, and no stamp means the next heartbeat retries */ }
+      if (!modelDownloadInflightPersistDirty) break;
+      // A persist was requested while this write was running: loop and
+      // write again with a fresh snapshot, so the newer values land
+      // after the older ones (last-to-resolve can no longer win).
+    }
+  } finally {
+    modelDownloadInflightPersistRunning = false;
+  }
 }
 // Last sign of life of a download attempt: live byte progress when any
 // arrived, else the attempt's start. Every staleness check (here, the
