@@ -1804,17 +1804,17 @@ export class BaberuOCR {
     // has no bands at the 128 threshold, which preSplitPlan treats as
     // "measure directly".
     const profiles = inkProfile(rgba, w, h);
-    const ax = stackAxisFor(rgba, w, h, effLang, axis, profiles).axis;
+    let ax = stackAxisFor(rgba, w, h, effLang, axis, profiles).axis;
     const len = ax === 'x' ? w : h;
     if (len < MIN_CHUNK_PX * 2) return plain; // too small to split usefully
     const [a, b] = splitHalves(rgba, w, h, ax);
     const [profA, profB] = childAxisProfiles(ax === 'x' ? profiles.colFrac : profiles.rowFrac, len);
     if (shouldAbort && shouldAbort()) throw new Error('cancelled');
-    const ra = await this.ocrChunked(a.rgba, a.w, a.h, { lang: effLang, axis: ax, shouldAbort, depth: depth + 1, axisProfile: profA });
+    let ra = await this.ocrChunked(a.rgba, a.w, a.h, { lang: effLang, axis: ax, shouldAbort, depth: depth + 1, axisProfile: profA });
     // (Item 21) Check again between halves: a run cancelled while the
     // first half was decoding must not pay for the second half.
     if (shouldAbort && shouldAbort()) throw new Error('cancelled');
-    const rb = await this.ocrChunked(b.rgba, b.w, b.h, { lang: effLang, axis: ax, shouldAbort, depth: depth + 1, axisProfile: profB });
+    let rb = await this.ocrChunked(b.rgba, b.w, b.h, { lang: effLang, axis: ax, shouldAbort, depth: depth + 1, axisProfile: profB });
     // (L1-F2) The JOIN ORDER for 'auto' comes from the halves' own text,
     // not the clipped first pass: detectBlockLang(first.text) misdetects
     // a kanji-only Japanese block as Chinese (its tail garbles past ~190
@@ -1825,6 +1825,37 @@ export class BaberuOCR {
     // decoding above, so only the ordering decision is re-detected here;
     // an explicit source language is the user's setting, not a guess.
     const orderLang = lang === 'auto' ? (detectBlockLang(ra.text + ' ' + rb.text) || 'ja') : effLang;
+    // (L1-F2, F7) The split AXIS still followed the first pass: when
+    // the ink projection is null the axis falls back to
+    // splitAxisFor(effLang), and effLang can misdetect (kanji-only
+    // Japanese as Chinese), so the children decode on the wrong axis
+    // even though the halves' own language is known by then. When the
+    // axis came from that fallback — not from ink projection, not
+    // forced — and the halves' language would split on the other axis,
+    // re-split there and re-decode both halves once. The re-split
+    // children get the new axis's profile slices from this node's
+    // profiles, and orderLang as their language, so they decode as
+    // the halves' language, not the misdetected one. One re-split
+    // only: the children get an explicit language, so their own
+    // ceiling path cannot re-split again. rightFirst, the join, and
+    // the guards below are then recomputed from the new halves (ax,
+    // ra, rb are rebound). The axis is splitAxisFor(orderLang)'s, not
+    // blindly the other one: a language change that prefers the same
+    // axis (zh-CN to ko) must not flip the split.
+    const proj = profiles.total ? profileDirection(profiles.rowFrac, profiles.colFrac, w, h) : null;
+    const axForOrder = splitAxisFor(w, h, orderLang, null).axis;
+    if (axis == null && lang === 'auto' && proj === null && axForOrder !== ax) {
+      const lenNew = axForOrder === 'x' ? w : h;
+      if (lenNew >= MIN_CHUNK_PX * 2) {
+        const [a2, b2] = splitHalves(rgba, w, h, axForOrder);
+        const [profA2, profB2] = childAxisProfiles(axForOrder === 'x' ? profiles.colFrac : profiles.rowFrac, lenNew);
+        if (shouldAbort && shouldAbort()) throw new Error('cancelled');
+        const ra2 = await this.ocrChunked(a2.rgba, a2.w, a2.h, { lang: orderLang, axis: axForOrder, shouldAbort, depth: depth + 1, axisProfile: profA2 });
+        if (shouldAbort && shouldAbort()) throw new Error('cancelled');
+        const rb2 = await this.ocrChunked(b2.rgba, b2.w, b2.h, { lang: orderLang, axis: axForOrder, shouldAbort, depth: depth + 1, axisProfile: profB2 });
+        ax = axForOrder; ra = ra2; rb = rb2;
+      }
+    }
     const rightFirst = ax === 'x' && orderLang === 'ja';
     // (L1, 2.4.38) The join order comes from language detection, which
     // can mis-order the halves — the same failure the pre-split path
