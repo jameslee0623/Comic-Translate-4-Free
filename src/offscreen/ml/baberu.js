@@ -281,6 +281,24 @@ function inkProfile(rgba, w, h, threshold = 128, darkText = null, range = null) 
   return inkProfiles(rgba, w, h, [{ threshold, darkText, range }])[0];
 }
 
+// Union of two ink profiles of the same crop: a row/col counts as ink
+// if EITHER profile sees ink there. The retry profile alone omits ink
+// the fixed threshold saw (dark bars sit outside the faint cluster's
+// band), and the first-pass profile alone omits the faint text —
+// children inheriting slices of either one alone misread the crop
+// (t237 l1-m1b: the bottom child, holding three black bars, inherited
+// the faint-only retry profile and split on the faint glyph instead of
+// trusting the bars' 20px). The luminance stats are the crop's own and
+// identical across attempts, so they come from the first profile;
+// total is the larger side's count (only its truthiness is consumed).
+function mergeInkProfiles(a, b) {
+  const rowFrac = new Float64Array(a.rowFrac.length);
+  const colFrac = new Float64Array(a.colFrac.length);
+  for (let i = 0; i < rowFrac.length; i++) rowFrac[i] = Math.max(a.rowFrac[i], b.rowFrac[i]);
+  for (let i = 0; i < colFrac.length; i++) colFrac[i] = Math.max(a.colFrac[i], b.colFrac[i]);
+  return { ...a, rowFrac, colFrac, total: Math.max(a.total, b.total) };
+}
+
 const varOf = (arr, m) => {
   let mean = 0;
   for (let i = 0; i < m; i++) mean += arr[i];
@@ -705,10 +723,17 @@ function measureCrop(rgba, w, h) {
   const row = mergeAxis(first.row, best.row, colOk, best.profiles.rowFrac);
   const col = mergeAxis(first.col, best.col, rowOk, best.profiles.colFrac);
   const useRetry = row === best.row || col === best.col;
+  // The profile handed down is the UNION of the first pass and the
+  // winning retry (mergeInkProfiles): the retry's narrow band omits
+  // the dark ink the fixed threshold saw, so children inheriting the
+  // retry profile alone lose the bars and split on the faint glyph
+  // where the bars said not to (t237 l1-m1b). The glyph/direction
+  // above still come from the per-axis merge; only the inherited ink
+  // map is the union.
   return {
     h: row.glyph, w: col.glyph,
     direction: useRetry ? best.direction : first.direction,
-    profiles: useRetry ? best.profiles : first.profiles,
+    profiles: useRetry ? mergeInkProfiles(first.profiles, best.profiles) : first.profiles,
     row, col,
   };
 }
