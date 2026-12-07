@@ -1188,7 +1188,9 @@ export class BaberuOCR {
     // old length-only guard (split longer than first) rewarded the worst
     // failure mode: a hallucinated split is always longer, and a duplicated
     // seam inflates length. Now the split must (a) beat the first pass on
-    // NEW content — duplicated seam chars (seamDup) don't count, (b)
+    // NEW content — duplicated seam chars don't count (an exact splice
+    // duplicated none; an approximate agreement is uncertain, so only the
+    // added space is discounted — see L1-F3 below), (b)
     // preserve at least half the first pass's RELIABLE PREFIX — the
     // clipped first pass garbles past ~190 chars, so a genuine re-read
     // can share fewer than half of the whole pass's 5-char runs even
@@ -1224,7 +1226,18 @@ export class BaberuOCR {
     // failures are never rescued.
     const halvesAgree = seamDup !== 1;
     const splitTrusted = (preservesFirst && preservesTail) || (!preservesFirst && halvesAgree && preservesTail);
-    if (text.length - seamDup <= first.text.length || !splitTrusted || hasRepeatLoop(text)) return plain;
+    // (L1-F3) The length check discounts only CERTAIN duplication: an
+    // exact splice duplicated nothing (seamDup 0), and no agreement
+    // discounts just the added space (seamDup 1), as before. But an
+    // approximate agreement is uncertain — the seam chars may be real
+    // distinct text (two utterances differing in one particle), not a
+    // duplicated seam — so it discounts only the added space (1), not
+    // the whole approx overlap. Discounting all 11 chars of a spurious
+    // approx agreement rejected a genuine split whose new content was
+    // smaller than the overlap. halvesAgree above still uses seamDup
+    // unchanged, and the preserves checks still guard quality.
+    const lengthSeamDup = seamDup === 0 ? 0 : 1;
+    if (text.length - lengthSeamDup <= first.text.length || !splitTrusted || hasRepeatLoop(text)) return plain;
     // 'limit' means some piece ran into the MAX_NEW_TOKENS safety cap without
     // EOS — a degenerate (looping) output, worth flagging in the panel.
     const stopped = (ra.stopped === 'limit' || rb.stopped === 'limit') ? 'limit' : 'eos';
