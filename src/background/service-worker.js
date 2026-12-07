@@ -2347,17 +2347,48 @@ function modelLiveLoaded(fileId, chunkLoaded) {
 // restart.
 const MODEL_DL_INFLIGHT_KEY = 'ctModelDlInflight'; // chrome.storage.local: { fileId: lastActivityAt }
 let modelDownloadInflightPersistedAt = 0; // last chrome.storage.local write of the mark record (heartbeat throttle)
+// 2.4.39 M3-F3: serialisation state for persistModelDownloadInflight
+// (below). A persist already running (or queued behind one) must not
+// start a second concurrent write: overlapping persists used to resolve
+// out of order, so storage could end up holding the older snapshot —
+// a newer lastProgressAt overwritten by an older one, or a just-deleted
+// mark resurrected. At most one follow-up is queued (dirty flag); it
+// re-snapshots the map at write time, so coalesced callers still land
+// the newest values without an unbounded queue.
+let modelDownloadInflightPersistRunning = false;
+let modelDownloadInflightPersistDirty = false;
 async function persistModelDownloadInflight() {
+  // A persist is already running: ask it to run once more when it
+  // finishes (re-snapshotting then) and return — the caller is
+  // fire-and-forget everywhere, and the in-memory mark it guards is
+  // already updated, so nothing waits on this.
+  if (modelDownloadInflightPersistRunning) { modelDownloadInflightPersistDirty = true; return; }
+  modelDownloadInflightPersistRunning = true;
   try {
-    const rec = {};
-    for (const [id, v] of modelDownloadInflight) rec[id] = modelDownloadLastActive(v) || Date.now();
-    // Mark the write as issued BEFORE awaiting it: progress broadcasts
-    // can arrive faster than a storage write resolves, and stamping
-    // after the await would let each one fire its own persist.
-    modelDownloadInflightPersistedAt = Date.now();
-    if (Object.keys(rec).length) await chrome.storage.local.set({ [MODEL_DL_INFLIGHT_KEY]: rec });
-    else await chrome.storage.local.remove(MODEL_DL_INFLIGHT_KEY);
-  } catch { /* storage write failed — the in-memory mark still guards this lifetime */ }
+    for (;;) {
+      modelDownloadInflightPersistDirty = false;
+      try {
+        // Snapshot the map at write time, not at call time: a persist
+        // queued behind an in-flight one must write the newest values,
+        // not the values that were current when it was requested.
+        const rec = {};
+        for (const [id, v] of modelDownloadInflight) rec[id] = modelDownloadLastActive(v) || Date.now();
+        if (Object.keys(rec).length) await chrome.storage.local.set({ [MODEL_DL_INFLIGHT_KEY]: rec });
+        else await chrome.storage.local.remove(MODEL_DL_INFLIGHT_KEY);
+        // Stamp ONLY after a successful write. The old code stamped
+        // BEFORE the await, so a failed write (caught and swallowed)
+        // still suppressed the next heartbeat attempt for up to 60 s.
+        // With no stamp, the next progress broadcast retries at once.
+        modelDownloadInflightPersistedAt = Date.now();
+      } catch { /* storage write failed — the in-memory mark still guards this lifetime, and no stamp means the next heartbeat retries */ }
+      if (!modelDownloadInflightPersistDirty) break;
+      // A persist was requested while this write was running: loop and
+      // write again with a fresh snapshot, so the newer values land
+      // after the older ones (last-to-resolve can no longer win).
+    }
+  } finally {
+    modelDownloadInflightPersistRunning = false;
+  }
 }
 // Last sign of life of a download attempt: live byte progress when any
 // arrived, else the attempt's start. Every staleness check (here, the
@@ -2381,15 +2412,60 @@ function modelDownloadLastActive(inflight) {
 // Same bytes re-broadcast are not progress (a stuck doc replaying one
 // value must not keep the mark alive forever), and a file with no mark
 // never gains one here (a stall branch owns restarting those).
+// 2.4.39 M3-F2: ignore ONLY exact repeats, not decreases. downloadFileToIdb
+// legitimately reports DECREASING loaded inside one ML_DOWNLOAD call —
+// Range ignored (200) or a bad Content-Range restarts from 0
+// (model-specs.js), a second consecutive stream error restarts from 0,
+// and an ordinary resume re-broadcasts a resumeFrom below the previous
+// attempt's peak (its last chunk was discarded). The old strictly-
+// increasing guard (loaded <= lastProgressLoaded) blinded the heartbeat
+// for the whole re-climb back to the old high-water mark — minutes at
+// slow speeds — while the SW's own stall checks still saw the re-climb
+// (modelByteProgress.set is unconditional). Track the last-seen value,
+// not a high-water mark: any broadcast whose loaded DIFFERS from the
+// last broadcast value is progress (up or down). A stuck doc replaying
+// one value still does not count (same value), and a fast-failing retry
+// loop re-broadcasting the same resumeFrom still does not count.
 function noteModelDownloadProgress(fileId, loaded) {
   const inflight = modelDownloadInflight.get(fileId);
   if (!inflight) return;
   if (typeof loaded !== 'number') return;
-  if (inflight.lastProgressLoaded !== undefined && loaded <= inflight.lastProgressLoaded) return;
+  if (inflight.lastProgressLoaded !== undefined && loaded === inflight.lastProgressLoaded) return;
   inflight.lastProgressAt = Date.now();
   inflight.lastProgressLoaded = loaded;
   if (Date.now() - modelDownloadInflightPersistedAt >= MODEL_DL_HEARTBEAT_MS) persistModelDownloadInflight();
 }
+// 2.4.39 M3-F1: in-process progress hook for Firefox. The whole M3
+// heartbeat hung on one delivery path: the offscreen doc broadcasts
+// ct/model-progress via chrome.runtime.sendMessage and the SW's
+// MODEL_PROGRESS branch feeds it. On Chrome the offscreen document is
+// a separate frame, so the message reaches the SW listener. On Firefox
+// it cannot: ML_DOWNLOAD is not in ML_WORKER_TYPES, so callMlInner runs
+// it via directHandlers() in-process in the background page — the very
+// frame that owns the SW's onMessage listener — and per MDN the
+// runtime.onMessage event fires in every page EXCEPT the frame that
+// called sendMessage. The SW's own bookkeeping was therefore blind on
+// the main phone browser: noteModelDownloadProgress never ran,
+// lastProgressAt never moved, modelByteProgress was never fed, and the
+// mark still went stale 3 min after trigger. The offscreen ML_DOWNLOAD
+// progress callback also invokes this hook when it exists (see
+// offscreen.js); on Firefox the background page shares globalThis with
+// service-worker.js, so the hook feeds the same two stores the message
+// branch feeds. On Chrome the hook is undefined in the offscreen
+// document's realm, so the message path is the only delivery — and if
+// both ever deliver the same broadcast, the same-value guard in
+// noteModelDownloadProgress (M3-F2) drops the duplicate: the second
+// delivery carries the same loaded value, so it is ignored, and the
+// modelByteProgress.set is idempotent. Best-effort: a hook failure must
+// never break the pipeline, and the message path still works without it.
+function feedModelDownloadProgress(fileId, loaded) {
+  if (typeof loaded !== 'number') return;
+  modelByteProgress.set(fileId, { loaded, at: Date.now() });
+  noteModelDownloadProgress(fileId, loaded);
+}
+try {
+  if (typeof globalThis !== 'undefined') globalThis.__ctModelProgress = feedModelDownloadProgress;
+} catch { /* hook is best-effort; the MODEL_PROGRESS message path still works on Chrome */ }
 async function restoreModelDownloadInflight() {
   try {
     const saved = await chrome.storage.local.get(MODEL_DL_INFLIGHT_KEY);
