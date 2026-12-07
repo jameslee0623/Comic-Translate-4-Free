@@ -2429,7 +2429,12 @@ function modelDownloadLastActive(inflight) {
 function noteModelDownloadProgress(fileId, loaded) {
   const inflight = modelDownloadInflight.get(fileId);
   if (!inflight) return;
-  if (typeof loaded !== 'number') return;
+  // 2.4.40 M3-F2: reject non-finite loaded (NaN/Infinity). NaN
+  // defeats the same-value guard below (NaN !== NaN), so two NaN
+  // hook calls would both refresh lastProgressAt; no realistic
+  // producer exists today, but a non-finite value must never enter
+  // the heartbeat state.
+  if (!Number.isFinite(loaded)) return;
   if (inflight.lastProgressLoaded !== undefined && loaded === inflight.lastProgressLoaded) return;
   inflight.lastProgressAt = Date.now();
   inflight.lastProgressLoaded = loaded;
@@ -2459,7 +2464,11 @@ function noteModelDownloadProgress(fileId, loaded) {
 // modelByteProgress.set is idempotent. Best-effort: a hook failure must
 // never break the pipeline, and the message path still works without it.
 function feedModelDownloadProgress(fileId, loaded) {
-  if (typeof loaded !== 'number') return;
+  // 2.4.40 M3-F2: same non-finite guard as noteModelDownloadProgress
+  // — a NaN here would otherwise land in modelByteProgress, where
+  // modelLiveLoaded's Math.max(chunkLoaded, NaN) is NaN and the
+  // stall check would never fire for the file.
+  if (!Number.isFinite(loaded)) return;
   modelByteProgress.set(fileId, { loaded, at: Date.now() });
   noteModelDownloadProgress(fileId, loaded);
 }
@@ -6985,7 +6994,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // their own listeners; this branch does not interfere with them.
   if (msg && msg.type === MSG.MODEL_PROGRESS && msg.fileId) {
     try {
-      if (typeof msg.loaded === 'number') {
+      // 2.4.40 M3-F2: the branch is the third delivery site for the
+      // same value into modelByteProgress (with feedModelDownload-
+      // Progress and noteModelDownloadProgress) — a non-finite loaded
+      // here would poison modelLiveLoaded via Math.max, so it is
+      // rejected at the same bar as the hook path.
+      if (Number.isFinite(msg.loaded)) {
         modelByteProgress.set(msg.fileId, { loaded: msg.loaded, at: Date.now() });
         // 2.4.38 M3: heartbeat — keep the persisted in-flight mark alive
         // while bytes advance (see noteModelDownloadProgress).
