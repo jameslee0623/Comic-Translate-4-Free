@@ -367,34 +367,60 @@ function axisGlyphPx(frac) {
 // M2-F4): the old rule discarded the whole axis measurement, so one big
 // mid-grey region (a 500px tone patch on a 900px axis) hid the faint text
 // bands beside it and the crop measured nothing at all. A measurement
-// whose bands are ALL dropped has no glyph (null), exactly as before.
+// whose bands are ALL dropped keeps the LARGEST band instead of measuring
+// nothing (2.4.40, M2-F4): in 2.4.38 the >50% distrust applied only to
+// retry acceptance and the first pass returned the band, so a crop whose
+// ONLY band exceeds 50% of its axis (a 70px title on a 120px crop, a
+// single 500px band on a 900px crop) measured its band — 2.4.39 measured
+// null. The kept band must stay below MAX_KEPT_BAND_FRAC of the axis: a
+// band spanning (nearly) the whole axis is a region, not a glyph, and
+// keeping it would make the first pass report a background region as a
+// glyph and — worse — suppress the retry that could read the faint text
+// beside it (M1-F4: a 60% black bar + white margin reads a 400px col
+// band; kept, w is non-null and no retry runs).
 // The per-band drop has one hole: a texture cut by a real line leaves
 // smaller spans that are still texture — a checkerboard cut by one
 // black line leaves a 100px span that then reads as a glyph (t237
 // l1-low-b: h=100 for a 10px line). So the axis is also discarded
-// whole when ink covers almost all of it: text lines always have gaps
-// (leading between lines, margins between columns), so ink on >= 85%
-// of an axis cannot be lines — it is a region or a texture, and no
-// band inside it is a glyph. A dense real text block stays well under
-// this (lines cover ~a third of the axis at normal leading), and the
-// M2-F4 tone case stays under it too (its tone patch is 56% of the
-// axis, the faint bands beside it a further ~13%).
+// whole when it has no real gap, or when ink covers almost all of it:
+// genuine text always has leading gaps between lines (or margins
+// between columns), so an axis whose longest sub-threshold run is
+// shorter than MIN_BAND_PX cannot hold lines — it is a region or a
+// texture, and no band inside it is a glyph (2.4.40, HIGH: the old
+// >= 85% inked-fraction cutoff sat just above normal leading — 71-83%
+// inked at pitch 1.2-1.4x glyph — so any pitch below ~1.18x glyph
+// tripped it and dense text measured null; the gap rule keeps dense
+// text whose leading gaps are >= 3px). The inked-fraction clause
+// stays, raised to 0.97: a texture cut by a line still inks ~99% of
+// its axis (the line itself is the only gap), so the gap rule alone
+// would keep its spans — the l1-low-b texture is 100% inked and stays
+// discarded — while dense text at 71-88% stays well clear of it. A
+// dense real text block stays well under the old cutoff's rationale,
+// and the M2-F4 tone case stays under it too (its tone patch is 56%
+// of the axis, the faint bands beside it a further ~13%).
 const MAX_GLYPH_BAND_FRAC = 0.5;
-const TEXTURE_COVERAGE = 0.85;
+const MAX_KEPT_BAND_FRAC = 0.85;
+const TEXTURE_COVERAGE = 0.97;
 function bandStats(frac) {
-  let inked = 0;
-  for (let i = 0; i < frac.length; i++) if (frac[i] > INK_BAND_THRESHOLD) inked++;
-  if (frac.length && inked / frac.length >= TEXTURE_COVERAGE) {
+  let inked = 0, longestGap = 0, gap = 0;
+  for (let i = 0; i < frac.length; i++) {
+    if (frac[i] > INK_BAND_THRESHOLD) { inked++; gap = 0; }
+    else if (++gap > longestGap) longestGap = gap;
+  }
+  if (frac.length && (inked / frac.length >= TEXTURE_COVERAGE || longestGap < MIN_BAND_PX)) {
     return { glyph: null, coverage: 0, maxFrac: 0, count: 0 };
   }
-  const bands = inkBands(frac, frac.length).filter(b => b <= MAX_GLYPH_BAND_FRAC * frac.length);
+  const rawBands = inkBands(frac, frac.length);
+  const bands = rawBands.filter(b => b <= MAX_GLYPH_BAND_FRAC * frac.length);
+  const kept = bands.length ? bands
+    : (rawBands.length && Math.max(...rawBands) < MAX_KEPT_BAND_FRAC * frac.length ? [Math.max(...rawBands)] : []);
   let total = 0, max = 0;
-  for (const b of bands) { total += b; if (b > max) max = b; }
+  for (const b of kept) { total += b; if (b > max) max = b; }
   return {
-    glyph: quantile(bands, 0.9),
+    glyph: quantile(kept, 0.9),
     coverage: frac.length ? total / frac.length : 0,
     maxFrac: frac.length ? max / frac.length : 0,
-    count: bands.length,
+    count: kept.length,
   };
 }
 
