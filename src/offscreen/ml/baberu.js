@@ -884,6 +884,29 @@ export function seamOverlap(first, second) {
   return seamOverlapOf(first, second, stitchHalves(first, second));
 }
 
+// Which join order to return: the detected order, or the reversed one
+// when its seam agreement is genuinely stronger. An EXACT overlap is
+// evidence of the true seam; an APPROXIMATE one is only evidence the
+// halves re-read the same words — "SHARED" / "HALF" agree approximately
+// in EITHER order, so an approx overlap must never outrank an exact
+// one. (The first version of this comparison ranked approx against
+// exact directly, and a rev approx 8 beat a fwd exact 6/4, flipping
+// short halves to the wrong order — R1/R2/R3.) So the reversed order
+// wins only in two cases: both orders splice exactly and rev's overlap
+// is strictly longer (the L1-F1 probes: exact 14 vs 5, exact 34 vs 8),
+// or the detected order agrees not at all and the reversed order agrees
+// somehow, exact or approx (the old rule — and the F3 case, where fwd
+// has nothing and rev has an approx 10). A tie keeps the detected order.
+function chooseJoinOrder(first, second) {
+  const fwd = stitchHalves(first, second);
+  const rev = stitchHalves(second, first);
+  const fwdOv = seamOverlapOf(first, second, fwd);
+  const revOv = seamOverlapOf(second, first, rev);
+  const bothExact = fwd.seamDup === 0 && rev.seamDup === 0;
+  if ((bothExact && revOv > fwdOv) || (fwdOv === 0 && revOv > 0)) return rev;
+  return fwd;
+}
+
 // Fraction of `needle`'s 5-char runs (normalised) that appear in
 // `haystack`. A genuine re-read of the same crop agrees with the first
 // pass on most 5-char runs — only OCR noise differs — while an unrelated
@@ -1250,22 +1273,17 @@ export class BaberuOCR {
         // mis-order the halves: a kanji-only Japanese block misdetected
         // as Chinese joins left-to-right instead of right-to-left, so
         // the compared ends are the outer ends, not the seam, and a
-        // genuine split is rejected. Try both orders and use the one
-        // with the stronger seam agreement — the detected order on a
-        // tie, the reversed order when its overlap strictly exceeds
-        // the detected order's. The old rule only consulted the
-        // reversed order when the detected order agreed not at all, so
-        // a short spurious agreement (a 3-char outer-end coincidence)
-        // suppressed a genuine seam in the other order (L1-F1). When
-        // neither agrees the detected order stands (the guard below
-        // decides), so an exemption (clipped half, empty seam band)
-        // never flips the reading order. A fluent hallucination whose
-        // seam happens to continue plausibly still passes: no seam
-        // signal distinguishes it from genuine text, so that part is
-        // not fixable here.
-        const fwd = stitchHalves(firstHalf, secondHalf);
-        const rev = stitchHalves(secondHalf, firstHalf);
-        const { text, seamDup } = seamOverlapOf(secondHalf, firstHalf, rev) > seamOverlapOf(firstHalf, secondHalf, fwd) ? rev : fwd;
+        // genuine split is rejected. chooseJoinOrder tries both orders
+        // and takes the reversed one only when its agreement is
+        // genuinely stronger — exact-vs-exact strength, or the detected
+        // order agreeing not at all (L1-F1). An approx agreement never
+        // outranks an exact one. When neither agrees the detected order
+        // stands (the guard below decides), so an exemption (clipped
+        // half, empty seam band) never flips the reading order. A fluent
+        // hallucination whose seam happens to continue plausibly still
+        // passes: no seam signal distinguishes it from genuine text, so
+        // that part is not fixable here.
+        const { text, seamDup } = chooseJoinOrder(firstHalf, secondHalf);
         // (Item 8, pre-split guard) The pre-split path is where the
         // decoder is most likely to hallucinate (glyphs too small to
         // read), so it gets the same quality checks as the ceiling
@@ -1381,21 +1399,19 @@ export class BaberuOCR {
     // kanji-only Japanese block misdetected as Chinese joins an
     // x-split left-to-right instead of right-to-left, so the compared
     // ends are the outer ends, not the seam, and a genuine split is
-    // kept in the wrong order. Try both orders and use the one with
-    // the stronger seam agreement — the detected order on a tie, the
-    // reversed order when its overlap strictly exceeds the detected
-    // order's (L1-F1: the old "flip only when the detected order
-    // agrees not at all" rule let a short spurious agreement suppress
-    // a genuine seam). When neither agrees the detected order stands,
-    // so a no-agreement case never flips the reading order. The
+    // kept in the wrong order. chooseJoinOrder tries both orders and
+    // takes the reversed one only when its agreement is genuinely
+    // stronger — exact-vs-exact strength, or the detected order
+    // agreeing not at all (L1-F1: the old "flip only when the detected
+    // order agrees not at all" rule let a short spurious agreement
+    // suppress a genuine seam). When neither agrees the detected order
+    // stands, so a no-agreement case never flips the reading order. The
     // seamDup below is the chosen order's, so the Item 8 guard and
     // the L2-M2 halves-agree rescue judge the join that is actually
     // returned.
     const firstHalf = rightFirst ? rb.text : ra.text;
     const secondHalf = rightFirst ? ra.text : rb.text;
-    const fwd = stitchHalves(firstHalf, secondHalf);
-    const rev = stitchHalves(secondHalf, firstHalf);
-    const { text, seamDup } = seamOverlapOf(secondHalf, firstHalf, rev) > seamOverlapOf(firstHalf, secondHalf, fwd) ? rev : fwd;
+    const { text, seamDup } = chooseJoinOrder(firstHalf, secondHalf);
     // (Item 8) The split must EARN its place against the first pass — the
     // old length-only guard (split longer than first) rewarded the worst
     // failure mode: a hallucinated split is always longer, and a duplicated
