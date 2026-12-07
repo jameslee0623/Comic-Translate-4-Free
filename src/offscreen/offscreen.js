@@ -920,8 +920,24 @@ const handlers = {
     // Broadcast completion one-way: the SW's request/response channel does
     // not survive a service worker restart during a multi-minute download,
     // so the UI must not depend on this handler's return value.
-    const announce = payload => chrome.runtime.sendMessage(
-      { type: MSG.MODEL_PROGRESS, fileId, ...payload }).catch(() => {});
+    const announce = payload => {
+      // 2.4.40 M3-F1: feed the SW's completion/error bookkeeping
+      // directly when running in-process (Firefox) — the sendMessage
+      // below never reaches the SW's own onMessage listener there
+      // (self-send exclusion), so without this the SW's byte/error
+      // maps linger after the download ends (same gap the progress
+      // hook closed for live bytes in 2.4.39). Guarded: a hook
+      // failure must never break the broadcast below, which the
+      // popup/options listeners still need.
+      try {
+        if (typeof globalThis !== 'undefined') {
+          if (payload && payload.done && typeof globalThis.__ctModelDone === 'function') globalThis.__ctModelDone(fileId);
+          else if (payload && typeof payload.error === 'string' && payload.error && typeof globalThis.__ctModelError === 'function') globalThis.__ctModelError(fileId, payload.error);
+        }
+      } catch { /* in-process hook is best-effort; the broadcast below still fires */ }
+      return chrome.runtime.sendMessage(
+        { type: MSG.MODEL_PROGRESS, fileId, ...payload }).catch(() => {});
+    };
     try {
       const total = await downloadFileToIdb(spec.id, spec.url, (loaded, totalBytes) => {
         // (M3-F1, see the note above the handler.) Best-effort: a hook

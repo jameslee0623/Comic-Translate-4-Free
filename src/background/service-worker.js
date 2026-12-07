@@ -2357,6 +2357,41 @@ let modelDownloadInflightPersistedAt = 0; // last chrome.storage.local write of 
 // the newest values without an unbounded queue.
 let modelDownloadInflightPersistRunning = false;
 let modelDownloadInflightPersistDirty = false;
+// 2.4.40 M3-F3: the storage write below had no timeout. With the
+// write held forever (a pathologically wedged storage backend —
+// ordinary failures reject and are handled correctly), no later
+// persist landed — including completion persists — while in-memory
+// marks kept updating. Race each write against a 10 s timeout and
+// treat a timeout like a failure: no stamp, the loop proceeds, and
+// the running flag resets, so the chain unblocks for the SW lifetime.
+// 10 s is far past any healthy local-storage write (normally
+// sub-millisecond to tens of milliseconds) and short enough that a
+// wedged backend costs at most one heartbeat interval.
+// A timed-out write may still land LATE, after a newer write —
+// reintroducing the out-of-order hazard the 2.4.39 serialisation
+// removed. Each issued write carries a generation; if a write
+// settles after a newer generation already landed, re-persist the
+// current snapshot, so the final stored value is always the newest
+// one. A write that never settles simply never triggers this.
+const MODEL_DL_PERSIST_TIMEOUT_MS = 10 * 1000;
+let modelDownloadInflightPersistSeq = 0;
+function raceModelDownloadInflightPersistWrite(promise) {
+  const seq = ++modelDownloadInflightPersistSeq;
+  promise.then(
+    () => {
+      if (seq !== modelDownloadInflightPersistSeq) {
+        modelDownloadInflightPersistDirty = true;
+        persistModelDownloadInflight();
+      }
+    },
+    () => {},
+  ).catch(() => {});
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('model download persist timed out')), MODEL_DL_PERSIST_TIMEOUT_MS);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
 async function persistModelDownloadInflight() {
   // A persist is already running: ask it to run once more when it
   // finishes (re-snapshotting then) and return — the caller is
@@ -2373,8 +2408,8 @@ async function persistModelDownloadInflight() {
         // not the values that were current when it was requested.
         const rec = {};
         for (const [id, v] of modelDownloadInflight) rec[id] = modelDownloadLastActive(v) || Date.now();
-        if (Object.keys(rec).length) await chrome.storage.local.set({ [MODEL_DL_INFLIGHT_KEY]: rec });
-        else await chrome.storage.local.remove(MODEL_DL_INFLIGHT_KEY);
+        if (Object.keys(rec).length) await raceModelDownloadInflightPersistWrite(chrome.storage.local.set({ [MODEL_DL_INFLIGHT_KEY]: rec }));
+        else await raceModelDownloadInflightPersistWrite(chrome.storage.local.remove(MODEL_DL_INFLIGHT_KEY));
         // Stamp ONLY after a successful write. The old code stamped
         // BEFORE the await, so a failed write (caught and swallowed)
         // still suppressed the next heartbeat attempt for up to 60 s.
@@ -2429,7 +2464,12 @@ function modelDownloadLastActive(inflight) {
 function noteModelDownloadProgress(fileId, loaded) {
   const inflight = modelDownloadInflight.get(fileId);
   if (!inflight) return;
-  if (typeof loaded !== 'number') return;
+  // 2.4.40 M3-F2: reject non-finite loaded (NaN/Infinity). NaN
+  // defeats the same-value guard below (NaN !== NaN), so two NaN
+  // hook calls would both refresh lastProgressAt; no realistic
+  // producer exists today, but a non-finite value must never enter
+  // the heartbeat state.
+  if (!Number.isFinite(loaded)) return;
   if (inflight.lastProgressLoaded !== undefined && loaded === inflight.lastProgressLoaded) return;
   inflight.lastProgressAt = Date.now();
   inflight.lastProgressLoaded = loaded;
@@ -2459,13 +2499,53 @@ function noteModelDownloadProgress(fileId, loaded) {
 // modelByteProgress.set is idempotent. Best-effort: a hook failure must
 // never break the pipeline, and the message path still works without it.
 function feedModelDownloadProgress(fileId, loaded) {
-  if (typeof loaded !== 'number') return;
+  // 2.4.40 M3-F2: same non-finite guard as noteModelDownloadProgress
+  // — a NaN here would otherwise land in modelByteProgress, where
+  // modelLiveLoaded's Math.max(chunkLoaded, NaN) is NaN and the
+  // stall check would never fire for the file.
+  if (!Number.isFinite(loaded)) return;
   modelByteProgress.set(fileId, { loaded, at: Date.now() });
   noteModelDownloadProgress(fileId, loaded);
 }
 try {
   if (typeof globalThis !== 'undefined') globalThis.__ctModelProgress = feedModelDownloadProgress;
 } catch { /* hook is best-effort; the MODEL_PROGRESS message path still works on Chrome */ }
+// 2.4.40 M3-F1: completion/error hooks for Firefox. The progress hook
+// above (2.4.39 M3-F1) only fires while bytes arrive: announce({done})
+// and announce({error}) in offscreen.js are sendMessage-only, so on
+// Firefox the SW's MODEL_PROGRESS branch never sees a download end and
+// modelByteProgress / modelDownloadErrors linger after a hook-only
+// download completes. The sweeps that would clean them (waitForModels,
+// modelWatchdogTick) both early-return when nothing is missing, so
+// cleanup only happened if a later iteration ran while another file was
+// still missing, or on SW restart. The concrete harm: a stale permanent
+// error (e.g. SHA-twice) recorded before a later successful attempt
+// made downloadAllMissingModels mark the file gave-up and skip it if
+// the user deleted the model and re-downloaded in the same SW lifetime.
+// The done hook deletes both maps (mirroring the MODEL_PROGRESS branch's
+// `if (msg.done)` arm); the error hook records the failure (mirroring
+// the branch's error arm, including the 15-min-timeout case, where the
+// trigger deliberately does NOT record an error). The trigger's own
+// promise handlers still own the in-flight mark — these hooks only
+// touch the byte/error maps, so a hook firing and a trigger handler
+// firing for the same file are idempotent deletes / same-text records
+// (recordModelDownloadError logs a distinct text once). Best-effort,
+// like the progress hook: a hook failure must never break the pipeline.
+function feedModelDownloadDone(fileId) {
+  if (!fileId) return;
+  modelByteProgress.delete(fileId);
+  modelDownloadErrors.delete(fileId);
+}
+function feedModelDownloadError(fileId, err) {
+  if (!fileId) return;
+  recordModelDownloadError(fileId, err);
+}
+try {
+  if (typeof globalThis !== 'undefined') {
+    globalThis.__ctModelDone = feedModelDownloadDone;
+    globalThis.__ctModelError = feedModelDownloadError;
+  }
+} catch { /* hooks are best-effort; the MODEL_PROGRESS message path still works on Chrome */ }
 async function restoreModelDownloadInflight() {
   try {
     const saved = await chrome.storage.local.get(MODEL_DL_INFLIGHT_KEY);
@@ -2536,7 +2616,17 @@ function triggerModelDownload(fileId) {
     () => callMl({ type: MSG.ML_DOWNLOAD, fileId }),
     (e) => { modelDownloadInflight.delete(fileId); persistModelDownloadInflight(); throw e; },
   );
-  p.then(() => { modelDownloadInflight.delete(fileId); persistModelDownloadInflight(); }, (e) => {
+  p.then(() => {
+    modelDownloadInflight.delete(fileId);
+    // 2.4.40 M3-F1 (minimum alternative, alongside the done hook
+    // above): a successful attempt clears the byte/error maps too, so
+    // a stale error from an earlier attempt cannot survive into a
+    // later re-download in this SW lifetime. Idempotent with the done
+    // hook and with the MODEL_PROGRESS branch's done arm.
+    modelByteProgress.delete(fileId);
+    modelDownloadErrors.delete(fileId);
+    persistModelDownloadInflight();
+  }, (e) => {
     // 2.3.4: a hard failure (the worker replied with an error) means the
     // download is really dead — clear the mark at once so the next run
     // start or watchdog tick restarts it immediately. The old code only
@@ -6939,7 +7029,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // their own listeners; this branch does not interfere with them.
   if (msg && msg.type === MSG.MODEL_PROGRESS && msg.fileId) {
     try {
-      if (typeof msg.loaded === 'number') {
+      // 2.4.40 M3-F2: the branch is the third delivery site for the
+      // same value into modelByteProgress (with feedModelDownload-
+      // Progress and noteModelDownloadProgress) — a non-finite loaded
+      // here would poison modelLiveLoaded via Math.max, so it is
+      // rejected at the same bar as the hook path.
+      if (Number.isFinite(msg.loaded)) {
         modelByteProgress.set(msg.fileId, { loaded: msg.loaded, at: Date.now() });
         // 2.4.38 M3: heartbeat — keep the persisted in-flight mark alive
         // while bytes advance (see noteModelDownloadProgress).
