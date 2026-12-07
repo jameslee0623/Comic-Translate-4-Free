@@ -690,12 +690,46 @@ let mlDownloadsInFlight = 0;
 // "no download", i.e. today's behaviour.
 const MODEL_DL_INFLIGHT_KEY = 'ctModelDlInflight'; // owner: service-worker.js persistModelDownloadInflight
 const MODEL_DL_STALL_MS = 3 * 60 * 1000; // owner: service-worker.js MODEL_DOWNLOAD_STALL_MS
+// 2.4.40 L2-F1: forward wall-jump guard for the persisted-mark check
+// below. The mark is wall-clock by design (it must survive a SW
+// restart, and a persisted monotonic value would be meaningless after
+// one — the time origin resets), so a forward jump > 3 min during a
+// download makes a live download's mark look stale and lets the
+// blocked-kill / slow-start close fire mid-download. A "mark in the
+// future is fresh" check would NOT fix this: a forward jump pushes a
+// pre-jump mark into the past, not the future (and a future mark
+// already reads fresh by the normal check). Detect the jump instead:
+// the wall clock and the monotonic clock advance together unless the
+// wall steps, so the difference between their deltas since a baseline
+// is the jump size. The baseline is taken when this module loads (SW
+// start — before any jump in this lifetime); every check re-bases, so
+// a jump between any two checks is caught. A jump over 60 s (routine
+// NTP steps are far smaller) opens a grace window of one stall window
+// (3 min, monotonic): while it lasts, any persisted mark counts as a
+// live download. That covers the next heartbeat persist, which
+// re-stamps the mark in the new wall frame within ~60 s of the next
+// progress broadcast — after the grace expires the normal wall
+// comparison resumes, so a genuinely dead download still goes stale
+// and the wedged-doc kill is deferred by at most 3 min, never blocked.
+// A backward step needs no guard (a dead mark reads fresh by wall
+// math already, the fail-safe direction), and in a performance-less
+// realm the monotonic fallback is Date.now itself, so the jump always
+// reads 0 and the check behaves exactly as before.
+let persistedDlClockBase = { wall: Date.now(), mono: mlMonotonicNow() };
+let persistedDlJumpGraceUntilMono = 0;
+const MODEL_DL_JUMP_MIN_MS = 60 * 1000;
 async function persistedDownloadInFlight() {
   try {
     if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.local || typeof chrome.storage.local.get !== 'function') return false;
     const saved = await chrome.storage.local.get(MODEL_DL_INFLIGHT_KEY);
     const rec = (saved && saved[MODEL_DL_INFLIGHT_KEY]) || {};
+    if (!Object.keys(rec).length) return false;
     const now = Date.now();
+    const mono = mlMonotonicNow();
+    const jump = (now - persistedDlClockBase.wall) - (mono - persistedDlClockBase.mono);
+    persistedDlClockBase = { wall: now, mono };
+    if (jump > MODEL_DL_JUMP_MIN_MS) persistedDlJumpGraceUntilMono = mono + MODEL_DL_STALL_MS;
+    if (mono < persistedDlJumpGraceUntilMono) return true;
     for (const lastActiveAt of Object.values(rec)) {
       if (now - (Number(lastActiveAt) || 0) <= MODEL_DL_STALL_MS) return true;
     }
