@@ -749,6 +749,60 @@ function measureCrop(rgba, w, h) {
     for (let i = 0; i < arr.length; i++) if (arr[i] > m) m = arr[i];
     return m;
   };
+  // The bands bandStats keeps on this profile: bands <= 50% of the
+  // axis, or the largest band alone when all would be dropped and it
+  // is below 85% of the axis (see bandStats) — the density/ink tests
+  // below must judge the same bands bandStats kept, not the raw
+  // spans, or a dropped bar would condemn the faint text beside it.
+  const keptBandSpans = (frac) => {
+    const spans = inkBandSpans(frac, frac.length);
+    const kept = spans.filter(s => s.len <= MAX_GLYPH_BAND_FRAC * frac.length);
+    if (kept.length) return kept;
+    if (!spans.length) return [];
+    const largest = Math.max(...spans.map(s => s.len));
+    if (largest >= MAX_KEPT_BAND_FRAC * frac.length) return [];
+    return [spans.find(s => s.len === largest)];
+  };
+  // Longest run of consecutive entries holding >= 2 ink pixels
+  // (M2-F2): a glyph is at most about as wide as it is tall, so a
+  // lone band whose ink runs much wider than the band is thick is a
+  // rule, a dash, or a blob — not a line of glyphs. The >= 2px floor
+  // is the same noise floor as inkSpan: a single stray pixel must
+  // not extend a run. Density cannot separate them — a genuine
+  // single faint line covers 60% of its rows while a 50%-duty dashed
+  // rule covers 50% — and neither can the other axis's inked
+  // fraction: a 30px rule's columns are 100% inked, exactly like a
+  // dense line's. The run width can: the line's runs are its glyphs
+  // (6px on a 10px band, 29px on a 30px dense line, 2px on a 4px
+  // faint band), the rule's runs are its dashes (20px on a 4px band,
+  // 400px on a 30px band) or its whole width.
+  const maxInkRun = (frac, perpLen) => {
+    let best = 0, run = 0;
+    for (let i = 0; i < frac.length; i++) {
+      if (frac[i] * perpLen >= 2) { run++; if (run > best) best = run; }
+      else run = 0;
+    }
+    return best;
+  };
+  // Total ink pixels inside the kept bands (M1-F2).
+  const keptBandInk = (frac, axisLen) => {
+    let n = 0;
+    for (const s of keptBandSpans(frac)) {
+      for (let i = s.start; i < s.start + s.len; i++) n += frac[i] * axisLen;
+    }
+    return n;
+  };
+  // Extent, along the other axis, of the entries holding >= 2 ink
+  // pixels, as a fraction of that axis (M1-F2): a single stray pixel
+  // must not extend the span. A smudge spans a few percent; a text
+  // line spans most of the axis.
+  const inkSpan = (frac, perpLen) => {
+    let first = -1, last = -1;
+    for (let i = 0; i < frac.length; i++) {
+      if (frac[i] * perpLen >= 2) { if (first < 0) first = i; last = i; }
+    }
+    return first < 0 ? 0 : (last - first + 1) / frac.length;
+  };
   // Bands that are real text on one axis: a band whose rows/cols are
   // ~fully ink is a bar, a rule, or a background region, not a text
   // line — it must not inflate an attempt's band count. The percentile
@@ -782,19 +836,49 @@ function measureCrop(rgba, w, h) {
     : a.fullSpan !== b.fullSpan ? !a.fullSpan
     : a.glyph !== b.glyph ? a.glyph < b.glyph
     : a.coverage > b.coverage;
-  // A retry axis counts only if it has 2-D text structure (M2-F2): at
-  // least two bands on its own axis, or at least one band on the other
-  // axis, or ink that does not fill its rows/cols. A lone full-width
-  // rule (one band on one axis, nothing on the other, rows ~fully ink)
-  // is not text — but a lone thin text line is, so fullness, not the
-  // band count alone, is what condemns the rule.
+  // A lone band (one band on one axis, none on the other) is text
+  // only if its own ink says so (M1-F2 / M2-F2 / M2-F1 LOW). The old
+  // test — condemn a lone band only when its rows are ~fully ink —
+  // let every gapped or short rule through the escape hatch meant to
+  // save lone text lines, and let small contiguous smudges through
+  // too. A lone band is condemned when its ink runs along the other
+  // axis much wider than the band is thick (a rule, a dash, or a
+  // blob — a glyph is at most about as wide as it is tall), or when
+  // it has too little ink over too little of the axis (a tone
+  // fragment / small grey smudge: < max(180, 0.1% of the crop) ink
+  // pixels and < half the axis spanned). A dense single line whose
+  // glyph columns leave < 3px gaps needs no exception here: its
+  // column profile is 94% inked, so bandStats' texture discard wipes
+  // the whole column axis and no column band survives — but its ink
+  // runs are its glyphs (29px on a 30px band), so the run test keeps
+  // it, while a 30px rule's runs are its whole width (400px).
+  // Multi-band cases are exempt: they have bands on the other axis,
+  // so this test never applies.
+  const LONE_BAND_RUN_MULT = 2;
+  const LONE_BAND_MIN_INK = 180;
+  const LONE_BAND_MIN_INK_FRAC = 0.001;
+  const LONE_BAND_MIN_SPAN = 0.5;
+  const loneBandCondemned = (m, axis) => {
+    const a = axis === 'row' ? m.row : m.col;
+    const b = axis === 'row' ? m.col : m.row;
+    if (a.glyph === null || a.count >= 2 || b.count > 0) return false;
+    const aFrac = axis === 'row' ? m.profiles.rowFrac : m.profiles.colFrac;
+    const bFrac = axis === 'row' ? m.profiles.colFrac : m.profiles.rowFrac;
+    const axisLen = axis === 'row' ? m.profiles.colFrac.length : m.profiles.rowFrac.length;
+    const perpLen = axis === 'row' ? m.profiles.rowFrac.length : m.profiles.colFrac.length;
+    // Rule / dash / blob (M2-F2): the ink runs much wider than the
+    // band is thick.
+    const thickness = keptBandSpans(aFrac).reduce((t, s) => Math.max(t, s.len), 0);
+    if (maxInkRun(bFrac, perpLen) > LONE_BAND_RUN_MULT * thickness) return true;
+    // Smudge (M1-F2): too little ink over too little of the axis.
+    const cropPx = m.profiles.rowFrac.length * m.profiles.colFrac.length;
+    const minInk = Math.max(LONE_BAND_MIN_INK, Math.ceil(LONE_BAND_MIN_INK_FRAC * cropPx));
+    if (keptBandInk(aFrac, axisLen) < minInk && inkSpan(bFrac, perpLen) < LONE_BAND_MIN_SPAN) return true;
+    return false;
+  };
   const filterRetry = (m) => {
-    const rowFull = maxFracOf(m.profiles.rowFrac) >= 0.85;
-    const colFull = maxFracOf(m.profiles.colFrac) >= 0.85;
-    const row = m.row.glyph !== null && m.row.count < 2 && m.col.count === 0 && rowFull
-      ? { ...m.row, glyph: null } : m.row;
-    const col = m.col.glyph !== null && m.col.count < 2 && m.row.count === 0 && colFull
-      ? { ...m.col, glyph: null } : m.col;
+    const row = loneBandCondemned(m, 'row') ? { ...m.row, glyph: null } : m.row;
+    const col = loneBandCondemned(m, 'col') ? { ...m.col, glyph: null } : m.col;
     return { ...m, h: row.glyph, w: col.glyph, row, col };
   };
   let best = null, bestScore = null;
@@ -876,19 +960,25 @@ function measureCrop(rgba, w, h) {
   // coverage no longer rewards non-text ink.
   const rowOk = best.row.glyph !== null && best.row.maxFrac <= MAX_GLYPH_BAND_FRAC;
   const colOk = best.col.glyph !== null && best.col.maxFrac <= MAX_GLYPH_BAND_FRAC;
-  const mergeAxis = (f, b, otherOk, profFrac) => {
+  const mergeAxis = (f, b, otherOk, profFrac, otherProfFrac) => {
     const validF = f.glyph !== null && f.maxFrac <= MAX_GLYPH_BAND_FRAC;
     const validB = b.glyph !== null && b.maxFrac <= MAX_GLYPH_BAND_FRAC;
     if (validF && validB) return pickAxis(f, b);
     if (validB) {
-      if (otherOk || maxFracOf(profFrac) < 0.85) return b;
+      // A lone retry band counts only if its ink runs are glyph-wide
+      // (same test as filterRetry — see loneBandCondemned): the raw
+      // profile maximum is the wrong test here, because a band
+      // bandStats dropped still inflates it, and a 30px rule's other
+      // axis is 100% inked, exactly like a dense line's.
+      const thickness = keptBandSpans(profFrac).reduce((t, s) => Math.max(t, s.len), 0);
+      if (otherOk || maxInkRun(otherProfFrac, profFrac.length) <= LONE_BAND_RUN_MULT * thickness) return b;
       return { glyph: null, coverage: 0, maxFrac: 0, count: 0 };
     }
     if (validF) return f;
     return { glyph: null, coverage: 0, maxFrac: 0, count: 0 };
   };
-  const row = mergeAxis(first.row, best.row, colOk, best.profiles.rowFrac);
-  const col = mergeAxis(first.col, best.col, rowOk, best.profiles.colFrac);
+  const row = mergeAxis(first.row, best.row, colOk, best.profiles.rowFrac, best.profiles.colFrac);
+  const col = mergeAxis(first.col, best.col, rowOk, best.profiles.colFrac, best.profiles.rowFrac);
   const useRetry = row === best.row || col === best.col;
   // The profile handed down is the UNION of the first pass and the
   // winning retry (mergeInkProfiles): the retry's narrow band omits
