@@ -195,7 +195,14 @@ function splitAxisFor(w, h, lang, forced) {
 // callers can derive that re-measure without another scan. lumMin/lumMax
 // are still reported (global extrema, for the record) but must not drive
 // the threshold.
-function inkProfiles(rgba, w, h, inkThreshold = 128, darkText = null) {
+// `inkRange` (optional [lo, hi]) replaces the half-line threshold with a
+// luminance BAND: only pixels whose luminance falls inside the band
+// count as ink (2.4.39, M2-F1/F3). A half-line threshold past a cluster
+// midpoint counts everything on the far side of the cluster as ink — the
+// white margin past a grey-paper cluster, the tone past a faint cluster —
+// which is exactly the flipped-polarity failure; the band keeps only
+// pixels near the cluster's own luminance.
+function inkProfiles(rgba, w, h, inkThreshold = 128, darkText = null, inkRange = null) {
   // Mean luminance first, to decide which polarity is the text.
   let sum = 0, lumMin = 255, lumMax = 0;
   const hist = new Uint32Array(256);
@@ -209,8 +216,10 @@ function inkProfiles(rgba, w, h, inkThreshold = 128, darkText = null) {
   }
   const lumMean = sum / n;
   // 5th/95th percentile luminances from the histogram: robust to a few
-  // outlier pixels (a 1px black border is <1% of a crop, a few JPEG-noise
-  // pixels far less), unlike the global extrema.
+  // outlier pixels (a SINGLE pixel — not a border — is <1% of a crop
+  // over 100 px; a 1px border is 2(w+h) pixels, so it CAN move the 1st
+  // percentile on a small crop — M1-F3, 2.4.39 — while a few JPEG-noise
+  // pixels are far less), unlike the global extrema.
   const percentile = (q) => {
     const target = q * n;
     let cum = 0;
@@ -229,7 +238,9 @@ function inkProfiles(rgba, w, h, inkThreshold = 128, darkText = null) {
     for (let x = 0; x < w; x++) {
       const i = (y * w + x) * 4;
       const lum = (rgba[i] + rgba[i + 1] + rgba[i + 2]) / 3;
-      const ink = darkText ? lum < inkThreshold : lum >= inkThreshold;
+      const ink = inkRange
+        ? (lum >= inkRange[0] && lum <= inkRange[1])
+        : (darkText ? lum < inkThreshold : lum >= inkThreshold);
       if (ink) { rowFrac[y]++; colFrac[x]++; total++; }
     }
   }
@@ -264,20 +275,25 @@ function profileDirection(rowFrac, colFrac, w, h) {
 }
 
 // Ink bands: runs of rows/cols carrying text, from a per-line ink-fraction
-// profile. Returns the band thicknesses in px (1-2px speckle bands
-// dropped: they are noise, not glyphs).
-function inkBands(frac, len) {
-  const bands = [];
+// profile. Returns the band spans { start, len } (1-2px speckle bands
+// dropped: they are noise, not glyphs). inkBands is the thicknesses-only
+// view used by bandStats; the spans are used by the retry scoring in
+// measureCrop, which needs each band's own ink fullness.
+function inkBandSpans(frac, len) {
+  const spans = [];
   let start = -1;
   for (let i = 0; i < len; i++) {
     if (frac[i] > INK_BAND_THRESHOLD) { if (start < 0) start = i; }
     else if (start >= 0) {
-      if (i - start >= MIN_BAND_PX) bands.push(i - start);
+      if (i - start >= MIN_BAND_PX) spans.push({ start, len: i - start });
       start = -1;
     }
   }
-  if (start >= 0 && len - start >= MIN_BAND_PX) bands.push(len - start);
-  return bands;
+  if (start >= 0 && len - start >= MIN_BAND_PX) spans.push({ start, len: len - start });
+  return spans;
+}
+function inkBands(frac, len) {
+  return inkBandSpans(frac, len).map(s => s.len);
 }
 
 function quantile(values, q) {
@@ -296,12 +312,15 @@ function axisGlyphPx(frac) {
 // percentile band thickness), the fraction of the axis covered by bands,
 // the largest band as a fraction of the axis, and the band count. A band
 // covering more than half its axis is not a glyph band — it is a merged
-// blob (background texture counted as ink, a solid bar) — so a
-// measurement whose largest band exceeds that is distrusted by the
-// retry-acceptance rule in measureCrop.
+// blob (background texture counted as ink, a solid bar, a tone region) —
+// so it is DROPPED individually and the remaining bands are kept (2.4.39,
+// M2-F4): the old rule discarded the whole axis measurement, so one big
+// mid-grey region (a 500px tone patch on a 900px axis) hid the faint text
+// bands beside it and the crop measured nothing at all. A measurement
+// whose bands are ALL dropped has no glyph (null), exactly as before.
 const MAX_GLYPH_BAND_FRAC = 0.5;
 function bandStats(frac) {
-  const bands = inkBands(frac, frac.length);
+  const bands = inkBands(frac, frac.length).filter(b => b <= MAX_GLYPH_BAND_FRAC * frac.length);
   let total = 0, max = 0;
   for (const b of bands) { total += b; if (b > max) max = b; }
   return {
@@ -318,38 +337,42 @@ function bandStats(frac) {
 // glyphs (light grey on white, grey on black) count as no ink at all,
 // so no bands are measurable and the old code silently fell back to the
 // min-side rule — a 400x900 faint crop never split and returned filler.
-// When either axis has no bands, re-measure once with an adaptive
-// threshold — the midpoint of the background and the nearest real
-// luminance cluster (see nearestCluster), falling back to the midpoint
-// of the crop's own 5th/95th luminance percentiles when no cluster is
-// found — and the polarity the mean implies (mean nearer the bright
-// end = dark text). Percentiles, not the global min/max: a single dark
-// pixel anywhere (a 1px border, a black speck) would drag a min/max
-// midpoint to ~127.5 and defeat the retry on exactly the realistic crops
-// that always contain black. The range gate (>= 20, on the 1st/95th
-// percentile range) keeps blank or merely noisy crops unmeasured: a
-// uniform crop has range 0, JPEG noise in a flat area far less than 20,
-// while faint glyphs at 230 on white span 25 (faded print / light pencil
-// at contrast 25 is plausible real input). The 1st percentile — not the
-// 5th — is the gate's low end: faint text covering under 5% of the crop
-// sits above the 5th percentile, so the old 5th-percentile gate never
-// opened for it and the text was discarded entirely (M1, 2.4.38). A
-// single dark pixel is under 1% of any real crop, so it cannot move the
-// 1st percentile either. The retry THRESHOLD still uses the 5th
-// percentile when it caught the faint text (a dark element covering
-// 1-5% would drag the 1st percentile to black and the threshold with
-// it — the L1-M1a title bar); only when the 5th percentile missed the
-// faint text entirely does the threshold fall back to the 1st
-// percentile, which is exactly the sparse case the gate just opened
-// for. The old gate (>= 32 on the GLOBAL range) excluded exactly that,
-// and the global range was itself noise-sensitive: a few JPEG-noise
-// pixels could push it over 32 and trigger a retry whose midpoint was
-// then set by noise extremes. Percentiles are robust to both.
-// retry is kept only if it actually finds a band; otherwise the first
-// measurement stands. A retry whose bands merge into a blob spanning
-// most of an axis (dense background texture counted as ink) is discarded
-// instead — see bandStats. Returns { h, w, direction, profiles } with
-// nulls when unmeasurable, as before.
+// When either axis has no bands, re-measure with adaptive thresholds —
+// one attempt per luminance-cluster candidate (see clusterCandidates),
+// reading the ink as the band around the cluster, plus the percentile
+// midpoint (M1's fallback) as one more attempt — and keep the attempt
+// whose bands look most like text (see the scoring in measureCrop).
+// The old code trusted ONE cluster (the nearest window in the direction
+// the mean implied) and its half-line midpoint; the mode it scanned from
+// is not the background on a grey-paper crop, so it scanned the wrong
+// way and measured the white margin as text (M2-F1, 2.4.39). Percentiles,
+// not the global min/max: a single dark pixel anywhere (a 1px border, a
+// black speck) would drag a min/max midpoint to ~127.5 and defeat the
+// retry on exactly the realistic crops that always contain black. The
+// range gate (>= 20, on the 1st/95th percentile range) keeps blank or
+// merely noisy crops unmeasured: a uniform crop has range 0, JPEG noise
+// in a flat area far less than 20, while faint glyphs at 230 on white
+// span 25 (faded print / light pencil at contrast 25 is plausible real
+// input). The 1st percentile — not the 5th — is the gate's low end:
+// faint text covering under 5% of the crop sits above the 5th
+// percentile, so the old 5th-percentile gate never opened for it and the
+// text was discarded entirely (M1, 2.4.38). A single dark pixel is under
+// 1% of any real crop, so it cannot move the 1st percentile either. The
+// fallback threshold's text end is the nearest cluster in the first
+// pass's direction when one exists (M1-F1, 2.4.39) — the 5th percentile
+// cannot tell faint text from a dark element, so P5 is never trusted for
+// it — and its background end is the histogram mode, not the 95th
+// percentile (M1-F4). See fallbackThreshold. The old gate (>= 32 on the
+// GLOBAL range) excluded exactly that, and the global range was itself
+// noise-sensitive: a few JPEG-noise pixels could push it over 32 and
+// trigger a retry whose midpoint was then set by noise extremes.
+// Percentiles are robust to both.
+// A retry attempt is kept only if its bands look like text (see the
+// scoring in measureCrop); otherwise the first measurement stands. A
+// retry whose bands merge into a blob spanning most of an axis (dense
+// background texture counted as ink) is discarded instead — see
+// bandStats. Returns { h, w, direction, profiles } with nulls when
+// unmeasurable, as before.
 //
 // The retry also runs when the first pass measured something, but only a
 // small fraction of an axis (SPARSE_BAND_COVERAGE): a black title bar, a
@@ -359,57 +382,139 @@ function bandStats(frac) {
 // the faint body needs one), a thin rule underestimates (spurious split).
 // Sparse bands are a minority element, so the adaptive re-measure runs
 // and the two measurements are merged PER AXIS (the L1-LOW merge): each
-// axis keeps the valid measurement with the greater band coverage, so a
-// good axis the first pass measured is never discarded by a retry that
-// only found the other one.
+// axis keeps the measurement that reads more bands — the retry wins ties,
+// since it already won the band-structure contest — so a good axis the
+// first pass measured is never discarded by a retry that only found the
+// other one, and a lone title bar never out-votes the faint body text
+// (see pickAxis in measureCrop).
 const FAINT_RANGE_MIN = 20;
 const SPARSE_BAND_COVERAGE = 0.15;
-// The luminance cluster nearest the background that holds a real mass
-// of pixels (M2, 2.4.38). The background is the mode bin; the text is
-// the first 8-bin window away from it — toward the darker side when the
-// mean is below the background, toward the lighter side otherwise —
-// holding at least CLUSTER_MIN pixels. A single dark pixel, a 1px
-// border, or a few JPEG-noise pixels never reach CLUSTER_MIN; a real
-// glyph band does even when it covers under 1% of the crop (so this
-// also completes M1's sub-1% tail). The peak bin in the window is the
-// cluster's luminance; the retry threshold is the midpoint of the
-// background and that luminance, so it separates the FAINT band from
-// the background — not the darkest element from the background. A
-// plain percentile midpoint cannot do that: a black element covering
-// 5% or more drags the 5th percentile to black, the midpoint lands at
-// ~127.5, and the retry only re-measures the black element while the
-// faint body stays invisible. The nearest cluster is the faint band
-// itself, because it sits between the background and the dark element.
-// The scan starts FAINT_RANGE_MIN away from the background: the
-// anti-aliased fringe and JPEG noise hug the background, and a
-// threshold inside that fringe would count background noise as ink;
-// a cluster nearer than that is below the contrast the gate measures
-// anyway. Returns { lum, bg, darkText } or null when no window holds
-// a real cluster.
+// Luminance clusters that hold a real mass of pixels (M2, 2.4.38,
+// reworked 2.4.39). The mode bin is only a scan anchor — it is NOT
+// trusted as the background, and it sets no polarity (M2-F1): on a
+// grey-paper crop with a white margin the mode is the paper tone, the
+// mean sits above it, and the old code scanned the wrong way, found the
+// white margin, and measured the margin as "text". Instead the scan runs
+// in BOTH directions from the mode and collects EVERY 8-bin window
+// holding a real cluster — the faint band, the dark element, the margin
+// — and each candidate is tried as a re-measure and scored on the bands
+// it produces (see measureCrop). A single dark pixel, a 1px border, or a
+// few JPEG-noise pixels never reach the floor; a real glyph band does
+// even when it covers under 1% of the crop — the floor is max(16,
+// 0.05% of the crop), so this also completes M1's sub-1% tail down to
+// 0.05% (M1-F2) instead of stopping at the old 0.2%/64px floor, and the
+// 16px floor (not 64px) keeps the sub-1% claim true on small crops
+// (M2-F6). The windows overlap (stride 4, M2-F3): a cluster straddling a
+// fixed 8-bin grid boundary was missed by the old aligned scan, which
+// then fell through to the black bar. The cluster's luminance is the
+// window's centroid, not its peak bin (M2-F6) — the peak is off by a few
+// bins for a spread cluster. The scan starts FAINT_RANGE_MIN away from
+// the mode: the anti-aliased fringe and JPEG noise hug the background,
+// and a cluster nearer than that is below the contrast the gate measures
+// anyway. Returns candidates ordered nearest the mode first, each
+// { lum, bg, darkText } where darkText says which side of the mode the
+// cluster sits on.
 const CLUSTER_WINDOW = 8;
-const CLUSTER_MIN_FRAC = 0.002;
-function nearestCluster(profiles, n) {
-  const { hist, lumMean } = profiles;
+const CLUSTER_STRIDE = 4;
+const CLUSTER_MIN_FRAC = 0.0005;
+const CLUSTER_MIN_FLOOR = 16;
+const CLUSTER_MAX_CANDIDATES = 8;
+// Ink is read as the luminance band around a cluster (M2-F1): pixels
+// within this many bins of the cluster centroid count as ink. A half-line
+// threshold past a cluster midpoint counts the background region on the
+// far side as ink; the band keeps only the cluster's own pixels.
+const CLUSTER_BAND_HALF = 12;
+function modeBin(hist) {
   let bg = 0, best = -1;
   for (let b = 0; b < 256; b++) {
     if (hist[b] > best || (hist[b] === best && Math.abs(b - 128) > Math.abs(bg - 128))) {
       best = hist[b]; bg = b;
     }
   }
-  const darkText = lumMean < bg;
-  const minCount = Math.max(64, Math.ceil(CLUSTER_MIN_FRAC * n));
-  const step = darkText ? -1 : 1;
-  for (let lo = bg + step * FAINT_RANGE_MIN; darkText ? lo >= 0 : lo <= 255; lo += step * CLUSTER_WINDOW) {
-    let total = 0, peakBin = -1, peakCount = -1;
-    for (let k = 0; k < CLUSTER_WINDOW; k++) {
-      const b = lo + step * k;
-      if (b < 0 || b > 255) break;
-      total += hist[b];
-      if (hist[b] > peakCount) { peakCount = hist[b]; peakBin = b; }
+  // Near-50/50 tie between the two extremes: the mode is arbitrary
+  // between them, so prefer the brighter extreme as the anchor
+  // (dark-on-light is the common case). The scan tries both directions
+  // anyway, so this only orders the candidates (M2-F6).
+  let darkBin = -1, darkCount = -1, brightBin = -1, brightCount = -1;
+  for (let b = 0; b <= 32; b++) if (hist[b] > darkCount) { darkCount = hist[b]; darkBin = b; }
+  for (let b = 223; b < 256; b++) if (hist[b] > brightCount) { brightCount = hist[b]; brightBin = b; }
+  if (darkBin >= 0 && brightBin >= 0 && (bg === darkBin || bg === brightBin)
+      && Math.min(darkCount, brightCount) >= 0.98 * Math.max(darkCount, brightCount)) {
+    bg = brightBin;
+  }
+  return bg;
+}
+function clusterCandidates(profiles, n) {
+  const { hist } = profiles;
+  const bg = modeBin(hist);
+  const minCount = Math.max(CLUSTER_MIN_FLOOR, Math.ceil(CLUSTER_MIN_FRAC * n));
+  const found = [];
+  for (const step of [-1, 1]) {
+    // Window [lo, lo+7] in the light direction, [lo-7, lo] in the dark
+    // direction; lo starts FAINT_RANGE_MIN from the mode and moves by
+    // CLUSTER_STRIDE, so neighbouring windows overlap by 4 bins.
+    for (let lo = bg + step * FAINT_RANGE_MIN; step < 0 ? lo >= 0 : lo <= 255; lo += step * CLUSTER_STRIDE) {
+      let total = 0, weighted = 0;
+      for (let k = 0; k < CLUSTER_WINDOW; k++) {
+        const b = lo + step * k;
+        if (b < 0 || b > 255) break;
+        total += hist[b];
+        weighted += b * hist[b];
+      }
+      if (total >= minCount) found.push({ lum: Math.round(weighted / total), bg, darkText: step < 0, count: total });
     }
-    if (total >= minCount) return { lum: peakBin, bg, darkText };
+  }
+  // Overlapping windows report the same cluster twice: keep the heavier
+  // window when two candidates on one side sit within a window of each
+  // other, then order nearest the mode first.
+  found.sort((a, b) => b.count - a.count);
+  const kept = [];
+  for (const c of found) {
+    if (kept.some(k => k.darkText === c.darkText && Math.abs(k.lum - c.lum) <= CLUSTER_WINDOW)) continue;
+    kept.push(c);
+  }
+  kept.sort((a, b) => Math.abs(a.lum - a.bg) - Math.abs(b.lum - b.bg));
+  return kept.slice(0, CLUSTER_MAX_CANDIDATES);
+}
+// The luminance of the 8th pixel out from the background on one side
+// (M1-F4): robust to a few outlier pixels, unlike the global extremum.
+// Null when fewer than TAIL_MIN_PX pixels sit on that side at all.
+const TAIL_MIN_PX = 8;
+function tailEnd(hist, bg, step) {
+  let cum = 0;
+  for (let b = bg + step; step > 0 ? b < 256 : b >= 0; b += step) {
+    cum += hist[b];
+    if (cum >= TAIL_MIN_PX) return b;
   }
   return null;
+}
+// The percentile fallback's threshold (M1, reworked 2.4.39). The text
+// end is the nearest cluster in the first pass's direction when one
+// exists (M1-F1) — the 5th percentile cannot tell faint text from a
+// dark element: a black bar covering 1-5% drags P5 to black, so a P5
+// midpoint measures the bar, not the faint text, while the cluster
+// nearest the background IS the faint text — else the 1st percentile
+// for dark text, or the tail end for light text (M1-F4). The background
+// end is the histogram mode, not the 95th percentile, which is only the
+// bright end for dark-on-light crops; on an inverted crop P95 IS the
+// dark background, so a P95 midpoint degenerates to 0. Returns
+// { threshold, darkText } or null when the ends coincide (no usable
+// threshold — the gate already shut uniform crops).
+function fallbackThreshold(profiles, candidates) {
+  const { lumP1, lumP95, lumMean, hist } = profiles;
+  const bg = modeBin(hist);
+  const firstDark = lumMean >= 128;
+  const dirCands = candidates.filter(c => (c.lum < bg) === firstDark);
+  let textEnd = null;
+  if (dirCands.length) textEnd = dirCands[0].lum;
+  else if (firstDark) textEnd = lumP1;
+  else textEnd = tailEnd(hist, bg, 1) ?? lumP95;
+  if (textEnd === null || Math.abs(textEnd - bg) < FAINT_RANGE_MIN) {
+    const tail = tailEnd(hist, bg, firstDark ? -1 : 1);
+    if (tail === null || Math.abs(tail - bg) < FAINT_RANGE_MIN) return null;
+    textEnd = tail;
+  }
+  return { threshold: (bg + textEnd) / 2, darkText: textEnd < bg };
 }
 function measureCrop(rgba, w, h) {
   const read = (profiles) => {
@@ -418,16 +523,21 @@ function measureCrop(rgba, w, h) {
     const direction = profiles.total ? profileDirection(profiles.rowFrac, profiles.colFrac, w, h) : null;
     return { h: row.glyph, w: col.glyph, direction, profiles, row, col };
   };
-  // Per axis, keep the valid measurement with the greater band coverage
-  // (ties keep the first). A measurement is valid when it found a band
-  // whose largest band is not a merged blob (see bandStats). The retry's
-  // ink is a superset of the first pass's at the same polarity, so it
-  // usually wins on coverage; the first pass wins when the retry flipped
-  // polarity or merged its bands.
+  // Per axis, merge the first pass with the retry that won the
+  // band-structure contest in measureCrop. A measurement is valid when
+  // it found a band whose largest band is not a merged blob (see
+  // bandStats). The retry wins when it reads at least as many bands as
+  // the first pass — a title bar alone (1 band) must lose to the faint
+  // body text, and a thin rule alone must lose to the text (M2-F4) —
+  // and on a tie it still wins: it already beat every other attempt on
+  // band structure, so its glyph is the trusted one, and coverage alone
+  // would keep the bar, whose one thick band out-covers several thin
+  // text bands. Only when the first pass reads MORE bands (dark body
+  // text the retry's band-ink missed) does it keep its glyph.
   const pickAxis = (a, b) => {
     const validA = a.glyph !== null && a.maxFrac <= MAX_GLYPH_BAND_FRAC;
     const validB = b.glyph !== null && b.maxFrac <= MAX_GLYPH_BAND_FRAC;
-    if (validA && validB) return b.coverage > a.coverage ? b : a;
+    if (validA && validB) return b.count >= a.count ? b : a;
     if (validB) return b;
     if (validA) return a;
     return { glyph: null, coverage: 0, maxFrac: 0, count: 0 };
@@ -437,31 +547,133 @@ function measureCrop(rgba, w, h) {
   const needRetry = first.h === null || first.w === null || sparse;
   // The cluster opens the gate too: faint text under 1% of the crop
   // reaches no percentile, but its window still holds a real cluster.
-  const cluster = needRetry ? nearestCluster(first.profiles, w * h) : null;
-  const clusterRange = cluster ? Math.abs(cluster.bg - cluster.lum) : 0;
-  if (!needRetry || (first.profiles.lumP95 - first.profiles.lumP1 < FAINT_RANGE_MIN && clusterRange < FAINT_RANGE_MIN)) {
+  // The tail opens it as well (M1-F4): on an inverted crop the faint
+  // text can sit above every percentile (P95 is the black background),
+  // so neither the percentile range nor any cluster range opens the
+  // gate; a real tail of >= TAIL_MIN_PX pixels >= FAINT_RANGE_MIN from
+  // the mode does.
+  const candidates = needRetry ? clusterCandidates(first.profiles, w * h) : [];
+  const clusterRange = candidates.reduce((m, c) => Math.max(m, Math.abs(c.bg - c.lum)), 0);
+  const bg = modeBin(first.profiles.hist);
+  const tailRange = [tailEnd(first.profiles.hist, bg, -1), tailEnd(first.profiles.hist, bg, 1)]
+    .reduce((m, e) => e === null ? m : Math.max(m, Math.abs(e - bg)), 0);
+  if (!needRetry || (first.profiles.lumP95 - first.profiles.lumP1 < FAINT_RANGE_MIN && clusterRange < FAINT_RANGE_MIN && tailRange < FAINT_RANGE_MIN)) {
     return first;
   }
-  // Threshold: the nearest cluster when one was found (it separates the
-  // faint band from the background even when a dark element covers 5%
-  // or more — M2), else the percentile midpoint (M1's fallback).
-  let retry;
-  if (cluster && clusterRange >= FAINT_RANGE_MIN) {
-    retry = read(inkProfiles(rgba, w, h, (cluster.bg + cluster.lum) / 2, cluster.darkText));
-  } else {
-    const { lumP1, lumP5, lumP95, lumMean } = first.profiles;
-    // Threshold low end: the 5th percentile when it caught the faint text,
-    // else the 1st (see the comment above measureCrop).
-    const lumLo = lumP95 - lumP5 >= FAINT_RANGE_MIN ? lumP5 : lumP1;
-    retry = read(inkProfiles(rgba, w, h, (lumLo + lumP95) / 2, (lumP95 - lumMean) < (lumMean - lumLo)));
+  // A retry attempt is scored on the bands it produces, not on the
+  // threshold that produced it (M2-F1/F5): valid axes first — a
+  // threshold that reads glyph-like bands on both axes beats one that
+  // only reads a rule or a background region — then text-band count
+  // (bars and background regions excluded — see textBands), then
+  // whether its ink fills its rows/cols (a bar or a tone block fills
+  // them; text does not), then the smaller glyph (a thick band is a bar
+  // or the background, not the body text — M2-F4), then coverage.
+  // "Greater coverage wins" systematically rewarded the retry for
+  // counting non-text ink (the white margin in M2-F1, the stripes in
+  // M2-F3), so coverage is only the last tie-break, between attempts
+  // that already read text structure.
+  const maxFracOf = (arr) => {
+    let m = 0;
+    for (let i = 0; i < arr.length; i++) if (arr[i] > m) m = arr[i];
+    return m;
+  };
+  // Bands that are real text on one axis: a band whose rows/cols are
+  // ~fully ink is a bar, a rule, or a background region, not a text
+  // line — it must not inflate an attempt's band count. The percentile
+  // fallback counts the title bar as a band and out-counts the
+  // faint-text attempt 2-1, and then q90 lands on the bar (K: h=18
+  // instead of 30). Text bands never fill their rows/cols.
+  const textBands = (frac) => {
+    let n = 0;
+    for (const s of inkBandSpans(frac, frac.length)) {
+      let m = 0;
+      for (let i = s.start; i < s.start + s.len; i++) if (frac[i] > m) m = frac[i];
+      if (m < 0.85) n++;
+    }
+    return n;
+  };
+  const scoreOf = (m) => {
+    const rowOk = m.row.glyph !== null && m.row.maxFrac <= MAX_GLYPH_BAND_FRAC;
+    const colOk = m.col.glyph !== null && m.col.maxFrac <= MAX_GLYPH_BAND_FRAC;
+    const glyphs = [m.row.glyph, m.col.glyph].filter(g => g !== null);
+    return {
+      axes: (rowOk ? 1 : 0) + (colOk ? 1 : 0),
+      bands: (rowOk ? textBands(m.profiles.rowFrac) : 0) + (colOk ? textBands(m.profiles.colFrac) : 0),
+      fullSpan: (rowOk && maxFracOf(m.profiles.rowFrac) >= 0.85)
+        || (colOk && maxFracOf(m.profiles.colFrac) >= 0.85),
+      glyph: glyphs.length ? Math.min(...glyphs) : Infinity,
+      coverage: (rowOk ? m.row.coverage : 0) + (colOk ? m.col.coverage : 0),
+    };
+  };
+  const betterScore = (a, b) => a.axes !== b.axes ? a.axes > b.axes
+    : a.bands !== b.bands ? a.bands > b.bands
+    : a.fullSpan !== b.fullSpan ? !a.fullSpan
+    : a.glyph !== b.glyph ? a.glyph < b.glyph
+    : a.coverage > b.coverage;
+  // A retry axis counts only if it has 2-D text structure (M2-F2): at
+  // least two bands on its own axis, or at least one band on the other
+  // axis, or ink that does not fill its rows/cols. A lone full-width
+  // rule (one band on one axis, nothing on the other, rows ~fully ink)
+  // is not text — but a lone thin text line is, so fullness, not the
+  // band count alone, is what condemns the rule.
+  const filterRetry = (m) => {
+    const rowFull = maxFracOf(m.profiles.rowFrac) >= 0.85;
+    const colFull = maxFracOf(m.profiles.colFrac) >= 0.85;
+    const row = m.row.glyph !== null && m.row.count < 2 && m.col.count === 0 && rowFull
+      ? { ...m.row, glyph: null } : m.row;
+    const col = m.col.glyph !== null && m.col.count < 2 && m.row.count === 0 && colFull
+      ? { ...m.col, glyph: null } : m.col;
+    return { ...m, h: row.glyph, w: col.glyph, row, col };
+  };
+  let best = null, bestScore = null;
+  const consider = (m) => {
+    const f = filterRetry(m);
+    const s = scoreOf(f);
+    if (s.axes === 0) return;
+    if (!bestScore || betterScore(s, bestScore)) { best = f; bestScore = s; }
+  };
+  // One attempt per cluster candidate, reading band ink around the
+  // cluster (M2-F1/F3). The percentile midpoint (M1's fallback) is one
+  // more scored attempt, not the default the cluster overrides
+  // (M2-F5): it wins only if its bands score better than every cluster
+  // attempt, and it is the only attempt when no cluster exists.
+  for (const cand of candidates) {
+    const lo = Math.max(0, cand.lum - CLUSTER_BAND_HALF);
+    const hi = Math.min(255, cand.lum + CLUSTER_BAND_HALF);
+    consider(read(inkProfiles(rgba, w, h, 128, null, [lo, hi])));
   }
-  const row = pickAxis(first.row, retry.row);
-  const col = pickAxis(first.col, retry.col);
-  const useRetry = row === retry.row || col === retry.col;
+  {
+    const fb = fallbackThreshold(first.profiles, candidates);
+    if (fb) consider(read(inkProfiles(rgba, w, h, fb.threshold, fb.darkText)));
+  }
+  if (!best) return first;
+  // Merge per axis. Where the first pass measured nothing, a retry axis
+  // is trusted only if it reads text structure: bands on the other axis
+  // too, or ink that does not fill its rows/cols (M2-F2/F4 — a tone
+  // block or a set of stripes spans the axis and fills it; text does
+  // not). Where both measured, the old coverage rule stands: the retry
+  // reaching this point already won the band-structure contest, so its
+  // coverage no longer rewards non-text ink.
+  const rowOk = best.row.glyph !== null && best.row.maxFrac <= MAX_GLYPH_BAND_FRAC;
+  const colOk = best.col.glyph !== null && best.col.maxFrac <= MAX_GLYPH_BAND_FRAC;
+  const mergeAxis = (f, b, otherOk, profFrac) => {
+    const validF = f.glyph !== null && f.maxFrac <= MAX_GLYPH_BAND_FRAC;
+    const validB = b.glyph !== null && b.maxFrac <= MAX_GLYPH_BAND_FRAC;
+    if (validF && validB) return pickAxis(f, b);
+    if (validB) {
+      if (otherOk || maxFracOf(profFrac) < 0.85) return b;
+      return { glyph: null, coverage: 0, maxFrac: 0, count: 0 };
+    }
+    if (validF) return f;
+    return { glyph: null, coverage: 0, maxFrac: 0, count: 0 };
+  };
+  const row = mergeAxis(first.row, best.row, colOk, best.profiles.rowFrac);
+  const col = mergeAxis(first.col, best.col, rowOk, best.profiles.colFrac);
+  const useRetry = row === best.row || col === best.col;
   return {
     h: row.glyph, w: col.glyph,
-    direction: useRetry ? retry.direction : first.direction,
-    profiles: useRetry ? retry.profiles : first.profiles,
+    direction: useRetry ? best.direction : first.direction,
+    profiles: useRetry ? best.profiles : first.profiles,
     row, col,
   };
 }
