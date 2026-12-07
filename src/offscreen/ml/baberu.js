@@ -451,8 +451,9 @@ function bandStats(frac) {
 // percentile, so the old 5th-percentile gate never opened for it and the
 // text was discarded entirely (M1, 2.4.38). A single dark pixel is under
 // 1% of any real crop, so it cannot move the 1st percentile either. The
-// fallback threshold's text end is the nearest cluster in the first
-// pass's direction when one exists (M1-F1, 2.4.39) — the 5th percentile
+// fallback threshold's text end is the nearest text-like mass in the
+// first pass's direction — a cluster candidate, or a sub-cluster window
+// when that is nearer (M1-F1, 2.4.40) — the 5th percentile
 // cannot tell faint text from a dark element, so P5 is never trusted for
 // it — and its background end is the histogram mode, not the 95th
 // percentile (M1-F4). See fallbackThreshold. The old gate (>= 32 on the
@@ -581,6 +582,28 @@ function tailEnd(hist, bg, step) {
   }
   return null;
 }
+// The centroid of the nearest 8-bin window holding at least TAIL_MIN_PX
+// pixels, scanning outward from the background in one direction (M1-F1,
+// 2.4.40): a diffuse faint tail holds too few pixels per window for a
+// cluster candidate, but its nearest window still holds a real mass of
+// text pixels. Same scan shape as clusterCandidates (start
+// FAINT_RANGE_MIN from the mode so the anti-aliased fringe hugging the
+// background is not mistaken for text, stride 4), only the floor is
+// TAIL_MIN_PX instead of the cluster floor. Null when no window on that
+// side holds that many pixels.
+function nearestWindowCentroid(hist, bg, step) {
+  for (let lo = bg + step * FAINT_RANGE_MIN; step < 0 ? lo >= 0 : lo <= 255; lo += step * CLUSTER_STRIDE) {
+    let total = 0, weighted = 0;
+    for (let k = 0; k < CLUSTER_WINDOW; k++) {
+      const b = lo + step * k;
+      if (b < 0 || b > 255) break;
+      total += hist[b];
+      weighted += b * hist[b];
+    }
+    if (total >= TAIL_MIN_PX) return Math.round(weighted / total);
+  }
+  return null;
+}
 // The percentile fallback's threshold (M1, reworked 2.4.39). The text
 // end is the nearest cluster in the first pass's direction when one
 // exists (M1-F1) — the 5th percentile cannot tell faint text from a
@@ -598,10 +621,32 @@ function fallbackThreshold(profiles, candidates) {
   const bg = modeBin(hist);
   const firstDark = lumMean >= 128;
   const dirCands = candidates.filter(c => (c.lum < bg) === firstDark);
+  // The text end is the NEAREST text-like mass in the first-pass
+  // direction, whether it holds a full cluster or only a sub-cluster
+  // window: the nearest in-direction candidate, or the nearest 8-bin
+  // window holding >= TAIL_MIN_PX pixels. A large dark element is a
+  // candidate (a 6% black bar holds far more than the cluster floor),
+  // so "no candidate exists" is the wrong test — in probe D the bar is
+  // the only candidate and the old code trusted it, measuring the bar
+  // (h=60) while the diffuse faint text, nearer the mode but below the
+  // cluster floor, was never read. The window scan finds the faint
+  // text at ~24 bins from the mode; the bar sits ~255 away. When the
+  // candidate is the nearer mass it still wins (a tie keeps it), so
+  // the plain-text, K, D2 and P2 cases are unchanged.
   let textEnd = null;
   if (dirCands.length) textEnd = dirCands[0].lum;
-  else if (firstDark) textEnd = lumP1;
-  else textEnd = tailEnd(hist, bg, 1) ?? lumP95;
+  const windowEnd = nearestWindowCentroid(hist, bg, firstDark ? -1 : 1);
+  if (windowEnd !== null && (textEnd === null || Math.abs(windowEnd - bg) < Math.abs(textEnd - bg))) {
+    textEnd = windowEnd;
+  }
+  if (textEnd === null) {
+    // No candidate and no window: the old percentile/tail fallback.
+    // lumP1 is 0 whenever a dark element covers > 1% of the crop, so
+    // it measures the dark element, not the faint text — but with no
+    // window at all there is no faint text to find either.
+    if (firstDark) textEnd = lumP1;
+    else textEnd = tailEnd(hist, bg, 1) ?? lumP95;
+  }
   if (textEnd === null || Math.abs(textEnd - bg) < FAINT_RANGE_MIN) {
     const tail = tailEnd(hist, bg, firstDark ? -1 : 1);
     if (tail === null || Math.abs(tail - bg) < FAINT_RANGE_MIN) return null;
