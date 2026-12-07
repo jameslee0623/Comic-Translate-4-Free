@@ -187,13 +187,13 @@ function splitAxisFor(w, h, lang, forced) {
 // `inkThreshold` (default 128) is the luminance cut for ink; `darkText`
 // (default: mean luminance >= 128) says which side of it is the text.
 // Both are overridable for the faint-text re-measure in measureCrop,
-// which derives them from the crop's own luminance PERCENTILES (5th/95th),
-// not its global min/max: a single black pixel anywhere in the crop would
-// otherwise drag the midpoint to ~127.5 and the faint text would never
-// count as ink. The percentiles (lumP5/lumP95) and mean are reported so
-// callers can derive that re-measure without another scan. lumMin/lumMax
-// are still reported (global extrema, for the record) but must not drive
-// the threshold.
+// which derives them from the crop's own luminance PERCENTILES (1st/5th
+// /95th), not its global min/max: a single black pixel anywhere in the
+// crop would otherwise drag the midpoint to ~127.5 and the faint text
+// would never count as ink. The percentiles (lumP1/lumP5/lumP95) and
+// mean are reported so callers can derive that re-measure without
+// another scan. lumMin/lumMax are still reported (global extrema, for
+// the record) but must not drive the threshold.
 function inkProfiles(rgba, w, h, inkThreshold = 128, darkText = null) {
   // Mean luminance first, to decide which polarity is the text.
   let sum = 0, lumMin = 255, lumMax = 0;
@@ -219,7 +219,7 @@ function inkProfiles(rgba, w, h, inkThreshold = 128, darkText = null) {
     }
     return 255;
   };
-  const lumP5 = percentile(0.05), lumP95 = percentile(0.95);
+  const lumP1 = percentile(0.01), lumP5 = percentile(0.05), lumP95 = percentile(0.95);
   if (darkText === null) darkText = lumMean >= 128;
   const rowFrac = new Float64Array(h);
   const colFrac = new Float64Array(w);
@@ -234,7 +234,7 @@ function inkProfiles(rgba, w, h, inkThreshold = 128, darkText = null) {
   }
   for (let y = 0; y < h; y++) rowFrac[y] /= w;
   for (let x = 0; x < w; x++) colFrac[x] /= h;
-  return { rowFrac, colFrac, darkText, total, lumMin, lumMax, lumMean, lumP5, lumP95 };
+  return { rowFrac, colFrac, darkText, total, lumMin, lumMax, lumMean, lumP1, lumP5, lumP95 };
 }
 
 const varOf = (arr, m) => {
@@ -323,15 +323,25 @@ function bandStats(frac) {
 // end = dark text). Percentiles, not the global min/max: a single dark
 // pixel anywhere (a 1px border, a black speck) would drag a min/max
 // midpoint to ~127.5 and defeat the retry on exactly the realistic crops
-// that always contain black. The range gate (>= 20, on the percentile
-// range) keeps blank or merely noisy crops unmeasured: a uniform crop
-// has range 0, JPEG noise in a flat area far less than 20, while faint
-// glyphs at 230 on white span 25 (faded print / light pencil at contrast
-// 25 is plausible real input). The old gate (>= 32 on the GLOBAL range)
-// excluded exactly that, and the global range was itself noise-sensitive:
-// a few JPEG-noise pixels could push it over 32 and trigger a retry
-// whose midpoint was then set by noise extremes. Percentiles are robust
-// to both.
+// that always contain black. The range gate (>= 20, on the 1st/95th
+// percentile range) keeps blank or merely noisy crops unmeasured: a
+// uniform crop has range 0, JPEG noise in a flat area far less than 20,
+// while faint glyphs at 230 on white span 25 (faded print / light pencil
+// at contrast 25 is plausible real input). The 1st percentile — not the
+// 5th — is the gate's low end: faint text covering under 5% of the crop
+// sits above the 5th percentile, so the old 5th-percentile gate never
+// opened for it and the text was discarded entirely (M1, 2.4.38). A
+// single dark pixel is under 1% of any real crop, so it cannot move the
+// 1st percentile either. The retry THRESHOLD still uses the 5th
+// percentile when it caught the faint text (a dark element covering
+// 1-5% would drag the 1st percentile to black and the threshold with
+// it — the L1-M1a title bar); only when the 5th percentile missed the
+// faint text entirely does the threshold fall back to the 1st
+// percentile, which is exactly the sparse case the gate just opened
+// for. The old gate (>= 32 on the GLOBAL range) excluded exactly that,
+// and the global range was itself noise-sensitive: a few JPEG-noise
+// pixels could push it over 32 and trigger a retry whose midpoint was
+// then set by noise extremes. Percentiles are robust to both.
 // retry is kept only if it actually finds a band; otherwise the first
 // measurement stands. A retry whose bands merge into a blob spanning
 // most of an axis (dense background texture counted as ink) is discarded
@@ -375,11 +385,14 @@ function measureCrop(rgba, w, h) {
   const first = read(inkProfiles(rgba, w, h));
   const sparse = first.row.coverage < SPARSE_BAND_COVERAGE || first.col.coverage < SPARSE_BAND_COVERAGE;
   const needRetry = first.h === null || first.w === null || sparse;
-  if (!needRetry || first.profiles.lumP95 - first.profiles.lumP5 < FAINT_RANGE_MIN) {
+  if (!needRetry || first.profiles.lumP95 - first.profiles.lumP1 < FAINT_RANGE_MIN) {
     return first;
   }
-  const { lumP5, lumP95, lumMean } = first.profiles;
-  const retry = read(inkProfiles(rgba, w, h, (lumP5 + lumP95) / 2, (lumP95 - lumMean) < (lumMean - lumP5)));
+  const { lumP1, lumP5, lumP95, lumMean } = first.profiles;
+  // Threshold low end: the 5th percentile when it caught the faint text,
+  // else the 1st (see the comment above measureCrop).
+  const lumLo = lumP95 - lumP5 >= FAINT_RANGE_MIN ? lumP5 : lumP1;
+  const retry = read(inkProfiles(rgba, w, h, (lumLo + lumP95) / 2, (lumP95 - lumMean) < (lumMean - lumLo)));
   const row = pickAxis(first.row, retry.row);
   const col = pickAxis(first.col, retry.col);
   const useRetry = row === retry.row || col === retry.col;
