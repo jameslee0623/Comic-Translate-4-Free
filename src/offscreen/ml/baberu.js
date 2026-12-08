@@ -2054,10 +2054,11 @@ export class BaberuOCR {
     // seam. betterJoin prefers the re-split halves only when strictly
     // better on that rank; a tie keeps the ORIGINAL halves, so a
     // re-split can never discard a good join for a worse one. One
-    // exception to the rank order (2.4.41, N4 round-4): when the
-    // original join is trusted only via the splitTrusted rescue, the
-    // rank is compared with preservesFirst discounted and a 1-char
-    // new-content margin treated as a tie — see betterJoin.
+    // exception to the rank order (2.4.41, N4 round-5): when the
+    // original join is trusted only via the splitTrusted rescue, a
+    // 1-char new-content margin is broken by language agreement
+    // between the challenger and the first pass, not by the rank —
+    // see betterJoin.
     const evaluateJoin = (candAx, candRa, candRb) => {
       const rightFirst = candAx === 'x' && orderLang === 'ja';
       // (L1, 2.4.38) The join order comes from language detection, which
@@ -2164,33 +2165,49 @@ export class BaberuOCR {
     const betterJoin = (a, b) => {
       if (!a) return b;
       if (!b) return a;
-      // (2.4.41, N4 round-4) Rescue-aware: when the ORIGINAL join is
-      // trusted only via the rescue — the first pass garbled early, so
-      // its prefix is wrong — preservesFirst must not decide the rank:
-      // agreement with a known-garbled prefix is not evidence of
-      // quality (a challenger that faithfully re-reads the garbled
-      // prefix, the normal case when the garble is in the image,
-      // would win on it alone). So the rank is compared with
-      // preservesFirst discounted, and a new-content margin of 1 char
-      // is treated as a tie: the join adds one space when splicing
-      // without an exact overlap (stitchHalves: A + ' ' + B, seamDup
-      // >= 1), and rank[2] discounts that space only through the
-      // fuzzy seamDup bookkeeping, so a 1-char margin between two
-      // joins can be splice accounting, not a real extra char
-      // recovered. A tie on new content falls through to halvesAgree
-      // — the original's seam agreement is the evidence the first
-      // pass is wrong. A challenger that genuinely recovers more text
-      // still wins (round-2 re-audit N4-counter: the challenger is
-      // the true text, 261 new chars vs the original's 254, and must
-      // win; round-3 N4-longer1: +1 char only, so the rescued
-      // original wins). Tail cannot be the extra test — preservesTail
-      // is vacuous for CJK, the tail check is skipped when the tail
-      // has no spaces — and the rescue already requires the original
-      // to preserve it. In every other case the rank below still
-      // decides.
+      // (2.4.41, N4 round-5) Rescue-aware, with a discriminator beyond
+      // the rank. The round-4 rule (preservesFirst discounted, a 1-char
+      // new-content margin treated as a tie) trades the longer1
+      // wrong-winner for its mirror image: longer1 and R4A share the
+      // IDENTICAL rank signature (a=[0,1,260,1], b=[1,1,261,0]) with
+      // the truth swapped, so no rank-only rule can fix both --
+      // a.rescued proves only that the original disagrees with the
+      // first pass, not that the first pass is wrong. The tie is
+      // therefore broken by LANGUAGE agreement, not by the rank: when
+      // the challenger preserves the first pass, that preservation is
+      // genuine evidence only if the challenger speaks the first
+      // pass's language. A challenger in another language reproduces
+      // a garbled (wrong-script) prefix, not the true text -- its
+      // head is in the first pass's script while its tail, which
+      // fixes the joined text's language, is in another (longer1:
+      // first zh-TW, challenger ja) -- so the original wins. When the
+      // challenger and the first pass agree in language, the
+      // preservation is genuine agreement on the same text (R4A:
+      // both ja) and the challenger wins. The check uses the whole
+      // joined texts, not the prefix: the prefix is what the
+      // challenger claims to preserve, so it cannot corroborate
+      // itself. When either language is undetectable (kanji-only
+      // text with no distinctive chars), there is no corroboration
+      // either way and the seam tiebreak below decides. When the
+      // challenger preserves nothing of the first pass, there is no
+      // echo to discount: rank[2] already discounts the splice
+      // space exactly (lengthSeamDup is 0 or 1 for an exact or clean
+      // splice), so a 1-char margin there is genuine recovery (R4B)
+      // and decides. Known limit: a WITHIN-language echo -- the first
+      // pass garbled in the same script, so the challenger reproduces
+      // its wrong chars in the first pass's own language -- is not
+      // caught by this test; only a cross-script garble changes the
+      // detected language. (The dead rank[1] check from round-4 is
+      // gone too: every non-null evaluateJoin has rank[1]==1.)
       if (a.rescued) {
-        if (b.rank[1] !== a.rank[1]) return b.rank[1] > a.rank[1] ? b : a;
         if (Math.abs(b.rank[2] - a.rank[2]) > 1) return b.rank[2] > a.rank[2] ? b : a;
+        if (b.rank[0] === 1) {
+          const bLang = detectBlockLang(b.text);
+          const firstLang = detectBlockLang(first.text);
+          if (bLang && firstLang) return bLang === firstLang ? b : a;
+        } else if (b.rank[2] !== a.rank[2]) {
+          return b.rank[2] > a.rank[2] ? b : a;
+        }
         if (b.rank[3] !== a.rank[3]) return b.rank[3] > a.rank[3] ? b : a;
         return a; // tie keeps the original halves
       }
