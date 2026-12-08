@@ -2684,6 +2684,8 @@ function clearModelDownloadStateForGroup(groupId) {
   for (const f of (g && g.files) || []) {
     modelDownloadErrors.delete(f.id);
     modelDownloadCompleted.delete(f.id);
+    modelWatchdogRestarts.delete(f.id);
+    modelWatchdogProgress.delete(f.id);
     if (modelDownloadGaveUp.delete(f.id)) gaveUpChanged = true;
   }
   if (gaveUpChanged) persistModelDownloadGaveUp();
@@ -3068,8 +3070,12 @@ async function modelWatchdogTick() {
   // later re-download (after a delete) starts from zero restarts.
   // 2.4.41 (round 2, re-audit Finding 1): the sweep also deletes a
   // PERSISTED give-up from memory, so the nothing-missing return below
-  // must persist that deletion — otherwise a background restart
-  // restores the stale entry and Download-all skips the file.
+  // must persist that deletion — otherwise a background restart whose
+  // state fetch fails restores the stale entry from the unfiltered
+  // fallback in restoreModelDownloadGaveUp, and Download-all skips the
+  // file. (When the state fetch succeeds, restore skips entries for
+  // files that are not missing, so this persist is defense-in-depth
+  // for that path.)
   let sweptGaveUp = false;
   for (const f of state.files) {
     if (f.done) {
