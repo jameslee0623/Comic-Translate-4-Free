@@ -47,7 +47,7 @@
     "alarms",
     "contextMenus"
   ],
-  "version": "2.4.40",
+  "version": "2.4.41",
   "default_locale": "en",
   "web_accessible_resources": [
     {
