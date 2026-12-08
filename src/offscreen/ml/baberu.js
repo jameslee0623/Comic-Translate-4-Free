@@ -436,7 +436,18 @@ function axisGlyphPx(frac) {
 // genuine text always has leading gaps between lines (or margins
 // between columns), so an axis whose longest sub-threshold run is
 // shorter than MIN_BAND_PX cannot hold lines — it is a region or a
-// texture, and no band inside it is a glyph (2.4.40, HIGH: the old
+// texture, and no band inside it is a glyph — UNLESS it holds a
+// SINGLE band, whose only gaps are its top/bottom margins: a tight
+// single line with 2px margins is still a line (2.4.41, L2). The
+// same single-band exemption applies to the 85% kept cap below, but
+// only when the crop is tight around the band (no real gap anywhere):
+// a tight crop's only line spans 88% of its short axis and is still
+// a glyph, while a tall bar with a real margin below it is still a
+// region, not a glyph — reporting it would suppress the retry that
+// reads the faint text beside it. A single band spanning (nearly) the
+// whole axis is still distrusted downstream (scoreOf / pickAxis /
+// mergeAxis require maxFrac <= 0.5), and the 0.97 clause above still
+// discards a texture outright. (2.4.40, HIGH: the old
 // >= 85% inked-fraction cutoff sat just above normal leading — 71-83%
 // inked at pitch 1.2-1.4x glyph — so any pitch below ~1.18x glyph
 // tripped it and dense text measured null; the gap rule keeps dense
@@ -457,13 +468,34 @@ function bandStats(frac) {
     if (frac[i] > INK_BAND_THRESHOLD) { inked++; gap = 0; }
     else if (++gap > longestGap) longestGap = gap;
   }
-  if (frac.length && (inked / frac.length >= TEXTURE_COVERAGE || longestGap < MIN_BAND_PX)) {
+  const rawBands = inkBands(frac, frac.length);
+  // The gap clause needs at least TWO bands (2.4.41, L2): it is about
+  // leading gaps BETWEEN lines, but a single band has no inter-line
+  // gaps — its only gaps are its top/bottom margins — so a single
+  // tight line with 2px margins was discarded whole. The 0.97
+  // inked-fraction clause still discards textures (a texture cut by a
+  // line inks ~99% of its axis), and the gap clause still applies to
+  // multi-band axes.
+  if (frac.length && (inked / frac.length >= TEXTURE_COVERAGE || (rawBands.length >= 2 && longestGap < MIN_BAND_PX))) {
     return { glyph: null, coverage: 0, maxFrac: 0, count: 0 };
   }
-  const rawBands = inkBands(frac, frac.length);
+  // A single band IS the measurement (2.4.41, L2) — but only when the
+  // crop is TIGHT around it: a single band spanning 85%+ of its axis
+  // with no real gap anywhere (longestGap < MIN_BAND_PX, so both
+  // margins are under 3px) is a tight crop's only line, still a glyph
+  // at 88% of a 34px axis. A single band WITH a real gap (a tall bar
+  // with a 110px margin below it) sits in a larger crop, and the cap's
+  // original rationale applies: reporting it as the glyph would
+  // suppress the retry that reads the faint text beside it (probe H4:
+  // an 88% bar + faint text must still give h=30, not h=790). A
+  // single band spanning (nearly) the whole axis is still distrusted
+  // downstream in any case: scoreOf / pickAxis / mergeAxis require
+  // maxFrac <= 0.5, and a lone solid rule or bar is condemned by
+  // loneBandCondemned in the retry path.)
   const bands = rawBands.filter(b => b <= MAX_GLYPH_BAND_FRAC * frac.length);
   const kept = bands.length ? bands
-    : (rawBands.length && Math.max(...rawBands) < MAX_KEPT_BAND_FRAC * frac.length ? [Math.max(...rawBands)] : []);
+    : (rawBands.length === 1 && longestGap < MIN_BAND_PX ? rawBands
+    : (rawBands.length && Math.max(...rawBands) < MAX_KEPT_BAND_FRAC * frac.length ? [Math.max(...rawBands)] : []));
   let total = 0, max = 0;
   for (const b of kept) { total += b; if (b > max) max = b; }
   return {
@@ -815,14 +847,27 @@ function measureCrop(rgba, w, h) {
   };
   // The bands bandStats keeps on this profile: bands <= 50% of the
   // axis, or the largest band alone when all would be dropped and it
-  // is below 85% of the axis (see bandStats) — the density/ink tests
-  // below must judge the same bands bandStats kept, not the raw
-  // spans, or a dropped bar would condemn the faint text beside it.
+  // is below 85% of the axis — or a single tight band past 85% when
+  // the crop is tight around it (see bandStats, 2.4.41 L2) — the
+  // density/ink tests below must judge the same bands bandStats kept,
+  // not the raw spans, or a dropped bar would condemn the faint text
+  // beside it.
   const keptBandSpans = (frac) => {
     const spans = inkBandSpans(frac, frac.length);
     const kept = spans.filter(s => s.len <= MAX_GLYPH_BAND_FRAC * frac.length);
     if (kept.length) return kept;
     if (!spans.length) return [];
+    // Mirror bandStats (2.4.41, L2): a single tight band is kept past
+    // the 85% cap when the crop is tight around it (no sub-threshold
+    // run of MIN_BAND_PX or more anywhere).
+    if (spans.length === 1) {
+      let longestGap = 0, gap = 0;
+      for (let i = 0; i < frac.length; i++) {
+        if (frac[i] > INK_BAND_THRESHOLD) gap = 0;
+        else if (++gap > longestGap) longestGap = gap;
+      }
+      if (longestGap < MIN_BAND_PX) return spans;
+    }
     const largest = Math.max(...spans.map(s => s.len));
     if (largest >= MAX_KEPT_BAND_FRAC * frac.length) return [];
     return [spans.find(s => s.len === largest)];
