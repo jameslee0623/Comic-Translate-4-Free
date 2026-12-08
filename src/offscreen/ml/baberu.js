@@ -2036,10 +2036,10 @@ export class BaberuOCR {
     // seam. betterJoin prefers the re-split halves only when strictly
     // better on that rank; a tie keeps the ORIGINAL halves, so a
     // re-split can never discard a good join for a worse one. One
-    // exception to the rank order (2.4.41, N4): when the original join
-    // is trusted only via the splitTrusted rescue, betterJoin keeps it
-    // outright against a challenger whose halves do not agree at the
-    // seam — see betterJoin.
+    // exception to the rank order (2.4.41, N4 round-4): when the
+    // original join is trusted only via the splitTrusted rescue, the
+    // rank is compared with preservesFirst discounted and a 1-char
+    // new-content margin treated as a tie — see betterJoin.
     const evaluateJoin = (candAx, candRa, candRb) => {
       const rightFirst = candAx === 'x' && orderLang === 'ja';
       // (L1, 2.4.38) The join order comes from language detection, which
@@ -2146,23 +2146,36 @@ export class BaberuOCR {
     const betterJoin = (a, b) => {
       if (!a) return b;
       if (!b) return a;
-      // (2.4.41, N4) Rescue-aware: when the ORIGINAL join is trusted
-      // only via the rescue — the first pass garbled early, so its
-      // prefix is wrong and seam agreement is the evidence the first
-      // pass is wrong, not the split — a challenger whose halves do
-      // not agree at the seam must not win on prefix preservation
-      // alone: preserving a known-garbled prefix is not evidence of
-      // quality. The original wins outright only when the challenger
-      // brings nothing else — no more new content than the original
-      // (rank[2]): a challenger that recovers strictly more text
-      // goes to the rank below, where its prefix preservation
-      // decides (round-2 re-audit N4-counter: the challenger is the
-      // true text, 260 new chars vs the original's 254, and must
-      // win). Tail cannot be the extra test — preservesTail is
-      // vacuous for CJK, the tail check is skipped when the tail has
-      // no spaces — and the rescue already requires the original to
-      // preserve it. In every other case the rank below still decides.
-      if (a.rescued && !b.rank[3] && b.rank[2] <= a.rank[2]) return a;
+      // (2.4.41, N4 round-4) Rescue-aware: when the ORIGINAL join is
+      // trusted only via the rescue — the first pass garbled early, so
+      // its prefix is wrong — preservesFirst must not decide the rank:
+      // agreement with a known-garbled prefix is not evidence of
+      // quality (a challenger that faithfully re-reads the garbled
+      // prefix, the normal case when the garble is in the image,
+      // would win on it alone). So the rank is compared with
+      // preservesFirst discounted, and a new-content margin of 1 char
+      // is treated as a tie: the join adds one space when splicing
+      // without an exact overlap (stitchHalves: A + ' ' + B, seamDup
+      // >= 1), and rank[2] discounts that space only through the
+      // fuzzy seamDup bookkeeping, so a 1-char margin between two
+      // joins can be splice accounting, not a real extra char
+      // recovered. A tie on new content falls through to halvesAgree
+      // — the original's seam agreement is the evidence the first
+      // pass is wrong. A challenger that genuinely recovers more text
+      // still wins (round-2 re-audit N4-counter: the challenger is
+      // the true text, 261 new chars vs the original's 254, and must
+      // win; round-3 N4-longer1: +1 char only, so the rescued
+      // original wins). Tail cannot be the extra test — preservesTail
+      // is vacuous for CJK, the tail check is skipped when the tail
+      // has no spaces — and the rescue already requires the original
+      // to preserve it. In every other case the rank below still
+      // decides.
+      if (a.rescued) {
+        if (b.rank[1] !== a.rank[1]) return b.rank[1] > a.rank[1] ? b : a;
+        if (Math.abs(b.rank[2] - a.rank[2]) > 1) return b.rank[2] > a.rank[2] ? b : a;
+        if (b.rank[3] !== a.rank[3]) return b.rank[3] > a.rank[3] ? b : a;
+        return a; // tie keeps the original halves
+      }
       for (let i = 0; i < a.rank.length; i++) {
         if (b.rank[i] !== a.rank[i]) return b.rank[i] > a.rank[i] ? b : a;
       }
