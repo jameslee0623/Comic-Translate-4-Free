@@ -2866,6 +2866,21 @@ async function downloadAllMissingModels(source, groupIds, includeDistil) {
       persistModelDownloadInflight();
     }
     try {
+      // 2.4.41 (round 4, re-audit R3-1): a manual retry is a fresh
+      // attempt, so the watchdog restart count and last-progress stamp go
+      // as well — same stale-state shape R2-1 fixed on the delete path.
+      // Cleared here, at the trigger, rather than in the give-up branch
+      // above: a retry with no give-up (e.g. a stamp gone stale while the
+      // tick early-returned during a run) has the same stale state, and a
+      // cleared give-up always reaches this trigger. Without this, a file
+      // at 3 restarts gives up at once on its first zero-progress stall
+      // (n=4 > cap), and a stale stamp fires a stall on the first tick
+      // after the retry. Auto ('run') triggers are NOT cleared — the run's
+      // wait loop owns restarts there. Neither map is persisted.
+      if (source === 'manual') {
+        modelWatchdogRestarts.delete(f.id);
+        modelWatchdogProgress.delete(f.id);
+      }
       const p = triggerModelDownload(f.id);
       if (p) started.push(f.id);
     } catch {}
@@ -7413,6 +7428,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           if (msg.fileId) {
             modelDownloadGaveUp.delete(msg.fileId);
             modelDownloadErrors.delete(msg.fileId);
+            // 2.4.41 (round 4, re-audit R3-1): same fresh-attempt reset as
+            // the manual branch — the watchdog count and progress stamp go
+            // too, or a retried file at 3 restarts gives up at once on its
+            // first zero-progress stall. Neither map is persisted.
+            modelWatchdogRestarts.delete(msg.fileId);
+            modelWatchdogProgress.delete(msg.fileId);
             persistModelDownloadGaveUp();
           }
           const p = triggerModelDownload(msg.fileId);
