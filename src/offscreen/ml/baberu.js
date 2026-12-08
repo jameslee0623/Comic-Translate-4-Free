@@ -679,25 +679,48 @@ function tailEnd(hist, bg, step) {
   return null;
 }
 // The top bin of the mass below the far extreme on one side of the
-// background (M1-F4, 2.4.40): scan inward from the far extreme, skip
-// the far peak itself (the background mass contiguous with the
-// extreme), then return the first bin below it where the cumulative
-// count reaches TAIL_MIN_PX. That is the top edge of the highest
-// non-background mass on that side — the faint text's top when the
-// mode is a dark element and the far extreme is the white background.
+// background (M1-F4, 2.4.40; off-white fix, 2.4.41, M2): scan inward
+// from the far extreme, skip the leading bins below the mass floor
+// (off-white paper at 240 leaves bins 241-255 empty, dark paper at 15
+// leaves bins 0-14 empty — the background mass must be skipped from
+// where it actually sits, not from the extreme), skip the far peak
+// itself (the background mass contiguous with the extreme), then return
+// the first bin below it where the cumulative count reaches
+// TAIL_MIN_PX. That is the top edge of the highest non-background mass
+// on that side — the faint text's top when the mode is a dark element
+// and the far extreme is the white background. When no second mass
+// sits on that side, the outermost mass is the text itself extending
+// to the extreme (there is no background mass there), so its far edge
+// is returned when the mass is small; a large mass is background with
+// no text beside it, so there is no tail to read and null is returned.
 // Null when no such mass sits on that side.
+const TAIL_BG_MASS_FRAC = 0.05;
 function tailTopEnd(hist, bg, step) {
+  let total = 0;
+  for (let i = 0; i < hist.length; i++) total += hist[i];
+  // Skip leading bins below the mass floor from the far extreme.
   let b = step > 0 ? 255 : 0;
-  while (step > 0 ? b > bg : b < bg) {
-    if (hist[b] < TAIL_MIN_PX) break;
-    b -= step;
-  }
+  while ((step > 0 ? b > bg : b < bg) && hist[b] < TAIL_MIN_PX) b -= step;
+  if (step > 0 ? b <= bg : b >= bg) return null;
+  // The far edge of the outermost mass (farthest from the background),
+  // and the mass itself: the far-side background peak.
+  const outer = b;
+  let mass = 0;
+  while ((step > 0 ? b > bg : b < bg) && hist[b] >= TAIL_MIN_PX) { mass += hist[b]; b -= step; }
+  // The first bin inward holding TAIL_MIN_PX pixels cumulatively: the
+  // faint text's far edge.
   let cum = 0;
   for (; step > 0 ? b > bg : b < bg; b -= step) {
     cum += hist[b];
     if (cum >= TAIL_MIN_PX) return b;
   }
-  return null;
+  // No second mass: the outermost mass is the only thing on this side.
+  // Text that triggers a retry is sparse, so its mass is a small share
+  // of the crop, while a background region is the dominant mass on its
+  // side — and either way it is the only thing there is to read, so
+  // the separator is coarse, not tuned: below it the mass is read as
+  // text, above it there is no tail to read.
+  return mass < TAIL_BG_MASS_FRAC * total ? outer : null;
 }
 // The first bin from the far extreme inward holding at least
 // TAIL_MIN_PX pixels cumulatively (M1-F4, 2.4.40): the far end of the
