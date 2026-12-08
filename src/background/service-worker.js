@@ -2193,7 +2193,16 @@ async function renderFromPageCache(tabId, runId, entry, settings, timings, srcUr
 // them mid-stream. Completion is read from IndexedDB, which is the
 // source of truth — never the callMl result, whose 90s timeout fires
 // on slow downloads that are still progressing.
-const modelDownloadInflight = new Map(); // fileId -> { startedAt, lastProgressAt?, lastProgressLoaded? }
+const modelDownloadInflight = new Map(); // fileId -> { startedAt, lastProgressAt?, lastProgressLoaded?, attempt }
+// 2.4.41 M3-F1b/F2: attempt identity. Each triggerModelDownload stamps the
+// mark with a fresh attempt id — a monotonic counter, not startedAt, so two
+// triggers in the same millisecond cannot collide. A promise handler only
+// deletes/clears a mark or maps when the current mark is its own attempt:
+// a superseded (zombie) attempt's late settle must not touch a newer
+// attempt's live state. Restored marks (after a SW restart) carry no
+// attempt; their handlers are gone with the old lifetime, so nothing
+// compares against them.
+let modelDownloadAttemptSeq = 0;
 // TODO: 15 min overall cap / 3 min stall have no measured basis in the
 // code — no download-time data for slow connections is recorded anywhere.
 // If a legitimately slow download ever hits the 15-min cap, the number to
@@ -2643,11 +2652,23 @@ function triggerModelDownload(fileId) {
   // again, so the completed marker from any earlier attempt goes. (A
   // per-file retry and a delete + re-download both come through here.)
   modelDownloadCompleted.delete(fileId);
-  modelDownloadInflight.set(fileId, { startedAt: Date.now() });
+  // 2.4.41 M3-F1b: stamp this attempt's identity on the mark (see above).
+  const attempt = ++modelDownloadAttemptSeq;
+  modelDownloadInflight.set(fileId, { startedAt: Date.now(), attempt });
   persistModelDownloadInflight();
   const p = ensureMlHost().then(
     () => callMl({ type: MSG.ML_DOWNLOAD, fileId }),
-    (e) => { modelDownloadInflight.delete(fileId); persistModelDownloadInflight(); throw e; },
+    (e) => {
+      // 2.4.41 M3-F1b: only clear the mark when it is still this
+      // attempt's — a late host-start failure from a superseded attempt
+      // must not delete the live attempt's mark.
+      const cur = modelDownloadInflight.get(fileId);
+      if (!cur || cur.attempt === attempt) {
+        modelDownloadInflight.delete(fileId);
+        persistModelDownloadInflight();
+      }
+      throw e;
+    },
   );
   p.then(() => {
     modelDownloadInflight.delete(fileId);
@@ -2676,10 +2697,26 @@ function triggerModelDownload(fileId) {
     // restarting those. A duplicate start is harmless: both fetch the
     // same bytes and write the same chunk keys, and the state check
     // re-downloads a manifest whose chunks are missing.
-    if (!e || !e.mlTimeout) { modelDownloadInflight.delete(fileId); recordModelDownloadError(fileId, e); persistModelDownloadInflight(); return; }
+    // 2.4.41 M3-F1b: only the live attempt clears the mark. A zombie
+    // rejection must not delete a newer attempt's mark — the wait loop
+    // would then see "started && !in-flight" and restart it at once as
+    // a duplicate attempt 3. The error is still recorded (the file is
+    // not done; the completed marker in recordModelDownloadError gates
+    // the done-file case), and a mark already gone — stall branch, no
+    // re-trigger yet — still records and persists as before.
+    if (!e || !e.mlTimeout) {
+      const cur = modelDownloadInflight.get(fileId);
+      if (!cur || cur.attempt === attempt) {
+        modelDownloadInflight.delete(fileId);
+        persistModelDownloadInflight();
+      }
+      recordModelDownloadError(fileId, e);
+      return;
+    }
     getModelDownloadState().then(state => {
       const f = state.files.find(x => x.id === fileId);
-      if (f && !f.done && !f.started) { modelDownloadInflight.delete(fileId); persistModelDownloadInflight(); }
+      const cur = modelDownloadInflight.get(fileId);
+      if (f && !f.done && !f.started && (!cur || cur.attempt === attempt)) { modelDownloadInflight.delete(fileId); persistModelDownloadInflight(); }
     }).catch(() => {});
   });
   return p;
