@@ -3036,10 +3036,15 @@ async function modelWatchdogTick() {
   // missing file finished, a stale error for it was never swept.
   // Files that completed since the last tick reset their counters — a
   // later re-download (after a delete) starts from zero restarts.
+  // 2.4.41 (round 2, re-audit Finding 1): the sweep also deletes a
+  // PERSISTED give-up from memory, so the nothing-missing return below
+  // must persist that deletion — otherwise a background restart
+  // restores the stale entry and Download-all skips the file.
+  let sweptGaveUp = false;
   for (const f of state.files) {
     if (f.done) {
       modelWatchdogRestarts.delete(f.id);
-      modelDownloadGaveUp.delete(f.id);
+      if (modelDownloadGaveUp.delete(f.id)) sweptGaveUp = true;
       modelDownloadErrors.delete(f.id);
       modelByteProgress.delete(f.id);
     }
@@ -3047,6 +3052,7 @@ async function modelWatchdogTick() {
   if (!state.missing.length) {
     modelWatchdogProgress.clear();
     clearModelWatchdog();
+    if (sweptGaveUp) persistModelDownloadGaveUp();
     return;
   }
   for (const f of state.missing) {
