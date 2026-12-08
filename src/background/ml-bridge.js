@@ -702,8 +702,8 @@ const MODEL_DL_STALL_MS = 3 * 60 * 1000; // owner: service-worker.js MODEL_DOWNL
 // the wall clock and the monotonic clock advance together unless the
 // wall steps, so the difference between their deltas since a baseline
 // is the jump size. The baseline is taken when this module loads (SW
-// start — before any jump in this lifetime); every check re-bases, so
-// a jump between any two checks is caught. A jump over 60 s (routine
+// start — before any jump in this lifetime); every non-empty check
+// re-bases, so a jump between any two checks is caught. A jump over 60 s (routine
 // NTP steps are far smaller) opens a grace window of one stall window
 // (3 min, monotonic): while it lasts, any persisted mark counts as a
 // live download. That covers the next heartbeat persist, which

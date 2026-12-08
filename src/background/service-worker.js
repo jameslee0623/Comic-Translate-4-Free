@@ -2191,9 +2191,18 @@ async function renderFromPageCache(tabId, runId, entry, settings, timings, srcUr
 // fallback. Downloads run in the ML host (offscreen doc on Chrome,
 // background page on Firefox), so a service-worker shutdown can't kill
 // them mid-stream. Completion is read from IndexedDB, which is the
-// source of truth — never the callMl result, whose 90s timeout fires
+// source of truth — never the callMl result, whose 15-min timeout fires
 // on slow downloads that are still progressing.
-const modelDownloadInflight = new Map(); // fileId -> { startedAt, lastProgressAt?, lastProgressLoaded? }
+const modelDownloadInflight = new Map(); // fileId -> { startedAt, lastProgressAt?, lastProgressLoaded?, attempt }
+// 2.4.41 M3-F1b/F2: attempt identity. Each triggerModelDownload stamps the
+// mark with a fresh attempt id — a monotonic counter, not startedAt, so two
+// triggers in the same millisecond cannot collide. A promise handler only
+// deletes/clears a mark or maps when the current mark is its own attempt:
+// a superseded (zombie) attempt's late settle must not touch a newer
+// attempt's live state. Restored marks (after a SW restart) carry no
+// attempt; their handlers are gone with the old lifetime, so nothing
+// compares against them.
+let modelDownloadAttemptSeq = 0;
 // TODO: 15 min overall cap / 3 min stall have no measured basis in the
 // code — no download-time data for slow connections is recorded anywhere.
 // If a legitimately slow download ever hits the 15-min cap, the number to
@@ -2219,6 +2228,13 @@ const MODEL_DL_HEARTBEAT_MS = 60 * 1000;
 // backs off instead of restarting at once.
 const modelByteProgress = new Map(); // fileId -> { loaded, at } (live bytes)
 const modelDownloadErrors = new Map(); // fileId -> { error, at } (last hard failure)
+// 2.4.41 M3-F1: files that completed in this SW lifetime. A download that
+// finishes sets it (done hook / MODEL_PROGRESS done arm / trigger success
+// handler); a new attempt for the file clears it (triggerModelDownload).
+// recordModelDownloadError consults it: a late error from a superseded
+// (zombie) attempt must not poison a completed file's error record, or a
+// later delete + re-download would skip the file as gave-up.
+const modelDownloadCompleted = new Set(); // fileId
 const modelDownloadGaveUp = new Map(); // fileId -> { reason, at } (watchdog gave up this lifetime)
 const modelWatchdogRestarts = new Map(); // fileId -> consecutive restarts without progress
 const MODEL_MAX_RESTARTS = 3; // restarts per file per run, then give up
@@ -2266,6 +2282,16 @@ function isNetworkModelDownloadError(text) {
 function recordModelDownloadError(fileId, err) {
   const text = String((err && err.message) || err || '').slice(0, 300);
   if (!fileId || !text) return;
+  // 2.4.41 M3-F1: the file already completed in this SW lifetime, so this
+  // error belongs to a superseded (zombie) attempt that failed after the
+  // file was done — its connection was the stalled one. Recording it
+  // would make a later delete + re-download skip the file as gave-up
+  // (downloadAllMissingModels treats a permanent error as a give-up).
+  // All three recording sites go through here (done/error hooks,
+  // MODEL_PROGRESS branch, trigger rejection handler), so the one gate
+  // covers them all. A new attempt clears the marker at trigger time,
+  // so a genuine error for a re-download is still recorded.
+  if (modelDownloadCompleted.has(fileId)) return;
   const prev = modelDownloadErrors.get(fileId);
   // Log a failure once per distinct text — a retry that fails the same way
   // updates the timestamp (which drives the back-off) without spamming.
@@ -2388,16 +2414,29 @@ function raceModelDownloadInflightPersistWrite(promise) {
   ).catch(() => {});
   let timer;
   const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error('model download persist timed out')), MODEL_DL_PERSIST_TIMEOUT_MS);
+    timer = setTimeout(() => {
+      // 2.4.41 M3-F4: mark the timeout so persistModelDownloadInflight
+      // can tell it from an ordinary storage rejection.
+      const err = new Error('model download persist timed out');
+      err.ctPersistTimeout = true;
+      reject(err);
+    }, MODEL_DL_PERSIST_TIMEOUT_MS);
   });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
-async function persistModelDownloadInflight() {
-  // A persist is already running: ask it to run once more when it
-  // finishes (re-snapshotting then) and return — the caller is
-  // fire-and-forget everywhere, and the in-memory mark it guards is
-  // already updated, so nothing waits on this.
-  if (modelDownloadInflightPersistRunning) { modelDownloadInflightPersistDirty = true; return; }
+async function persistModelDownloadInflight(isHeartbeat) {
+  // A persist is already running: a direct caller asks it to run once
+  // more when it finishes (re-snapshotting then) and return — the caller
+  // is fire-and-forget everywhere, and the in-memory mark it guards is
+  // already updated, so nothing waits on this. A heartbeat caller does
+  // NOT queue: it only refreshes the mark while bytes flow, and queuing
+  // behind a running write is what let a wedged backend re-issue one
+  // write per timeout forever (2.4.41 M3-F4) — the timeout stamp below
+  // could never bite, because each timeout found dirty set and issued
+  // the next write at once. The next heartbeat after the running write
+  // lands re-persists the fresh snapshot; the persisted mark is at most
+  // one heartbeat interval stale, well inside the 3-min stall window.
+  if (modelDownloadInflightPersistRunning) { if (!isHeartbeat) modelDownloadInflightPersistDirty = true; return; }
   modelDownloadInflightPersistRunning = true;
   try {
     for (;;) {
@@ -2415,7 +2454,18 @@ async function persistModelDownloadInflight() {
         // still suppressed the next heartbeat attempt for up to 60 s.
         // With no stamp, the next progress broadcast retries at once.
         modelDownloadInflightPersistedAt = Date.now();
-      } catch { /* storage write failed — the in-memory mark still guards this lifetime, and no stamp means the next heartbeat retries */ }
+      } catch (e) {
+        // 2.4.41 M3-F4: a TIMEOUT stamps, so the heartbeat throttle in
+        // noteModelDownloadProgress suppresses re-persist attempts for
+        // one heartbeat interval (60s) while the backend is wedged — a
+        // wedged backend then costs at most one write per 60s instead of
+        // one per 10s timeout. An ordinary rejection still does NOT
+        // stamp, so a transient failure retries at the next heartbeat
+        // (the next progress broadcast). The in-memory mark still guards
+        // this lifetime either way.
+        if (e && e.ctPersistTimeout) modelDownloadInflightPersistedAt = Date.now();
+        /* storage write failed — the in-memory mark still guards this lifetime, and no stamp means the next heartbeat retries */
+      }
       if (!modelDownloadInflightPersistDirty) break;
       // A persist was requested while this write was running: loop and
       // write again with a fresh snapshot, so the newer values land
@@ -2473,7 +2523,7 @@ function noteModelDownloadProgress(fileId, loaded) {
   if (inflight.lastProgressLoaded !== undefined && loaded === inflight.lastProgressLoaded) return;
   inflight.lastProgressAt = Date.now();
   inflight.lastProgressLoaded = loaded;
-  if (Date.now() - modelDownloadInflightPersistedAt >= MODEL_DL_HEARTBEAT_MS) persistModelDownloadInflight();
+  if (Date.now() - modelDownloadInflightPersistedAt >= MODEL_DL_HEARTBEAT_MS) persistModelDownloadInflight(true);
 }
 // 2.4.39 M3-F1: in-process progress hook for Firefox. The whole M3
 // heartbeat hung on one delivery path: the offscreen doc broadcasts
@@ -2533,8 +2583,20 @@ try {
 // like the progress hook: a hook failure must never break the pipeline.
 function feedModelDownloadDone(fileId) {
   if (!fileId) return;
-  modelByteProgress.delete(fileId);
-  modelDownloadErrors.delete(fileId);
+  // 2.4.41 M3-F1: remember the completion, so a late error from a
+  // superseded attempt is not recorded for this file (see
+  // recordModelDownloadError).
+  modelDownloadCompleted.add(fileId);
+  // 2.4.41 M3-F2: only clear the live maps when no attempt is in flight
+  // for the file. A done announce from a superseded (zombie) attempt
+  // must not wipe the live attempt's bytes/error — the live attempt's
+  // own completion clears them, and the wait/watchdog done-file sweeps
+  // clean them for a done file. When no attempt is in flight (the usual
+  // case) this deletes them here, as before.
+  if (!modelDownloadInflight.has(fileId)) {
+    modelByteProgress.delete(fileId);
+    modelDownloadErrors.delete(fileId);
+  }
 }
 function feedModelDownloadError(fileId, err) {
   if (!fileId) return;
@@ -2597,35 +2659,98 @@ async function restoreModelDownloadGaveUp() {
   } catch { /* a failed restore just means a gave-up file may retry once — harmless */ }
 }
 
+// 2.4.41 (round 2, re-audit Finding 2): a delete means a fresh download
+// is wanted, so the stale error / give-up / completed marker for the
+// group's files go too — they referred to the old bytes. Without this, a
+// zombie permanent error left by a superseded attempt (deferred while a
+// live attempt is in flight) made Download-all skip the file as gave-up.
+// The completed marker goes as well: it would otherwise make
+// recordModelDownloadError suppress a genuine error from the live
+// attempt still in flight. The watchdog restart count and last-progress
+// stamp go as well: a delete means a fresh download, so the re-download
+// gets its full 3-restart budget instead of giving up at once on its
+// first zero-progress stall with a count left over from the old bytes.
+// The in-flight mark is NOT touched — the live
+// attempt is still running, and clearing it would let a duplicate
+// trigger write the same chunk keys twice. The live attempt's own settle
+// re-records a genuine error or clears the maps on success. Residual:
+// a zombie error that settles AFTER the delete (before the live attempt
+// does) re-records and can block one Download-all until that attempt
+// settles — a narrower window than the original, which needed only a
+// pre-existing stale error.
+function clearModelDownloadStateForGroup(groupId) {
+  const g = MODEL_GROUPS.find(x => x.id === groupId);
+  let gaveUpChanged = false;
+  for (const f of (g && g.files) || []) {
+    modelDownloadErrors.delete(f.id);
+    modelDownloadCompleted.delete(f.id);
+    modelWatchdogRestarts.delete(f.id);
+    modelWatchdogProgress.delete(f.id);
+    if (modelDownloadGaveUp.delete(f.id)) gaveUpChanged = true;
+  }
+  if (gaveUpChanged) persistModelDownloadGaveUp();
+}
+
 // Fire-and-forget one file's download. Returns the host call's promise,
 // or null if it is already going (same SW lifetime) — a duplicate start
 // would write the same chunk keys twice and corrupt the file. The
 // promise's rejection is swallowed here on purpose: callMl times out at
-// 90s on slow downloads that are still progressing in the ML host, so a
-// rejection must NOT always clear the in-flight mark. But a failure before
-// the first chunk is written does clear it (see below) — otherwise the
-// wait loop skips the file forever and no retry ever starts.
+// 15 min (ml-bridge.js ML_DOWNLOAD) on slow downloads that are still
+// progressing in the ML host, so a rejection must NOT always clear the
+// in-flight mark. But a failure before the first chunk is written does
+// clear it (see below) — otherwise the wait loop skips the file forever
+// and no retry ever starts.
 function triggerModelDownload(fileId) {
   // The watchdog alarm lives as long as any download is outstanding, so
   // a download that dies later still gets retried (2.3.2).
   ensureModelWatchdog();
   if (modelDownloadInflight.has(fileId)) return null;
-  modelDownloadInflight.set(fileId, { startedAt: Date.now() });
+  // 2.4.41 M3-F1: a new attempt starts — a later error for it is genuine
+  // again, so the completed marker from any earlier attempt goes. (A
+  // per-file retry and a delete + re-download both come through here.)
+  modelDownloadCompleted.delete(fileId);
+  // 2.4.41 M3-F1b: stamp this attempt's identity on the mark (see above).
+  const attempt = ++modelDownloadAttemptSeq;
+  modelDownloadInflight.set(fileId, { startedAt: Date.now(), attempt });
   persistModelDownloadInflight();
   const p = ensureMlHost().then(
     () => callMl({ type: MSG.ML_DOWNLOAD, fileId }),
-    (e) => { modelDownloadInflight.delete(fileId); persistModelDownloadInflight(); throw e; },
+    (e) => {
+      // 2.4.41 M3-F1b: only clear the mark when it is still this
+      // attempt's — a late host-start failure from a superseded attempt
+      // must not delete the live attempt's mark.
+      const cur = modelDownloadInflight.get(fileId);
+      if (!cur || cur.attempt === attempt) {
+        modelDownloadInflight.delete(fileId);
+        persistModelDownloadInflight();
+      }
+      throw e;
+    },
   );
   p.then(() => {
-    modelDownloadInflight.delete(fileId);
-    // 2.4.40 M3-F1 (minimum alternative, alongside the done hook
-    // above): a successful attempt clears the byte/error maps too, so
-    // a stale error from an earlier attempt cannot survive into a
-    // later re-download in this SW lifetime. Idempotent with the done
-    // hook and with the MODEL_PROGRESS branch's done arm.
-    modelByteProgress.delete(fileId);
-    modelDownloadErrors.delete(fileId);
-    persistModelDownloadInflight();
+    // 2.4.41 M3-F2: only the live attempt clears the mark/maps. A zombie
+    // success used to delete a newer attempt's mark, byte progress and
+    // error unconditionally; the mark is what the stall branches read,
+    // so losing it blinded the live attempt's stall detection (and its
+    // restart would then re-trigger while it was still running). When
+    // the current mark is a newer attempt's, skip the clearing — that
+    // attempt's own completion clears them.
+    const cur = modelDownloadInflight.get(fileId);
+    if (!cur || cur.attempt === attempt) {
+      modelDownloadInflight.delete(fileId);
+      // 2.4.40 M3-F1 (minimum alternative, alongside the done hook
+      // above): a successful attempt clears the byte/error maps too, so
+      // a stale error from an earlier attempt cannot survive into a
+      // later re-download in this SW lifetime. Idempotent with the done
+      // hook and with the MODEL_PROGRESS branch's done arm.
+      modelByteProgress.delete(fileId);
+      modelDownloadErrors.delete(fileId);
+      persistModelDownloadInflight();
+    }
+    // 2.4.41 M3-F1: a hash-verified success means the file is done, even
+    // when this attempt was superseded — mark it completed so a late
+    // error from the still-running attempt is not recorded for it.
+    modelDownloadCompleted.add(fileId);
   }, (e) => {
     // 2.3.4: a hard failure (the worker replied with an error) means the
     // download is really dead — clear the mark at once so the next run
@@ -2639,10 +2764,26 @@ function triggerModelDownload(fileId) {
     // restarting those. A duplicate start is harmless: both fetch the
     // same bytes and write the same chunk keys, and the state check
     // re-downloads a manifest whose chunks are missing.
-    if (!e || !e.mlTimeout) { modelDownloadInflight.delete(fileId); recordModelDownloadError(fileId, e); persistModelDownloadInflight(); return; }
+    // 2.4.41 M3-F1b: only the live attempt clears the mark. A zombie
+    // rejection must not delete a newer attempt's mark — the wait loop
+    // would then see "started && !in-flight" and restart it at once as
+    // a duplicate attempt 3. The error is still recorded (the file is
+    // not done; the completed marker in recordModelDownloadError gates
+    // the done-file case), and a mark already gone — stall branch, no
+    // re-trigger yet — still records and persists as before.
+    if (!e || !e.mlTimeout) {
+      const cur = modelDownloadInflight.get(fileId);
+      if (!cur || cur.attempt === attempt) {
+        modelDownloadInflight.delete(fileId);
+        persistModelDownloadInflight();
+      }
+      recordModelDownloadError(fileId, e);
+      return;
+    }
     getModelDownloadState().then(state => {
       const f = state.files.find(x => x.id === fileId);
-      if (f && !f.done && !f.started) { modelDownloadInflight.delete(fileId); persistModelDownloadInflight(); }
+      const cur = modelDownloadInflight.get(fileId);
+      if (f && !f.done && !f.started && (!cur || cur.attempt === attempt)) { modelDownloadInflight.delete(fileId); persistModelDownloadInflight(); }
     }).catch(() => {});
   });
   return p;
@@ -2686,17 +2827,40 @@ async function downloadAllMissingModels(source, groupIds, includeDistil) {
   const skippedGaveUp = []; // { id, reason } — files the give-up still blocks
   let gaveUpChanged = false;
   for (const f of missing) {
+    // 2.4.41 (round 6, re-audit R5-1): whether the retry treatment
+    // (the give-up clear below, the count/stamp reset at the trigger)
+    // applies to this file. 'manual' (Settings "Download all") retries
+    // every group; 'distil-enabled' retries only ocr-distil files —
+    // the toggle is for the Distil test, and the unscoped call still
+    // triggers other missing files as before, but without clearing
+    // their give-up or resetting their watchdog budget. One shared
+    // boolean keeps the two gates from drifting apart. A missing group
+    // is treated as non-Distil (no retry treatment): getModelDownloadState
+    // always sets f.group, so an unknown group must not silently gain
+    // reset semantics. 'run' and 'install' are not retries and still
+    // skip gave-up files.
+    const retryApplies = source === 'manual' ||
+      (source === 'distil-enabled' && f.group === 'ocr-distil');
     // 2.4.30 (A-D8): a file the watchdog gave up on is skipped — but an
     // explicit user action (the Settings "Download all" button, source
-    // 'manual') clears a NON-permanent give-up, so the file actually
-    // retries. A permanent give-up (a 404 — the file is gone) stays
-    // skipped and is reported, so the button does not hang on a file
-    // that can never download. The per-file retry (DOWNLOAD_MODEL) also
-    // clears the give-up, permanent or not — it is the user's deliberate
-    // choice for that one file.
+    // 'manual', or toggling the Distil test back on, source
+    // 'distil-enabled') clears a NON-permanent give-up, so the file
+    // actually retries. A permanent give-up (a 404 — the file is gone)
+    // stays skipped and is reported, so the button does not hang on a
+    // file that can never download. The per-file retry (DOWNLOAD_MODEL)
+    // also clears the give-up, permanent or not — it is the user's
+    // deliberate choice for that one file.
     const gave = modelDownloadGaveUp.get(f.id);
     if (gave) {
-      if (source === 'manual' && !gave.permanent) {
+      // 2.4.41 (round 5, re-audit R4-1 follow-up): 'distil-enabled' is
+      // the same deliberate retry as 'manual' — the user toggled the
+      // test off, then back on, to use Distil, so a non-permanent
+      // give-up is cleared and the file retries instead of staying
+      // silently skipped until a manual Download-all click. 'run' and
+      // 'install' are not retries and still skip gave-up files.
+      // Round 6 (R5-1): for 'distil-enabled' the clear applies only
+      // to ocr-distil files — see retryApplies above.
+      if (retryApplies && !gave.permanent) {
         modelDownloadGaveUp.delete(f.id);
         modelDownloadErrors.delete(f.id); // a fresh attempt, not the stale error
         gaveUpChanged = true;
@@ -2725,6 +2889,34 @@ async function downloadAllMissingModels(source, groupIds, includeDistil) {
       persistModelDownloadInflight();
     }
     try {
+      // 2.4.41 (round 4, re-audit R3-1): a manual retry is a fresh
+      // attempt, so the watchdog restart count and last-progress stamp go
+      // as well — same stale-state shape R2-1 fixed on the delete path.
+      // Cleared here, at the trigger, rather than in the give-up branch
+      // above: a retry with no give-up (e.g. a stamp gone stale while the
+      // tick early-returned during a run) has the same stale state, and a
+      // cleared give-up always reaches this trigger. Without this, a file
+      // at 3 restarts gives up at once on its first zero-progress stall
+      // (n=4 > cap), and a stale stamp fires a stall on the first tick
+      // after the retry. Auto ('run') triggers are NOT cleared — the run's
+      // wait loop owns restarts there. Neither map is persisted.
+      // 2.4.41 (round 5, re-audit R4-1): 'distil-enabled' is a deliberate
+      // retry too — the user toggled the Distil test off, then back on,
+      // which re-fires the download for a file that may already sit at
+      // 3 restarts with a stale stamp; without the reset it gives up on
+      // its first stall, exactly as the manual case did. The gate names
+      // the retry sources explicitly instead of `source !== 'run'`, so a
+      // future source does not silently gain reset semantics — and
+      // 'install' stays excluded: it fires on a service-worker restart,
+      // when the in-memory maps are empty, so it is not a retry.
+      // 2.4.41 (round 6, re-audit R5-1): the reset is scoped by the
+      // shared retryApplies boolean above — for 'distil-enabled' only
+      // ocr-distil files get a fresh budget; other missing files still
+      // trigger, but keep their count/stamp.
+      if (retryApplies) {
+        modelWatchdogRestarts.delete(f.id);
+        modelWatchdogProgress.delete(f.id);
+      }
       const p = triggerModelDownload(f.id);
       if (p) started.push(f.id);
     } catch {}
@@ -2763,13 +2955,12 @@ async function waitForModels(runId, includeDistil) {
     try { state = await getModelDownloadState({ includeDistil: useDistil }); } catch (e) {
       throw new Error('could not check downloaded models: ' + String((e && e.message) || e).slice(0, 100));
     }
-    if (!state.missing.length) {
-      for (const f of state.files) modelDownloadInflight.delete(f.id);
-      persistModelDownloadInflight();
-      return;
-    }
-    // A file that finished clears its per-run state, so a later stall of
-    // another file never inherits a stale error or count.
+    // 2.4.41 M3-F1(b): the done-file sweep runs BEFORE the early return
+    // below. It used to sit after it, so when the last missing file
+    // finished, a stale error for it was never swept and lingered into
+    // a later delete + re-download. A file that finished clears its
+    // per-run state, so a later stall of another file never inherits a
+    // stale error or count.
     for (const f of state.files) {
       if (f.done) {
         restartCounts.delete(f.id);
@@ -2777,6 +2968,11 @@ async function waitForModels(runId, includeDistil) {
         modelDownloadErrors.delete(f.id);
         modelByteProgress.delete(f.id);
       }
+    }
+    if (!state.missing.length) {
+      for (const f of state.files) modelDownloadInflight.delete(f.id);
+      persistModelDownloadInflight();
+      return;
     }
     // Start anything not downloading yet (covers a failed ensureMlHost
     // at the top, and a download that died before writing a chunk).
@@ -2918,20 +3114,33 @@ async function modelWatchdogTick() {
   if (runs.size > 0) return;
   let state;
   try { state = await getModelDownloadState({ includeDistil: await includeDistilModels() }); } catch { return; }
-  if (!state.missing.length) {
-    modelWatchdogProgress.clear();
-    clearModelWatchdog();
-    return;
-  }
+  // 2.4.41 M3-F1(b): the done-file sweep runs BEFORE the early return
+  // below, for the same reason as in waitForModels — when the last
+  // missing file finished, a stale error for it was never swept.
   // Files that completed since the last tick reset their counters — a
   // later re-download (after a delete) starts from zero restarts.
+  // 2.4.41 (round 2, re-audit Finding 1): the sweep also deletes a
+  // PERSISTED give-up from memory, so the nothing-missing return below
+  // must persist that deletion — otherwise a background restart whose
+  // state fetch fails restores the stale entry from the unfiltered
+  // fallback in restoreModelDownloadGaveUp, and Download-all skips the
+  // file. (When the state fetch succeeds, restore skips entries for
+  // files that are not missing, so this persist is defense-in-depth
+  // for that path.)
+  let sweptGaveUp = false;
   for (const f of state.files) {
     if (f.done) {
       modelWatchdogRestarts.delete(f.id);
-      modelDownloadGaveUp.delete(f.id);
+      if (modelDownloadGaveUp.delete(f.id)) sweptGaveUp = true;
       modelDownloadErrors.delete(f.id);
       modelByteProgress.delete(f.id);
     }
+  }
+  if (!state.missing.length) {
+    modelWatchdogProgress.clear();
+    clearModelWatchdog();
+    if (sweptGaveUp) persistModelDownloadGaveUp();
+    return;
   }
   for (const f of state.missing) {
     if (!f.started) {
@@ -7041,7 +7250,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         noteModelDownloadProgress(msg.fileId, msg.loaded);
       }
       if (typeof msg.error === 'string' && msg.error) recordModelDownloadError(msg.fileId, msg.error);
-      if (msg.done) { modelByteProgress.delete(msg.fileId); modelDownloadErrors.delete(msg.fileId); }
+      // 2.4.41 M3-F1/F2: as feedModelDownloadDone above — remember the
+      // completion, and only clear the live maps when no attempt is in
+      // flight, so a zombie done message cannot wipe the live attempt.
+      if (msg.done) {
+        modelDownloadCompleted.add(msg.fileId);
+        if (!modelDownloadInflight.has(msg.fileId)) {
+          modelByteProgress.delete(msg.fileId);
+          modelDownloadErrors.delete(msg.fileId);
+        }
+      }
     } catch { /* progress must never break the pipeline */ }
     return false;
   }
@@ -7249,6 +7467,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             persistModelDownloadGaveUp();
           }
           const p = triggerModelDownload(msg.fileId);
+          // 2.4.41 (round 5, re-audit R4-2): same fresh-attempt reset as
+          // the manual branch — the watchdog count and progress stamp go
+          // too, or a retried file at 3 restarts gives up at once on its
+          // first zero-progress stall. Neither map is persisted. Reset
+          // ONLY when the trigger actually started a new attempt (a
+          // non-null return): clearing before the trigger also reset the
+          // budget of a download already in flight, for which the
+          // trigger returns null — the same live attempt then gained a
+          // fresh 3-restart budget and a re-armed stall window. The
+          // give-up / error clear above stays before the trigger: it is
+          // the user's deliberate retry signal for that file (2.4.30
+          // A-D8), and the trigger's own in-flight guard still blocks
+          // any duplicate start.
+          if (p && msg.fileId) {
+            modelWatchdogRestarts.delete(msg.fileId);
+            modelWatchdogProgress.delete(msg.fileId);
+          }
           if (p) p.then(
             () => chrome.runtime.sendMessage({
               type: MSG.MODEL_PROGRESS, fileId: msg.fileId, done: true,
@@ -7279,6 +7514,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
         case MSG.DELETE_MODEL: {
           await deleteModelGroup(msg.id);
+          clearModelDownloadStateForGroup(msg.id);
           // Drop any loaded session built from the deleted bytes.
           // Fire-and-forget, not awaited: the reset now queues behind
           // in-flight compute (2.4.35 Tier 1 item 19), so awaiting it
