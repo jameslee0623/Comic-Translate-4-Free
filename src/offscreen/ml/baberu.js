@@ -838,6 +838,29 @@ function measureCrop(rgba, w, h) {
   // L2 exempts in bandStats (probe H4: an 88% bar + faint text must
   // still give h=30, not the bar).
   const validBand = (s) => s.glyph !== null && s.maxFrac < MAX_KEPT_BAND_FRAC;
+  // A band is corroborated as text only if the perpendicular axis
+  // shows glyph structure (2.4.41, N6b): a real text line's columns
+  // are its glyphs, so the perpendicular axis holds several bands —
+  // or none, when dense glyphs wipe it (see loneBandCondemned) — but
+  // a single perpendicular band much narrower than this band is a
+  // bar, not a glyph column: the N6b bar reads a 540px row band
+  // corroborated only by its own 40px width (13.5x), while the A1
+  // title's 70px row band has 3 glyph columns and the A3 title's
+  // 350px band has 6, so neither is touched. Glyphs are roughly
+  // square (CJK ~1:1, Latin at most ~3:1 tall), so 4x leaves
+  // headroom for narrow glyphs while catching bars. The accepted
+  // casualty is a lone crop of a single very tall thin glyph ('|'):
+  // with no other ink there is nothing to tell it from a bar.
+  // This is a contest-level check, not a gate: a per-attempt gate
+  // cannot tell the A1 title (70px, 0.58 of its axis) from the N6b
+  // bar (540px, 0.6 of its axis) — both are single kept bands at
+  // ~0.6 — but their perpendicular structure differs.
+  const BAR_ASPECT_MAX = 4;
+  const bandCorroborated = (s, other) => {
+    if (!validBand(s)) return false;
+    if (other.count !== 1 || other.glyph === null) return true;
+    return s.glyph <= BAR_ASPECT_MAX * other.glyph;
+  };
   const pickAxis = (a, b) => {
     const validA = validBand(a);
     const validB = validBand(b);
@@ -982,8 +1005,8 @@ function measureCrop(rgba, w, h) {
     return n;
   };
   const scoreOf = (m) => {
-    const rowOk = validBand(m.row);
-    const colOk = validBand(m.col);
+    const rowOk = bandCorroborated(m.row, m.col);
+    const colOk = bandCorroborated(m.col, m.row);
     const glyphs = [m.row.glyph, m.col.glyph].filter(g => g !== null);
     return {
       axes: (rowOk ? 1 : 0) + (colOk ? 1 : 0),
@@ -1139,11 +1162,11 @@ function measureCrop(rgba, w, h) {
   // not). Where both measured, the old coverage rule stands: the retry
   // reaching this point already won the band-structure contest, so its
   // coverage no longer rewards non-text ink.
-  const rowOk = validBand(best.row);
-  const colOk = validBand(best.col);
-  const mergeAxis = (f, b, otherOk, profFrac, otherProfFrac) => {
-    const validF = validBand(f);
-    const validB = validBand(b);
+  const rowOk = bandCorroborated(best.row, best.col);
+  const colOk = bandCorroborated(best.col, best.row);
+  const mergeAxis = (f, b, otherOk, profFrac, otherProfFrac, firstOther, bestOther) => {
+    const validF = bandCorroborated(f, firstOther);
+    const validB = bandCorroborated(b, bestOther);
     if (validF && validB) return pickAxis(f, b);
     if (validB) {
       // A lone retry band counts only if its ink runs are glyph-wide
@@ -1158,8 +1181,8 @@ function measureCrop(rgba, w, h) {
     if (validF) return f;
     return { glyph: null, coverage: 0, maxFrac: 0, count: 0 };
   };
-  const row = mergeAxis(first.row, best.row, colOk, best.profiles.rowFrac, best.profiles.colFrac);
-  const col = mergeAxis(first.col, best.col, rowOk, best.profiles.colFrac, best.profiles.rowFrac);
+  const row = mergeAxis(first.row, best.row, colOk, best.profiles.rowFrac, best.profiles.colFrac, first.col, best.col);
+  const col = mergeAxis(first.col, best.col, rowOk, best.profiles.colFrac, best.profiles.rowFrac, first.row, best.row);
   const useRetry = row === best.row || col === best.col;
   // The profile handed down is the UNION of the first pass and the
   // winning retry (mergeInkProfiles): the retry's narrow band omits
