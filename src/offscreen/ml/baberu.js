@@ -1333,14 +1333,24 @@ function approxSeamDup(a, b) {
   // matches it (a 45-char overlap reads as 0). Slide the 40-char
   // window along B: for shift s the window covers the overlap's last
   // 40 chars when s is the excess, so a match at shift s is an
-  // overlap of 40 + s chars. Largest shift first, as in the aligned
-  // loop. Tolerance 4 is the k=40 tolerance (10% of the window).
+  // overlap of 40 + s chars. The alignment is the shift with the
+  // MINIMAL edit distance, not the largest matching shift (2.4.41,
+  // L3): Levenshtein absorbs a 1-char shift (delete+insert, 2 edits)
+  // plus the seam's own noise (1-2 edits) within the tolerance of 4,
+  // so the largest-shift scan over-reported the overlap by 1 (a true
+  // 43-char overlap read as 44, 44 as 45). Ties resolve
+  // conservatively to the smaller shift (the smaller reported
+  // overlap); periodic text ties at many shifts and likewise resolves
+  // to the smallest one. Tolerance 4 is the k=40 tolerance (10% of
+  // the window).
   const AN = overlapNorm(a), BN = overlapNorm(b);
   const minLen = Math.min(AN.length, BN.length);
-  for (let s = minLen - 40; s >= 1; s--) {
-    if (editDistance(AN.slice(-40), BN.slice(s, s + 40)) <= 4) return 40 + s;
+  let bestS = 0, bestD = Infinity;
+  for (let s = 1; s <= minLen - 40; s++) {
+    const d = editDistance(AN.slice(-40), BN.slice(s, s + 40));
+    if (d < bestD) { bestD = d; bestS = s; }
   }
-  return 0;
+  return bestD <= 4 ? 40 + bestS : 0;
 }
 
 // Raw end index in s covering the first k normalised chars, for
