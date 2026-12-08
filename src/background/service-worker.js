@@ -2671,19 +2671,29 @@ function triggerModelDownload(fileId) {
     },
   );
   p.then(() => {
-    modelDownloadInflight.delete(fileId);
-    // 2.4.40 M3-F1 (minimum alternative, alongside the done hook
-    // above): a successful attempt clears the byte/error maps too, so
-    // a stale error from an earlier attempt cannot survive into a
-    // later re-download in this SW lifetime. Idempotent with the done
-    // hook and with the MODEL_PROGRESS branch's done arm.
-    modelByteProgress.delete(fileId);
-    modelDownloadErrors.delete(fileId);
+    // 2.4.41 M3-F2: only the live attempt clears the mark/maps. A zombie
+    // success used to delete a newer attempt's mark, byte progress and
+    // error unconditionally; the mark is what the stall branches read,
+    // so losing it blinded the live attempt's stall detection (and its
+    // restart would then re-trigger while it was still running). When
+    // the current mark is a newer attempt's, skip the clearing — that
+    // attempt's own completion clears them.
+    const cur = modelDownloadInflight.get(fileId);
+    if (!cur || cur.attempt === attempt) {
+      modelDownloadInflight.delete(fileId);
+      // 2.4.40 M3-F1 (minimum alternative, alongside the done hook
+      // above): a successful attempt clears the byte/error maps too, so
+      // a stale error from an earlier attempt cannot survive into a
+      // later re-download in this SW lifetime. Idempotent with the done
+      // hook and with the MODEL_PROGRESS branch's done arm.
+      modelByteProgress.delete(fileId);
+      modelDownloadErrors.delete(fileId);
+      persistModelDownloadInflight();
+    }
     // 2.4.41 M3-F1: a hash-verified success means the file is done, even
     // when this attempt was superseded — mark it completed so a late
     // error from the still-running attempt is not recorded for it.
     modelDownloadCompleted.add(fileId);
-    persistModelDownloadInflight();
   }, (e) => {
     // 2.3.4: a hard failure (the worker replied with an error) means the
     // download is really dead — clear the mark at once so the next run
