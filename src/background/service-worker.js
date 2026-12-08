@@ -2191,7 +2191,7 @@ async function renderFromPageCache(tabId, runId, entry, settings, timings, srcUr
 // fallback. Downloads run in the ML host (offscreen doc on Chrome,
 // background page on Firefox), so a service-worker shutdown can't kill
 // them mid-stream. Completion is read from IndexedDB, which is the
-// source of truth — never the callMl result, whose 90s timeout fires
+// source of truth — never the callMl result, whose 15-min timeout fires
 // on slow downloads that are still progressing.
 const modelDownloadInflight = new Map(); // fileId -> { startedAt, lastProgressAt?, lastProgressLoaded?, attempt }
 // 2.4.41 M3-F1b/F2: attempt identity. Each triggerModelDownload stamps the
@@ -2639,10 +2639,11 @@ async function restoreModelDownloadGaveUp() {
 // or null if it is already going (same SW lifetime) — a duplicate start
 // would write the same chunk keys twice and corrupt the file. The
 // promise's rejection is swallowed here on purpose: callMl times out at
-// 90s on slow downloads that are still progressing in the ML host, so a
-// rejection must NOT always clear the in-flight mark. But a failure before
-// the first chunk is written does clear it (see below) — otherwise the
-// wait loop skips the file forever and no retry ever starts.
+// 15 min (ml-bridge.js ML_DOWNLOAD) on slow downloads that are still
+// progressing in the ML host, so a rejection must NOT always clear the
+// in-flight mark. But a failure before the first chunk is written does
+// clear it (see below) — otherwise the wait loop skips the file forever
+// and no retry ever starts.
 function triggerModelDownload(fileId) {
   // The watchdog alarm lives as long as any download is outstanding, so
   // a download that dies later still gets retried (2.3.2).
