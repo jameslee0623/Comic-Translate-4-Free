@@ -446,7 +446,7 @@ function axisGlyphPx(frac) {
 // region, not a glyph — reporting it would suppress the retry that
 // reads the faint text beside it. A single band spanning (nearly) the
 // whole axis is still distrusted downstream (scoreOf / pickAxis /
-// mergeAxis require maxFrac <= 0.5), and the 0.97 clause above still
+// mergeAxis require maxFrac < 0.85, 2.4.41 M1), and the 0.97 clause above still
 // discards a texture outright. (2.4.40, HIGH: the old
 // >= 85% inked-fraction cutoff sat just above normal leading — 71-83%
 // inked at pitch 1.2-1.4x glyph — so any pitch below ~1.18x glyph
@@ -490,7 +490,7 @@ function bandStats(frac) {
   // an 88% bar + faint text must still give h=30, not h=790). A
   // single band spanning (nearly) the whole axis is still distrusted
   // downstream in any case: scoreOf / pickAxis / mergeAxis require
-  // maxFrac <= 0.5, and a lone solid rule or bar is condemned by
+  // maxFrac < 0.85 (2.4.41, M1), and a lone solid rule or bar is condemned by
   // loneBandCondemned in the retry path.)
   const bands = rawBands.filter(b => b <= MAX_GLYPH_BAND_FRAC * frac.length);
   const kept = bands.length ? bands
@@ -802,9 +802,22 @@ function measureCrop(rgba, w, h) {
   // would keep the bar, whose one thick band out-covers several thin
   // text bands. Only when the first pass reads MORE bands (dark body
   // text the retry's band-ink missed) does it keep its glyph.
+  // A bandStats measurement is valid when it kept a band at all (2.4.41,
+  // M1): bandStats keeps bands up to MAX_KEPT_BAND_FRAC of the axis, so
+  // validity is maxFrac < MAX_KEPT_BAND_FRAC, not <= 0.5 — the old 0.5
+  // gate dropped kept bands (0.5-0.85) in pickAxis, scoreOf and
+  // mergeAxis, so a 70px title the first pass measured was lost through
+  // the retry merge (probe A1). The 0.85 bound itself is unchanged: a
+  // band spanning >= 85% of its axis is a region, not a glyph, and
+  // bandStats never keeps it — keeping the bound keeps the retry alive
+  // for the M1-F4 case (a 60% black bar + white margin must still
+  // re-measure the faint text beside it) and for the tight single band
+  // L2 exempts in bandStats (probe H4: an 88% bar + faint text must
+  // still give h=30, not the bar).
+  const validBand = (s) => s.glyph !== null && s.maxFrac < MAX_KEPT_BAND_FRAC;
   const pickAxis = (a, b) => {
-    const validA = a.glyph !== null && a.maxFrac <= MAX_GLYPH_BAND_FRAC;
-    const validB = b.glyph !== null && b.maxFrac <= MAX_GLYPH_BAND_FRAC;
+    const validA = validBand(a);
+    const validB = validBand(b);
     if (validA && validB) return b.count >= a.count ? b : a;
     if (validB) return b;
     if (validA) return a;
@@ -946,8 +959,8 @@ function measureCrop(rgba, w, h) {
     return n;
   };
   const scoreOf = (m) => {
-    const rowOk = m.row.glyph !== null && m.row.maxFrac <= MAX_GLYPH_BAND_FRAC;
-    const colOk = m.col.glyph !== null && m.col.maxFrac <= MAX_GLYPH_BAND_FRAC;
+    const rowOk = validBand(m.row);
+    const colOk = validBand(m.col);
     const glyphs = [m.row.glyph, m.col.glyph].filter(g => g !== null);
     return {
       axes: (rowOk ? 1 : 0) + (colOk ? 1 : 0),
@@ -1103,11 +1116,11 @@ function measureCrop(rgba, w, h) {
   // not). Where both measured, the old coverage rule stands: the retry
   // reaching this point already won the band-structure contest, so its
   // coverage no longer rewards non-text ink.
-  const rowOk = best.row.glyph !== null && best.row.maxFrac <= MAX_GLYPH_BAND_FRAC;
-  const colOk = best.col.glyph !== null && best.col.maxFrac <= MAX_GLYPH_BAND_FRAC;
+  const rowOk = validBand(best.row);
+  const colOk = validBand(best.col);
   const mergeAxis = (f, b, otherOk, profFrac, otherProfFrac) => {
-    const validF = f.glyph !== null && f.maxFrac <= MAX_GLYPH_BAND_FRAC;
-    const validB = b.glyph !== null && b.maxFrac <= MAX_GLYPH_BAND_FRAC;
+    const validF = validBand(f);
+    const validB = validBand(b);
     if (validF && validB) return pickAxis(f, b);
     if (validB) {
       // A lone retry band counts only if its ink runs are glyph-wide
