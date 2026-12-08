@@ -301,7 +301,11 @@ function inkProfile(rgba, w, h, threshold = 128, darkText = null, range = null) 
 // genuine shared ink), zero the junction-edge row of the longer
 // adjacent band, restoring the two side bands. A 3px band is never
 // nicked below MIN_BAND_PX: the nick is skipped when the longer band
-// is 3px or shorter.
+// is 3px or shorter — and on a 1px overlap, when EITHER adjacent band
+// is 3px or shorter, since the nicked row is shared and zeroing it
+// would shrink both bands (2.4.41, L1). On a 0px overlap the nicked
+// row belongs to the longer band alone, so the short band is untouched
+// and the nick still fires there.
 function nickAbutments(union, aFrac, bFrac) {
   const uSpans = inkBandSpans(union, union.length);
   const aSpans = inkBandSpans(aFrac, aFrac.length);
@@ -320,6 +324,14 @@ function nickAbutments(union, aFrac, bFrac) {
       if (s1.side === s2.side) continue;
       const overlap = Math.min(s1.start + s1.len, s2.start + s2.len) - Math.max(s1.start, s2.start);
       if (overlap < 0 || overlap > 1) continue; // a gap, or genuine shared ink
+      // On a 1px overlap the nicked row is SHARED, so zeroing it
+      // shrinks BOTH bands: a 3px band becomes 2px and inkBandSpans
+      // drops it entirely (2.4.41, L1). Skip the nick when either
+      // adjacent band is at most MIN_BAND_PX — the short band's ink
+      // survives, fused into the union, instead of being erased.
+      // (On a 0px overlap the nicked row belongs to the longer band
+      // alone, so the short band is untouched and the nick still fires.)
+      if (overlap === 1 && (s1.len <= MIN_BAND_PX || s2.len <= MIN_BAND_PX)) continue;
       const longer = s1.len >= s2.len ? s1 : s2;
       if (longer.len <= MIN_BAND_PX) continue;
       const idx = longer === s1 ? s1.start + s1.len - 1 : s2.start;
@@ -424,7 +436,18 @@ function axisGlyphPx(frac) {
 // genuine text always has leading gaps between lines (or margins
 // between columns), so an axis whose longest sub-threshold run is
 // shorter than MIN_BAND_PX cannot hold lines — it is a region or a
-// texture, and no band inside it is a glyph (2.4.40, HIGH: the old
+// texture, and no band inside it is a glyph — UNLESS it holds a
+// SINGLE band, whose only gaps are its top/bottom margins: a tight
+// single line with 2px margins is still a line (2.4.41, L2). The
+// same single-band exemption applies to the 85% kept cap below, but
+// only when the crop is tight around the band (no real gap anywhere):
+// a tight crop's only line spans 88% of its short axis and is still
+// a glyph, while a tall bar with a real margin below it is still a
+// region, not a glyph — reporting it would suppress the retry that
+// reads the faint text beside it. A single band spanning (nearly) the
+// whole axis is still distrusted downstream (scoreOf / pickAxis /
+// mergeAxis require maxFrac < 0.85, 2.4.41 M1), and the 0.97 clause above still
+// discards a texture outright. (2.4.40, HIGH: the old
 // >= 85% inked-fraction cutoff sat just above normal leading — 71-83%
 // inked at pitch 1.2-1.4x glyph — so any pitch below ~1.18x glyph
 // tripped it and dense text measured null; the gap rule keeps dense
@@ -445,13 +468,34 @@ function bandStats(frac) {
     if (frac[i] > INK_BAND_THRESHOLD) { inked++; gap = 0; }
     else if (++gap > longestGap) longestGap = gap;
   }
-  if (frac.length && (inked / frac.length >= TEXTURE_COVERAGE || longestGap < MIN_BAND_PX)) {
+  const rawBands = inkBands(frac, frac.length);
+  // The gap clause needs at least TWO bands (2.4.41, L2): it is about
+  // leading gaps BETWEEN lines, but a single band has no inter-line
+  // gaps — its only gaps are its top/bottom margins — so a single
+  // tight line with 2px margins was discarded whole. The 0.97
+  // inked-fraction clause still discards textures (a texture cut by a
+  // line inks ~99% of its axis), and the gap clause still applies to
+  // multi-band axes.
+  if (frac.length && (inked / frac.length >= TEXTURE_COVERAGE || (rawBands.length >= 2 && longestGap < MIN_BAND_PX))) {
     return { glyph: null, coverage: 0, maxFrac: 0, count: 0 };
   }
-  const rawBands = inkBands(frac, frac.length);
+  // A single band IS the measurement (2.4.41, L2) — but only when the
+  // crop is TIGHT around it: a single band spanning 85%+ of its axis
+  // with no real gap anywhere (longestGap < MIN_BAND_PX, so both
+  // margins are under 3px) is a tight crop's only line, still a glyph
+  // at 88% of a 34px axis. A single band WITH a real gap (a tall bar
+  // with a 110px margin below it) sits in a larger crop, and the cap's
+  // original rationale applies: reporting it as the glyph would
+  // suppress the retry that reads the faint text beside it (probe H4:
+  // an 88% bar + faint text must still give h=30, not h=790). A
+  // single band spanning (nearly) the whole axis is still distrusted
+  // downstream in any case: scoreOf / pickAxis / mergeAxis require
+  // maxFrac < 0.85 (2.4.41, M1), and a lone solid rule or bar is condemned by
+  // loneBandCondemned in the retry path.)
   const bands = rawBands.filter(b => b <= MAX_GLYPH_BAND_FRAC * frac.length);
   const kept = bands.length ? bands
-    : (rawBands.length && Math.max(...rawBands) < MAX_KEPT_BAND_FRAC * frac.length ? [Math.max(...rawBands)] : []);
+    : (rawBands.length === 1 && longestGap < MIN_BAND_PX ? rawBands
+    : (rawBands.length && Math.max(...rawBands) < MAX_KEPT_BAND_FRAC * frac.length ? [Math.max(...rawBands)] : []));
   let total = 0, max = 0;
   for (const b of kept) { total += b; if (b > max) max = b; }
   return {
@@ -635,25 +679,48 @@ function tailEnd(hist, bg, step) {
   return null;
 }
 // The top bin of the mass below the far extreme on one side of the
-// background (M1-F4, 2.4.40): scan inward from the far extreme, skip
-// the far peak itself (the background mass contiguous with the
-// extreme), then return the first bin below it where the cumulative
-// count reaches TAIL_MIN_PX. That is the top edge of the highest
-// non-background mass on that side — the faint text's top when the
-// mode is a dark element and the far extreme is the white background.
+// background (M1-F4, 2.4.40; off-white fix, 2.4.41, M2): scan inward
+// from the far extreme, skip the leading bins below the mass floor
+// (off-white paper at 240 leaves bins 241-255 empty, dark paper at 15
+// leaves bins 0-14 empty — the background mass must be skipped from
+// where it actually sits, not from the extreme), skip the far peak
+// itself (the background mass contiguous with the extreme), then return
+// the first bin below it where the cumulative count reaches
+// TAIL_MIN_PX. That is the top edge of the highest non-background mass
+// on that side — the faint text's top when the mode is a dark element
+// and the far extreme is the white background. When no second mass
+// sits on that side, the outermost mass is the text itself extending
+// to the extreme (there is no background mass there), so its far edge
+// is returned when the mass is small; a large mass is background with
+// no text beside it, so there is no tail to read and null is returned.
 // Null when no such mass sits on that side.
+const TAIL_BG_MASS_FRAC = 0.05;
 function tailTopEnd(hist, bg, step) {
+  let total = 0;
+  for (let i = 0; i < hist.length; i++) total += hist[i];
+  // Skip leading bins below the mass floor from the far extreme.
   let b = step > 0 ? 255 : 0;
-  while (step > 0 ? b > bg : b < bg) {
-    if (hist[b] < TAIL_MIN_PX) break;
-    b -= step;
-  }
+  while ((step > 0 ? b > bg : b < bg) && hist[b] < TAIL_MIN_PX) b -= step;
+  if (step > 0 ? b <= bg : b >= bg) return null;
+  // The far edge of the outermost mass (farthest from the background),
+  // and the mass itself: the far-side background peak.
+  const outer = b;
+  let mass = 0;
+  while ((step > 0 ? b > bg : b < bg) && hist[b] >= TAIL_MIN_PX) { mass += hist[b]; b -= step; }
+  // The first bin inward holding TAIL_MIN_PX pixels cumulatively: the
+  // faint text's far edge.
   let cum = 0;
   for (; step > 0 ? b > bg : b < bg; b -= step) {
     cum += hist[b];
     if (cum >= TAIL_MIN_PX) return b;
   }
-  return null;
+  // No second mass: the outermost mass is the only thing on this side.
+  // Text that triggers a retry is sparse, so its mass is a small share
+  // of the crop, while a background region is the dominant mass on its
+  // side — and either way it is the only thing there is to read, so
+  // the separator is coarse, not tuned: below it the mass is read as
+  // text, above it there is no tail to read.
+  return mass < TAIL_BG_MASS_FRAC * total ? outer : null;
 }
 // The first bin from the far extreme inward holding at least
 // TAIL_MIN_PX pixels cumulatively (M1-F4, 2.4.40): the far end of the
@@ -758,9 +825,81 @@ function measureCrop(rgba, w, h) {
   // would keep the bar, whose one thick band out-covers several thin
   // text bands. Only when the first pass reads MORE bands (dark body
   // text the retry's band-ink missed) does it keep its glyph.
+  // A bandStats measurement is valid when it kept a band at all (2.4.41,
+  // M1): bandStats keeps bands up to MAX_KEPT_BAND_FRAC of the axis, so
+  // validity is maxFrac < MAX_KEPT_BAND_FRAC, not <= 0.5 — the old 0.5
+  // gate dropped kept bands (0.5-0.85) in pickAxis, scoreOf and
+  // mergeAxis, so a 70px title the first pass measured was lost through
+  // the retry merge (probe A1). The 0.85 bound itself is unchanged: a
+  // band spanning >= 85% of its axis is a region, not a glyph, and
+  // bandStats never keeps it — keeping the bound keeps the retry alive
+  // for the M1-F4 case (a 60% black bar + white margin must still
+  // re-measure the faint text beside it) and for the tight single band
+  // L2 exempts in bandStats (probe H4: an 88% bar + faint text must
+  // still give h=30, not the bar).
+  const validBand = (s) => s.glyph !== null && s.maxFrac < MAX_KEPT_BAND_FRAC;
+  // A band is corroborated as text only if the perpendicular axis
+  // shows glyph structure (2.4.41, N6b): a real text line's columns
+  // are its glyphs, so the perpendicular axis holds several bands —
+  // or none, when dense glyphs wipe it (see loneBandCondemned) — but
+  // a single perpendicular band much narrower than this band is a
+  // bar, not a glyph column: the N6b bar reads a 540px row band
+  // corroborated only by its own 40px width (13.5x), while the A1
+  // title's 70px row band has 3 glyph columns and the A3 title's
+  // 350px band has 6, so neither is touched. The span guard keeps
+  // the aspect test from false-positiving on real text (round-3
+  // N6b): a band spanning less than half its axis cannot be a bar
+  // crossing the crop — the same 0.5 line bandStats already uses —
+  // so the aspect test only condemns a band that both spans >= half
+  // its axis and is far longer than the perpendicular glyph is wide.
+  // That saves a lone narrow glyph ('l', 30x6 in a 200 crop,
+  // maxFrac 0.15) and a vertical column of narrow glyphs (30x7,
+  // 4.29:1, past the 4x cap — narrow Latin glyphs l/i/1/! are
+  // routinely 4-6:1 tall, so the old "Latin at most ~3:1" claim
+  // does not hold), while the N6b bar (540px, maxFrac 0.6, 13.5:1)
+  // is still condemned. The round-3 count guard (count >= 2) is
+  // gone (round-4): bandStats keeps only bands <= 0.5x the axis
+  // except single-band fallbacks, so count >= 2 already implies
+  // maxFrac <= 0.5 and the span guard covers it — the count guard's
+  // only independent effect was at exactly maxFrac == 0.5, where it
+  // saved a segmented bar (two-segment bar 450+350x40, largest
+  // segment exactly half the axis, read w=350; now null).
+  // Known limit (round-4, accepted, not chased): the span guard
+  // also exempts a SHORT thick bar that spans less than half its
+  // axis — a 300x40 bar in 900x900 reads w=300, a dashed bar
+  // (3x 200x20) reads w=200 — because nothing below half the axis
+  // tells a short bar from a lone narrow glyph, which the guard
+  // exists to save. It is contained, not fixed: a bar alone never
+  // reaches the split (preSplitPlan consults only the split-axis
+  // glyph, and a bar-dominated crop's split lands on the bar's short
+  // axis, so the wrong long-axis value is never read), and a bar
+  // beside real text still loses to it — the combined fallback
+  // attempt reads bar+glyph together and out-bands the bar-only
+  // attempt in the retry contest (bar + one faint 30x30 glyph
+  // still gives h=30 w=30). The remaining accepted casualty is a
+  // lone very tall thin glyph in a tight crop ('|' spanning >= half
+  // its axis): with no other ink there is nothing to tell it from
+  // a bar. The same ambiguity condemns FLAT giant glyphs at exactly
+  // maxFrac 0.5 (round-4 F1, accepted, not chased): two 450x80 +
+  // 350x80 glyphs read h=80 w=null, because the aspect test cannot
+  // tell a 5.6:1 glyph pair from bar segments, and any exemption at
+  // exactly 0.5 would re-save the C1 segmented bar too. h survives,
+  // a 2-glyph crop never hits the ceiling path, and preSplitPlan
+  // falls back benignly on a null split-axis glyph.
+  // This is a contest-level check, not a gate: a per-attempt gate
+  // cannot tell the A1 title (70px, 0.58 of its axis) from the N6b
+  // bar (540px, 0.6 of its axis) — both are single kept bands at
+  // ~0.6 — but their perpendicular structure differs.
+  const BAR_ASPECT_MAX = 4;
+  const bandCorroborated = (s, other) => {
+    if (!validBand(s)) return false;
+    if (s.maxFrac < MAX_GLYPH_BAND_FRAC) return true;
+    if (other.count !== 1 || other.glyph === null) return true;
+    return s.glyph <= BAR_ASPECT_MAX * other.glyph;
+  };
   const pickAxis = (a, b) => {
-    const validA = a.glyph !== null && a.maxFrac <= MAX_GLYPH_BAND_FRAC;
-    const validB = b.glyph !== null && b.maxFrac <= MAX_GLYPH_BAND_FRAC;
+    const validA = validBand(a);
+    const validB = validBand(b);
     if (validA && validB) return b.count >= a.count ? b : a;
     if (validB) return b;
     if (validA) return a;
@@ -803,14 +942,27 @@ function measureCrop(rgba, w, h) {
   };
   // The bands bandStats keeps on this profile: bands <= 50% of the
   // axis, or the largest band alone when all would be dropped and it
-  // is below 85% of the axis (see bandStats) — the density/ink tests
-  // below must judge the same bands bandStats kept, not the raw
-  // spans, or a dropped bar would condemn the faint text beside it.
+  // is below 85% of the axis — or a single tight band past 85% when
+  // the crop is tight around it (see bandStats, 2.4.41 L2) — the
+  // density/ink tests below must judge the same bands bandStats kept,
+  // not the raw spans, or a dropped bar would condemn the faint text
+  // beside it.
   const keptBandSpans = (frac) => {
     const spans = inkBandSpans(frac, frac.length);
     const kept = spans.filter(s => s.len <= MAX_GLYPH_BAND_FRAC * frac.length);
     if (kept.length) return kept;
     if (!spans.length) return [];
+    // Mirror bandStats (2.4.41, L2): a single tight band is kept past
+    // the 85% cap when the crop is tight around it (no sub-threshold
+    // run of MIN_BAND_PX or more anywhere).
+    if (spans.length === 1) {
+      let longestGap = 0, gap = 0;
+      for (let i = 0; i < frac.length; i++) {
+        if (frac[i] > INK_BAND_THRESHOLD) gap = 0;
+        else if (++gap > longestGap) longestGap = gap;
+      }
+      if (longestGap < MIN_BAND_PX) return spans;
+    }
     const largest = Math.max(...spans.map(s => s.len));
     if (largest >= MAX_KEPT_BAND_FRAC * frac.length) return [];
     return [spans.find(s => s.len === largest)];
@@ -889,8 +1041,8 @@ function measureCrop(rgba, w, h) {
     return n;
   };
   const scoreOf = (m) => {
-    const rowOk = m.row.glyph !== null && m.row.maxFrac <= MAX_GLYPH_BAND_FRAC;
-    const colOk = m.col.glyph !== null && m.col.maxFrac <= MAX_GLYPH_BAND_FRAC;
+    const rowOk = bandCorroborated(m.row, m.col);
+    const colOk = bandCorroborated(m.col, m.row);
     const glyphs = [m.row.glyph, m.col.glyph].filter(g => g !== null);
     return {
       axes: (rowOk ? 1 : 0) + (colOk ? 1 : 0),
@@ -1046,11 +1198,11 @@ function measureCrop(rgba, w, h) {
   // not). Where both measured, the old coverage rule stands: the retry
   // reaching this point already won the band-structure contest, so its
   // coverage no longer rewards non-text ink.
-  const rowOk = best.row.glyph !== null && best.row.maxFrac <= MAX_GLYPH_BAND_FRAC;
-  const colOk = best.col.glyph !== null && best.col.maxFrac <= MAX_GLYPH_BAND_FRAC;
-  const mergeAxis = (f, b, otherOk, profFrac, otherProfFrac) => {
-    const validF = f.glyph !== null && f.maxFrac <= MAX_GLYPH_BAND_FRAC;
-    const validB = b.glyph !== null && b.maxFrac <= MAX_GLYPH_BAND_FRAC;
+  const rowOk = bandCorroborated(best.row, best.col);
+  const colOk = bandCorroborated(best.col, best.row);
+  const mergeAxis = (f, b, otherOk, profFrac, otherProfFrac, firstOther, bestOther) => {
+    const validF = bandCorroborated(f, firstOther);
+    const validB = bandCorroborated(b, bestOther);
     if (validF && validB) return pickAxis(f, b);
     if (validB) {
       // A lone retry band counts only if its ink runs are glyph-wide
@@ -1065,8 +1217,8 @@ function measureCrop(rgba, w, h) {
     if (validF) return f;
     return { glyph: null, coverage: 0, maxFrac: 0, count: 0 };
   };
-  const row = mergeAxis(first.row, best.row, colOk, best.profiles.rowFrac, best.profiles.colFrac);
-  const col = mergeAxis(first.col, best.col, rowOk, best.profiles.colFrac, best.profiles.rowFrac);
+  const row = mergeAxis(first.row, best.row, colOk, best.profiles.rowFrac, best.profiles.colFrac, first.col, best.col);
+  const col = mergeAxis(first.col, best.col, rowOk, best.profiles.colFrac, best.profiles.rowFrac, first.row, best.row);
   const useRetry = row === best.row || col === best.col;
   // The profile handed down is the UNION of the first pass and the
   // winning retry (mergeInkProfiles): the retry's narrow band omits
@@ -1276,14 +1428,24 @@ function approxSeamDup(a, b) {
   // matches it (a 45-char overlap reads as 0). Slide the 40-char
   // window along B: for shift s the window covers the overlap's last
   // 40 chars when s is the excess, so a match at shift s is an
-  // overlap of 40 + s chars. Largest shift first, as in the aligned
-  // loop. Tolerance 4 is the k=40 tolerance (10% of the window).
+  // overlap of 40 + s chars. The alignment is the shift with the
+  // MINIMAL edit distance, not the largest matching shift (2.4.41,
+  // L3): Levenshtein absorbs a 1-char shift (delete+insert, 2 edits)
+  // plus the seam's own noise (1-2 edits) within the tolerance of 4,
+  // so the largest-shift scan over-reported the overlap by 1 (a true
+  // 43-char overlap read as 44, 44 as 45). Ties resolve
+  // conservatively to the smaller shift (the smaller reported
+  // overlap); periodic text ties at many shifts and likewise resolves
+  // to the smallest one. Tolerance 4 is the k=40 tolerance (10% of
+  // the window).
   const AN = overlapNorm(a), BN = overlapNorm(b);
   const minLen = Math.min(AN.length, BN.length);
-  for (let s = minLen - 40; s >= 1; s--) {
-    if (editDistance(AN.slice(-40), BN.slice(s, s + 40)) <= 4) return 40 + s;
+  let bestS = 0, bestD = Infinity;
+  for (let s = 1; s <= minLen - 40; s++) {
+    const d = editDistance(AN.slice(-40), BN.slice(s, s + 40));
+    if (d < bestD) { bestD = d; bestS = s; }
   }
-  return 0;
+  return bestD <= 4 ? 40 + bestS : 0;
 }
 
 // Raw end index in s covering the first k normalised chars, for
@@ -1424,6 +1586,31 @@ export function shingleContainment(needle, haystack, n = 5) {
 // genuine re-read keeps ~3/4 or more, an unrelated hallucination ~1/5 or
 // less. 0.5 sits between, with margin on both sides.
 const PRESERVE_MIN = 0.5;
+// Two joins of the same image that differ only across the garbled head
+// still share the tail: a genuine second read keeps ~3/4 or more of the
+// shared stretch's runs (see PRESERVE_MIN), so with the head taking
+// about half the text the floor is ~2/5; an unrelated read shares ~1/5
+// or less. 0.25 sits between those bands — measured 0.41-0.43 for a
+// shared tail, 0.00 for unrelated texts (2.4.41, N4 round-6).
+// Calibration range (round-7): the agreement falls with the shared-tail
+// length, so the rule only discriminates while the shared tail is
+// >= ~85 chars (head <= ~2/3 of a ~260-char text). Past that the
+// agreement of a genuine shared tail drops under 0.25 and the rule flips
+// to the challenger — a true original with a long garbled head (r6a
+// H>=~180) then loses, while a true challenger with a long misread head
+// wins. The long-head pair is indistinguishable (r6a-H180 vs r5a-H180:
+// agreement 0.25 vs 0.23, same detections and ranks), and a 34-observable
+// sweep (probes-241-n4-r7a-observables.mjs) finds no observable that
+// separates the pair at any H: every apparent gap traces to
+// probe-construction parameters (first-pass corruption rate, echo
+// fidelity, extra-char position), whose ranges overlap across the
+// shapes. So SOME side must be picked for long heads, and 0.25 is that
+// judgment call — it trades long-head true-original for long-head
+// true-challenger. No rule on (first, original, challenger) + ranks can
+// beat 5/10 on the H sweep (all three rounds score 5/10); the rule's
+// edge is the wholly-different-original case (R5A, agreement 0.00),
+// which it gets right at every head length.
+const JOIN_AGREE_MIN = 0.25;
 // Only this prefix of a clipped first pass is reliable: the header
 // documents that the model reads "almost everything" up to ~128 chars
 // and garbles past ~190, so the tail of a ~254-char first pass is
@@ -1889,6 +2076,201 @@ export class BaberuOCR {
     // decoding above, so only the ordering decision is re-detected here;
     // an explicit source language is the user's setting, not a guess.
     const orderLang = lang === 'auto' ? (detectBlockLang(ra.text + ' ' + rb.text) || 'ja') : effLang;
+    // (2.4.41, M3) Evaluate ONE candidate pair of halves: join them and
+    // run the Item-8 guards. Returns null when the guards fail, else
+    // the join plus its quality rank for comparing two candidate pairs:
+    // [preservesFirst, preservesTail, new content, halvesAgree] — a
+    // join that preserves more of the first pass wins; then the one
+    // recovering more new text; then the one whose halves agree at the
+    // seam. betterJoin prefers the re-split halves only when strictly
+    // better on that rank; a tie keeps the ORIGINAL halves, so a
+    // re-split can never discard a good join for a worse one. One
+    // exception to the rank order (2.4.41, N4 round-5): when the
+    // original join is trusted only via the splitTrusted rescue, a
+    // 1-char new-content margin is broken by language agreement
+    // between the challenger and the first pass, not by the rank —
+    // see betterJoin.
+    const evaluateJoin = (candAx, candRa, candRb) => {
+      const rightFirst = candAx === 'x' && orderLang === 'ja';
+      // (L1, 2.4.38) The join order comes from language detection, which
+      // can mis-order the halves — the same failure the pre-split path
+      // already guards with the both-orders seam check (H4-LOW-2): a
+      // kanji-only Japanese block misdetected as Chinese joins an
+      // x-split left-to-right instead of right-to-left, so the compared
+      // ends are the outer ends, not the seam, and a genuine split is
+      // kept in the wrong order. chooseJoinOrder tries both orders and
+      // takes the reversed one only when its agreement is genuinely
+      // stronger — exact-vs-exact strength, or the detected order
+      // agreeing not at all (L1-F1: the old "flip only when the detected
+      // order agrees not at all" rule let a short spurious agreement
+      // suppress a genuine seam). When neither agrees the detected order
+      // stands, so a no-agreement case never flips the reading order. The
+      // seamDup below is the chosen order's, so the Item 8 guard and
+      // the L2-M2 halves-agree rescue judge the join that is actually
+      // returned.
+      const firstHalf = rightFirst ? candRb.text : candRa.text;
+      const secondHalf = rightFirst ? candRa.text : candRb.text;
+      const { text, seamDup, flipped } = chooseJoinOrder(firstHalf, secondHalf);
+      // (Item 8) The split must EARN its place against the first pass — the
+      // old length-only guard (split longer than first) rewarded the worst
+      // failure mode: a hallucinated split is always longer, and a duplicated
+      // seam inflates length. Now the split must (a) beat the first pass on
+      // NEW content — duplicated seam chars don't count (an exact splice
+      // duplicated none; an approximate agreement is uncertain, so only the
+      // added space is discounted — see L1-F3 below), (b)
+      // preserve at least half the first pass's RELIABLE PREFIX — the
+      // clipped first pass garbles past ~190 chars, so a genuine re-read
+      // can share fewer than half of the whole pass's 5-char runs even
+      // while agreeing on the part that was actually read well (see
+      // CEILING_RELIABLE_CHARS), and (c) not loop a phrase. Any failure
+      // keeps the clipped-but-correct first pass.
+      // The tail is checked too, at a lower threshold: the split exists to
+      // recover text past the first pass, and a split correct for 128
+      // chars and hallucinated after would otherwise pass all three
+      // checks. The first pass's tail (chars 128..254) is known-noisy, so
+      // the threshold is 0.25, not 0.5 — and the check only runs when the
+      // tail looks like real text at all. A garbled tail of spaceless
+      // random runs cannot validate anything, so it is skipped (the
+      // garbled-tail case keeps passing on the prefix alone); CJK text
+      // has no spaces either, so its tail is never checkable this way and
+      // the check is skipped there too (fail-open).
+      const TAIL_PRESERVE_MIN = 0.25;
+      const tail = first.text.slice(CEILING_RELIABLE_CHARS);
+      const tailSpaces = (tail.match(/ /g) || []).length;
+      const tailCheckable = tail.length >= 32 && tailSpaces / tail.length >= 0.08;
+      const preservesTail = !tailCheckable || shingleContainment(tail, text) >= TAIL_PRESERVE_MIN;
+      const preservesFirst = shingleContainment(first.text.slice(0, CEILING_RELIABLE_CHARS), text) >= PRESERVE_MIN;
+      // "First 128 chars are reliable" is assumed, never checked: if a
+      // crop's first pass garbles early (stylised first line, drop cap,
+      // leading symbols), the trusted prefix is itself wrong and a genuine
+      // re-read is rejected. When the prefix check fails, agreement
+      // between the two halves at the seam is evidence the FIRST pass is
+      // wrong, not the split — two independent re-reads agreeing on the
+      // overlap they both read is not explained by the split being wrong.
+      // The rescue still requires the tail check (when checkable): a
+      // split that agrees at the seam but hallucinates after it is the
+      // L2-M1 case, and the rescue must not reopen it. Length and loop
+      // failures are never rescued.
+      const halvesAgree = seamDup !== 1;
+      // The rescue branch: the first pass garbled early, so the split
+      // is trusted on seam agreement + tail despite the failed prefix.
+      const rescued = !preservesFirst && halvesAgree && preservesTail;
+      const splitTrusted = (preservesFirst && preservesTail) || rescued;
+      // (L1-F3/R4) The length check discounts only CERTAIN duplication:
+      // an exact splice duplicated nothing (seamDup 0), and no agreement
+      // discounts just the added space (seamDup 1), as before. An
+      // approximate agreement is uncertain — the seam chars may be real
+      // distinct text (two utterances differing in one particle), not a
+      // duplicated seam — so the guard asks the first pass: does the
+      // overlapping run occur there once (a re-read duplication — the
+      // whole seamDup is discounted) or twice (two distinct utterances
+      // — only the added space is discounted)? The count is fuzzy, with
+      // the approxSeamDup tolerance, because the two utterances differ
+      // in a particle (the F3 case: へ vs に). This replaces the fixed
+      // 20-char cliff, which had no evidence behind it: a 19-char shared
+      // run between distinct utterances was accepted while the same text
+      // with a 20-char run was rejected, and the whole 11-39 range was
+      // unprobed. halvesAgree above still uses seamDup unchanged, and
+      // the preserves checks still guard quality.
+      const approxLen = seamDup === 0 ? 0 : seamDup - 1;
+      let lengthSeamDup;
+      if (seamDup === 0) lengthSeamDup = 0;
+      else if (approxLen === 0) lengthSeamDup = 1;
+      else {
+        // The run is the end of the CHOSEN first half — firstHalf is
+        // the detected order's, which is the second half when the order
+        // flipped (the F3 case: the detected first half is A3, the
+        // chosen first half is B3, and the run sits at B3's end).
+        const joinFirst = flipped ? secondHalf : firstHalf;
+        const needle = overlapNorm(joinFirst.replace(/\s+$/, '')).slice(-approxLen);
+        const occursTwice = needle.length === approxLen
+          && countFuzzyOccurrences(needle, overlapNorm(first.text)) >= 2;
+        lengthSeamDup = occursTwice ? 1 : seamDup;
+      }
+      if (text.length - lengthSeamDup <= first.text.length || !splitTrusted || hasRepeatLoop(text)) return null;
+      return {
+        ax: candAx, ra: candRa, rb: candRb, text, rescued,
+        rank: [preservesFirst ? 1 : 0, preservesTail ? 1 : 0, text.length - lengthSeamDup, halvesAgree ? 1 : 0],
+      };
+    };
+    const betterJoin = (a, b) => {
+      if (!a) return b;
+      if (!b) return a;
+      // (2.4.41, N4 round-5) Rescue-aware, with a discriminator beyond
+      // the rank. The round-4 rule (preservesFirst discounted, a 1-char
+      // new-content margin treated as a tie) trades the longer1
+      // wrong-winner for its mirror image: longer1 and R4A share the
+      // IDENTICAL rank signature (a=[0,1,260,1], b=[1,1,261,0]) with
+      // the truth swapped, so no rank-only rule can fix both --
+      // a.rescued proves only that the original disagrees with the
+      // first pass, not that the first pass is wrong. The tie is
+      // therefore broken by LANGUAGE agreement, not by the rank: when
+      // the challenger preserves the first pass, that preservation is
+      // genuine evidence only if the challenger speaks the first
+      // pass's language. A challenger in another language reproduces
+      // a garbled (wrong-script) prefix, not the true text -- its
+      // head is in the first pass's script while its tail, which
+      // fixes the joined text's language, is in another (longer1:
+      // first zh-TW, challenger ja) -- so the original wins. When the
+      // challenger and the first pass agree in language, the
+      // preservation is genuine agreement on the same text (R4A:
+      // both ja) and the challenger wins. The check uses the whole
+      // joined texts, not the prefix: the prefix is what the
+      // challenger claims to preserve, so it cannot corroborate
+      // itself. When either language is undetectable (kanji-only
+      // text with no distinctive chars), the language test has no
+      // answer and the two joins are compared with each other
+      // instead (round-6, below): agreement means the same text read
+      // twice, disagreement means a wholly different read. When the
+      // challenger preserves nothing of the first pass, there is no
+      // echo to discount: rank[2] already discounts the splice
+      // space exactly (lengthSeamDup is 0 or 1 for an exact or clean
+      // splice), so a 1-char margin there is genuine recovery (R4B)
+      // and decides. Known limit: a WITHIN-language echo -- the first
+      // pass garbled in the same script, so the challenger reproduces
+      // its wrong chars in the first pass's own language -- is not
+      // caught by this test; only a cross-script garble changes the
+      // detected language. (The dead rank[1] check from round-4 is
+      // gone too: every non-null evaluateJoin has rank[1]==1.)
+      if (a.rescued) {
+        if (Math.abs(b.rank[2] - a.rank[2]) > 1) return b.rank[2] > a.rank[2] ? b : a;
+        if (b.rank[0] === 1) {
+          const bLang = detectBlockLang(b.text);
+          const firstLang = detectBlockLang(first.text);
+          if (bLang && firstLang) return bLang === firstLang ? b : a;
+          // (2.4.41, N4 round-6) Either side undetectable (kanji-only):
+          // the language test has no answer, so compare the two joins
+          // with each other instead. Both are fresh re-reads of the
+          // same image: if the original shares a substantial stretch
+          // with the challenger they are the same text read twice with
+          // a different head, and the rescued original stands (fall
+          // through to the seam tiebreak below); if they share
+          // ~nothing the original is a wholly different read and the
+          // challenger — which agrees with the first pass — wins.
+          // (R5A: 0.00, challenger true; longer1-null: 0.43, original
+          // true; threshold JOIN_AGREE_MIN, see its comment.) Known
+          // limit: the mirror case, where only the original's head is
+          // misread and the tail is shared (0.41), is indistinguishable
+          // from longer1-null by detection, rank, or this agreement —
+          // only the head's truth differs, and no observable captures
+          // it — so it keeps the wrong original. (Round-7 calibration
+          // range: the rule holds while the shared tail is >= ~85
+          // chars; past that a true original with a long garbled head
+          // loses — the long-head pair is indistinguishable on every
+          // observable, so the switch point is a judgment call; see
+          // JOIN_AGREE_MIN.)
+          if (shingleContainment(b.text, a.text) < JOIN_AGREE_MIN) return b;
+        } else if (b.rank[2] !== a.rank[2]) {
+          return b.rank[2] > a.rank[2] ? b : a;
+        }
+        if (b.rank[3] !== a.rank[3]) return b.rank[3] > a.rank[3] ? b : a;
+        return a; // tie keeps the original halves
+      }
+      for (let i = 0; i < a.rank.length; i++) {
+        if (b.rank[i] !== a.rank[i]) return b.rank[i] > a.rank[i] ? b : a;
+      }
+      return a; // tie keeps the original halves
+    };
     // (L1-F2, F7) The split AXIS still followed the first pass: when
     // the ink projection is null the axis falls back to
     // splitAxisFor(effLang), and effLang can misdetect (kanji-only
@@ -1901,11 +2283,15 @@ export class BaberuOCR {
     // profiles, and orderLang as their language, so they decode as
     // the halves' language, not the misdetected one. One re-split
     // only: the children get an explicit language, so their own
-    // ceiling path cannot re-split again. rightFirst, the join, and
-    // the guards below are then recomputed from the new halves (ax,
-    // ra, rb are rebound). The axis is splitAxisFor(orderLang)'s, not
-    // blindly the other one: a language change that prefers the same
-    // axis (zh-CN to ko) must not flip the split.
+    // ceiling path cannot re-split again. The re-split halves are
+    // then compared against the ORIGINAL halves by the Item-8 guard
+    // criteria (evaluateJoin / betterJoin above) — the re-split wins
+    // only when its join is strictly better, so a re-split that reads
+    // garbage can no longer discard a good join (2.4.41, M3). The
+    // axis is splitAxisFor(orderLang)'s, not blindly the other one:
+    // a language change that prefers the same axis (zh-CN to ko) must
+    // not flip the split.
+    let chosen = evaluateJoin(ax, ra, rb);
     const proj = profiles.total ? profileDirection(profiles.rowFrac, profiles.colFrac, w, h) : null;
     const axForOrder = splitAxisFor(w, h, orderLang, null).axis;
     if (axis == null && lang === 'auto' && proj === null && axForOrder !== ax) {
@@ -1917,103 +2303,12 @@ export class BaberuOCR {
         const ra2 = await this.ocrChunked(a2.rgba, a2.w, a2.h, { lang: orderLang, axis: axForOrder, shouldAbort, depth: depth + 1, axisProfile: profA2 });
         if (shouldAbort && shouldAbort()) throw new Error('cancelled');
         const rb2 = await this.ocrChunked(b2.rgba, b2.w, b2.h, { lang: orderLang, axis: axForOrder, shouldAbort, depth: depth + 1, axisProfile: profB2 });
-        ax = axForOrder; ra = ra2; rb = rb2;
+        chosen = betterJoin(chosen, evaluateJoin(axForOrder, ra2, rb2));
       }
     }
-    const rightFirst = ax === 'x' && orderLang === 'ja';
-    // (L1, 2.4.38) The join order comes from language detection, which
-    // can mis-order the halves — the same failure the pre-split path
-    // already guards with the both-orders seam check (H4-LOW-2): a
-    // kanji-only Japanese block misdetected as Chinese joins an
-    // x-split left-to-right instead of right-to-left, so the compared
-    // ends are the outer ends, not the seam, and a genuine split is
-    // kept in the wrong order. chooseJoinOrder tries both orders and
-    // takes the reversed one only when its agreement is genuinely
-    // stronger — exact-vs-exact strength, or the detected order
-    // agreeing not at all (L1-F1: the old "flip only when the detected
-    // order agrees not at all" rule let a short spurious agreement
-    // suppress a genuine seam). When neither agrees the detected order
-    // stands, so a no-agreement case never flips the reading order. The
-    // seamDup below is the chosen order's, so the Item 8 guard and
-    // the L2-M2 halves-agree rescue judge the join that is actually
-    // returned.
-    const firstHalf = rightFirst ? rb.text : ra.text;
-    const secondHalf = rightFirst ? ra.text : rb.text;
-    const { text, seamDup, flipped } = chooseJoinOrder(firstHalf, secondHalf);
-    // (Item 8) The split must EARN its place against the first pass — the
-    // old length-only guard (split longer than first) rewarded the worst
-    // failure mode: a hallucinated split is always longer, and a duplicated
-    // seam inflates length. Now the split must (a) beat the first pass on
-    // NEW content — duplicated seam chars don't count (an exact splice
-    // duplicated none; an approximate agreement is uncertain, so only the
-    // added space is discounted — see L1-F3 below), (b)
-    // preserve at least half the first pass's RELIABLE PREFIX — the
-    // clipped first pass garbles past ~190 chars, so a genuine re-read
-    // can share fewer than half of the whole pass's 5-char runs even
-    // while agreeing on the part that was actually read well (see
-    // CEILING_RELIABLE_CHARS), and (c) not loop a phrase. Any failure
-    // keeps the clipped-but-correct first pass.
-    // The tail is checked too, at a lower threshold: the split exists to
-    // recover text past the first pass, and a split correct for 128
-    // chars and hallucinated after would otherwise pass all three
-    // checks. The first pass's tail (chars 128..254) is known-noisy, so
-    // the threshold is 0.25, not 0.5 — and the check only runs when the
-    // tail looks like real text at all. A garbled tail of spaceless
-    // random runs cannot validate anything, so it is skipped (the
-    // garbled-tail case keeps passing on the prefix alone); CJK text
-    // has no spaces either, so its tail is never checkable this way and
-    // the check is skipped there too (fail-open).
-    const TAIL_PRESERVE_MIN = 0.25;
-    const tail = first.text.slice(CEILING_RELIABLE_CHARS);
-    const tailSpaces = (tail.match(/ /g) || []).length;
-    const tailCheckable = tail.length >= 32 && tailSpaces / tail.length >= 0.08;
-    const preservesTail = !tailCheckable || shingleContainment(tail, text) >= TAIL_PRESERVE_MIN;
-    const preservesFirst = shingleContainment(first.text.slice(0, CEILING_RELIABLE_CHARS), text) >= PRESERVE_MIN;
-    // "First 128 chars are reliable" is assumed, never checked: if a
-    // crop's first pass garbles early (stylised first line, drop cap,
-    // leading symbols), the trusted prefix is itself wrong and a genuine
-    // re-read is rejected. When the prefix check fails, agreement
-    // between the two halves at the seam is evidence the FIRST pass is
-    // wrong, not the split — two independent re-reads agreeing on the
-    // overlap they both read is not explained by the split being wrong.
-    // The rescue still requires the tail check (when checkable): a
-    // split that agrees at the seam but hallucinates after it is the
-    // L2-M1 case, and the rescue must not reopen it. Length and loop
-    // failures are never rescued.
-    const halvesAgree = seamDup !== 1;
-    const splitTrusted = (preservesFirst && preservesTail) || (!preservesFirst && halvesAgree && preservesTail);
-    // (L1-F3/R4) The length check discounts only CERTAIN duplication:
-    // an exact splice duplicated nothing (seamDup 0), and no agreement
-    // discounts just the added space (seamDup 1), as before. An
-    // approximate agreement is uncertain — the seam chars may be real
-    // distinct text (two utterances differing in one particle), not a
-    // duplicated seam — so the guard asks the first pass: does the
-    // overlapping run occur there once (a re-read duplication — the
-    // whole seamDup is discounted) or twice (two distinct utterances
-    // — only the added space is discounted)? The count is fuzzy, with
-    // the approxSeamDup tolerance, because the two utterances differ
-    // in a particle (the F3 case: へ vs に). This replaces the fixed
-    // 20-char cliff, which had no evidence behind it: a 19-char shared
-    // run between distinct utterances was accepted while the same text
-    // with a 20-char run was rejected, and the whole 11-39 range was
-    // unprobed. halvesAgree above still uses seamDup unchanged, and
-    // the preserves checks still guard quality.
-    const approxLen = seamDup === 0 ? 0 : seamDup - 1;
-    let lengthSeamDup;
-    if (seamDup === 0) lengthSeamDup = 0;
-    else if (approxLen === 0) lengthSeamDup = 1;
-    else {
-      // The run is the end of the CHOSEN first half — firstHalf is
-      // the detected order's, which is the second half when the order
-      // flipped (the F3 case: the detected first half is A3, the
-      // chosen first half is B3, and the run sits at B3's end).
-      const joinFirst = flipped ? secondHalf : firstHalf;
-      const needle = overlapNorm(joinFirst.replace(/\s+$/, '')).slice(-approxLen);
-      const occursTwice = needle.length === approxLen
-        && countFuzzyOccurrences(needle, overlapNorm(first.text)) >= 2;
-      lengthSeamDup = occursTwice ? 1 : seamDup;
-    }
-    if (text.length - lengthSeamDup <= first.text.length || !splitTrusted || hasRepeatLoop(text)) return plain;
+    if (!chosen) return plain;
+    ({ ax, ra, rb } = chosen);
+    const { text } = chosen;
     // 'limit' means some piece ran into the MAX_NEW_TOKENS safety cap without
     // EOS — a degenerate (looping) output, worth flagging in the panel.
     const stopped = (ra.stopped === 'limit' || rb.stopped === 'limit') ? 'limit' : 'eos';
