@@ -2877,7 +2877,16 @@ async function downloadAllMissingModels(source, groupIds, includeDistil) {
       // (n=4 > cap), and a stale stamp fires a stall on the first tick
       // after the retry. Auto ('run') triggers are NOT cleared — the run's
       // wait loop owns restarts there. Neither map is persisted.
-      if (source === 'manual') {
+      // 2.4.41 (round 5, re-audit R4-1): 'distil-enabled' is a deliberate
+      // retry too — the user toggled the Distil test off, then back on,
+      // which re-fires the download for a file that may already sit at
+      // 3 restarts with a stale stamp; without the reset it gives up on
+      // its first stall, exactly as the manual case did. The gate names
+      // the retry sources explicitly instead of `source !== 'run'`, so a
+      // future source does not silently gain reset semantics — and
+      // 'install' stays excluded: it fires on a service-worker restart,
+      // when the in-memory maps are empty, so it is not a retry.
+      if (source === 'manual' || source === 'distil-enabled') {
         modelWatchdogRestarts.delete(f.id);
         modelWatchdogProgress.delete(f.id);
       }
