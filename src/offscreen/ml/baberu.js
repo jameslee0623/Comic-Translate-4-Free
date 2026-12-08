@@ -1969,6 +1969,123 @@ export class BaberuOCR {
     // decoding above, so only the ordering decision is re-detected here;
     // an explicit source language is the user's setting, not a guess.
     const orderLang = lang === 'auto' ? (detectBlockLang(ra.text + ' ' + rb.text) || 'ja') : effLang;
+    // (2.4.41, M3) Evaluate ONE candidate pair of halves: join them and
+    // run the Item-8 guards. Returns null when the guards fail, else
+    // the join plus its quality rank for comparing two candidate pairs:
+    // [preservesFirst, preservesTail, new content, halvesAgree] — a
+    // join that preserves more of the first pass wins; then the one
+    // recovering more new text; then the one whose halves agree at the
+    // seam. betterJoin prefers the re-split halves only when strictly
+    // better on that rank; a tie keeps the ORIGINAL halves, so a
+    // re-split can never discard a good join for a worse one.
+    const evaluateJoin = (candAx, candRa, candRb) => {
+      const rightFirst = candAx === 'x' && orderLang === 'ja';
+      // (L1, 2.4.38) The join order comes from language detection, which
+      // can mis-order the halves — the same failure the pre-split path
+      // already guards with the both-orders seam check (H4-LOW-2): a
+      // kanji-only Japanese block misdetected as Chinese joins an
+      // x-split left-to-right instead of right-to-left, so the compared
+      // ends are the outer ends, not the seam, and a genuine split is
+      // kept in the wrong order. chooseJoinOrder tries both orders and
+      // takes the reversed one only when its agreement is genuinely
+      // stronger — exact-vs-exact strength, or the detected order
+      // agreeing not at all (L1-F1: the old "flip only when the detected
+      // order agrees not at all" rule let a short spurious agreement
+      // suppress a genuine seam). When neither agrees the detected order
+      // stands, so a no-agreement case never flips the reading order. The
+      // seamDup below is the chosen order's, so the Item 8 guard and
+      // the L2-M2 halves-agree rescue judge the join that is actually
+      // returned.
+      const firstHalf = rightFirst ? candRb.text : candRa.text;
+      const secondHalf = rightFirst ? candRa.text : candRb.text;
+      const { text, seamDup, flipped } = chooseJoinOrder(firstHalf, secondHalf);
+      // (Item 8) The split must EARN its place against the first pass — the
+      // old length-only guard (split longer than first) rewarded the worst
+      // failure mode: a hallucinated split is always longer, and a duplicated
+      // seam inflates length. Now the split must (a) beat the first pass on
+      // NEW content — duplicated seam chars don't count (an exact splice
+      // duplicated none; an approximate agreement is uncertain, so only the
+      // added space is discounted — see L1-F3 below), (b)
+      // preserve at least half the first pass's RELIABLE PREFIX — the
+      // clipped first pass garbles past ~190 chars, so a genuine re-read
+      // can share fewer than half of the whole pass's 5-char runs even
+      // while agreeing on the part that was actually read well (see
+      // CEILING_RELIABLE_CHARS), and (c) not loop a phrase. Any failure
+      // keeps the clipped-but-correct first pass.
+      // The tail is checked too, at a lower threshold: the split exists to
+      // recover text past the first pass, and a split correct for 128
+      // chars and hallucinated after would otherwise pass all three
+      // checks. The first pass's tail (chars 128..254) is known-noisy, so
+      // the threshold is 0.25, not 0.5 — and the check only runs when the
+      // tail looks like real text at all. A garbled tail of spaceless
+      // random runs cannot validate anything, so it is skipped (the
+      // garbled-tail case keeps passing on the prefix alone); CJK text
+      // has no spaces either, so its tail is never checkable this way and
+      // the check is skipped there too (fail-open).
+      const TAIL_PRESERVE_MIN = 0.25;
+      const tail = first.text.slice(CEILING_RELIABLE_CHARS);
+      const tailSpaces = (tail.match(/ /g) || []).length;
+      const tailCheckable = tail.length >= 32 && tailSpaces / tail.length >= 0.08;
+      const preservesTail = !tailCheckable || shingleContainment(tail, text) >= TAIL_PRESERVE_MIN;
+      const preservesFirst = shingleContainment(first.text.slice(0, CEILING_RELIABLE_CHARS), text) >= PRESERVE_MIN;
+      // "First 128 chars are reliable" is assumed, never checked: if a
+      // crop's first pass garbles early (stylised first line, drop cap,
+      // leading symbols), the trusted prefix is itself wrong and a genuine
+      // re-read is rejected. When the prefix check fails, agreement
+      // between the two halves at the seam is evidence the FIRST pass is
+      // wrong, not the split — two independent re-reads agreeing on the
+      // overlap they both read is not explained by the split being wrong.
+      // The rescue still requires the tail check (when checkable): a
+      // split that agrees at the seam but hallucinates after it is the
+      // L2-M1 case, and the rescue must not reopen it. Length and loop
+      // failures are never rescued.
+      const halvesAgree = seamDup !== 1;
+      const splitTrusted = (preservesFirst && preservesTail) || (!preservesFirst && halvesAgree && preservesTail);
+      // (L1-F3/R4) The length check discounts only CERTAIN duplication:
+      // an exact splice duplicated nothing (seamDup 0), and no agreement
+      // discounts just the added space (seamDup 1), as before. An
+      // approximate agreement is uncertain — the seam chars may be real
+      // distinct text (two utterances differing in one particle), not a
+      // duplicated seam — so the guard asks the first pass: does the
+      // overlapping run occur there once (a re-read duplication — the
+      // whole seamDup is discounted) or twice (two distinct utterances
+      // — only the added space is discounted)? The count is fuzzy, with
+      // the approxSeamDup tolerance, because the two utterances differ
+      // in a particle (the F3 case: へ vs に). This replaces the fixed
+      // 20-char cliff, which had no evidence behind it: a 19-char shared
+      // run between distinct utterances was accepted while the same text
+      // with a 20-char run was rejected, and the whole 11-39 range was
+      // unprobed. halvesAgree above still uses seamDup unchanged, and
+      // the preserves checks still guard quality.
+      const approxLen = seamDup === 0 ? 0 : seamDup - 1;
+      let lengthSeamDup;
+      if (seamDup === 0) lengthSeamDup = 0;
+      else if (approxLen === 0) lengthSeamDup = 1;
+      else {
+        // The run is the end of the CHOSEN first half — firstHalf is
+        // the detected order's, which is the second half when the order
+        // flipped (the F3 case: the detected first half is A3, the
+        // chosen first half is B3, and the run sits at B3's end).
+        const joinFirst = flipped ? secondHalf : firstHalf;
+        const needle = overlapNorm(joinFirst.replace(/\s+$/, '')).slice(-approxLen);
+        const occursTwice = needle.length === approxLen
+          && countFuzzyOccurrences(needle, overlapNorm(first.text)) >= 2;
+        lengthSeamDup = occursTwice ? 1 : seamDup;
+      }
+      if (text.length - lengthSeamDup <= first.text.length || !splitTrusted || hasRepeatLoop(text)) return null;
+      return {
+        ax: candAx, ra: candRa, rb: candRb, text,
+        rank: [preservesFirst ? 1 : 0, preservesTail ? 1 : 0, text.length - lengthSeamDup, halvesAgree ? 1 : 0],
+      };
+    };
+    const betterJoin = (a, b) => {
+      if (!a) return b;
+      if (!b) return a;
+      for (let i = 0; i < a.rank.length; i++) {
+        if (b.rank[i] !== a.rank[i]) return b.rank[i] > a.rank[i] ? b : a;
+      }
+      return a; // tie keeps the original halves
+    };
     // (L1-F2, F7) The split AXIS still followed the first pass: when
     // the ink projection is null the axis falls back to
     // splitAxisFor(effLang), and effLang can misdetect (kanji-only
@@ -1981,11 +2098,15 @@ export class BaberuOCR {
     // profiles, and orderLang as their language, so they decode as
     // the halves' language, not the misdetected one. One re-split
     // only: the children get an explicit language, so their own
-    // ceiling path cannot re-split again. rightFirst, the join, and
-    // the guards below are then recomputed from the new halves (ax,
-    // ra, rb are rebound). The axis is splitAxisFor(orderLang)'s, not
-    // blindly the other one: a language change that prefers the same
-    // axis (zh-CN to ko) must not flip the split.
+    // ceiling path cannot re-split again. The re-split halves are
+    // then compared against the ORIGINAL halves by the Item-8 guard
+    // criteria (evaluateJoin / betterJoin above) — the re-split wins
+    // only when its join is strictly better, so a re-split that reads
+    // garbage can no longer discard a good join (2.4.41, M3). The
+    // axis is splitAxisFor(orderLang)'s, not blindly the other one:
+    // a language change that prefers the same axis (zh-CN to ko) must
+    // not flip the split.
+    let chosen = evaluateJoin(ax, ra, rb);
     const proj = profiles.total ? profileDirection(profiles.rowFrac, profiles.colFrac, w, h) : null;
     const axForOrder = splitAxisFor(w, h, orderLang, null).axis;
     if (axis == null && lang === 'auto' && proj === null && axForOrder !== ax) {
@@ -1997,103 +2118,12 @@ export class BaberuOCR {
         const ra2 = await this.ocrChunked(a2.rgba, a2.w, a2.h, { lang: orderLang, axis: axForOrder, shouldAbort, depth: depth + 1, axisProfile: profA2 });
         if (shouldAbort && shouldAbort()) throw new Error('cancelled');
         const rb2 = await this.ocrChunked(b2.rgba, b2.w, b2.h, { lang: orderLang, axis: axForOrder, shouldAbort, depth: depth + 1, axisProfile: profB2 });
-        ax = axForOrder; ra = ra2; rb = rb2;
+        chosen = betterJoin(chosen, evaluateJoin(axForOrder, ra2, rb2));
       }
     }
-    const rightFirst = ax === 'x' && orderLang === 'ja';
-    // (L1, 2.4.38) The join order comes from language detection, which
-    // can mis-order the halves — the same failure the pre-split path
-    // already guards with the both-orders seam check (H4-LOW-2): a
-    // kanji-only Japanese block misdetected as Chinese joins an
-    // x-split left-to-right instead of right-to-left, so the compared
-    // ends are the outer ends, not the seam, and a genuine split is
-    // kept in the wrong order. chooseJoinOrder tries both orders and
-    // takes the reversed one only when its agreement is genuinely
-    // stronger — exact-vs-exact strength, or the detected order
-    // agreeing not at all (L1-F1: the old "flip only when the detected
-    // order agrees not at all" rule let a short spurious agreement
-    // suppress a genuine seam). When neither agrees the detected order
-    // stands, so a no-agreement case never flips the reading order. The
-    // seamDup below is the chosen order's, so the Item 8 guard and
-    // the L2-M2 halves-agree rescue judge the join that is actually
-    // returned.
-    const firstHalf = rightFirst ? rb.text : ra.text;
-    const secondHalf = rightFirst ? ra.text : rb.text;
-    const { text, seamDup, flipped } = chooseJoinOrder(firstHalf, secondHalf);
-    // (Item 8) The split must EARN its place against the first pass — the
-    // old length-only guard (split longer than first) rewarded the worst
-    // failure mode: a hallucinated split is always longer, and a duplicated
-    // seam inflates length. Now the split must (a) beat the first pass on
-    // NEW content — duplicated seam chars don't count (an exact splice
-    // duplicated none; an approximate agreement is uncertain, so only the
-    // added space is discounted — see L1-F3 below), (b)
-    // preserve at least half the first pass's RELIABLE PREFIX — the
-    // clipped first pass garbles past ~190 chars, so a genuine re-read
-    // can share fewer than half of the whole pass's 5-char runs even
-    // while agreeing on the part that was actually read well (see
-    // CEILING_RELIABLE_CHARS), and (c) not loop a phrase. Any failure
-    // keeps the clipped-but-correct first pass.
-    // The tail is checked too, at a lower threshold: the split exists to
-    // recover text past the first pass, and a split correct for 128
-    // chars and hallucinated after would otherwise pass all three
-    // checks. The first pass's tail (chars 128..254) is known-noisy, so
-    // the threshold is 0.25, not 0.5 — and the check only runs when the
-    // tail looks like real text at all. A garbled tail of spaceless
-    // random runs cannot validate anything, so it is skipped (the
-    // garbled-tail case keeps passing on the prefix alone); CJK text
-    // has no spaces either, so its tail is never checkable this way and
-    // the check is skipped there too (fail-open).
-    const TAIL_PRESERVE_MIN = 0.25;
-    const tail = first.text.slice(CEILING_RELIABLE_CHARS);
-    const tailSpaces = (tail.match(/ /g) || []).length;
-    const tailCheckable = tail.length >= 32 && tailSpaces / tail.length >= 0.08;
-    const preservesTail = !tailCheckable || shingleContainment(tail, text) >= TAIL_PRESERVE_MIN;
-    const preservesFirst = shingleContainment(first.text.slice(0, CEILING_RELIABLE_CHARS), text) >= PRESERVE_MIN;
-    // "First 128 chars are reliable" is assumed, never checked: if a
-    // crop's first pass garbles early (stylised first line, drop cap,
-    // leading symbols), the trusted prefix is itself wrong and a genuine
-    // re-read is rejected. When the prefix check fails, agreement
-    // between the two halves at the seam is evidence the FIRST pass is
-    // wrong, not the split — two independent re-reads agreeing on the
-    // overlap they both read is not explained by the split being wrong.
-    // The rescue still requires the tail check (when checkable): a
-    // split that agrees at the seam but hallucinates after it is the
-    // L2-M1 case, and the rescue must not reopen it. Length and loop
-    // failures are never rescued.
-    const halvesAgree = seamDup !== 1;
-    const splitTrusted = (preservesFirst && preservesTail) || (!preservesFirst && halvesAgree && preservesTail);
-    // (L1-F3/R4) The length check discounts only CERTAIN duplication:
-    // an exact splice duplicated nothing (seamDup 0), and no agreement
-    // discounts just the added space (seamDup 1), as before. An
-    // approximate agreement is uncertain — the seam chars may be real
-    // distinct text (two utterances differing in one particle), not a
-    // duplicated seam — so the guard asks the first pass: does the
-    // overlapping run occur there once (a re-read duplication — the
-    // whole seamDup is discounted) or twice (two distinct utterances
-    // — only the added space is discounted)? The count is fuzzy, with
-    // the approxSeamDup tolerance, because the two utterances differ
-    // in a particle (the F3 case: へ vs に). This replaces the fixed
-    // 20-char cliff, which had no evidence behind it: a 19-char shared
-    // run between distinct utterances was accepted while the same text
-    // with a 20-char run was rejected, and the whole 11-39 range was
-    // unprobed. halvesAgree above still uses seamDup unchanged, and
-    // the preserves checks still guard quality.
-    const approxLen = seamDup === 0 ? 0 : seamDup - 1;
-    let lengthSeamDup;
-    if (seamDup === 0) lengthSeamDup = 0;
-    else if (approxLen === 0) lengthSeamDup = 1;
-    else {
-      // The run is the end of the CHOSEN first half — firstHalf is
-      // the detected order's, which is the second half when the order
-      // flipped (the F3 case: the detected first half is A3, the
-      // chosen first half is B3, and the run sits at B3's end).
-      const joinFirst = flipped ? secondHalf : firstHalf;
-      const needle = overlapNorm(joinFirst.replace(/\s+$/, '')).slice(-approxLen);
-      const occursTwice = needle.length === approxLen
-        && countFuzzyOccurrences(needle, overlapNorm(first.text)) >= 2;
-      lengthSeamDup = occursTwice ? 1 : seamDup;
-    }
-    if (text.length - lengthSeamDup <= first.text.length || !splitTrusted || hasRepeatLoop(text)) return plain;
+    if (!chosen) return plain;
+    ({ ax, ra, rb } = chosen);
+    const { text } = chosen;
     // 'limit' means some piece ran into the MAX_NEW_TOKENS safety cap without
     // EOS — a degenerate (looping) output, worth flagging in the panel.
     const stopped = (ra.stopped === 'limit' || rb.stopped === 'limit') ? 'limit' : 'eos';
