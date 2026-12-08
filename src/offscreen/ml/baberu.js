@@ -1592,6 +1592,24 @@ const PRESERVE_MIN = 0.5;
 // about half the text the floor is ~2/5; an unrelated read shares ~1/5
 // or less. 0.25 sits between those bands — measured 0.41-0.43 for a
 // shared tail, 0.00 for unrelated texts (2.4.41, N4 round-6).
+// Calibration range (round-7): the agreement falls with the shared-tail
+// length, so the rule only discriminates while the shared tail is
+// >= ~85 chars (head <= ~2/3 of a ~260-char text). Past that the
+// agreement of a genuine shared tail drops under 0.25 and the rule flips
+// to the challenger — a true original with a long garbled head (r6a
+// H>=~180) then loses, while a true challenger with a long misread head
+// wins. The long-head pair is indistinguishable (r6a-H180 vs r5a-H180:
+// agreement 0.25 vs 0.23, same detections and ranks), and a 34-observable
+// sweep (probes-241-n4-r7a-observables.mjs) finds no observable that
+// separates the pair at any H: every apparent gap traces to
+// probe-construction parameters (first-pass corruption rate, echo
+// fidelity, extra-char position), whose ranges overlap across the
+// shapes. So SOME side must be picked for long heads, and 0.25 is that
+// judgment call — it trades long-head true-original for long-head
+// true-challenger. No rule on (first, original, challenger) + ranks can
+// beat 5/10 on the H sweep (all three rounds score 5/10); the rule's
+// edge is the wholly-different-original case (R5A, agreement 0.00),
+// which it gets right at every head length.
 const JOIN_AGREE_MIN = 0.25;
 // Only this prefix of a clipped first pass is reliable: the header
 // documents that the model reads "almost everything" up to ~128 chars
@@ -2235,7 +2253,12 @@ export class BaberuOCR {
           // misread and the tail is shared (0.41), is indistinguishable
           // from longer1-null by detection, rank, or this agreement —
           // only the head's truth differs, and no observable captures
-          // it — so it keeps the wrong original.
+          // it — so it keeps the wrong original. (Round-7 calibration
+          // range: the rule holds while the shared tail is >= ~85
+          // chars; past that a true original with a long garbled head
+          // loses — the long-head pair is indistinguishable on every
+          // observable, so the switch point is a judgment call; see
+          // JOIN_AGREE_MIN.)
           if (shingleContainment(b.text, a.text) < JOIN_AGREE_MIN) return b;
         } else if (b.rank[2] !== a.rank[2]) {
           return b.rank[2] > a.rank[2] ? b : a;
