@@ -1586,6 +1586,13 @@ export function shingleContainment(needle, haystack, n = 5) {
 // genuine re-read keeps ~3/4 or more, an unrelated hallucination ~1/5 or
 // less. 0.5 sits between, with margin on both sides.
 const PRESERVE_MIN = 0.5;
+// Two joins of the same image that differ only across the garbled head
+// still share the tail: a genuine second read keeps ~3/4 or more of the
+// shared stretch's runs (see PRESERVE_MIN), so with the head taking
+// about half the text the floor is ~2/5; an unrelated read shares ~1/5
+// or less. 0.25 sits between those bands — measured 0.41-0.43 for a
+// shared tail, 0.00 for unrelated texts (2.4.41, N4 round-6).
+const JOIN_AGREE_MIN = 0.25;
 // Only this prefix of a clipped first pass is reliable: the header
 // documents that the model reads "almost everything" up to ~128 chars
 // and garbles past ~190, so the tail of a ~254-char first pass is
@@ -2193,8 +2200,10 @@ export class BaberuOCR {
       // joined texts, not the prefix: the prefix is what the
       // challenger claims to preserve, so it cannot corroborate
       // itself. When either language is undetectable (kanji-only
-      // text with no distinctive chars), there is no corroboration
-      // either way and the seam tiebreak below decides. When the
+      // text with no distinctive chars), the language test has no
+      // answer and the two joins are compared with each other
+      // instead (round-6, below): agreement means the same text read
+      // twice, disagreement means a wholly different read. When the
       // challenger preserves nothing of the first pass, there is no
       // echo to discount: rank[2] already discounts the splice
       // space exactly (lengthSeamDup is 0 or 1 for an exact or clean
@@ -2211,6 +2220,23 @@ export class BaberuOCR {
           const bLang = detectBlockLang(b.text);
           const firstLang = detectBlockLang(first.text);
           if (bLang && firstLang) return bLang === firstLang ? b : a;
+          // (2.4.41, N4 round-6) Either side undetectable (kanji-only):
+          // the language test has no answer, so compare the two joins
+          // with each other instead. Both are fresh re-reads of the
+          // same image: if the original shares a substantial stretch
+          // with the challenger they are the same text read twice with
+          // a different head, and the rescued original stands (fall
+          // through to the seam tiebreak below); if they share
+          // ~nothing the original is a wholly different read and the
+          // challenger — which agrees with the first pass — wins.
+          // (R5A: 0.00, challenger true; longer1-null: 0.43, original
+          // true; threshold JOIN_AGREE_MIN, see its comment.) Known
+          // limit: the mirror case, where only the original's head is
+          // misread and the tail is shared (0.41), is indistinguishable
+          // from longer1-null by detection, rank, or this agreement —
+          // only the head's truth differs, and no observable captures
+          // it — so it keeps the wrong original.
+          if (shingleContainment(b.text, a.text) < JOIN_AGREE_MIN) return b;
         } else if (b.rank[2] !== a.rank[2]) {
           return b.rank[2] > a.rank[2] ? b : a;
         }
