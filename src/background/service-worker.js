@@ -2219,6 +2219,13 @@ const MODEL_DL_HEARTBEAT_MS = 60 * 1000;
 // backs off instead of restarting at once.
 const modelByteProgress = new Map(); // fileId -> { loaded, at } (live bytes)
 const modelDownloadErrors = new Map(); // fileId -> { error, at } (last hard failure)
+// 2.4.41 M3-F1: files that completed in this SW lifetime. A download that
+// finishes sets it (done hook / MODEL_PROGRESS done arm / trigger success
+// handler); a new attempt for the file clears it (triggerModelDownload).
+// recordModelDownloadError consults it: a late error from a superseded
+// (zombie) attempt must not poison a completed file's error record, or a
+// later delete + re-download would skip the file as gave-up.
+const modelDownloadCompleted = new Set(); // fileId
 const modelDownloadGaveUp = new Map(); // fileId -> { reason, at } (watchdog gave up this lifetime)
 const modelWatchdogRestarts = new Map(); // fileId -> consecutive restarts without progress
 const MODEL_MAX_RESTARTS = 3; // restarts per file per run, then give up
@@ -2266,6 +2273,16 @@ function isNetworkModelDownloadError(text) {
 function recordModelDownloadError(fileId, err) {
   const text = String((err && err.message) || err || '').slice(0, 300);
   if (!fileId || !text) return;
+  // 2.4.41 M3-F1: the file already completed in this SW lifetime, so this
+  // error belongs to a superseded (zombie) attempt that failed after the
+  // file was done — its connection was the stalled one. Recording it
+  // would make a later delete + re-download skip the file as gave-up
+  // (downloadAllMissingModels treats a permanent error as a give-up).
+  // All three recording sites go through here (done/error hooks,
+  // MODEL_PROGRESS branch, trigger rejection handler), so the one gate
+  // covers them all. A new attempt clears the marker at trigger time,
+  // so a genuine error for a re-download is still recorded.
+  if (modelDownloadCompleted.has(fileId)) return;
   const prev = modelDownloadErrors.get(fileId);
   // Log a failure once per distinct text — a retry that fails the same way
   // updates the timestamp (which drives the back-off) without spamming.
@@ -2533,8 +2550,20 @@ try {
 // like the progress hook: a hook failure must never break the pipeline.
 function feedModelDownloadDone(fileId) {
   if (!fileId) return;
-  modelByteProgress.delete(fileId);
-  modelDownloadErrors.delete(fileId);
+  // 2.4.41 M3-F1: remember the completion, so a late error from a
+  // superseded attempt is not recorded for this file (see
+  // recordModelDownloadError).
+  modelDownloadCompleted.add(fileId);
+  // 2.4.41 M3-F2: only clear the live maps when no attempt is in flight
+  // for the file. A done announce from a superseded (zombie) attempt
+  // must not wipe the live attempt's bytes/error — the live attempt's
+  // own completion clears them, and the wait/watchdog done-file sweeps
+  // clean them for a done file. When no attempt is in flight (the usual
+  // case) this deletes them here, as before.
+  if (!modelDownloadInflight.has(fileId)) {
+    modelByteProgress.delete(fileId);
+    modelDownloadErrors.delete(fileId);
+  }
 }
 function feedModelDownloadError(fileId, err) {
   if (!fileId) return;
@@ -2610,6 +2639,10 @@ function triggerModelDownload(fileId) {
   // a download that dies later still gets retried (2.3.2).
   ensureModelWatchdog();
   if (modelDownloadInflight.has(fileId)) return null;
+  // 2.4.41 M3-F1: a new attempt starts — a later error for it is genuine
+  // again, so the completed marker from any earlier attempt goes. (A
+  // per-file retry and a delete + re-download both come through here.)
+  modelDownloadCompleted.delete(fileId);
   modelDownloadInflight.set(fileId, { startedAt: Date.now() });
   persistModelDownloadInflight();
   const p = ensureMlHost().then(
@@ -2625,6 +2658,10 @@ function triggerModelDownload(fileId) {
     // hook and with the MODEL_PROGRESS branch's done arm.
     modelByteProgress.delete(fileId);
     modelDownloadErrors.delete(fileId);
+    // 2.4.41 M3-F1: a hash-verified success means the file is done, even
+    // when this attempt was superseded — mark it completed so a late
+    // error from the still-running attempt is not recorded for it.
+    modelDownloadCompleted.add(fileId);
     persistModelDownloadInflight();
   }, (e) => {
     // 2.3.4: a hard failure (the worker replied with an error) means the
@@ -2763,13 +2800,12 @@ async function waitForModels(runId, includeDistil) {
     try { state = await getModelDownloadState({ includeDistil: useDistil }); } catch (e) {
       throw new Error('could not check downloaded models: ' + String((e && e.message) || e).slice(0, 100));
     }
-    if (!state.missing.length) {
-      for (const f of state.files) modelDownloadInflight.delete(f.id);
-      persistModelDownloadInflight();
-      return;
-    }
-    // A file that finished clears its per-run state, so a later stall of
-    // another file never inherits a stale error or count.
+    // 2.4.41 M3-F1(b): the done-file sweep runs BEFORE the early return
+    // below. It used to sit after it, so when the last missing file
+    // finished, a stale error for it was never swept and lingered into
+    // a later delete + re-download. A file that finished clears its
+    // per-run state, so a later stall of another file never inherits a
+    // stale error or count.
     for (const f of state.files) {
       if (f.done) {
         restartCounts.delete(f.id);
@@ -2777,6 +2813,11 @@ async function waitForModels(runId, includeDistil) {
         modelDownloadErrors.delete(f.id);
         modelByteProgress.delete(f.id);
       }
+    }
+    if (!state.missing.length) {
+      for (const f of state.files) modelDownloadInflight.delete(f.id);
+      persistModelDownloadInflight();
+      return;
     }
     // Start anything not downloading yet (covers a failed ensureMlHost
     // at the top, and a download that died before writing a chunk).
@@ -2918,11 +2959,9 @@ async function modelWatchdogTick() {
   if (runs.size > 0) return;
   let state;
   try { state = await getModelDownloadState({ includeDistil: await includeDistilModels() }); } catch { return; }
-  if (!state.missing.length) {
-    modelWatchdogProgress.clear();
-    clearModelWatchdog();
-    return;
-  }
+  // 2.4.41 M3-F1(b): the done-file sweep runs BEFORE the early return
+  // below, for the same reason as in waitForModels — when the last
+  // missing file finished, a stale error for it was never swept.
   // Files that completed since the last tick reset their counters — a
   // later re-download (after a delete) starts from zero restarts.
   for (const f of state.files) {
@@ -2932,6 +2971,11 @@ async function modelWatchdogTick() {
       modelDownloadErrors.delete(f.id);
       modelByteProgress.delete(f.id);
     }
+  }
+  if (!state.missing.length) {
+    modelWatchdogProgress.clear();
+    clearModelWatchdog();
+    return;
   }
   for (const f of state.missing) {
     if (!f.started) {
@@ -7041,7 +7085,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         noteModelDownloadProgress(msg.fileId, msg.loaded);
       }
       if (typeof msg.error === 'string' && msg.error) recordModelDownloadError(msg.fileId, msg.error);
-      if (msg.done) { modelByteProgress.delete(msg.fileId); modelDownloadErrors.delete(msg.fileId); }
+      // 2.4.41 M3-F1/F2: as feedModelDownloadDone above — remember the
+      // completion, and only clear the live maps when no attempt is in
+      // flight, so a zombie done message cannot wipe the live attempt.
+      if (msg.done) {
+        modelDownloadCompleted.add(msg.fileId);
+        if (!modelDownloadInflight.has(msg.fileId)) {
+          modelByteProgress.delete(msg.fileId);
+          modelDownloadErrors.delete(msg.fileId);
+        }
+      }
     } catch { /* progress must never break the pipeline */ }
     return false;
   }
