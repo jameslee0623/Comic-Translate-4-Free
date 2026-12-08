@@ -301,7 +301,11 @@ function inkProfile(rgba, w, h, threshold = 128, darkText = null, range = null) 
 // genuine shared ink), zero the junction-edge row of the longer
 // adjacent band, restoring the two side bands. A 3px band is never
 // nicked below MIN_BAND_PX: the nick is skipped when the longer band
-// is 3px or shorter.
+// is 3px or shorter — and on a 1px overlap, when EITHER adjacent band
+// is 3px or shorter, since the nicked row is shared and zeroing it
+// would shrink both bands (2.4.41, L1). On a 0px overlap the nicked
+// row belongs to the longer band alone, so the short band is untouched
+// and the nick still fires there.
 function nickAbutments(union, aFrac, bFrac) {
   const uSpans = inkBandSpans(union, union.length);
   const aSpans = inkBandSpans(aFrac, aFrac.length);
@@ -320,6 +324,14 @@ function nickAbutments(union, aFrac, bFrac) {
       if (s1.side === s2.side) continue;
       const overlap = Math.min(s1.start + s1.len, s2.start + s2.len) - Math.max(s1.start, s2.start);
       if (overlap < 0 || overlap > 1) continue; // a gap, or genuine shared ink
+      // On a 1px overlap the nicked row is SHARED, so zeroing it
+      // shrinks BOTH bands: a 3px band becomes 2px and inkBandSpans
+      // drops it entirely (2.4.41, L1). Skip the nick when either
+      // adjacent band is at most MIN_BAND_PX — the short band's ink
+      // survives, fused into the union, instead of being erased.
+      // (On a 0px overlap the nicked row belongs to the longer band
+      // alone, so the short band is untouched and the nick still fires.)
+      if (overlap === 1 && (s1.len <= MIN_BAND_PX || s2.len <= MIN_BAND_PX)) continue;
       const longer = s1.len >= s2.len ? s1 : s2;
       if (longer.len <= MIN_BAND_PX) continue;
       const idx = longer === s1 ? s1.start + s1.len - 1 : s2.start;
