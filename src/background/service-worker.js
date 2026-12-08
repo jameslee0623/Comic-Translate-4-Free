@@ -7437,15 +7437,26 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           if (msg.fileId) {
             modelDownloadGaveUp.delete(msg.fileId);
             modelDownloadErrors.delete(msg.fileId);
-            // 2.4.41 (round 4, re-audit R3-1): same fresh-attempt reset as
-            // the manual branch — the watchdog count and progress stamp go
-            // too, or a retried file at 3 restarts gives up at once on its
-            // first zero-progress stall. Neither map is persisted.
-            modelWatchdogRestarts.delete(msg.fileId);
-            modelWatchdogProgress.delete(msg.fileId);
             persistModelDownloadGaveUp();
           }
           const p = triggerModelDownload(msg.fileId);
+          // 2.4.41 (round 5, re-audit R4-2): same fresh-attempt reset as
+          // the manual branch — the watchdog count and progress stamp go
+          // too, or a retried file at 3 restarts gives up at once on its
+          // first zero-progress stall. Neither map is persisted. Reset
+          // ONLY when the trigger actually started a new attempt (a
+          // non-null return): clearing before the trigger also reset the
+          // budget of a download already in flight, for which the
+          // trigger returns null — the same live attempt then gained a
+          // fresh 3-restart budget and a re-armed stall window. The
+          // give-up / error clear above stays before the trigger: it is
+          // the user's deliberate retry signal for that file (2.4.30
+          // A-D8), and the trigger's own in-flight guard still blocks
+          // any duplicate start.
+          if (p && msg.fileId) {
+            modelWatchdogRestarts.delete(msg.fileId);
+            modelWatchdogProgress.delete(msg.fileId);
+          }
           if (p) p.then(
             () => chrome.runtime.sendMessage({
               type: MSG.MODEL_PROGRESS, fileId: msg.fileId, done: true,
