@@ -2827,6 +2827,20 @@ async function downloadAllMissingModels(source, groupIds, includeDistil) {
   const skippedGaveUp = []; // { id, reason } — files the give-up still blocks
   let gaveUpChanged = false;
   for (const f of missing) {
+    // 2.4.41 (round 6, re-audit R5-1): whether the retry treatment
+    // (the give-up clear below, the count/stamp reset at the trigger)
+    // applies to this file. 'manual' (Settings "Download all") retries
+    // every group; 'distil-enabled' retries only ocr-distil files —
+    // the toggle is for the Distil test, and the unscoped call still
+    // triggers other missing files as before, but without clearing
+    // their give-up or resetting their watchdog budget. One shared
+    // boolean keeps the two gates from drifting apart. A missing group
+    // is treated as non-Distil (no retry treatment): getModelDownloadState
+    // always sets f.group, so an unknown group must not silently gain
+    // reset semantics. 'run' and 'install' are not retries and still
+    // skip gave-up files.
+    const retryApplies = source === 'manual' ||
+      (source === 'distil-enabled' && f.group === 'ocr-distil');
     // 2.4.30 (A-D8): a file the watchdog gave up on is skipped — but an
     // explicit user action (the Settings "Download all" button, source
     // 'manual', or toggling the Distil test back on, source
@@ -2844,7 +2858,9 @@ async function downloadAllMissingModels(source, groupIds, includeDistil) {
       // give-up is cleared and the file retries instead of staying
       // silently skipped until a manual Download-all click. 'run' and
       // 'install' are not retries and still skip gave-up files.
-      if ((source === 'manual' || source === 'distil-enabled') && !gave.permanent) {
+      // Round 6 (R5-1): for 'distil-enabled' the clear applies only
+      // to ocr-distil files — see retryApplies above.
+      if (retryApplies && !gave.permanent) {
         modelDownloadGaveUp.delete(f.id);
         modelDownloadErrors.delete(f.id); // a fresh attempt, not the stale error
         gaveUpChanged = true;
@@ -2893,7 +2909,11 @@ async function downloadAllMissingModels(source, groupIds, includeDistil) {
       // future source does not silently gain reset semantics — and
       // 'install' stays excluded: it fires on a service-worker restart,
       // when the in-memory maps are empty, so it is not a retry.
-      if (source === 'manual' || source === 'distil-enabled') {
+      // 2.4.41 (round 6, re-audit R5-1): the reset is scoped by the
+      // shared retryApplies boolean above — for 'distil-enabled' only
+      // ocr-distil files get a fresh budget; other missing files still
+      // trigger, but keep their count/stamp.
+      if (retryApplies) {
         modelWatchdogRestarts.delete(f.id);
         modelWatchdogProgress.delete(f.id);
       }
