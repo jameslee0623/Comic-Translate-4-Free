@@ -2666,7 +2666,11 @@ async function restoreModelDownloadGaveUp() {
 // live attempt is in flight) made Download-all skip the file as gave-up.
 // The completed marker goes as well: it would otherwise make
 // recordModelDownloadError suppress a genuine error from the live
-// attempt still in flight. The in-flight mark is NOT touched — the live
+// attempt still in flight. The watchdog restart count and last-progress
+// stamp go as well: a delete means a fresh download, so the re-download
+// gets its full 3-restart budget instead of giving up at once on its
+// first zero-progress stall with a count left over from the old bytes.
+// The in-flight mark is NOT touched — the live
 // attempt is still running, and clearing it would let a duplicate
 // trigger write the same chunk keys twice. The live attempt's own settle
 // re-records a genuine error or clears the maps on success. Residual:
