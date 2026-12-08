@@ -2659,6 +2659,32 @@ async function restoreModelDownloadGaveUp() {
   } catch { /* a failed restore just means a gave-up file may retry once — harmless */ }
 }
 
+// 2.4.41 (round 2, re-audit Finding 2): a delete means a fresh download
+// is wanted, so the stale error / give-up / completed marker for the
+// group's files go too — they referred to the old bytes. Without this, a
+// zombie permanent error left by a superseded attempt (deferred while a
+// live attempt is in flight) made Download-all skip the file as gave-up.
+// The completed marker goes as well: it would otherwise make
+// recordModelDownloadError suppress a genuine error from the live
+// attempt still in flight. The in-flight mark is NOT touched — the live
+// attempt is still running, and clearing it would let a duplicate
+// trigger write the same chunk keys twice. The live attempt's own settle
+// re-records a genuine error or clears the maps on success. Residual:
+// a zombie error that settles AFTER the delete (before the live attempt
+// does) re-records and can block one Download-all until that attempt
+// settles — a narrower window than the original, which needed only a
+// pre-existing stale error.
+function clearModelDownloadStateForGroup(groupId) {
+  const g = MODEL_GROUPS.find(x => x.id === groupId);
+  let gaveUpChanged = false;
+  for (const f of (g && g.files) || []) {
+    modelDownloadErrors.delete(f.id);
+    modelDownloadCompleted.delete(f.id);
+    if (modelDownloadGaveUp.delete(f.id)) gaveUpChanged = true;
+  }
+  if (gaveUpChanged) persistModelDownloadGaveUp();
+}
+
 // Fire-and-forget one file's download. Returns the host call's promise,
 // or null if it is already going (same SW lifetime) — a duplicate start
 // would write the same chunk keys twice and corrupt the file. The
@@ -7410,6 +7436,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
         case MSG.DELETE_MODEL: {
           await deleteModelGroup(msg.id);
+          clearModelDownloadStateForGroup(msg.id);
           // Drop any loaded session built from the deleted bytes.
           // Fire-and-forget, not awaited: the reset now queues behind
           // in-flight compute (2.4.35 Tier 1 item 19), so awaiting it
