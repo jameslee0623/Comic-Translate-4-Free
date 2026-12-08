@@ -2140,10 +2140,17 @@ export class BaberuOCR {
       // pass is wrong, not the split — a challenger whose halves do
       // not agree at the seam must not win on prefix preservation
       // alone: preserving a known-garbled prefix is not evidence of
-      // quality, and length is weak evidence too (a hallucinated
-      // split is always longer). The original wins outright; in every
-      // other case the rank below still decides.
-      if (a.rescued && !b.rank[3]) return a;
+      // quality. The original wins outright only when the challenger
+      // brings nothing else — no more new content than the original
+      // (rank[2]): a challenger that recovers strictly more text
+      // goes to the rank below, where its prefix preservation
+      // decides (round-2 re-audit N4-counter: the challenger is the
+      // true text, 260 new chars vs the original's 254, and must
+      // win). Tail cannot be the extra test — preservesTail is
+      // vacuous for CJK, the tail check is skipped when the tail has
+      // no spaces — and the rescue already requires the original to
+      // preserve it. In every other case the rank below still decides.
+      if (a.rescued && !b.rank[3] && b.rank[2] <= a.rank[2]) return a;
       for (let i = 0; i < a.rank.length; i++) {
         if (b.rank[i] !== a.rank[i]) return b.rank[i] > a.rank[i] ? b : a;
       }
