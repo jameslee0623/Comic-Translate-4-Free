@@ -2414,16 +2414,29 @@ function raceModelDownloadInflightPersistWrite(promise) {
   ).catch(() => {});
   let timer;
   const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error('model download persist timed out')), MODEL_DL_PERSIST_TIMEOUT_MS);
+    timer = setTimeout(() => {
+      // 2.4.41 M3-F4: mark the timeout so persistModelDownloadInflight
+      // can tell it from an ordinary storage rejection.
+      const err = new Error('model download persist timed out');
+      err.ctPersistTimeout = true;
+      reject(err);
+    }, MODEL_DL_PERSIST_TIMEOUT_MS);
   });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
-async function persistModelDownloadInflight() {
-  // A persist is already running: ask it to run once more when it
-  // finishes (re-snapshotting then) and return — the caller is
-  // fire-and-forget everywhere, and the in-memory mark it guards is
-  // already updated, so nothing waits on this.
-  if (modelDownloadInflightPersistRunning) { modelDownloadInflightPersistDirty = true; return; }
+async function persistModelDownloadInflight(isHeartbeat) {
+  // A persist is already running: a direct caller asks it to run once
+  // more when it finishes (re-snapshotting then) and return — the caller
+  // is fire-and-forget everywhere, and the in-memory mark it guards is
+  // already updated, so nothing waits on this. A heartbeat caller does
+  // NOT queue: it only refreshes the mark while bytes flow, and queuing
+  // behind a running write is what let a wedged backend re-issue one
+  // write per timeout forever (2.4.41 M3-F4) — the timeout stamp below
+  // could never bite, because each timeout found dirty set and issued
+  // the next write at once. The next heartbeat after the running write
+  // lands re-persists the fresh snapshot; the persisted mark is at most
+  // one heartbeat interval stale, well inside the 3-min stall window.
+  if (modelDownloadInflightPersistRunning) { if (!isHeartbeat) modelDownloadInflightPersistDirty = true; return; }
   modelDownloadInflightPersistRunning = true;
   try {
     for (;;) {
@@ -2441,7 +2454,18 @@ async function persistModelDownloadInflight() {
         // still suppressed the next heartbeat attempt for up to 60 s.
         // With no stamp, the next progress broadcast retries at once.
         modelDownloadInflightPersistedAt = Date.now();
-      } catch { /* storage write failed — the in-memory mark still guards this lifetime, and no stamp means the next heartbeat retries */ }
+      } catch (e) {
+        // 2.4.41 M3-F4: a TIMEOUT stamps, so the heartbeat throttle in
+        // noteModelDownloadProgress suppresses re-persist attempts for
+        // one heartbeat interval (60s) while the backend is wedged — a
+        // wedged backend then costs at most one write per 60s instead of
+        // one per 10s timeout. An ordinary rejection still does NOT
+        // stamp, so a transient failure retries at the next heartbeat
+        // (the next progress broadcast). The in-memory mark still guards
+        // this lifetime either way.
+        if (e && e.ctPersistTimeout) modelDownloadInflightPersistedAt = Date.now();
+        /* storage write failed — the in-memory mark still guards this lifetime, and no stamp means the next heartbeat retries */
+      }
       if (!modelDownloadInflightPersistDirty) break;
       // A persist was requested while this write was running: loop and
       // write again with a fresh snapshot, so the newer values land
@@ -2499,7 +2523,7 @@ function noteModelDownloadProgress(fileId, loaded) {
   if (inflight.lastProgressLoaded !== undefined && loaded === inflight.lastProgressLoaded) return;
   inflight.lastProgressAt = Date.now();
   inflight.lastProgressLoaded = loaded;
-  if (Date.now() - modelDownloadInflightPersistedAt >= MODEL_DL_HEARTBEAT_MS) persistModelDownloadInflight();
+  if (Date.now() - modelDownloadInflightPersistedAt >= MODEL_DL_HEARTBEAT_MS) persistModelDownloadInflight(true);
 }
 // 2.4.39 M3-F1: in-process progress hook for Firefox. The whole M3
 // heartbeat hung on one delivery path: the offscreen doc broadcasts
