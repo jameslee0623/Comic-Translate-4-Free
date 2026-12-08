@@ -846,10 +846,21 @@ function measureCrop(rgba, w, h) {
   // bar, not a glyph column: the N6b bar reads a 540px row band
   // corroborated only by its own 40px width (13.5x), while the A1
   // title's 70px row band has 3 glyph columns and the A3 title's
-  // 350px band has 6, so neither is touched. Glyphs are roughly
-  // square (CJK ~1:1, Latin at most ~3:1 tall), so 4x leaves
-  // headroom for narrow glyphs while catching bars. The accepted
-  // casualty is a lone crop of a single very tall thin glyph ('|'):
+  // 350px band has 6, so neither is touched. Two guards keep the
+  // aspect test from false-positiving on real text (round-3 N6b):
+  // a band with >= 2 kept bands on its own axis is a column/row of
+  // glyphs, not a bar — a bar is one band — whatever its aspect
+  // (a vertical column of 30x7 glyphs is 4.29:1, past the 4x cap,
+  // and narrow Latin glyphs l/i/1/! are routinely 4-6:1 tall, so
+  // the old "Latin at most ~3:1" claim does not hold); and a band
+  // spanning less than half its axis cannot be a bar crossing the
+  // crop — the same 0.5 line bandStats already uses — so the aspect
+  // test only condemns a band that both spans >= half its axis and
+  // is far longer than the perpendicular glyph is wide. That saves
+  // a lone narrow glyph ('l', 30x6 in a 200 crop, maxFrac 0.15)
+  // while the N6b bar (540px, maxFrac 0.6, 13.5:1) is still
+  // condemned. The remaining accepted casualty is a lone very tall
+  // thin glyph in a tight crop ('|' spanning >= half its axis):
   // with no other ink there is nothing to tell it from a bar.
   // This is a contest-level check, not a gate: a per-attempt gate
   // cannot tell the A1 title (70px, 0.58 of its axis) from the N6b
@@ -858,6 +869,7 @@ function measureCrop(rgba, w, h) {
   const BAR_ASPECT_MAX = 4;
   const bandCorroborated = (s, other) => {
     if (!validBand(s)) return false;
+    if (s.count >= 2 || s.maxFrac < MAX_GLYPH_BAND_FRAC) return true;
     if (other.count !== 1 || other.glyph === null) return true;
     return s.glyph <= BAR_ASPECT_MAX * other.glyph;
   };
