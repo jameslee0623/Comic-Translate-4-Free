@@ -879,7 +879,13 @@ function measureCrop(rgba, w, h) {
   // still gives h=30 w=30). The remaining accepted casualty is a
   // lone very tall thin glyph in a tight crop ('|' spanning >= half
   // its axis): with no other ink there is nothing to tell it from
-  // a bar.
+  // a bar. The same ambiguity condemns FLAT giant glyphs at exactly
+  // maxFrac 0.5 (round-4 F1, accepted, not chased): two 450x80 +
+  // 350x80 glyphs read h=80 w=null, because the aspect test cannot
+  // tell a 5.6:1 glyph pair from bar segments, and any exemption at
+  // exactly 0.5 would re-save the C1 segmented bar too. h survives,
+  // a 2-glyph crop never hits the ceiling path, and preSplitPlan
+  // falls back benignly on a null split-axis glyph.
   // This is a contest-level check, not a gate: a per-attempt gate
   // cannot tell the A1 title (70px, 0.58 of its axis) from the N6b
   // bar (540px, 0.6 of its axis) — both are single kept bands at
