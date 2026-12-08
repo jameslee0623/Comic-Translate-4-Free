@@ -2829,15 +2829,22 @@ async function downloadAllMissingModels(source, groupIds, includeDistil) {
   for (const f of missing) {
     // 2.4.30 (A-D8): a file the watchdog gave up on is skipped — but an
     // explicit user action (the Settings "Download all" button, source
-    // 'manual') clears a NON-permanent give-up, so the file actually
-    // retries. A permanent give-up (a 404 — the file is gone) stays
-    // skipped and is reported, so the button does not hang on a file
-    // that can never download. The per-file retry (DOWNLOAD_MODEL) also
-    // clears the give-up, permanent or not — it is the user's deliberate
-    // choice for that one file.
+    // 'manual', or toggling the Distil test back on, source
+    // 'distil-enabled') clears a NON-permanent give-up, so the file
+    // actually retries. A permanent give-up (a 404 — the file is gone)
+    // stays skipped and is reported, so the button does not hang on a
+    // file that can never download. The per-file retry (DOWNLOAD_MODEL)
+    // also clears the give-up, permanent or not — it is the user's
+    // deliberate choice for that one file.
     const gave = modelDownloadGaveUp.get(f.id);
     if (gave) {
-      if (source === 'manual' && !gave.permanent) {
+      // 2.4.41 (round 5, re-audit R4-1 follow-up): 'distil-enabled' is
+      // the same deliberate retry as 'manual' — the user toggled the
+      // test off, then back on, to use Distil, so a non-permanent
+      // give-up is cleared and the file retries instead of staying
+      // silently skipped until a manual Download-all click. 'run' and
+      // 'install' are not retries and still skip gave-up files.
+      if ((source === 'manual' || source === 'distil-enabled') && !gave.permanent) {
         modelDownloadGaveUp.delete(f.id);
         modelDownloadErrors.delete(f.id); // a fresh attempt, not the stale error
         gaveUpChanged = true;
