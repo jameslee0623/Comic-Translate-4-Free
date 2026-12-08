@@ -2023,7 +2023,11 @@ export class BaberuOCR {
     // recovering more new text; then the one whose halves agree at the
     // seam. betterJoin prefers the re-split halves only when strictly
     // better on that rank; a tie keeps the ORIGINAL halves, so a
-    // re-split can never discard a good join for a worse one.
+    // re-split can never discard a good join for a worse one. One
+    // exception to the rank order (2.4.41, N4): when the original join
+    // is trusted only via the splitTrusted rescue, betterJoin keeps it
+    // outright against a challenger whose halves do not agree at the
+    // seam — see betterJoin.
     const evaluateJoin = (candAx, candRa, candRb) => {
       const rightFirst = candAx === 'x' && orderLang === 'ja';
       // (L1, 2.4.38) The join order comes from language detection, which
@@ -2086,7 +2090,10 @@ export class BaberuOCR {
       // L2-M1 case, and the rescue must not reopen it. Length and loop
       // failures are never rescued.
       const halvesAgree = seamDup !== 1;
-      const splitTrusted = (preservesFirst && preservesTail) || (!preservesFirst && halvesAgree && preservesTail);
+      // The rescue branch: the first pass garbled early, so the split
+      // is trusted on seam agreement + tail despite the failed prefix.
+      const rescued = !preservesFirst && halvesAgree && preservesTail;
+      const splitTrusted = (preservesFirst && preservesTail) || rescued;
       // (L1-F3/R4) The length check discounts only CERTAIN duplication:
       // an exact splice duplicated nothing (seamDup 0), and no agreement
       // discounts just the added space (seamDup 1), as before. An
@@ -2120,13 +2127,23 @@ export class BaberuOCR {
       }
       if (text.length - lengthSeamDup <= first.text.length || !splitTrusted || hasRepeatLoop(text)) return null;
       return {
-        ax: candAx, ra: candRa, rb: candRb, text,
+        ax: candAx, ra: candRa, rb: candRb, text, rescued,
         rank: [preservesFirst ? 1 : 0, preservesTail ? 1 : 0, text.length - lengthSeamDup, halvesAgree ? 1 : 0],
       };
     };
     const betterJoin = (a, b) => {
       if (!a) return b;
       if (!b) return a;
+      // (2.4.41, N4) Rescue-aware: when the ORIGINAL join is trusted
+      // only via the rescue — the first pass garbled early, so its
+      // prefix is wrong and seam agreement is the evidence the first
+      // pass is wrong, not the split — a challenger whose halves do
+      // not agree at the seam must not win on prefix preservation
+      // alone: preserving a known-garbled prefix is not evidence of
+      // quality, and length is weak evidence too (a hallucinated
+      // split is always longer). The original wins outright; in every
+      // other case the rank below still decides.
+      if (a.rescued && !b.rank[3]) return a;
       for (let i = 0; i < a.rank.length; i++) {
         if (b.rank[i] !== a.rank[i]) return b.rank[i] > a.rank[i] ? b : a;
       }
