@@ -1677,8 +1677,8 @@
     title.textContent = supportMsg('support_modal_title', 'Free Auto-translate Limit Reached');
     title.style.cssText = 'font-size:16px;color:#fff;margin-bottom:8px;';
     const text = document.createElement('p');
-    text.textContent = supportMsg('support_modal_text', "You've used 40 free images today. Get Pro for unlimited auto-translate and pre-translate. Manual translate is still free.");
-    text.style.cssText = 'color:#fff;font-size:12px;margin:0 0 16px;';
+    text.textContent = supportMsg('support_modal_text', "You've used 40 free images today. Get Pro for unlimited auto-translate and pre-translate. Manual translate is still FREE.");
+    text.style.cssText = 'color:#fff;font-size:14px;margin:0 0 16px;';
     const btns = document.createElement('div');
     btns.style.cssText = 'display:flex;flex-direction:column;gap:8px;';
     const mkBtn = (labelKey, fallback, url) => {
