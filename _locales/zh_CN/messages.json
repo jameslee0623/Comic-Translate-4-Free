@@ -621,5 +621,13 @@
   },
   "gemini_setup_close": {
     "message": "关闭"
+  },
+  "extension_toggle_title": {
+    "message": "开启/关闭扩展程序",
+    "description": "Tooltip for the master on/off switch in the popup header"
+  },
+  "extension_off": {
+    "message": "扩展程序已关闭",
+    "description": "Popup status line while the master switch is off"
   }
 }

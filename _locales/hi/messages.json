@@ -621,5 +621,13 @@
   },
   "gemini_setup_close": {
     "message": "बंद करें"
+  },
+  "extension_toggle_title": {
+    "message": "एक्सटेंशन चालू/बंद करें",
+    "description": "Tooltip for the master on/off switch in the popup header"
+  },
+  "extension_off": {
+    "message": "एक्सटेंशन बंद है",
+    "description": "Popup status line while the master switch is off"
   }
 }

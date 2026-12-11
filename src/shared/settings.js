@@ -28,6 +28,7 @@ export const DEFAULT_SETTINGS = {
   allowAllSites: false, // site access: translate on any site (requests <all_urls> when enabled)
   autoTranslateOnLoad: true, // start the pipeline automatically on allowed page loads
   pretranslateNextPage: true, // after a run finishes, translate the next page's single picture in the background into the page cache
+  extensionEnabled: true, // master switch (popup, right of the title): when off, nothing translates — no auto, no manual, no pre-translate
   playDing: true, // play a chime when a translation finishes (toggle in Settings)
   // Pro (freemium, Dodo Payments license keys): free is 50 images/day
   // while any Pro feature is on (auto-translate, pre-translate); Pro is

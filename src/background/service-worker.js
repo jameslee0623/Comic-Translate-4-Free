@@ -3741,6 +3741,14 @@ async function joinOrCancelPretranslate(runId, tabUrl, isAuto = true) {
 // incognito, already done).
 async function pretranslateNextPage(sourceTabId, sourceUrl, settings) {
   if (!settings || settings.pretranslateNextPage === false) return;
+  // Master switch: the run's settings snapshot may predate the flip —
+  // the flip cancels this tab's run, but a run on another tab can still
+  // finish and reach here. Re-read fresh, so off really stops
+  // pre-translate. A read failure fails open on the stale snapshot.
+  try {
+    const fresh = await getSettings();
+    if (fresh && fresh.extensionEnabled === false) { diagPush('Extension off — skipping pre-translate.'); return; }
+  } catch { /* fall through on the snapshot */ }
   // Freemium gate: pre-translate counts against the 50/day free limit
   // unless Pro is active. A stale Pro validation re-checks in the background.
   {
@@ -3821,6 +3829,13 @@ async function recoverPretranslateJob() {
     if (!rec || !rec.nextUrl) return;
     const settings = await getSettings().catch(() => null);
     if (!settings) return;
+    // Master switch: a pending job is dropped like the pre-translate-off
+    // path below — the next successful run re-creates it if still wanted.
+    if (settings.extensionEnabled === false) {
+      diagPush('Pre-translate: resume skipped — extension off: ' + rec.nextUrl);
+      await clearPretranslateJob(rec.nextUrl);
+      return;
+    }
     const tab = await chrome.tabs.get(rec.sourceTabId).catch(() => null);
     const [decision, reason] = pretranslateResumeDecision(rec, tab, settings.pretranslateNextPage !== false);
     if (decision !== 'resume') {
@@ -3948,6 +3963,10 @@ async function runPretranslate(job, sourceTabId, settings) {
 // tab-bound steps removed.
 async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings) {
   const runId = job.runId;
+  // Master switch: a job that started before the flip must not translate
+  // this picture. (The entry gate in pretranslateNextPage re-reads fresh;
+  // this is the backstop for a job already running.)
+  if (settings && settings.extensionEnabled === false) { diagPush('Extension off — skipping pre-translate.'); return; }
   const pxKeys = [];
   try {
     // ---- capture: worker-fetch first, background tab on 403/blocked.
@@ -4309,6 +4328,16 @@ async function runPipeline(tabId, opts = {}) {
     // runs-map entry — orphan recovery could later auto-resume a run that
     // never started.
     settings = await getSettings();
+    // Master switch (popup header): when the extension is off, nothing
+    // runs — no auto, no manual, no grant re-run, no resume. Silent: no
+    // error pill, no quota count (nothing finished). Returns like a quiet
+    // cancel, so the auto handler and the context-menu path take no
+    // failure path (no warn, no dedupe clear, no 403 fallback).
+    if (settings.extensionEnabled === false) {
+      diagPush('Extension off — skipping run.');
+      result = { runId, ok: false, cancelled: true, skipped: 'disabled' };
+      return result;
+    }
     // 2.4.31 (R6): snapshot the Distil test flag ONCE for this run —
     // the wait, the download-all, and the post-wait re-check below all
     // use this one value, and the OCR engine choice
@@ -6408,6 +6437,10 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
       // shows which. Silent for disallowed sites (chrome:// tabs would
       // flood the log). One line per trigger.
       const url = tab.url || '';
+      // Master switch: off stops auto-translate before the run starts.
+      // (The content-script inject above still ran — it carries the
+      // anti-right-click override, which is not translation.)
+      if (settings.extensionEnabled === false) { diagPush('Extension off — skipping ' + url.slice(0, 120) + srcTag); return { skipped: 'disabled' }; }
       if (!settings.autoTranslateOnLoad) { diagPush('Auto-translate off — skipping ' + url.slice(0, 120) + srcTag); return { skipped: 'off' }; }
       if (!tab || !tab.active) { diagPush('Auto-translate skipped — tab not active: ' + url.slice(0, 120) + srcTag); return { skipped: 'inactive' }; }
       const prev = autoFired.get(tabId);

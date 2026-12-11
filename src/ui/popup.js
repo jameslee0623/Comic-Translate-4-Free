@@ -35,6 +35,9 @@ function setProgress(p) {
 // Translate is also disabled while the required models are still
 // downloading (2.3.14): auto-download fetches them in the background, so
 // the button just waits — no jump to the Models section.
+// The master switch (off) disables both buttons too: Translate cannot
+// start a run, and Cancel has nothing to stop (flipping off already
+// cancelled this tab's run). See computeButtonState's 4th argument.
 // One tab at a time (2.3.85, James): the buttons depend on WHERE the run
 // is, not just whether one exists. ownRunning = a foreground run on this
 // tab; otherRunning = a foreground run on another tab (pre-translate never
@@ -43,22 +46,36 @@ function setProgress(p) {
 // when the only run is elsewhere.
 let ownRunning = false;
 let otherRunning = false;
+let extensionOn = true; // master switch (popup header): default on, matches DEFAULT_SETTINGS
 let modelsReady = null; // unknown until the first check returns: Translate is held disabled while unknown (2.4.30 D6), and fails open only if the check never completes (background unreachable — the run's own model-ready gate is the backstop)
 // Pure button state, so the harness can test it without a DOM:
 // returns {translateDisabled, cancelDisabled, cancelLabelKey}.
-function computeButtonState(own, other, modelsOk) {
+// extensionOn (4th arg, default true) is the master switch: off disables
+// both buttons. The default keeps older 3-arg callers working.
+function computeButtonState(own, other, modelsOk, extensionOn = true) {
   return {
-    translateDisabled: !!(own || other || !modelsOk),
-    cancelDisabled: !(own || other),
+    translateDisabled: !!(own || other || !modelsOk || !extensionOn),
+    cancelDisabled: !(own || other) || !extensionOn,
     cancelLabelKey: (!own && other) ? 'cancel_other_tab' : 'cancel',
   };
 }
 function applyButtons() {
-  const s = computeButtonState(ownRunning, otherRunning, modelsReady);
+  const s = computeButtonState(ownRunning, otherRunning, modelsReady, extensionOn);
   $('translateBtn').disabled = s.translateDisabled;
   $('cancelBtn').disabled = s.cancelDisabled;
   $('cancelBtn').textContent = ctMsg(s.cancelLabelKey) ||
     (s.cancelLabelKey === 'cancel_other_tab' ? 'Cancel other tab' : 'Cancel');
+}
+// Master switch state: the header switch, the buttons, and the status line
+// all follow it. Called from refreshSettings (init + storage sync) and
+// from the switch handler. When off, the status says so at once — the 3s
+// tick's refreshStatus would otherwise leave the stage label up.
+function applyExtensionState(on) {
+  extensionOn = !!on;
+  const sw = $('masterSwitch');
+  if (sw) sw.checked = extensionOn;
+  applyButtons();
+  if (!extensionOn) setStatus(ctMsg('extension_off') || 'Extension off');
 }
 // One-tab state, from the background (authoritative): which tab, if any,
 // has a foreground run.
@@ -160,12 +177,17 @@ async function refreshStatus() {
   if (st && st.ok) {
     const s = st.status;
     lastStatus = s;
-    setStatus(STAGE_LABEL[s.stage] || s.stage);
-    // While models are still downloading, the status says so — the 3s
-    // tick must not wipe it back to the idle stage label. Only when we
-    // positively know models are missing (not while the check is still
-    // unknown — modelsReady === null).
-    if (modelsReady === false) setStatus(ctMsg('models_downloading_auto') || 'Models are downloading automatically');
+    // Master switch off: the status says so, not the stage label — the
+    // 3s tick would otherwise wipe "Extension off" back to "idle".
+    if (!extensionOn) setStatus(ctMsg('extension_off') || 'Extension off');
+    else {
+      setStatus(STAGE_LABEL[s.stage] || s.stage);
+      // While models are still downloading, the status says so — the 3s
+      // tick must not wipe it back to the idle stage label. Only when we
+      // positively know models are missing (not while the check is still
+      // unknown — modelsReady === null).
+      if (modelsReady === false) setStatus(ctMsg('models_downloading_auto') || 'Models are downloading automatically');
+    }
     setProgress(s.progress);
     // Never wipe an error here: a failed click shows its error via the
     // message response just before this refresh runs. Only ever set.
@@ -217,6 +239,10 @@ async function refreshSettings() {
       if (settings.targetLang && TARGET_LANGS.some(([c]) => c === settings.targetLang)) $('targetLang').value = settings.targetLang;
       else $('targetLang').value = 'en';
     }
+    // Master switch: never stomp a flip the user just made or is making
+    // (same init race guards as the dropdowns above). A stored value is
+    // always present (getSettings merges defaults); absent means on.
+    if (!keepUserValue('masterSwitch')) applyExtensionState(settings.extensionEnabled !== false);
   }
   initDone = true;
   await refreshSite(settings || {});
@@ -580,6 +606,28 @@ $('translateBtn').onclick = async () => {
   const r = await chrome.runtime.sendMessage({ type: 'ct/translate-page' }).catch(e => ({ ok: false, error: String(e) }));
   if (!r || !r.ok) $('error').textContent = (r && r.error) || 'Translation failed';
   refresh();
+};
+
+$('masterSwitch').onchange = async e => {
+  markDirty('masterSwitch');
+  const on = e.target.checked;
+  // Save first: the worker gates read storage, so the flip must land
+  // before the cancel below — and a run starting in between is still
+  // caught by the runPipeline gate.
+  try { await writeSettings({ extensionEnabled: on }); }
+  catch (err) { $('error').textContent = 'Could not save settings: ' + String((err && err.message) || err).slice(0, 100); e.target.checked = !on; return; }
+  applyExtensionState(on);
+  if (!on) {
+    // Same cancel as the Cancel button: stop any in-flight run for this
+    // tab. Pre-translate (a background job) is not touched by the
+    // tab-scoped cancel — its entry gates stop anything new.
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => [null]);
+    chrome.runtime.sendMessage({ type: 'ct/cancel-run', tabId: tab ? tab.id : undefined }).catch(() => {});
+  }
+  // On: start nothing — the next page load auto-translates as usual.
+  // Either way, re-read the run state at once so the buttons update
+  // without waiting for the 3s tick.
+  refreshStatus().catch(() => {});
 };
 
 $('backend').onchange = e => {

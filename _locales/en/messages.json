@@ -621,5 +621,13 @@
   },
   "gemini_setup_close": {
     "message": "Close"
+  },
+  "extension_toggle_title": {
+    "message": "Turn extension on/off",
+    "description": "Tooltip for the master on/off switch in the popup header"
+  },
+  "extension_off": {
+    "message": "Extension off",
+    "description": "Popup status line while the master switch is off"
   }
 }
