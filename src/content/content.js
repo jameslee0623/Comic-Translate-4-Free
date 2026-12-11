@@ -73,7 +73,12 @@
           else { autoStartInFlight = false; autoStartFiredReason = null; }
         }, ACK_TIMEOUT_MS);
         try {
-          chrome.runtime.sendMessage({ type: 'ct/auto-start', reason }, (resp) => {
+          // 2.4.46: carry the live page URL — sender.tab.url can still
+          // hold the previous page's URL right after a navigation on
+          // Vivaldi (tab-activated saw /32/ while the page was the
+          // gallery overview), and the worker must gate and dedupe on
+          // the page that is actually showing.
+          chrome.runtime.sendMessage({ type: 'ct/auto-start', reason, url: location.href.split('#')[0] }, (resp) => {
             if (settled) return;
             settled = true;
             clearTimeout(timer);
@@ -312,7 +317,13 @@
       // which is the placeholder on lazy pages, so the menu send would
       // translate nothing. The background keeps this per tab and the menu
       // handler prefers it when it is recent (see LONGPRESS_SRC).
-      try { chrome.runtime.sendMessage({ type: 'ct/longpress-src', srcUrl: src }); } catch {}
+      // 2.4.46: also send the element's uid — the menu send matched by
+      // URL alone and took the FIRST element with that URL, so on a page
+      // holding a second copy of the same picture (hidden preload) the
+      // translation landed on the hidden copy: the run said "done" while
+      // the picture on screen stayed original (James, Vivaldi). The uid
+      // names the exact picture he pressed, like the pill tap already does.
+      try { chrome.runtime.sendMessage({ type: 'ct/longpress-src', srcUrl: src, uid: ensureImgUid(img) }); } catch {}
       // The browser menu is NOT suppressed: it opens as normal next to
       // the pill. A mouse right-click has no recent touchstart, so it
       // returned above and the menu still shows with the extension item.
@@ -2327,6 +2338,11 @@
       );
       return true; // async response
     }
+    // 2.4.46: the page's own live URL, for the tab-activated trigger —
+    // chrome.tabs.get can still hold the previous page's URL right after
+    // a navigation on Vivaldi, and the worker must not gate or dedupe
+    // the switch on a stale address.
+    if (msg.type === 'ct/get-url') { sendResponse({ url: location.href.split('#')[0] }); return false; }
     if (msg.type === 'ct/list-images') {
       // Multi-pic inventory: every qualifying picture, top to bottom.
       try { const images = collectPageImages(); sendResponse({ ok: true, images, total: allImages().length, diag: lastInventoryDiag, bigSrcs: lastBigSrcs }); }

@@ -6304,9 +6304,21 @@ chrome.tabs.onActivated.addListener((activeInfo) => {
   try {
     if (!activeInfo || activeInfo.tabId === undefined || activeInfo.tabId === null) return;
     const tabId = activeInfo.tabId;
+    // 2.4.46: ask the page for its live URL before firing — the tab
+    // object Vivaldi hands over can still hold the previous page's URL
+    // right after a navigation (tab-activated saw /32/ while the page
+    // was the gallery overview), and the gates and the 2-min dedupe
+    // must run on the page that is actually showing. Best-effort with
+    // a short timeout: no content script yet (or no reply) falls back
+    // to the tab URL, exactly as before.
     const fire = (tab) => {
       if (!tab) return;
-      maybeAutoStart(tab.id, tab, 'tab-activated', true);
+      withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/get-url' }), 400, 'live url').then((r) => {
+        if (r && r.url && r.url !== tab.url) maybeAutoStart(tab.id, { ...tab, url: r.url }, 'tab-activated', true);
+        else maybeAutoStart(tab.id, tab, 'tab-activated', true);
+      }).catch(() => {
+        maybeAutoStart(tab.id, tab, 'tab-activated', true);
+      });
     };
     chrome.tabs.get(tabId).then((tab) => {
       if (tab && tab.url) { fire(tab); return; }
@@ -6656,7 +6668,7 @@ const CTX_MENU_ID = 'ct-send-image';
 // long-press; the menu handler prefers it when it is recent. Entries
 // are keyed by tab and expire by timestamp, so a stale press never
 // hijacks a later menu click on a different image.
-const lastLongPressSrc = new Map(); // tabId -> { srcUrl, at }
+const lastLongPressSrc = new Map(); // tabId -> { srcUrl, uid, at }
 function menuPatternsFor(settings) {
   if (settings.allowAllSites) return null;
   const hosts = settings.siteWhitelist || [];
@@ -7088,15 +7100,19 @@ if (chrome.contextMenus && chrome.contextMenus.onClicked) {
     // that would translate nothing. A long-press within the last 60s on
     // this tab means the user long-pressed this image and then tapped
     // the menu item; otherwise fall back to info.srcUrl.
+    // 2.4.46: take the long-press uid too — it names the exact picture
+    // pressed, so the render lands on the picture on screen instead of
+    // the first element sharing the URL (see ct/longpress-src).
     let srcUrl = info.srcUrl;
+    let lpUid;
     try {
       const lp = lastLongPressSrc.get(tab.id);
-      if (lp && lp.srcUrl && Date.now() - lp.at < 60000) srcUrl = lp.srcUrl;
+      if (lp && lp.srcUrl && Date.now() - lp.at < 60000) { srcUrl = lp.srcUrl; lpUid = lp.uid; }
     } catch {}
     // Return the promise so the worker stays alive for the run.
     // 2.4.31: pass the tab URL the menu event already carries —
     // handleTranslateImage must not depend on tabs.get for it.
-    return handleTranslateImage(tab.id, srcUrl, undefined, tab.url);
+    return handleTranslateImage(tab.id, srcUrl, lpUid, tab.url);
   });
 }
 chrome.storage.onChanged.addListener((changes, area) => {
@@ -7150,12 +7166,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     try {
       const tab = sender && sender.tab;
       if (tab && tab.id !== undefined && tab.id !== null) {
-        // 2.4.35 (T1-16): sender.tab.url is the LIVE page URL — the
-        // content script reports it on every trigger, including the
-        // url-change fire after a pushState navigation (which never
-        // produces a tabs.onUpdated). Keep lastTabUrl on the current
-        // page so no later fallback can hand out the previous page.
-        noteLiveTabUrl(tab.id, tab.url);
+        // 2.4.35 (T1-16): keep lastTabUrl on the current page so no
+        // later fallback can hand out the previous page.
+        // 2.4.46: the message carries the content script's live
+        // location.href — sender.tab.url can still hold the previous
+        // page's URL right after a navigation on Vivaldi (tab-activated
+        // saw /32/ while the page was the gallery overview). The live
+        // URL is the truth for the gates, the dedupe key and the log;
+        // sender.tab.url is only the fallback for older content scripts.
+        const liveUrl = (msg && typeof msg.url === 'string' && msg.url) || tab.url;
+        const liveTab = liveUrl === tab.url ? tab : { ...tab, url: liveUrl };
+        noteLiveTabUrl(tab.id, liveUrl);
         // 2.4.27: the reason names the trigger event
         // (load-visible / url-change), so the log shows which event
         // fired on Vivaldi. Absent for older content scripts.
@@ -7164,8 +7185,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         // arrived (Case A: lost message) or never sent (Case B: no event
         // fired). The storage marker (ct-last-autostart-trigger) shows
         // the content-script side; this shows the worker side.
-        try { diagPush('Auto-start message received (' + (reason || 'content') + '): ' + (tab.url || '').slice(0, 120)); } catch {}
-        maybeAutoStart(tab.id, tab, reason ? 'content:' + reason : 'content', false).then((d) => {
+        try { diagPush('Auto-start message received (' + (reason || 'content') + '): ' + (liveUrl || '').slice(0, 120)); } catch {}
+        maybeAutoStart(tab.id, liveTab, reason ? 'content:' + reason : 'content', false).then((d) => {
           if (d && d.started) { try { sendResponse({ ok: true }); } catch {} }
           else { try { sendResponse({ ok: false, skipped: true, reason: (d && d.skipped) || 'unknown' }); } catch {} }
         }).catch(() => { try { sendResponse({ ok: false }); } catch {} });
@@ -7201,11 +7222,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // context-menu send can use it instead of the browser's placeholder
   // srcUrl. Stored per tab with a timestamp; the menu handler only
   // trusts it when it is recent.
+  // 2.4.46: the long-press uid rides along too — it names the exact
+  // picture pressed, so the menu render lands on the picture on screen
+  // instead of the first element sharing the URL.
   if (msg && msg.type === MSG.LONGPRESS_SRC) {
     try {
       const tab = sender && sender.tab;
       if (tab && tab.id !== undefined && tab.id !== null && msg.srcUrl) {
-        lastLongPressSrc.set(tab.id, { srcUrl: String(msg.srcUrl), at: Date.now() });
+        lastLongPressSrc.set(tab.id, { srcUrl: String(msg.srcUrl), uid: (typeof msg.uid === 'string' && msg.uid) || undefined, at: Date.now() });
       }
     } catch {}
     return false;
