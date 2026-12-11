@@ -1588,7 +1588,7 @@
     return PILL_MSG_FALLBACK[key] || key;
   }
   // ------------------------------------------------------------ one-time support popup
-  // Shown once, the first time the user hits the 50/day free limit
+  // Shown once, the first time the user hits the 40/day free limit
   // (the SW sends 'ct/show-support'). Centered over a dimmed
   // page, X top right, three buttons. Only X closes it (2.2.20): the
   // buttons open their link and leave the modal open, backdrop click
@@ -1677,7 +1677,7 @@
     title.textContent = supportMsg('support_modal_title', 'Free Auto-translate Limit Reached');
     title.style.cssText = 'font-size:16px;color:#fff;margin-bottom:8px;';
     const text = document.createElement('p');
-    text.textContent = supportMsg('support_modal_text', "You've used 50 free images today. Get Pro for unlimited auto-translate and pre-translate. Manual translate is still free.");
+    text.textContent = supportMsg('support_modal_text', "You've used 40 free images today. Get Pro for unlimited auto-translate and pre-translate. Manual translate is still free.");
     text.style.cssText = 'color:#fff;font-size:12px;margin:0 0 16px;';
     const btns = document.createElement('div');
     btns.style.cssText = 'display:flex;flex-direction:column;gap:8px;';

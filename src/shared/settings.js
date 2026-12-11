@@ -30,7 +30,7 @@ export const DEFAULT_SETTINGS = {
   pretranslateNextPage: true, // after a run finishes, translate the next page's single picture in the background into the page cache
   extensionEnabled: true, // master switch (popup, right of the title): when off, nothing translates — no auto, no manual, no pre-translate
   playDing: true, // play a chime when a translation finishes (toggle in Settings)
-  // Pro (freemium, Dodo Payments license keys): free is 50 images/day
+  // Pro (freemium, Dodo Payments license keys): free is 40 images/day
   // while any Pro feature is on (auto-translate, pre-translate); Pro is
   // unlimited. A translation is free only when both Pro features are off.
   // Engine failover is free, not a Pro feature.

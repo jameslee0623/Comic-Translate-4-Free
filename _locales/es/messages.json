@@ -423,7 +423,7 @@
     "message": "Límite de traducción automática gratuita alcanzado"
   },
   "support_modal_text": {
-    "message": "Has usado 50 imágenes gratis hoy. Consigue Pro para traducción automática y pretraducción ilimitadas. La traducción manual sigue siendo gratis."
+    "message": "Has usado 40 imágenes gratis hoy. Consigue Pro para traducción automática y pretraducción ilimitadas. La traducción manual sigue siendo gratis."
   },
   "target_lang": {
     "message": "Idioma de destino"
@@ -488,7 +488,7 @@
     "message": "Pro"
   },
   "pro_desc": {
-    "message": "Translations count toward the free 50 images a day when any Pro feature is on. When all Pro features are off, translating is free. Pro unlocks unlimited use."
+    "message": "Translations count toward the free 40 images a day when any Pro feature is on. When all Pro features are off, translating is free. Pro unlocks unlimited use."
   },
   "pro_status": {
     "message": "Status"

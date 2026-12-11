@@ -387,7 +387,7 @@
     "message": "Limita gratuită de traducere automată a fost atinsă"
   },
   "support_modal_text": {
-    "message": "Ai folosit azi 50 de imagini gratuite. Ia Pro pentru traducere automată și pre-traducere nelimitate. Traducerea manuală rămâne gratuită."
+    "message": "Ai folosit azi 40 de imagini gratuite. Ia Pro pentru traducere automată și pre-traducere nelimitate. Traducerea manuală rămâne gratuită."
   },
   "support_hint": {
     "message": "Tradu manga și benzi desenate în browser."
@@ -488,7 +488,7 @@
     "message": "Pro"
   },
   "pro_desc": {
-    "message": "Translations count toward the free 50 images a day when any Pro feature is on. When all Pro features are off, translating is free. Pro unlocks unlimited use."
+    "message": "Translations count toward the free 40 images a day when any Pro feature is on. When all Pro features are off, translating is free. Pro unlocks unlimited use."
   },
   "pro_status": {
     "message": "Status"

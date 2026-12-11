@@ -423,7 +423,7 @@
     "message": "Достигнут лимит бесплатного автоперевода"
   },
   "support_modal_text": {
-    "message": "Сегодня вы использовали 50 бесплатных изображений. Перейдите на Pro для безлимитного автоперевода и предперевода. Ручной перевод по-прежнему бесплатен."
+    "message": "Сегодня вы использовали 40 бесплатных изображений. Перейдите на Pro для безлимитного автоперевода и предперевода. Ручной перевод по-прежнему бесплатен."
   },
   "target_lang": {
     "message": "Целевой язык"
@@ -488,7 +488,7 @@
     "message": "Pro"
   },
   "pro_desc": {
-    "message": "Translations count toward the free 50 images a day when any Pro feature is on. When all Pro features are off, translating is free. Pro unlocks unlimited use."
+    "message": "Translations count toward the free 40 images a day when any Pro feature is on. When all Pro features are off, translating is free. Pro unlocks unlimited use."
   },
   "pro_status": {
     "message": "Status"

@@ -387,7 +387,7 @@
     "message": "Free Auto-translate Limit Reached"
   },
   "support_modal_text": {
-    "message": "You've used 50 free images today. Get Pro for unlimited auto-translate and pre-translate. Manual translate is still free."
+    "message": "You've used 40 free images today. Get Pro for unlimited auto-translate and pre-translate. Manual translate is still free."
   },
   "support_hint": {
     "message": "Translate manga and comics in your browser."
@@ -488,7 +488,7 @@
     "message": "Pro"
   },
   "pro_desc": {
-    "message": "Translations count toward the free 50 images a day when any Pro feature is on. When all Pro features are off, translating is free. Pro unlocks unlimited use."
+    "message": "Translations count toward the free 40 images a day when any Pro feature is on. When all Pro features are off, translating is free. Pro unlocks unlimited use."
   },
   "pro_status": {
     "message": "Status"

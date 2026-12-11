@@ -3236,7 +3236,7 @@ restoreModelDownloadInflight();
 // restart must not forget a file the watchdog gave up on.
 restoreModelDownloadGaveUp();
 
-// Daily support popup: the first time the user hits the 50/day free limit
+// Daily support popup: the first time the user hits the 40/day free limit
 // ON EACH DAY, remind them the free auto-translate limit is reached and
 // offer Get Pro / the store rating / free trial / feedback once, in the
 // middle of the page. Once per day — the shown date is stored, so a second
@@ -3749,7 +3749,7 @@ async function pretranslateNextPage(sourceTabId, sourceUrl, settings) {
     const fresh = await getSettings();
     if (fresh && fresh.extensionEnabled === false) { diagPush('Extension off — skipping pre-translate.'); return; }
   } catch { /* fall through on the snapshot */ }
-  // Freemium gate: pre-translate counts against the 50/day free limit
+  // Freemium gate: pre-translate counts against the 40/day free limit
   // unless Pro is active. A stale Pro validation re-checks in the background.
   {
     const gate = await canAutoOrPre(settings);
@@ -6499,7 +6499,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
       // gap) is recognised as someone else's.
       const ownAt = now;
       autoFired.set(tabId, { url, at: now });
-      // Freemium gate: auto-translate counts against the 50/day free limit
+      // Freemium gate: auto-translate counts against the 40/day free limit
       // unless Pro is active. Manual translate is always free and never gated.
       // A stale Pro validation re-checks in the background (never blocks the run).
       const gate = await canAutoOrPre(settings);

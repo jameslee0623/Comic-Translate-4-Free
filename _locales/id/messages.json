@@ -387,7 +387,7 @@
     "message": "Batas terjemahan otomatis gratis tercapai"
   },
   "support_modal_text": {
-    "message": "Anda telah memakai 50 gambar gratis hari ini. Dapatkan Pro untuk terjemahan otomatis dan pra-terjemahan tanpa batas. Terjemahan manual tetap gratis."
+    "message": "Anda telah memakai 40 gambar gratis hari ini. Dapatkan Pro untuk terjemahan otomatis dan pra-terjemahan tanpa batas. Terjemahan manual tetap gratis."
   },
   "support_hint": {
     "message": "Terjemahkan manga dan komik di browser Anda."
@@ -488,7 +488,7 @@
     "message": "Pro"
   },
   "pro_desc": {
-    "message": "Translations count toward the free 50 images a day when any Pro feature is on. When all Pro features are off, translating is free. Pro unlocks unlimited use."
+    "message": "Translations count toward the free 40 images a day when any Pro feature is on. When all Pro features are off, translating is free. Pro unlocks unlimited use."
   },
   "pro_status": {
     "message": "Status"

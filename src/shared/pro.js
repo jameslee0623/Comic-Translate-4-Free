@@ -1,5 +1,5 @@
 // Freemium (Pro) with Dodo Payments license keys.
-// Free: 50 images/day while any Pro feature is on (auto-translate,
+// Free: 40 images/day while any Pro feature is on (auto-translate,
 // pre-translate). Engine failover is free, not a Pro feature — it is
 // never gated. A translation is free only when both Pro features are
 // off. Pro: unlimited, unlocked by a Dodo license key.
@@ -8,12 +8,12 @@
 // them directly. The business_id check at activation stops a key bought
 // from any other Dodo seller from unlocking Pro here.
 
-export const PRO_FREE_DAILY_LIMIT = 50;
+export const PRO_FREE_DAILY_LIMIT = 40;
 
 // A long strip counts as ONE image (1:1), not as the pages it spans.
 // James's order 2026-11-25: height alone overcounts — an Asurascans
 // strip 900x16000px counted as 12 pages, so one 18-image chapter cost
-// 126 of the 50/day free limit, and those strips carry little text.
+// 126 of the 40/day free limit, and those strips carry little text.
 // One image = one count, whatever its height. PRO_PAGE_RATIO and the
 // w/h arguments stay so the rule can come back later if needed.
 export const PRO_PAGE_RATIO = 1.5;

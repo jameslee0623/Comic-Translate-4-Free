@@ -387,7 +387,7 @@
     "message": "বিনামূল্যে অটো-অনুবাদ সীমা শেষ"
   },
   "support_modal_text": {
-    "message": "আজ আপনি ৫০টি বিনামূল্যে ছবি ব্যবহার করেছেন। সীমাহীন অটো-অনুবাদ ও প্রি-অনুবাদের জন্য Pro নিন। ম্যানুয়াল অনুবাদ এখনও বিনামূল্যে।"
+    "message": "আজ আপনি ৪০টি বিনামূল্যে ছবি ব্যবহার করেছেন। সীমাহীন অটো-অনুবাদ ও প্রি-অনুবাদের জন্য Pro নিন। ম্যানুয়াল অনুবাদ এখনও বিনামূল্যে।"
   },
   "support_hint": {
     "message": "আপনার ব্রাউজারে মাঙ্গা ও কমিকস অনুবাদ করুন।"
@@ -488,7 +488,7 @@
     "message": "Pro"
   },
   "pro_desc": {
-    "message": "Translations count toward the free 50 images a day when any Pro feature is on. When all Pro features are off, translating is free. Pro unlocks unlimited use."
+    "message": "Translations count toward the free 40 images a day when any Pro feature is on. When all Pro features are off, translating is free. Pro unlocks unlimited use."
   },
   "pro_status": {
     "message": "Status"

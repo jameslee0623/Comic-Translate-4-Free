@@ -387,7 +387,7 @@
     "message": "Limite de tradução automática gratuita atingido"
   },
   "support_modal_text": {
-    "message": "Você usou 50 imagens gratuitas hoje. Assine o Pro para tradução automática e pré-tradução ilimitadas. A tradução manual continua gratuita."
+    "message": "Você usou 40 imagens gratuitas hoje. Assine o Pro para tradução automática e pré-tradução ilimitadas. A tradução manual continua gratuita."
   },
   "support_hint": {
     "message": "Traduza mangás e quadrinhos no seu navegador."
@@ -488,7 +488,7 @@
     "message": "Pro"
   },
   "pro_desc": {
-    "message": "Translations count toward the free 50 images a day when any Pro feature is on. When all Pro features are off, translating is free. Pro unlocks unlimited use."
+    "message": "Translations count toward the free 40 images a day when any Pro feature is on. When all Pro features are off, translating is free. Pro unlocks unlimited use."
   },
   "pro_status": {
     "message": "Status"

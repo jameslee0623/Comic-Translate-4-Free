@@ -387,7 +387,7 @@
     "message": "免费自动翻译次数已用完"
   },
   "support_modal_text": {
-    "message": "您今天已使用 50 张免费图片。升级 Pro 即可无限自动翻译和预翻译。手动翻译仍然免费。"
+    "message": "您今天已使用 40 张免费图片。升级 Pro 即可无限自动翻译和预翻译。手动翻译仍然免费。"
   },
   "support_hint": {
     "message": "在浏览器中翻译漫画。"
@@ -488,7 +488,7 @@
     "message": "Pro"
   },
   "pro_desc": {
-    "message": "Translations count toward the free 50 images a day when any Pro feature is on. When all Pro features are off, translating is free. Pro unlocks unlimited use."
+    "message": "Translations count toward the free 40 images a day when any Pro feature is on. When all Pro features are off, translating is free. Pro unlocks unlimited use."
   },
   "pro_status": {
     "message": "Status"
