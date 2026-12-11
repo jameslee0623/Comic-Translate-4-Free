@@ -76,8 +76,11 @@ try {
     await sleep(5000);
     ws.close();
     console.log('BUILD stamp in SW:', stamp);
-    // Read the expected stamp from version.js — never hardcode it.
-    const expected = (readFileSync(new URL('../src/shared/version.js', import.meta.url).pathname, 'utf8').match(/BUILD = '([^']+)'/) || [])[1];
+    // Read the expected stamp from the BUILT copy — build.sh sets BUILD
+    // in each built copy to that browser's manifest version, while the
+    // source tree's version.js keeps a stale BUILD (2.0.18) by design.
+    // Never hardcode it.
+    const expected = (readFileSync(new URL('../dist/chrome/src/shared/version.js', import.meta.url).pathname, 'utf8').match(/BUILD = '([^']+)'/) || [])[1];
     if (stamp !== expected) { console.log(`FAIL: expected stamp ${expected}, got ${stamp}`); failures++; }
     const fatal = errors.filter(e => !/favicon|net::ERR/i.test(e));
     if (fatal.length) { console.log('FAIL: SW errors:', fatal.slice(0, 5)); failures++; }
