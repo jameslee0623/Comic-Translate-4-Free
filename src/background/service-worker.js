@@ -6334,7 +6334,9 @@ async function firePageNav(tabId, navUrl) {
 const AUTO_WATCH_ALARM = 'ct-auto-watch';
 const AUTO_WATCH_URL_KEY = 'ct-auto-watch-url';
 function isVivaldi() {
-  try { return /Vivaldi\//.test(navigator.userAgent || ''); } catch { return false; }
+  // Android only: desktop Vivaldi delivers the normal events and
+  // needs no periodic wake.
+  try { const ua = navigator.userAgent || ''; return /Vivaldi\//.test(ua) && /Android/.test(ua); } catch { return false; }
 }
 async function syncAutoWatchAlarm() {
   try {
@@ -6342,9 +6344,15 @@ async function syncAutoWatchAlarm() {
     const settings = await getSettings().catch(() => null);
     const want = !!(settings && isVivaldi() && settings.autoTranslateOnLoad && settings.extensionEnabled !== false);
     if (want) {
-      // 0.5 min is the MV3 minimum alarm period — the fastest
-      // worker-internal tick the platform allows, not a tuned value.
-      await chrome.alarms.create(AUTO_WATCH_ALARM, { periodInMinutes: 0.5 });
+      // Create only when missing: re-creating an existing alarm
+      // restarts its schedule, and this sync runs on every worker
+      // wake — the backstop would be postponed forever.
+      const existing = await chrome.alarms.get(AUTO_WATCH_ALARM).catch(() => null);
+      if (!existing) {
+        // 0.5 min is the MV3 minimum alarm period — the fastest
+        // worker-internal tick the platform allows, not a tuned value.
+        await chrome.alarms.create(AUTO_WATCH_ALARM, { periodInMinutes: 0.5 });
+      }
     } else {
       await chrome.alarms.clear(AUTO_WATCH_ALARM);
     }
