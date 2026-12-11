@@ -6319,11 +6319,22 @@ chrome.tabs.onActivated.addListener((activeInfo) => {
     // to the tab URL, exactly as before.
     const fire = (tab) => {
       if (!tab) return;
-      withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/get-url' }), 400, 'live url').then((r) => {
-        if (r && r.url && r.url !== tab.url) maybeAutoStart(tab.id, { ...tab, url: r.url }, 'tab-activated', true);
-        else maybeAutoStart(tab.id, tab, 'tab-activated', true);
-      }).catch(() => {
-        maybeAutoStart(tab.id, tab, 'tab-activated', true);
+      const go = (url) => maybeAutoStart(tab.id, url && url !== tab.url ? { ...tab, url } : tab, 'tab-activated', true);
+      const ask = () => withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/get-url' }), 400, 'live url');
+      ask().then((r) => go(r && r.url)).catch(() => {
+        // 2.4.47: one retry before falling back. The page can be slow
+        // to answer right after a switch (renderer thawing, document
+        // mid-navigation with no content script yet), and the page's
+        // own triggers cannot rescue a stale-URL skip — they already
+        // fired for this URL at load. A silent fallback to the stale
+        // tab URL is exactly the bug, so the fallback names itself in
+        // the log too.
+        setTimeout(() => {
+          ask().then((r) => go(r && r.url)).catch(() => {
+            diagPush('Auto-translate: page did not answer the live-URL ask, using the tab URL: tab ' + tabId);
+            go(null);
+          });
+        }, 500);
       });
     };
     chrome.tabs.get(tabId).then((tab) => {
