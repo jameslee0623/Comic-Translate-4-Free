@@ -4,12 +4,22 @@
 import { spawn } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import http from 'node:http';
-import { readFileSync } from 'node:fs';
-import WebSocket from 'ws';
+import { readFileSync, existsSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+// Node 22+ has a built-in WebSocket client — no 'ws' package needed.
+const { WebSocket } = globalThis;
 
 const CHROME = '/opt/meta-chromium/chrome';
 const EXT = new URL('../dist/chrome', import.meta.url).pathname;
 const PROFILE = '/tmp/ct-smoke-profile';
+// Hatch WebGL domain policy (2026-12-10): /opt/meta-chromium/chrome
+// refuses to start without these two flags. The file and its sha256 are
+// read at runtime, never hardcoded.
+const POLICY_FILE = '/var/lib/hatch-browser/rootfs-base/usr/share/hatch/chromium/webgl-allowed-domains.txt';
+const policyFlags = existsSync(POLICY_FILE) ? [
+  `--hatch-webgl-allowed-domains-file=${POLICY_FILE}`,
+  `--hatch-webgl-allowed-domains-sha256=${createHash('sha256').update(readFileSync(POLICY_FILE)).digest('hex')}`,
+] : [];
 
 function getJson(port, path) {
   return new Promise((res, rej) => {
@@ -23,6 +33,7 @@ const chrome = spawn(CHROME, [
   '--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
   `--user-data-dir=${PROFILE}`, '--remote-debugging-port=19222',
   `--load-extension=${EXT}`, '--no-first-run', '--no-default-browser-check',
+  ...policyFlags,
 ], { stdio: 'ignore' });
 await sleep(4000);
 
