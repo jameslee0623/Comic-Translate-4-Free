@@ -2022,6 +2022,45 @@ export class BaberuOCR {
         // without EOS — a degenerate (looping) output, worth flagging.
         const stopped = (ra.stopped === 'limit' || rb.stopped === 'limit') ? 'limit' : 'eos';
         if (hasRepeatLoop(text) || noSeamAgreement) {
+          // (2.4.42) The guard above rejects a genuine split when the cut
+          // falls between text lines: the halves re-read the same lines in
+          // the overlap, but the shared text sits mid-half, not at the
+          // tail/head the seam compares, so seamDup is 1 and both good
+          // reads are discarded (Asura ch.14: 10 of 150 blocks). The
+          // single pass was skipped on this path (item 21) as
+          // known-useless filler — but the probe shows it reads such a
+          // crop fine (12px glyphs at 8.7 model px). Run it now as the
+          // fallback, and accept it only when it agrees with the halves'
+          // own reads: non-empty, EOS before the ceiling, no repeat
+          // loop, and at least PRESERVE_MIN of its 5-char runs appear in
+          // the halves' combined text (measured 0.75 for the genuine
+          // Asura block against 0.03 for an unrelated hallucination —
+          // the same 0.5 bar a genuine re-read already has to clear). A
+          // filler single pass shares ~none of its runs with the halves
+          // and is still rejected; an empty single pass scores 1 by the
+          // containment rule, so it is excluded explicitly.
+          // Root only (depth === 0): the trace of Asura ch.14 p18 id6/id11
+          // showed a child fallback REGRESSES the parent — the child's
+          // accepted text turns the parent's join from one empty half
+          // (guard passes) into two non-empty halves that share nothing
+          // at the seam (x-split: the seam is mid-line, so tail/head are
+          // different lines' fragments), the parent rejects, and the
+          // parent's own single read of the wider crop is genuinely
+          // worse (containment 0.333), so the block comes back empty
+          // where it read before. Children therefore behave exactly as
+          // before this fix; the fallback can only add text at the root,
+          // never remove it. The x-split parent-seam case needs a better
+          // seam measure — a separate design item, not this fix.
+          if (depth === 0) {
+            const single = await this._decode(rgba, w, h, shouldAbort);
+            const singleOk = single.text.length > 0 && single.stopped === 'eos'
+              && single.nTok < CEILING_TOKENS && !hasRepeatLoop(single.text)
+              && shingleContainment(single.text, firstHalf + ' ' + secondHalf) >= PRESERVE_MIN;
+            if (singleOk) {
+              return { text: single.text, chunks: ra.chunks + rb.chunks + 1, hitCeiling: ra.hitCeiling || rb.hitCeiling, firstPass: single.text, stopped: single.stopped };
+            }
+            return { text: '', chunks: ra.chunks + rb.chunks + 1, hitCeiling: ra.hitCeiling || rb.hitCeiling, firstPass: '', stopped };
+          }
           return { text: '', chunks: ra.chunks + rb.chunks, hitCeiling: ra.hitCeiling || rb.hitCeiling, firstPass: '', stopped };
         }
         return { text, chunks: ra.chunks + rb.chunks, hitCeiling: ra.hitCeiling || rb.hitCeiling, firstPass: '', stopped };
