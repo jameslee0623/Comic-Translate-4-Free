@@ -389,6 +389,8 @@ async function logDeviceLine() {
 // Also refresh the auto-start registrations at background load, so a
 // restart picks up any grant made while the worker was down.
 try { syncAutoStartRegistrations(); } catch {}
+// 2.4.48: arm/disarm the Vivaldi alarm watch to match settings.
+try { syncAutoWatchAlarm(); } catch {}
 
 // 2.1.29: retired bench lines. 2.1.25 removed these from live code, but
 // they live on in the persisted benchTrace and replay into every run's
@@ -1956,6 +1958,11 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onConnect)
 if (typeof chrome !== 'undefined' && chrome.alarms && chrome.alarms.onAlarm) {
   chrome.alarms.onAlarm.addListener((alarm) => {
     if (!alarm || !alarm.name) return;
+    if (alarm.name === 'ct-auto-watch') {
+      // 2.4.48: Vivaldi navigation backstop (see autoWatchCheck).
+      try { const p = autoWatchCheck(); if (p && p.catch) p.catch(() => {}); } catch {}
+      return;
+    }
     if (alarm.name === MODEL_WATCHDOG_ALARM) {
       // Model-download watchdog (2.3.2): restart a download that died
       // outside a run. Fire-and-forget; the tick guards itself.
@@ -6313,6 +6320,57 @@ async function firePageNav(tabId, navUrl) {
   diagPush('Auto-translate: navigation trigger gave up — page never showed the new URL: ' + want.slice(0, 120));
 }
 
+// 2.4.48: alarm watch backstop, Vivaldi only. Every event-driven
+// trigger depends on Vivaldi delivering an event or injecting the
+// registered script; the 2.4.47 log shows both failing on navigation.
+// An alarm is worker-internal scheduling — it needs no page event —
+// so it bounds the worst case: arriving on a new allowed page starts
+// auto-translate within one alarm period even if nothing else fires.
+// It fires only when the active tab's URL changed since the last
+// check (persisted, so a worker restart does not re-fire the page
+// being read), which also keeps a skipped page from retro-firing
+// while the user sits on it. Chrome/Firefox keep their working
+// event triggers and get no periodic wake.
+const AUTO_WATCH_ALARM = 'ct-auto-watch';
+const AUTO_WATCH_URL_KEY = 'ct-auto-watch-url';
+function isVivaldi() {
+  try { return /Vivaldi\//.test(navigator.userAgent || ''); } catch { return false; }
+}
+async function syncAutoWatchAlarm() {
+  try {
+    if (!chrome.alarms) return;
+    const settings = await getSettings().catch(() => null);
+    const want = !!(settings && isVivaldi() && settings.autoTranslateOnLoad && settings.extensionEnabled !== false);
+    if (want) {
+      // 0.5 min is the MV3 minimum alarm period — the fastest
+      // worker-internal tick the platform allows, not a tuned value.
+      await chrome.alarms.create(AUTO_WATCH_ALARM, { periodInMinutes: 0.5 });
+    } else {
+      await chrome.alarms.clear(AUTO_WATCH_ALARM);
+    }
+  } catch {}
+}
+async function autoWatchCheck() {
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => [null]);
+    if (!tab || tab.id == null || !/^https?:\/\//.test(tab.url || '')) return;
+    const settings = await getSettings().catch(() => null);
+    if (!settings || !settings.autoTranslateOnLoad || settings.extensionEnabled === false) return;
+    const host = hostOf(tab.url);
+    if (!host || (!settings.allowAllSites && !isSiteAllowed(host, settings.siteWhitelist || []))) return;
+    const cur = tab.url.split('#')[0];
+    const got = await chrome.storage.local.get(AUTO_WATCH_URL_KEY).catch(() => ({}));
+    if (got[AUTO_WATCH_URL_KEY] === cur) return; // same page as last check: not a new arrival
+    await chrome.storage.local.set({ [AUTO_WATCH_URL_KEY]: cur }).catch(() => {});
+    const live = await askLiveUrl(tab.id);
+    // The user may have moved on while we asked; only fire for the
+    // tab still showing.
+    const [now] = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => [null]);
+    if (!now || now.id !== tab.id) return;
+    maybeAutoStart(tab.id, { ...tab, url: live || cur }, 'alarm-check', true);
+  } catch {}
+}
+
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   // A new document is loading (refresh or navigation): the old auto-fire
   // record is stale. Without this, a refresh within 2 min of a successful
@@ -7221,6 +7279,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'local' && changes.settings) {
     refreshContextMenu().catch(() => {});
     try { syncAutoStartRegistrations(); } catch {}
+    try { syncAutoWatchAlarm(); } catch {}
     // 2.4.30 (A-D6): the Distil test model downloads lazily the first
     // time the test is enabled — it is not part of install/run
     // downloads, so enabling it must start the fetch.
