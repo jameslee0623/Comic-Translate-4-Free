@@ -7110,8 +7110,15 @@ async function fallbackCaptureViaTab(origTabId, imageUrl, quiet) {
 }
 if (chrome.contextMenus && chrome.contextMenus.onClicked) {
   chrome.contextMenus.onClicked.addListener((info, tab) => {
-    if (!info || info.menuItemId !== CTX_MENU_ID) return;
-    if (!tab || tab.id == null || !info.srcUrl) return;
+    // 2.4.48: log every delivered click and every bail. Vivaldi Android
+    // never delivers this tap at all (known since 2.4.3 — that is why
+    // the long-press pill exists), and the 2.4.47 log proved it again:
+    // zero menu lines while James tapped the item. If a browser ever
+    // does deliver the click and it dies here, the log must name the
+    // guard that ate it instead of leaving another silent screen.
+    diagPush('Menu send: click received (item ' + String(info && info.menuItemId) + ', srcUrl ' + (info && info.srcUrl ? 'yes' : 'no') + ', tab ' + (tab && tab.id != null ? tab.id : 'none') + ')');
+    if (!info || info.menuItemId !== CTX_MENU_ID) { diagPush('Menu send: ignored — not our menu item'); return; }
+    if (!tab || tab.id == null || !info.srcUrl) { diagPush('Menu send: ignored — no tab or no image URL in the click'); return; }
     // Prefer the long-press real URL when it is recent: the browser's
     // info.srcUrl is the placeholder on lazy-loaded pages, so sending
     // that would translate nothing. A long-press within the last 60s on
