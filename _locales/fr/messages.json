@@ -387,7 +387,7 @@
     "message": "Limite de traduction automatique gratuite atteinte"
   },
   "support_modal_text": {
-    "message": "Vous avez utilisé 40 images gratuites aujourd'hui. Passez à Pro pour la traduction automatique et la pré-traduction illimitées. La traduction manuelle reste GRATUITE."
+    "message": "Vous avez utilisé 40 images gratuites aujourd'hui. Passez à Pro pour la traduction automatique et la pré-traduction illimitées. \nLa traduction manuelle reste GRATUITE."
   },
   "support_hint": {
     "message": "Traduisez mangas et bandes dessinées dans votre navigateur."
