@@ -1093,6 +1093,15 @@
   // 2.4.30 (A1): when a uid is given, try it first — element identity
   // survives a src change (lazy-load swap, CDN host rotation), which is
   // exactly when the URL lookup fails.
+  // 2.4.47: a manual send must never land on a hidden copy. When the
+  // uid is missing or its element is gone, URL matching used to take
+  // the FIRST element with that URL — on a page holding a hidden copy
+  // of the same picture (preload / off-screen) the translation landed
+  // there and the screen never changed, while the run said "done"
+  // (James, Vivaldi). Among URL matches, take the one with the largest
+  // displayed area: the picture on screen. A hidden copy has zero
+  // area. The reply says how it matched, so the worker logs it and a
+  // pasted log shows which path ran.
   function findImageBySrc(srcUrl, uid) {
     if (uid) {
       const byUid = imgElByUid(uid);
@@ -1106,16 +1115,23 @@
           w: Math.round(byUid.getBoundingClientRect().width), h: Math.round(byUid.getBoundingClientRect().height),
           nw: byUid.naturalWidth || 0, nh: byUid.naturalHeight || 0,
           translated: wasTranslated,
+          match: 'uid',
         };
       }
     }
     if (!srcUrl) return null;
     const imgs = allImages().filter(im => im.isConnected);
-    let im = imgs.find(im => realSrc(im) === srcUrl || im.dataset.ctOriginal === srcUrl);
-    if (!im) {
-      const liveMatches = imgs.filter(im => (im.currentSrc || im.src || '') === srcUrl);
-      if (liveMatches.length === 1) im = liveMatches[0];
-    }
+    const pickVisible = (cands) => {
+      let best = null, bestArea = -1;
+      for (const im of cands) {
+        let area = 0;
+        try { const r = im.getBoundingClientRect(); area = Math.max(0, r.width) * Math.max(0, r.height); } catch {}
+        if (area > bestArea) { bestArea = area; best = im; }
+      }
+      return best;
+    };
+    let im = pickVisible(imgs.filter(im => realSrc(im) === srcUrl || im.dataset.ctOriginal === srcUrl));
+    if (!im) im = pickVisible(imgs.filter(im => (im.currentSrc || im.src || '') === srcUrl));
     if (!im) return null;
     const cur = realSrc(im);
     // Live src, not realSrc(), for the data: test — see findMainImage.
@@ -1127,6 +1143,7 @@
       w: Math.round(im.getBoundingClientRect().width), h: Math.round(im.getBoundingClientRect().height),
       nw: im.naturalWidth || 0, nh: im.naturalHeight || 0,
       translated: wasTranslated,
+      match: 'url',
     };
   }
 

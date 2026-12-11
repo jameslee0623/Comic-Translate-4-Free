@@ -1159,6 +1159,12 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
     if (!info || !info.src) {
       throw new Error('could not find that image on the page anymore — it may have been removed or the page reloaded');
     }
+    // 2.4.47: log how the picture was matched. "by URL" on a menu tap
+    // means the pressed picture's uid never reached the page (or its
+    // element was gone) — the run then translated the visible copy
+    // with that URL. A pasted log must show which path ran; the old
+    // silent fallback is what let "run done, screen unchanged" hide.
+    if (!opts.quiet) diagPush('Manual send: picture matched by ' + (info.match === 'uid' ? 'the pressed picture (uid)' : 'URL (visible copy)') + (manualUid && info.match !== 'uid' ? ' — the uid did not match any element' : ''));
     return { images: [info], skipped: [], ignored: 0 };
   }
   let list = [], total = 0;
@@ -7109,6 +7115,11 @@ if (chrome.contextMenus && chrome.contextMenus.onClicked) {
       const lp = lastLongPressSrc.get(tab.id);
       if (lp && lp.srcUrl && Date.now() - lp.at < 60000) { srcUrl = lp.srcUrl; lpUid = lp.uid; }
     } catch {}
+    // 2.4.47: name the fallback in the log. No fresh long-press (never
+    // pressed, or pressed over 60s ago) means the menu send has no uid
+    // and matches by URL — a pasted log must show that, not leave it
+    // to be guessed from a screen that never changed.
+    if (!lpUid) diagPush('Menu send: no fresh long-press on this tab, matching by URL (no uid)');
     // Return the promise so the worker stays alive for the run.
     // 2.4.31: pass the tab URL the menu event already carries —
     // handleTranslateImage must not depend on tabs.get for it.
