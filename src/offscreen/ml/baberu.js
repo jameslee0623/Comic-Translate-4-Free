@@ -2052,8 +2052,15 @@ export class BaberuOCR {
           // never remove it. The x-split parent-seam case needs a better
           // seam measure — a separate design item, not this fix.
           if (depth === 0) {
+            // (Re-audit LOW 2) Bail before the extra decode if the run was
+            // cancelled while the second half decoded.
+            if (shouldAbort && shouldAbort()) throw new Error('cancelled');
             const single = await this._decode(rgba, w, h, shouldAbort);
-            const singleOk = single.text.length > 0 && single.stopped === 'eos'
+            // (Re-audit LOW 1) A whitespace-only single must not be
+            // accepted: overlapNorm never trims, so a ' ' single scores
+            // containment 1 against the ' '-joined halves and would
+            // replace the halves' text with a space.
+            const singleOk = single.text.trim().length > 0 && single.stopped === 'eos'
               && single.nTok < CEILING_TOKENS && !hasRepeatLoop(single.text)
               && shingleContainment(single.text, firstHalf + ' ' + secondHalf) >= PRESERVE_MIN;
             if (singleOk) {
