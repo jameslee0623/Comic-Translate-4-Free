@@ -594,7 +594,17 @@ async function syncAutoStartRegistrations() {
       }
     }
     try { await sc.unregisterContentScripts({ ids: [AUTO_START_SCRIPT_ID] }); } catch {}
-    if (!matches.length) return;
+    if (!matches.length) {
+      // 2.4.48: sites are configured but no host grant backs them —
+      // the auto-start script is then on NO page and every content
+      // trigger is dead, with no trace (the 2.4.47 log's shape).
+      // Name it once; the timestamp separates a fresh-install
+      // transient from a standing break.
+      if (settings.allowAllSites || (settings.siteWhitelist || []).some(Boolean)) {
+        diagPushOnce('Content-script registration: no matches — host grant missing, auto-start script is on no page').catch(() => {});
+      }
+      return;
+    }
     // Paths are extension-root-relative for registerContentScripts (unlike
     // executeScript on Firefox, which resolves relative to the calling
     // page — hence the two CONTENT_SCRIPT_FILES variants).
@@ -6253,6 +6263,56 @@ chrome.runtime.onInstalled.addListener(details => {
   }).catch(() => {});
 });
 
+// 2.4.48: ask the page for its live URL, injecting the content script
+// first when nobody answers. The 2.4.47 log showed the registered
+// script absent from navigated pages on Vivaldi (no load-visible, no
+// poll, ct/get-url unanswered) — a blind retry of the ask cannot fix
+// an absent script, but injecting it can: the run needs it on the page
+// anyway, and executeScript only lands where the user granted host
+// access. Bounded so a tab switch never stalls on a hung injection;
+// failure returns null and the caller falls back to the tab URL.
+async function askLiveUrl(tabId) {
+  const ask = () => withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/get-url' }), 400, 'live url');
+  try {
+    const r = await ask();
+    if (r && r.url) return r.url;
+  } catch {}
+  try {
+    await withTimeout(chrome.scripting.executeScript({ target: { tabId }, files: CONTENT_SCRIPT_FILES }), 1500, 'content script injection');
+    const r = await ask();
+    if (r && r.url) return r.url;
+  } catch {}
+  return null;
+}
+
+// 2.4.48: navigation trigger. On Vivaldi the two existing fresh-load
+// paths both miss: tabs.onUpdated 'complete' can be lost while the
+// worker sleeps (2.3.15), and the registered content script is not on
+// the navigated page to send load-visible (2.4.47 log: no content
+// message for any navigated page; only tab switches started runs).
+// The url-change event is a different signal from 'complete': when the
+// active tab navigates to an allowed site, ask the page for its live
+// URL until it shows the navigation target — the event can land
+// before the new document commits, and gates/dedupe must never run on
+// the previous page — then fire the same maybeAutoStart. Bounded:
+// if the live URL never matches, tab-activated and the alarm watch
+// still cover the page, and the give-up names itself in the log.
+async function firePageNav(tabId, navUrl) {
+  const want = String(navUrl || '').split('#')[0];
+  if (!want) return;
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    const live = await askLiveUrl(tabId);
+    if (live && live.split('#')[0] === want) {
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      if (tab && tab.active) maybeAutoStart(tabId, { ...tab, url: live }, 'page-nav', true);
+      return;
+    }
+    await new Promise(r => setTimeout(r, 300));
+  }
+  diagPush('Auto-translate: navigation trigger gave up — page never showed the new URL: ' + want.slice(0, 120));
+}
+
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   // A new document is loading (refresh or navigation): the old auto-fire
   // record is stale. Without this, a refresh within 2 min of a successful
@@ -6278,6 +6338,20 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
       }
       lastTabUrl.set(tabId, newUrl);
       saveLastTabUrl();
+    }
+  } catch {}
+  // 2.4.48: navigation trigger (see firePageNav). Only the active tab,
+  // only allowed sites — a background pre-load must not start a run,
+  // and disallowed sites stay out of the log.
+  try {
+    if (changeInfo && changeInfo.url && tab && tab.active && /^https?:\/\//.test(changeInfo.url)) {
+      const navUrl = changeInfo.url;
+      getSettings().then((settings) => {
+        const host = hostOf(navUrl);
+        if (!host || (!settings.allowAllSites && !isSiteAllowed(host, settings.siteWhitelist || []))) return;
+        diagPush('Auto-translate: navigation seen (url-change): ' + navUrl.slice(0, 120));
+        firePageNav(tabId, navUrl);
+      }).catch(() => {});
     }
   } catch {}
   // 2.4.31 (R2, audit): restore the worker 'complete' -> 'page-load'
@@ -6319,22 +6393,14 @@ chrome.tabs.onActivated.addListener((activeInfo) => {
     // to the tab URL, exactly as before.
     const fire = (tab) => {
       if (!tab) return;
-      const go = (url) => maybeAutoStart(tab.id, url && url !== tab.url ? { ...tab, url } : tab, 'tab-activated', true);
-      const ask = () => withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/get-url' }), 400, 'live url');
-      ask().then((r) => go(r && r.url)).catch(() => {
-        // 2.4.47: one retry before falling back. The page can be slow
-        // to answer right after a switch (renderer thawing, document
-        // mid-navigation with no content script yet), and the page's
-        // own triggers cannot rescue a stale-URL skip — they already
-        // fired for this URL at load. A silent fallback to the stale
-        // tab URL is exactly the bug, so the fallback names itself in
-        // the log too.
-        setTimeout(() => {
-          ask().then((r) => go(r && r.url)).catch(() => {
-            diagPush('Auto-translate: page did not answer the live-URL ask, using the tab URL: tab ' + tabId);
-            go(null);
-          });
-        }, 500);
+      // 2.4.48: askLiveUrl injects the content script when nobody
+      // answers, then asks again — the 2.4.47 blind retry could not
+      // fix an absent script, and the fallback to a possibly stale
+      // tab URL then died silently at the host gate. The fallback
+      // still names itself in the log when even injection fails.
+      askLiveUrl(tabId).then((url) => {
+        if (!url) diagPush('Auto-translate: page did not answer the live-URL ask, using the tab URL: tab ' + tabId);
+        maybeAutoStart(tab.id, url && url !== tab.url ? { ...tab, url } : tab, 'tab-activated', true);
       });
     };
     chrome.tabs.get(tabId).then((tab) => {
@@ -6449,7 +6515,14 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
       const srcTag = ' (' + source + ')';
       const settings = await getSettings();
       const host = hostOf(tab.url || '');
-      if (!host || (!settings.allowAllSites && !isSiteAllowed(host, settings.siteWhitelist || []))) return { skipped: 'host' };
+      if (!host || (!settings.allowAllSites && !isSiteAllowed(host, settings.siteWhitelist || []))) {
+        // 2.4.48: name the skip for real pages. This silent bail hid
+        // the 2.4.47 failure: tab switches fell back to a stale tab
+        // URL, died here, and the log showed nothing. chrome:// and
+        // extension pages stay silent (they would flood the log).
+        if (/^https?:\/\//.test(tab.url || '')) diagPush('Auto-translate skipped — site not allowed: ' + (tab.url || '').slice(0, 120) + srcTag);
+        return { skipped: 'host' };
+      }
       // Inject the content script on page load for allowed sites, even
       // when auto-translate is off: it carries the anti-right-click
       // override, so it must be on the page BEFORE the user right-clicks
