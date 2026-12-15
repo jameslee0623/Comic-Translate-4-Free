@@ -28,7 +28,7 @@ mkdir -p "$DIST"
 python3 - <<'EOF'
 import json, glob, sys
 locales = sorted(glob.glob('_locales/*/messages.json'))
-assert len(locales) == 17, f'expected 17 locales, found {len(locales)}'
+assert len(locales) == 22, f'expected 22 locales, found {len(locales)}'
 base = set(json.load(open(locales[0])).keys())
 ok = True
 for loc in locales[1:]:
@@ -40,7 +40,7 @@ for loc in locales[1:]:
         print(f'DRIFT {loc}: missing={sorted(missing)[:5]} extra={sorted(extra)[:5]}')
 if not ok:
     sys.exit(1)
-print(f'locales OK: 17 locales, {len(base)} keys each')
+print(f'locales OK: 22 locales, {len(base)} keys each')
 EOF
 
 build_one() {
