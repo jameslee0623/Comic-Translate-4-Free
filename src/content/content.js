@@ -3,7 +3,28 @@
 // Classic script (no modules) — everything lives in this file.
 (function () {
   if (window.__ctContentLoaded) return;
-  window.__ctContentLoaded = true;
+  // The loaded flag is set at the END of this IIFE, not here: setting
+  // it before any setup succeeds meant a synchronous throw during
+  // listener registration (e.g. chrome.runtime gone after an update)
+  // left the page flagged loaded with partial/no handlers, and
+  // re-injection was a no-op until reload. A retry after a partial
+  // setup can duplicate the cheap listeners (contextmenu, click);
+  // those handlers are idempotent (hide-then-show, fire-and-forget),
+  // and the worker dedupes a duplicate auto-start — a recoverable
+  // page beats a permanently dead one.
+  // Set when a send proves the extension context is invalidated
+  // (extension updated/reloaded under this page): this orphaned
+  // script can never reach the worker again, so auto-start stops
+  // retrying and the long-press pill becomes a reload prompt
+  // instead of a dead-tap loop.
+  let ctContextDead = false;
+  // Outcome of the latest run the worker reported to this tab
+  // ('done' / 'error' / 'cancelled' / null = none or still running).
+  // The bfcache-restore trigger reads it: a restored page whose run
+  // failed (or never reported) re-fires auto-start; a successful
+  // run's translated DOM is preserved by bfcache and needs nothing.
+  let ctLastRunOutcome = null;
+  let ctLatestRunActive = false;
 
   // 2.3.15/1.7.15: Vivaldi auto-translate trigger. This script is
   // registered for allowed sites (see syncAutoStartRegistrations in the
@@ -28,18 +49,122 @@
     let autoStartInFlight = false;
     let autoStartGen = 0;
     // 2.4.27: which trigger fired this page (load-visible /
-    // visibilitychange / prerenderingchange / poll /
-    // url-change). One fire per URL generation — the first event to
-    // fire wins, the rest are ignored. The reason travels in the
-    // AUTO_START message so the worker log shows which event fired.
+    // visibilitychange / prerenderingchange / poll / pageshow /
+    // url-change:<source> / state-change / slow-recheck). One fire
+    // per URL generation — the first event to fire wins, the rest
+    // are ignored. The reason travels in the AUTO_START message so
+    // the worker log shows which event fired: the receipt line and
+    // every gate line carry it as content:<reason>, so a same-
+    // document flip that only the Navigation API can see logs
+    // content:url-change:navigation-api — that line is the proof
+    // currententrychange fires in this isolated world (re-audit
+    // L9). No extra diag line: it rides the existing ones, once
+    // per generation, so it cannot spam.
     let autoStartFiredReason = null;
+    // Last worker skip (time + reason): the poll spaces its re-fires
+    // after a skip instead of re-asking every 2s (each re-ask logs a
+    // worker dedupe/skip line — seen flooding James's 2.4.47 log).
+    // Only a host skip is terminal for this page generation (the
+    // host cannot change inside one document). Limit / disabled /
+    // off are SOFT skips (re-audit M5): all three change while the
+    // user sits on the page — midnight rollover or a Pro purchase,
+    // the master switch or auto toggle flipped in the popup — with
+    // no navigation and no visibilitychange, so something must
+    // re-trigger: a storage-change listener (exact, immediate) plus
+    // a bounded slow re-check timer (backstop). A URL change resets
+    // both.
+    let autoStartLastSkipAt = 0;
+    let autoStartPollTerminal = false;
+    let autoStartSoftSkip = null; // 'limit' | 'disabled' | 'off' | null
+    let autoStartSlowTimer = null;
+    // Slow re-check spacing. The exact triggers are primary: the
+    // storage listener fires the moment the popup flips a switch or
+    // Pro activates, and a limit skip also arms the timer for just
+    // after local midnight (the usage date rolls over then). This
+    // interval is only the backstop for a missed storage event, so
+    // it trades worst-case extra delay (5 min sitting on the page)
+    // against diag spam: each re-ask logs one worker skip line, so
+    // 5 min bounds that to 12 lines/hour where the poll's 30s skip
+    // spacing would log 120/hour. It is also longer than the
+    // worker's 120s same-page dedupe window, so a backstop re-ask
+    // never lands inside the dedupe window of the ask before it.
+    const AUTO_START_SLOW_RECHECK_MS = 5 * 60 * 1000;
+    function clearAutoStartSlowTimer() {
+      if (autoStartSlowTimer) { clearTimeout(autoStartSlowTimer); autoStartSlowTimer = null; }
+    }
+    // One timer at a time (re-arming replaces it), generation-
+    // guarded so a navigation retires it instead of resurrecting
+    // the old page's trigger on the new one.
+    function scheduleAutoStartSlowRecheck() {
+      clearAutoStartSlowTimer();
+      if (!autoStartSoftSkip || autoStartAcked || ctContextDead || autoStartPollTerminal) return;
+      const gen = autoStartGen;
+      let delay = AUTO_START_SLOW_RECHECK_MS;
+      if (autoStartSoftSkip === 'limit') {
+        // The free quota is per local calendar day (pro.js dateStr),
+        // so the exact moment a limit skip can clear by itself is
+        // local midnight; +1s puts the re-ask on the new date even
+        // with timer/clock rounding. The backstop cap still applies
+        // when midnight is far away (it also covers a fail-closed
+        // usage read recovering, which has no midnight moment).
+        const now = new Date();
+        const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+        delay = Math.min(delay, (midnight - now) + 1000);
+      }
+      autoStartSlowTimer = setTimeout(() => {
+        autoStartSlowTimer = null;
+        if (gen !== autoStartGen || autoStartAcked || ctContextDead ||
+            autoStartPollTerminal || !autoStartSoftSkip) return;
+        // Hidden: do not burn the re-ask on an 'inactive' skip —
+        // visibilitychange fires on return. In flight: the answer
+        // to that send re-arms or clears this timer. Either way
+        // stay armed instead of firing a duplicate.
+        if (document.visibilityState !== 'visible' || autoStartInFlight || autoStartFiredReason) {
+          scheduleAutoStartSlowRecheck();
+          return;
+        }
+        fireAutoStart('slow-recheck');
+      }, delay);
+    }
+    let autoStartMarkedGen = -1;
+    // Route-like fragment: hash-routed readers put the page/chapter
+    // in the fragment (#page=3, #/chapter/5, #12). An anchor jump
+    // (#comments, #fn3) is the same page and must not re-trigger —
+    // that is why the hash was stripped wholesale before, at the
+    // cost of hash-routed readers never triggering at all. Only a
+    // fragment that carries a route (a slash path, a key=value with
+    // a number, a page/chapter word with a number, or a bare
+    // number) counts as a different page.
+    function routeHashOf(href) {
+      const i = String(href || '').indexOf('#');
+      if (i < 0) return '';
+      const h = String(href).slice(i + 1);
+      if (!h) return '';
+      if (h.includes('/') || /^\d+$/.test(h) ||
+          /^[a-z_-]+=\d+/i.test(h) ||
+          /^(page|chapter|ch|episode|ep|p)[-_/=]?\d+/i.test(h)) return '#' + h;
+      return '';
+    }
+    // The URL identity auto-start gates/dedupes on: hash-stripped,
+    // except a route-like fragment stays — it IS the page identity
+    // on a hash-routed reader, and stripping it made every page
+    // flip dedupe as "same page" in the worker.
+    function autoStartUrl() {
+      return location.href.split('#')[0] + routeHashOf(location.href);
+    }
     // Diagnostic marker (2.4.27): the content script records its
     // trigger attempt in storage, so even if the message never
     // reaches the worker, the attempt is visible. Written once per
-    // URL generation, on the first trigger event.
+    // URL generation, on the first trigger event — re-fires after a
+    // skip used to rewrite it every time (storage churn, and with
+    // several tabs racing the marker attributed the trigger to
+    // whichever tab wrote last; once-per-generation bounds that,
+    // the cross-tab race itself is inherent to a single marker).
     function markAutoStartAttempt(reason) {
+      if (autoStartMarkedGen === autoStartGen) return;
+      autoStartMarkedGen = autoStartGen;
       try {
-        chrome.storage.local.set({ 'ct-last-autostart-trigger': { url: location.href.split('#')[0], at: Date.now(), reason } }).catch(() => {});
+        chrome.storage.local.set({ 'ct-last-autostart-trigger': { url: autoStartUrl(), at: Date.now(), reason } }).catch(() => {});
       } catch {}
     }
     function sendAutoStart(reason) {
@@ -70,7 +195,7 @@
           // actually started and only the reply was lost: the worker
           // dedupes the re-fire ('dedupe' within 2 min, then 'live-own'
           // while the run is live), and that skip re-arms again.
-          else { autoStartInFlight = false; autoStartFiredReason = null; }
+          else { autoStartInFlight = false; autoStartFiredReason = null; scheduleAutoStartSlowRecheck(); }
         }, ACK_TIMEOUT_MS);
         try {
           // 2.4.46: carry the live page URL — sender.tab.url can still
@@ -78,16 +203,52 @@
           // Vivaldi (tab-activated saw /32/ while the page was the
           // gallery overview), and the worker must gate and dedupe on
           // the page that is actually showing.
-          chrome.runtime.sendMessage({ type: 'ct/auto-start', reason, url: location.href.split('#')[0] }, (resp) => {
+          chrome.runtime.sendMessage({ type: 'ct/auto-start', reason, url: autoStartUrl() }, (resp) => {
             if (settled) return;
             settled = true;
             clearTimeout(timer);
-            void chrome.runtime.lastError;
+            const sendErr = chrome.runtime.lastError;
             if (gen !== autoStartGen) return;
-            if (resp && resp.ok) {
+            if (sendErr && /extension context invalidated/i.test(sendErr.message || '')) {
+              // Orphaned by an extension update: no retry can ever
+              // land. Stop the poll and the re-arm cycle for good;
+              // the long-press pill offers a page reload instead.
+              ctContextDead = true;
+              autoStartInFlight = false;
+              autoStartPollTerminal = true;
+              autoStartSoftSkip = null;
+              clearAutoStartSlowTimer();
+            } else if (resp && resp.ok) {
               autoStartAcked = true;
               autoStartInFlight = false;
+              autoStartSoftSkip = null;
+              clearAutoStartSlowTimer();
             } else if (resp && resp.skipped) {
+              autoStartLastSkipAt = Date.now();
+              // Host is the only terminal skip: the host cannot
+              // change inside one document, so re-asking only logs
+              // the same line again. Limit/disabled/off are soft
+              // (M5): arm the slow re-check and let the storage
+              // listener fire sooner if the state flips. Dedupe /
+              // live-own mean this page is already handled — clear
+              // the soft state so the slow timer cannot resurrect
+              // a finished page after the worker's 2-min dedupe
+              // window expires. Any other skip (other-tab,
+              // inactive) keeps a pending soft state armed: this
+              // page still has not started.
+              if (resp.reason === 'host') {
+                autoStartPollTerminal = true;
+                autoStartSoftSkip = null;
+                clearAutoStartSlowTimer();
+              } else if (['disabled', 'off', 'limit'].includes(resp.reason)) {
+                autoStartSoftSkip = resp.reason;
+                scheduleAutoStartSlowRecheck();
+              } else if (resp.reason === 'dedupe' || resp.reason === 'live-own') {
+                autoStartSoftSkip = null;
+                clearAutoStartSlowTimer();
+              } else if (autoStartSoftSkip) {
+                scheduleAutoStartSlowRecheck();
+              }
               // 2.4.30 (D3): the worker received the trigger but skipped
               // the run (dedupe, live run, other tab, limit). That is a
               // terminal answer for this trigger — do not burn the retry
@@ -103,16 +264,23 @@
               // missing) is a lost message, not a terminal answer.
               autoStartInFlight = false;
               autoStartFiredReason = null;
+              scheduleAutoStartSlowRecheck();
             }
           });
         } catch (e) {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
-          if (attempt < MAX_ATTEMPTS) setTimeout(tryOnce, RETRY_DELAY_MS);
+          if (/extension context invalidated/i.test(String((e && e.message) || ''))) {
+            ctContextDead = true;
+            autoStartPollTerminal = true;
+            autoStartSoftSkip = null;
+            clearAutoStartSlowTimer();
+            autoStartInFlight = false;
+          } else if (attempt < MAX_ATTEMPTS) setTimeout(tryOnce, RETRY_DELAY_MS);
           // 2.4.33 (C1): sendMessage threw — re-arm, same as the other
           // give-up paths, so the poll can fire a fresh send.
-          else { autoStartInFlight = false; autoStartFiredReason = null; }
+          else { autoStartInFlight = false; autoStartFiredReason = null; scheduleAutoStartSlowRecheck(); }
         }
       }
       tryOnce();
@@ -121,11 +289,48 @@
     // fires first. Records the reason in storage (diagnostic) and
     // sends with the ack+retry loop.
     function fireAutoStart(reason) {
+      if (ctContextDead) return;
       if (autoStartFiredReason) return;
       autoStartFiredReason = reason;
       markAutoStartAttempt(reason);
       sendAutoStart(reason);
     }
+    // M5: exact re-trigger for soft skips. The popup writes
+    // 'settings' when the master switch / auto toggle flips and
+    // when Pro activates; the usage record's date changes when a
+    // new day's first count lands. Only an ENABLING transition
+    // while a soft skip is pending fires — unrelated settings
+    // writes (proLastCheck, language, this script's own trigger
+    // marker) are filtered by key + old/new value, so this cannot
+    // spam. Hidden page: stay armed, visibilitychange fires on
+    // return instead of burning an 'inactive' skip. If a send is
+    // already in flight the latch absorbs this fire and the slow
+    // timer (still armed) picks the change up within its spacing.
+    try {
+      if (chrome.storage && chrome.storage.onChanged &&
+          typeof chrome.storage.onChanged.addListener === 'function') {
+        chrome.storage.onChanged.addListener((changes, area) => {
+          if (area !== 'local' || !changes || ctContextDead || autoStartAcked ||
+              autoStartPollTerminal || !autoStartSoftSkip) return;
+          let enabling = false;
+          const st = changes.settings;
+          if (st) {
+            const o = st.oldValue || {}, n = st.newValue || {};
+            enabling = (o.extensionEnabled === false && n.extensionEnabled !== false) ||
+              (o.autoTranslateOnLoad === false && n.autoTranslateOnLoad === true) ||
+              (!o.proActive && !!n.proActive);
+          }
+          const usage = changes['ct-pro-usage'];
+          if (!enabling && usage) {
+            const o = usage.oldValue || {}, n = usage.newValue || {};
+            enabling = !!n.date && o.date !== n.date;
+          }
+          if (!enabling) return;
+          if (document.visibilityState !== 'visible') return;
+          fireAutoStart('state-change');
+        });
+      }
+    } catch {}
     // 2.4.31 regression fix: 2.4.30 removed the activation backstops
     // (visibilitychange / poll) because the .28 log never showed them
     // firing — but they never fired because the primary triggers won
@@ -150,21 +355,29 @@
     // is skipped as "tab not active", and no trigger ever fires when
     // the user opens it (no reload, no 'complete', no fresh injection,
     // no URL change — the URL was already the new one at pre-load).
+    // Armed unconditionally, not only when hidden at load: a page
+    // visible at load that gets a skip (other-tab, limit) re-arms
+    // the latch, and after the poll dies switching away and back
+    // must still produce a trigger. The prerender branch had the
+    // same hole after its one-shot was consumed by a skip. The
+    // first-event-wins latch already prevents duplicate sends.
+    // 2.4.32 (T1-4): NO {once:true} here. A one-shot listener is
+    // consumed by a wasted fire: switch -> worker skips (e.g.
+    // other-tab) -> content re-arms, but the listener is gone and
+    // nothing ever fires again for this page. The first-event-wins
+    // dedupe (autoStartFiredReason) already prevents duplicate
+    // sends, so a persistent listener is safe: after an ack it
+    // early-returns, after a skip it re-fires on the next switch.
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') fireAutoStart('visibilitychange');
+    });
     if (document.prerendering) {
+      // prerenderingchange keeps {once:true}: it fires once per
+      // document by nature, and the poll covers its re-fire.
       document.addEventListener('prerenderingchange', () => { fireAutoStart('prerenderingchange'); }, { once: true });
     } else if (document.visibilityState === 'hidden') {
-      // 2.4.32 (T1-4): NO {once:true} here. A one-shot listener is
-      // consumed by a wasted fire: switch -> worker skips (e.g.
-      // other-tab) -> content re-arms, but the listener is gone and
-      // nothing ever fires again for this page. The first-event-wins
-      // dedupe (autoStartFiredReason) already prevents duplicate
-      // sends, so a persistent listener is safe: after an ack it
-      // early-returns, after a skip it re-fires on the next switch.
-      // prerenderingchange above keeps {once:true}: it fires once per
-      // document by nature, and the poll (T1-3) covers its re-fire.
-      document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible') fireAutoStart('visibilitychange');
-      });
+      // Pre-loaded in a background tab: wait for the switch
+      // (visibilitychange above / poll below).
     } else {
       fireAutoStart('load-visible');
     }
@@ -178,8 +391,28 @@
     // script does not re-run (__ctContentLoaded guard), there is no
     // reload, and the tab does not change, so no onUpdated 'complete'
     // and no onActivated ever fire.
-    window.addEventListener('pageshow', () => {
-      if (document.visibilityState === 'visible') fireAutoStart('pageshow');
+    window.addEventListener('pageshow', (e) => {
+      if (document.visibilityState !== 'visible') return;
+      // bfcache restore (persisted): the ack latch survived in the
+      // frozen page. If the run this page acked actually finished,
+      // bfcache preserved the translated DOM — nothing to do. If
+      // it failed / was cancelled / never reported (worker died),
+      // the restored page shows the untranslated original and no
+      // other trigger will ever fire for it: reset the latch and
+      // re-trigger. The worker dedupes if it turns out a run for
+      // this page is already live.
+      if (e && e.persisted && autoStartAcked && ctLastRunOutcome !== 'done') {
+        autoStartAcked = false;
+        autoStartInFlight = false;
+        autoStartFiredReason = null;
+        autoStartLastSkipAt = 0;
+        autoStartPollTerminal = false;
+        autoStartSoftSkip = null;
+        clearAutoStartSlowTimer();
+        autoStartGen++;
+        startAutoStartPoll();
+      }
+      fireAutoStart('pageshow');
     });
     // Visibility poll backstop (2.4.27, extended 2.4.28, restored
     // 2.4.31): if NO event fires at all on Vivaldi — no
@@ -198,48 +431,124 @@
     // gone). Keeping the poll alive cannot double-send: fireAutoStart
     // early-returns while a reason is set, so a tick during an
     // in-flight send is a no-op.
-    (function () {
+    // Restartable: a same-document navigation (or bfcache restore)
+    // hours into a long-lived SPA document gets a fresh 120s poll —
+    // the old one-shot poll died 2 minutes after load, so a skipped
+    // url-change trigger had no retry path for the document's life.
+    // One interval at a time; restarting replaces it.
+    let autoStartPollIv = null;
+    function startAutoStartPoll() {
+      if (autoStartPollIv) { clearInterval(autoStartPollIv); autoStartPollIv = null; }
       let checks = 0;
       const POLL_MAX = 60;
       const POLL_MS = 2000;
+      // After a worker skip, wait before re-asking: the worker's
+      // same-page dedupe window is 120s, so re-asking every 2s only
+      // logs the same skip line ~60 times (the 2.4.47 log flood).
+      // 30s = a quarter of that window: at most 4 re-asks per poll
+      // life, and a dedupe that clears early (failed run releases
+      // it) is still picked up within half a minute. Event
+      // triggers (visibilitychange, url-change) bypass this spacing
+      // — they mean something actually changed.
+      const SKIP_RETRY_MS = 30000;
       const iv = setInterval(() => {
         if (autoStartAcked) { clearInterval(iv); return; }
+        if (ctContextDead || autoStartPollTerminal) { clearInterval(iv); return; }
         checks++;
         if (checks > POLL_MAX) { clearInterval(iv); return; }
-        if (document.visibilityState === 'visible') fireAutoStart('poll');
+        // Soft skip pending: the storage listener + slow timer own
+        // the re-trigger. Poll re-asks at 30s spacing would only
+        // log the same skip line; the poll still spends its bounded
+        // life here and dies on schedule, the slow timer outlives it.
+        if (autoStartSoftSkip) return;
+        if (document.visibilityState !== 'visible') return;
+        if (autoStartLastSkipAt && Date.now() - autoStartLastSkipAt < SKIP_RETRY_MS) return;
+        fireAutoStart('poll');
       }, POLL_MS);
-    })();
+      autoStartPollIv = iv;
+    }
+    startAutoStartPoll();
     // Same-document URL change (reader "next" via history.pushState):
     // the URL changes but the document never reloads, so there is no
     // tabs.onUpdated 'complete' and no fresh content-script injection.
     // On Vivaldi Android that means auto-translate never starts for
     // the new page. Watch for URL changes and re-send AUTO_START.
-    // Only the path matters (a hash change is the same page).
-    let lastUrl = location.href.split('#')[0];
-    const onUrlChange = () => {
+    // The path/query matter; a fragment matters only when it is
+    // route-like (routeHashOf — hash-routed readers), an anchor
+    // jump is the same page.
+    // NOTE: wrapping history.pushState/replaceState here was dead
+    // code — content scripts run in an isolated world with their
+    // own history binding, so the page's calls never hit the wrap.
+    // The Navigation API's currententrychange is a document event
+    // and fires in the isolated world for the page's same-document
+    // navigations (pushState, replaceState, hash, traversal) where
+    // the browser supports it (Chromium; Firefox support is newer
+    // and unproven here). popstate + hashchange stay as the
+    // everywhere-available subset; the worker's onUpdated/alarm
+    // paths remain the backstop where none of these fire.
+    // L9: the trigger source rides the reason (url-change:
+    // navigation-api / popstate / hashchange) into the worker's
+    // existing auto diag lines — a pushState-only flip can only be
+    // seen by currententrychange, so that reason in James's log
+    // proves it fires in the isolated world. Only the first event
+    // per identity change fires (lastUrl below), so the log names
+    // one source per flip and never spams.
+    // L5: bare-number / p2-style fragments are ambiguous — a hash
+    // reader's page route (#12, #p2) or a comment/footnote anchor
+    // on an article page. routeHashOf keeps them as routes (the
+    // identity the worker mirrors must not diverge), but a jump
+    // whose fragment names an element that exists in the document
+    // is an in-page anchor jump, not a new page: suppress the
+    // trigger, keep the ack/generation. Tradeoff: a single-page
+    // reader that both routes by #12 and carries an element with
+    // id="12" would have its flip suppressed until the next real
+    // navigation/reload/manual translate. Bare-numeric and pN ids
+    // are comment/paragraph-anchor shapes; reader page containers
+    // are page-12 style, so the anchor reading wins. Slash,
+    // key=value and page/chapter-word fragments are unambiguous
+    // routes and always fire.
+    function isAnchorOnlyJump(prevUrl, newUrl) {
+      if (String(prevUrl).split('#')[0] !== String(newUrl).split('#')[0]) return false;
+      const hashAt = String(newUrl).indexOf('#');
+      if (hashAt < 0) return false;
+      const frag = String(newUrl).slice(hashAt + 1);
+      if (!/^(\d+|(?:p|ch|ep)\d+)$/i.test(frag)) return false;
+      try {
+        let id = frag;
+        try { id = decodeURIComponent(frag); } catch {}
+        return !!(document.getElementById && document.getElementById(id));
+      } catch { return false; }
+    }
+    let lastUrl = autoStartUrl();
+    const onUrlChange = (source) => {
       let u;
-      try { u = location.href.split('#')[0]; } catch { return; }
+      try { u = autoStartUrl(); } catch { return; }
       if (u === lastUrl) return;
+      const prevUrl = lastUrl;
       lastUrl = u;
+      if (isAnchorOnlyJump(prevUrl, u)) return;
       // New page: the old ack no longer applies — reset so the new
       // page gets its own acknowledged trigger. Bumping the generation
-      // also retires any retry loop still running for the old URL.
+      // also retires any retry loop still running for the old URL,
+      // and the soft-skip state/timer belong to the old page.
       autoStartAcked = false;
       autoStartInFlight = false;
       autoStartFiredReason = null;
+      autoStartLastSkipAt = 0;
+      autoStartPollTerminal = false;
+      autoStartSoftSkip = null;
+      clearAutoStartSlowTimer();
       autoStartGen++;
-      fireAutoStart('url-change');
-    };
-    const wrapHistory = (fn) => function (...args) {
-      const r = fn.apply(this, args);
-      try { onUrlChange(); } catch {}
-      return r;
+      startAutoStartPoll();
+      fireAutoStart('url-change:' + source);
     };
     try {
-      history.pushState = wrapHistory(history.pushState);
-      history.replaceState = wrapHistory(history.replaceState);
+      if (window.navigation && typeof window.navigation.addEventListener === 'function') {
+        window.navigation.addEventListener('currententrychange', () => onUrlChange('navigation-api'));
+      }
     } catch {}
-    window.addEventListener('popstate', onUrlChange);
+    window.addEventListener('popstate', () => onUrlChange('popstate'));
+    window.addEventListener('hashchange', () => onUrlChange('hashchange'));
   }
 
   const FONT_STACK = '"Noto Sans CJK JP","Hiragino Kaku Gothic ProN","Hiragino Sans","Yu Gothic","Noto Sans",sans-serif';
@@ -257,11 +566,25 @@
   // here, at content-script load, so it is in place before the user
   // right-clicks — the worker injects this script on page load for
   // allowed sites for exactly this reason.
+  // The <img> an event actually landed on. e.target is retargeted
+  // to the shadow host for images inside a shadow root, so
+  // target.closest('img') misses exactly the shadow-DOM readers
+  // allImages() was extended to support; composedPath() crosses
+  // the shadow boundary and names the real element.
+  function eventImage(e) {
+    try {
+      if (e && typeof e.composedPath === 'function') {
+        for (const n of e.composedPath()) {
+          if (n && n.tagName === 'IMG') return n;
+        }
+      }
+    } catch {}
+    const t = e && e.target;
+    if (!t) return null;
+    return t.tagName === 'IMG' ? t : (t.closest ? t.closest('img') : null);
+  }
   function unblockImageContextMenu(e) {
-    const t = e.target;
-    if (!t) return;
-    const img = t.tagName === 'IMG' ? t : (t.closest ? t.closest('img') : null);
-    if (img) e.stopPropagation();
+    if (eventImage(e)) e.stopPropagation();
   }
   window.addEventListener('contextmenu', unblockImageContextMenu, true);
 
@@ -301,9 +624,7 @@
   window.addEventListener('contextmenu', e => {
     try {
       hideLpIcon();
-      const t = e.target;
-      if (!t) return;
-      const img = t.tagName === 'IMG' ? t : (t.closest ? t.closest('img') : null);
+      const img = eventImage(e);
       if (!img) return;
       // Long-press only: a touch must have started recently. A mouse
       // right-click has no preceding touchstart.
@@ -323,31 +644,55 @@
       // translation landed on the hidden copy: the run said "done" while
       // the picture on screen stayed original (James, Vivaldi). The uid
       // names the exact picture he pressed, like the pill tap already does.
-      try { chrome.runtime.sendMessage({ type: 'ct/longpress-src', srcUrl: src, uid: ensureImgUid(img) }); } catch {}
+      try {
+        chrome.runtime.sendMessage({ type: 'ct/longpress-src', srcUrl: src, uid: ensureImgUid(img) }, () => {
+          // An invalidated context (extension updated under this
+          // page) proves this script is orphaned: the pill below
+          // becomes a reload prompt instead of a dead translate tap.
+          try {
+            const err = chrome.runtime.lastError;
+            if (err && /extension context invalidated/i.test(err.message || '')) ctContextDead = true;
+          } catch {}
+        });
+      } catch (e) {
+        if (/extension context invalidated/i.test(String((e && e.message) || ''))) ctContextDead = true;
+      }
       // The browser menu is NOT suppressed: it opens as normal next to
       // the pill. A mouse right-click has no recent touchstart, so it
       // returned above and the menu still shows with the extension item.
       const btn = document.createElement('button');
       btn.id = 'ct-lp-icon';
-      let title = 'Translate this image';
-      try {
-        const m = (typeof chrome !== 'undefined' && chrome.i18n) ? chrome.i18n.getMessage('translate_this_image') : '';
-        if (m) title = m;
-      } catch {}
+      // Orphaned by an extension update: translating is impossible
+      // from this script, a page reload is the only fix — say so
+      // on the pill instead of looping dead taps.
+      let title = ctContextDead ? 'Extension updated — tap to reload the page' : 'Translate this image';
+      if (!ctContextDead) {
+        try {
+          const m = (typeof chrome !== 'undefined' && chrome.i18n) ? chrome.i18n.getMessage('translate_this_image') : '';
+          if (m) title = m;
+        } catch {}
+      }
       btn.title = title;
       btn.setAttribute('aria-label', title);
       // The extension's own icon + the words "Translate this image":
-      // the icon alone is not clear enough on a manga page.
+      // the icon alone is not clear enough on a manga page. The
+      // label is added outside the icon try: getURL throws in an
+      // invalidated context, and the reload prompt must not lose
+      // its text with the icon.
+      let lpLabel = null;
       try {
         const im = document.createElement('img');
         im.src = chrome.runtime.getURL('icons/icon48.png');
         im.alt = '';
         im.style.cssText = 'width:24px;height:24px;border:0;display:block;pointer-events:none;flex:0 0 auto;';
         btn.appendChild(im);
+      } catch {}
+      try {
         const sp = document.createElement('span');
         sp.textContent = title;
         sp.style.cssText = 'white-space:nowrap;pointer-events:none;';
         btn.appendChild(sp);
+        lpLabel = sp;
       } catch {}
       // Dock to the left or right edge at the press height (James,
       // 2026-12-03): left half of the screen -> left edge, right half
@@ -380,6 +725,10 @@
       btn.addEventListener('click', ev => {
         try { ev.stopPropagation(); ev.preventDefault(); } catch {}
         hideLpIcon();
+        if (ctContextDead) {
+          try { location.reload(); } catch {}
+          return;
+        }
         try {
           // A1 (2.4.30): re-resolve the URL at tap time — the src
           // captured at long-press can be stale by the time the user
@@ -403,11 +752,32 @@
             try {
               if (r && r.ok === false) { reshowLpIcon(); return; }
               const err = chrome.runtime.lastError;
-              if (err && /receiving end does not exist|could not establish connection|extension context invalidated/i.test(err.message || '')) reshowLpIcon();
+              if (err && /receiving end does not exist|could not establish connection|extension context invalidated/i.test(err.message || '')) {
+                if (/extension context invalidated/i.test(err.message || '')) {
+                  // Orphaned script: re-showing the same translate
+                  // pill loops dead taps forever. Turn it into the
+                  // reload prompt (the click handler reloads when
+                  // ctContextDead is set).
+                  ctContextDead = true;
+                  if (lpLabel) lpLabel.textContent = 'Extension updated — tap to reload the page';
+                  btn.title = 'Extension updated — tap to reload the page';
+                }
+                reshowLpIcon();
+              }
             } catch { reshowLpIcon(); }
           });
-        } catch { reshowLpIcon(); }
+        } catch (e) {
+          if (/extension context invalidated/i.test(String((e && e.message) || ''))) {
+            ctContextDead = true;
+            if (lpLabel) lpLabel.textContent = 'Extension updated — tap to reload the page';
+            btn.title = 'Extension updated — tap to reload the page';
+          }
+          reshowLpIcon();
+        }
       });
+      // A previous (orphaned) copy's pill can still be in the DOM
+      // with the same id — remove stale ones so only this pill shows.
+      try { document.querySelectorAll('#ct-lp-icon').forEach(el => el.remove()); } catch {}
       document.documentElement.appendChild(btn);
       lpIcon = btn;
       // Gone on tap, on scroll, or after 8s. NOT on a tap elsewhere:
@@ -693,7 +1063,87 @@
     const s = String(url || '');
     if (/^data:/i.test(s)) return true;
     const path = s.split(/[?#]/)[0];
-    return /placeholder|blank|1x1|spacer|pixel/i.test(path);
+    const segs = path.split('/').filter(Boolean);
+    const file = (segs[segs.length - 1] || '').toLowerCase();
+    const stem = file.replace(/\.[a-z0-9]+$/, '');
+    const tokens = stem.split(/[-_.]+/).filter(Boolean);
+    // A 1x1 token anywhere in the filename is the classic spacer.
+    if (tokens.includes('1x1')) return true;
+    // A placeholder-named directory (/placeholder/..., /spacer/...)
+    // serves placeholders whatever the filename is.
+    for (const seg of segs.slice(0, -1)) {
+      if (/^(placeholder|blank|spacer)$/i.test(seg)) return true;
+    }
+    if (!tokens.length) return false;
+    // Filename starts with a placeholder word AND everything after
+    // it is generic (image/img/photo, a size, a number): that is a
+    // placeholder asset. A real word after it (blank-page.jpg,
+    // pixel-art.png, spacer-quest.jpg) is a picture title, not a
+    // placeholder — the old substring match demoted those pictures'
+    // capture tier and inventory identity.
+    const GENERIC = /^(image|img|photo|pic|picture|thumb|thumbnail|small|medium|large|full|original|gif|png|jpe?g|webp|svg|\d+|\d+x\d+)$/;
+    const restGeneric = tokens.slice(1).every(t => GENERIC.test(t));
+    if (['placeholder', 'blank', 'spacer', 'transparent', 'empty'].includes(tokens[0])) return restGeneric;
+    // pixel.gif / pixel-1.png are spacers; pixel-art is a genre.
+    if (tokens[0] === 'pixel') return tokens.slice(1).every(t => /^(\d+|\d+x\d+)$/.test(t));
+    return false;
+  }
+  // Best (largest) candidate URL from a srcset value, or ''.
+  // Width descriptors rank by width; density descriptors (1x/2x/
+  // 3x, re-audit L4) rank by density — the old scan read only `w`,
+  // so a density srcset resolved to its first (smallest) candidate.
+  // A candidate with no descriptor is 1x by spec. Mixed w/x sets
+  // (not valid srcset — a set is one kind or the other) cannot be
+  // compared without the layout slot width, which this helper does
+  // not have: a w candidate is a known absolute resolution while
+  // an x candidate is relative to an unknown slot, so w wins when
+  // both kinds appear and x ranks only within an x-only set.
+  // data: candidates are skipped — after a render, stickReplacedImage
+  // points data-srcset at the translation data URL, and that must
+  // never be read back as the original. (A data: URL in srcset also
+  // contains commas, which is why candidates are scanned token-wise
+  // instead of split on commas blindly: a data: candidate's base64
+  // tail has no descriptor shape and is skipped by the same rule.)
+  function srcsetBestUrl(ss) {
+    const s = String(ss || '');
+    if (!s) return '';
+    let bestW = -1, bestWUrl = '', bestX = -1, bestXUrl = '';
+    // Spec-shaped scan: a candidate URL runs to the next whitespace
+    // (commas inside it — Cloudinary transforms, data: payloads —
+    // stay part of the URL); descriptors then run to the next comma.
+    let i = 0;
+    while (i < s.length) {
+      while (i < s.length && /[\s,]/.test(s[i])) i++;
+      if (i >= s.length) break;
+      let j = i;
+      while (j < s.length && !/\s/.test(s[j])) j++;
+      let url = s.slice(i, j);
+      let desc = '';
+      if (url.endsWith(',')) {
+        url = url.replace(/,+$/, '');
+        i = j;
+      } else {
+        let k = j;
+        while (k < s.length && s[k] !== ',') k++;
+        desc = s.slice(j, k);
+        i = k + 1;
+      }
+      if (/^data:/i.test(url) || url.length < 2) continue;
+      let w = 0, x = 0;
+      for (const tok of desc.split(/\s+/)) {
+        const wm = /^(\d+)w$/i.exec(tok);
+        if (wm) { w = parseInt(wm[1], 10); continue; }
+        const xm = /^(\d+(?:\.\d+)?)x$/i.exec(tok);
+        if (xm) x = parseFloat(xm[1]);
+      }
+      if (w > 0) {
+        if (w > bestW) { bestW = w; bestWUrl = url; }
+      } else {
+        if (!x) x = 1; // no descriptor = 1x (spec default)
+        if (x > bestX) { bestX = x; bestXUrl = url; }
+      }
+    }
+    return bestWUrl || bestXUrl;
   }
 
   // Lazy-load fallback: if the <img> src is a placeholder, try data-src /
@@ -719,6 +1169,21 @@
     if (lazy === undefined) {
       lazy = [im.getAttribute('data-src'), im.getAttribute('data-original')]
         .find(v => v && !/^data:/i.test(v));
+    }
+    if (lazy === undefined) {
+      // data-srcset-only lazy images: the real URL lives only in
+      // the srcset candidates. Force-load repairs this for the
+      // auto path, but manual/popup paths run without force-load
+      // and used to resolve to the placeholder. The live srcset
+      // counts too (placeholder src + real srcset not yet swapped
+      // in). data: candidates are skipped inside srcsetBestUrl, so
+      // a translated element's poisoned data-srcset never wins
+      // over the marker below.
+      const bestOf = (typeof srcsetBestUrl === 'function') ? srcsetBestUrl : () => '';
+      const fromSrcset = bestOf(im.dataset.srcset) ||
+        bestOf(im.getAttribute('data-srcset')) ||
+        bestOf(im.srcset);
+      if (fromSrcset) lazy = fromSrcset;
     }
     if (lazy === undefined) {
       if (im.dataset.ctOriginal) return im.dataset.ctOriginal;
@@ -1036,7 +1501,6 @@
     // off observed events (own observer entry + a frame) instead.
     const STEP_WAIT_MS = 60; // let the lazy-load observer fire after each scroll step
     const MAX_STEPS = 200; // taller than this is effectively infinite scroll
-    const startY = window.scrollY || 0, startX = window.scrollX || 0;
     const vh = Math.max(1, window.innerHeight || 800);
     // Polling helper: the loops below wait on a SET of pictures settling
     // (all loaded, or stalled) — no single event fires for that, and the
@@ -1150,11 +1614,30 @@
       }
       return false;
     };
+    let containersScrolled = 0;
     if (needsScroll()) {
       scrolled = true;
+      // The user may scroll during the scroll-through (it is visible
+      // motion on their page). Their position wins: if scrollY is
+      // no longer where the last step put it, stop scrolling and do
+      // NOT restore over them — the old finally-restore yanked the
+      // page back to the entry position under the user's hands.
+      // 2px tolerance covers sub-pixel rounding/clamping; a real
+      // user scroll moves far more.
+      let userScrolled = false;
+      let lastSetY = null;
+      // Restore target is where the user is NOW, at scroll-phase
+      // start — they may have scrolled during the direct-trigger
+      // wait above, and restoring to the function-entry position
+      // would yank them back just the same.
+      const restoreY = window.scrollY || 0, restoreX = window.scrollX || 0;
       try {
         let lastH = 0;
         for (;;) {
+          if (lastSetY !== null && Math.abs((window.scrollY || 0) - lastSetY) > 2) {
+            userScrolled = true;
+            break;
+          }
           // Fresh scan each step: the scroll-through appends new <img>
           // nodes (infinite-scroll readers), and the cached list would
           // never see them — needsScroll/countPending would read stale.
@@ -1163,6 +1646,7 @@
           const maxY = Math.max(0, h - vh);
           const y = Math.min(maxY, steps * vh);
           window.scrollTo({ top: y, left: 0, behavior: 'instant' });
+          lastSetY = y;
           steps++;
           await sleep(STEP_WAIT_MS);
           const h2 = pageHeight();
@@ -1172,7 +1656,65 @@
           if (steps >= MAX_STEPS || Date.now() - t0 >= BUDGET_MS) break;
         }
       } finally {
-        try { window.scrollTo({ top: startY, left: startX, behavior: 'instant' }); } catch {}
+        if (!userScrolled && Math.abs((window.scrollY || 0) - (lastSetY == null ? restoreY : lastSetY)) <= 2) {
+          try { window.scrollTo({ top: restoreY, left: restoreX, behavior: 'instant' }); } catch {}
+        }
+      }
+      // Nested scroll containers: lazy pictures inside a scrolling
+      // pane never enter the window viewport, so the window
+      // scroll-through cannot trigger their observer. Scroll each
+      // scrollable ancestor of a still-untriggered picture through
+      // its own height (same step budget, same user-wins rule per
+      // container), then restore it.
+      if (!userScrolled && needsScroll() && steps < MAX_STEPS && Date.now() - t0 < BUDGET_MS) {
+        const containers = new Set();
+        try {
+          for (const im of allImages()) {
+            if (!im.isConnected || im.complete || triggered.has(im)) continue;
+            let el = im.parentElement;
+            while (el) {
+              try {
+                if (el.scrollHeight > (el.clientHeight || 0) + 2 && typeof getComputedStyle === 'function') {
+                  const oy = getComputedStyle(el).overflowY;
+                  if (oy === 'auto' || oy === 'scroll') containers.add(el);
+                }
+              } catch {}
+              el = el.parentElement;
+            }
+          }
+        } catch {}
+        for (const box of containers) {
+          if (steps >= MAX_STEPS || Date.now() - t0 >= BUDGET_MS) break;
+          if (!needsScroll()) break;
+          const boxStartY = box.scrollTop || 0, boxStartX = box.scrollLeft || 0;
+          const boxVh = Math.max(1, box.clientHeight || vh);
+          let boxLastSet = null, boxUserMoved = false;
+          containersScrolled++;
+          try {
+            let boxSteps = 0, lastBoxH = 0;
+            for (;;) {
+              if (boxLastSet !== null && Math.abs((box.scrollTop || 0) - boxLastSet) > 2) {
+                boxUserMoved = true;
+                break;
+              }
+              const maxY = Math.max(0, (box.scrollHeight || 0) - boxVh);
+              const y = Math.min(maxY, boxSteps * boxVh);
+              box.scrollTop = y;
+              boxLastSet = y;
+              boxSteps++;
+              steps++;
+              await sleep(STEP_WAIT_MS);
+              const h2 = box.scrollHeight || 0;
+              if (y >= maxY && h2 <= lastBoxH) break;
+              lastBoxH = Math.max(lastBoxH, h2);
+              if (steps >= MAX_STEPS || Date.now() - t0 >= BUDGET_MS) break;
+            }
+          } finally {
+            if (!boxUserMoved) {
+              try { box.scrollTop = boxStartY; box.scrollLeft = boxStartX; } catch {}
+            }
+          }
+        }
       }
     }
     // Phase 2: wait for the triggered loads to finish. The user is
@@ -1200,7 +1742,7 @@
       total++;
       if (im.complete && im.naturalWidth) loaded++;
     }
-    return { loaded, total, ms: Date.now() - t0, steps, directTriggered, scrolled, filterSkipped };
+    return { loaded, total, ms: Date.now() - t0, steps, directTriggered, scrolled, containersScrolled, filterSkipped };
   }
 
   // Diagnostic for the last inventory, read by the ct/list-images handler.
@@ -1213,9 +1755,57 @@
   // worker can check host permission for ALL of them — not just the ones
   // that made the inventory.
   let lastBigSrcs = [];
+  // Pictures the inventory cannot see at all: inside iframes (the
+  // script is top-frame only), drawn on <canvas>, or shown as CSS
+  // background-image. All three used to produce the same silent
+  // "no pictures" as a page with no big pictures. Name them in the
+  // inventory diag when the inventory is empty (or a diag line is
+  // already being logged) so the log distinguishes "site renders
+  // pages invisibly to us" from "nothing here". Big = max
+  // dimension >= 500, the same big-picture threshold as the
+  // inventory diag, so ad iframes and icon canvases do not count.
+  // Background-image is checked on inline styles only — a computed-
+  // style scan of every element is too expensive for a diagnostic,
+  // so class-based backgrounds are named only by the generic
+  // empty-inventory note in collectPageImages. Closed shadow roots
+  // cannot be detected from outside at all; same generic note.
+  function invisibleRenderDiag() {
+    const parts = [];
+    try {
+      if (!document.querySelectorAll) return '';
+      const bigCount = (sel) => {
+        let n = 0;
+        for (const el of document.querySelectorAll(sel)) {
+          try {
+            const r = el.getBoundingClientRect();
+            if (Math.max(r.width || 0, r.height || 0) >= 500) n++;
+          } catch {}
+        }
+        return n;
+      };
+      const iframes = bigCount('iframe');
+      if (iframes) parts.push(iframes + ' large iframe' + (iframes === 1 ? '' : 's') +
+        ' on the page (pictures inside iframes are not visible to the extension)');
+      const canvases = bigCount('canvas');
+      if (canvases) parts.push(canvases + ' large canvas element' + (canvases === 1 ? '' : 's') +
+        ' (canvas-rendered pages have no pictures to translate)');
+      let bg = 0;
+      for (const el of document.querySelectorAll('[style*="background"]')) {
+        try {
+          const st = el.getAttribute('style') || '';
+          if (!/background(-image)?\s*:[^;]*url\(/i.test(st)) continue;
+          const r = el.getBoundingClientRect();
+          if (Math.max(r.width || 0, r.height || 0) >= 500) bg++;
+        } catch {}
+      }
+      if (bg) parts.push(bg + ' large background-image element' + (bg === 1 ? '' : 's') +
+        ' (background-image pages have no pictures to translate)');
+    } catch {}
+    return parts.join('; ');
+  }
   function collectPageImages() {
     const all = allImages();
-    let diagLeftOut = 0, diagWhy = [];
+    let diagLeftOut = 0, diagWhy = [], bigSrcsCapped = false;
     // Diagnostic — best-effort only. It must NEVER break the inventory:
     // if any read throws, the diag is replaced by an error note and the
     // filter below still runs.
@@ -1263,7 +1853,15 @@
           // returns the ORIGINAL url (via dataset.ctOriginal). Skip data:
           // URLs entirely — they are not a host to check permission for.
           const src = realSrc(im);
-          if (src && !/^data:/i.test(src)) lastBigSrcs.push(src);
+          // Bounded: a gallery with thousands of big pictures used
+          // to ride every full URL in the inventory reply. The
+          // worker translates at most 50 pictures per run
+          // (MAX_IMAGES_PER_PAGE) and uses bigSrcs for host
+          // permission; 200 = 4 runs' worth of identities, far
+          // past any real chapter, and the cap is named in the
+          // diag when it bites.
+          if (src && !/^data:/i.test(src) && lastBigSrcs.length < 200) lastBigSrcs.push(src);
+          else if (src && !/^data:/i.test(src)) bigSrcsCapped = true;
         }
       }
       // Only the left-out big pictures matter: a picture in the list shows
@@ -1341,15 +1939,39 @@
         deduped[dupSlot] = im;
       }
     }
+    // Bounded inventory reply: the worker caps a run at 50
+    // pictures (MAX_IMAGES_PER_PAGE); listing thousands only
+    // inflates the message. 1000 = 20 runs' worth — a long-strip
+    // chapter is tens of pictures — and truncation is named in
+    // the diag instead of silently dropping the tail.
+    const INVENTORY_CAP = 1000;
+    const inventoryCapped = deduped.length > INVENTORY_CAP;
+    const listed = inventoryCapped ? deduped.slice(0, INVENTORY_CAP) : deduped;
     if (diagLeftOut >= 0) {
       const why = diagWhy.slice();
       if (dupSkipped) why.push(dupSkipped + ' duplicate cop' + (dupSkipped === 1 ? 'y' : 'ies') + ' skipped');
+      if (bigSrcsCapped) why.push('big-picture URL list capped at 200');
+      if (inventoryCapped) why.push('inventory capped at ' + INVENTORY_CAP + ' pictures');
       const leftOut = diagLeftOut + dupSkipped;
-      lastInventoryDiag = !leftOut ? '' :
-        leftOut + ' big picture' + (leftOut === 1 ? '' : 's') + ' not listed' +
+      lastInventoryDiag = !leftOut && !why.length ? '' :
+        (leftOut ? leftOut + ' big picture' + (leftOut === 1 ? '' : 's') + ' not listed' : 'Inventory note') +
         (why.length ? ' (' + why.join(', ') + ')' : '');
+      // Invisible-render diagnostic: only when the inventory is
+      // empty (the silent-failure case) or a diag line is already
+      // being logged — a normal run on a page with an ad iframe
+      // must not gain a log line.
+      if (!listed.length || lastInventoryDiag) {
+        const invisible = (typeof invisibleRenderDiag === 'function') ? invisibleRenderDiag() : '';
+        if (invisible) {
+          lastInventoryDiag = lastInventoryDiag ? lastInventoryDiag + '; ' + invisible : invisible;
+        } else if (!listed.length && !lastInventoryDiag) {
+          lastInventoryDiag = 'No big pictures in the page DOM — if the reader shows pages, ' +
+            'it may render them in a closed shadow root, canvas, background-image or iframe, ' +
+            'which the extension cannot see';
+        }
+      }
     }
-    return deduped.map(describeImage);
+    return listed.map(describeImage);
   }
 
   // The image the user right-clicked ("Send to Comic Translate 4 Free"): match
@@ -1426,6 +2048,101 @@
     if (status === 429) return 'image host is rate-limiting (HTTP 429), retry later';
     if (status === 400 || status === 405 || status === 413 || status === 414 || status === 418) return `server rejected this image URL (HTTP ${status})`;
     return 'HTTP ' + status;
+  }
+
+  // Page-side image download for ct/fetch-image-bytes, bounded:
+  // - Size cap: the bytes travel back as a base64 data URL in an
+  //   extension message. 32MB is above any page this pipeline can
+  //   use (it downscales to ~6.5MP; even uncompressed RGBA at that
+  //   size is ~26MB, and a whole 18-picture long-strip chapter
+  //   measured 11.9MB total) — a bigger body is a hostile/broken
+  //   host or a wrong URL, and refusing here only demotes to the
+  //   worker-fetch tier, which has no message-size constraint.
+  //   The body is streamed and aborted at the cap, so an endless
+  //   stream cannot balloon tab memory first.
+  // - Deadline: the worker races this round trip at 11s
+  //   (CAPTURE_FETCH_TIMEOUT_MS); the page-side fetch aborts at
+  //   the same 11s so it does not keep running after the worker
+  //   gave up. Both attempts (initial + truncated retry) share
+  //   the one deadline.
+  // - The truncated-body retry gets the same status/content-type/
+  //   size checks as the first response (it used to skip the
+  //   content-type check).
+  async function pageFetchImageDataUrl(srcUrl) {
+    const MAX_BYTES = 32 * 1024 * 1024;
+    const DEADLINE_MS = 11000;
+    const deadline = Date.now() + DEADLINE_MS;
+    const fetchOnce = async () => {
+      const ctrl = new AbortController();
+      const remain = deadline - Date.now();
+      if (remain <= 0) throw new Error('page download timed out');
+      const timer = setTimeout(() => { try { ctrl.abort(); } catch {} }, remain);
+      try {
+        // credentials:'include' — send the page's cookies like its
+        // own <img> does. Cookie-gated image hosts 403 without them.
+        const res = await fetch(srcUrl, { credentials: 'include', signal: ctrl.signal });
+        if (!res.ok) throw new Error(pageFetchHttpMessage(res.status));
+        // Content-Type before decode: an HTML/JSON error page served
+        // as 200 fails here, not at decode, with its real type named.
+        const ctype = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+        if (ctype && !ctype.startsWith('image/') && ctype !== 'application/octet-stream') {
+          throw new Error(`server returned ${ctype}, not an image`);
+        }
+        const expectedLen = Number(res.headers.get('content-length') || 0) || null;
+        if (expectedLen && expectedLen > MAX_BYTES) {
+          throw new Error('image too large for page download (' +
+            Math.round(expectedLen / 1048576) + ' MB, cap 32 MB)');
+        }
+        let blob;
+        if (res.body && typeof res.body.getReader === 'function') {
+          const reader = res.body.getReader();
+          const chunks = [];
+          let total = 0;
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            total += value.byteLength;
+            if (total > MAX_BYTES) {
+              try { await reader.cancel(); } catch {}
+              throw new Error('image too large for page download (over 32 MB)');
+            }
+            chunks.push(value);
+          }
+          blob = new Blob(chunks, { type: ctype || 'application/octet-stream' });
+        } else {
+          blob = await res.blob();
+          if (blob.size > MAX_BYTES) {
+            throw new Error('image too large for page download (over 32 MB)');
+          }
+        }
+        if (!blob.size) throw new Error('empty response body');
+        return { blob, expectedLen };
+      } catch (e) {
+        if (e && (e.name === 'AbortError' || /aborted/i.test(String(e.message || ''))) &&
+            Date.now() >= deadline) {
+          throw new Error('page download timed out');
+        }
+        throw e;
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    let { blob, expectedLen } = await fetchOnce();
+    if (expectedLen && blob.size < expectedLen) {
+      // Truncated body: retry the same tier once, then report the
+      // shortfall instead of decoding a partial image.
+      const retry = await fetchOnce();
+      blob = retry.blob;
+      if (blob.size < expectedLen) {
+        throw new Error(`truncated response body (expected ${expectedLen} got ${blob.size})`);
+      }
+    }
+    return await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error || new Error('read failed'));
+      reader.readAsDataURL(blob);
+    });
   }
 
   // Canvas capture for one <img> element. Throws (tainted canvas) when the
@@ -1546,6 +2263,17 @@
   // translation, and the existing marker is the true original.
   function storeOriginal(im, url) {
     if (!url || /^data:/i.test(url)) return;
+    // Never stash a placeholder as the "original": when the element
+    // still shows its placeholder and no data attribute holds a
+    // real URL, realSrc falls back to the placeholder itself, and
+    // the marker then sends revisits to fetch a 1x1/blank. Keep any
+    // existing (real) marker instead of overwriting it. Exception:
+    // a placeholder-NAMED file that is plainly the real picture
+    // (natural size at the 500px big-picture threshold — a spacer
+    // is 1x1) is a legitimate original and must be stored, or the
+    // translated element loses its identity entirely.
+    if (isPlaceholderUrl(url) &&
+        Math.max(im.naturalWidth || 0, im.naturalHeight || 0) < 500) return;
     im.dataset.ctOriginal = url;
     im.dataset.ctPage = pageIdentity(location.href);
   }
@@ -1556,11 +2284,21 @@
   // at the data URL, make the image eager, point sibling <source>
   // elements at the data URL too, and watch the src for a few seconds
   // so a swap-back is re-applied.
+  // Live stick guards, one per element: a re-render replaces the
+  // previous guard instead of stacking observers that fight over
+  // different translations.
+  const stickGuards = new WeakMap();
   function stickReplacedImage(im, dataUrl) {
     im.removeAttribute('srcset');
     // Lazy attributes the page's observer reads — if left pointing at
     // the original, the next re-evaluation restores it.
     for (const attr of ['data-src', 'data-srcset', 'data-original']) {
+      if (im.hasAttribute(attr)) im.setAttribute(attr, dataUrl);
+    }
+    // data-lazy-src is a lazy source realSrc itself reads — a lazy
+    // lib keyed on it restored the original on its next evaluation
+    // because it was not neutralized with the others.
+    for (const attr of ['data-lazy-src', 'data-lazy-srcset']) {
       if (im.hasAttribute(attr)) im.setAttribute(attr, dataUrl);
     }
     im.setAttribute('loading', 'eager');
@@ -1574,19 +2312,121 @@
       }
     }
     im.src = dataUrl;
-    // Short-lived guard: if the page swaps the src back within 5s
-    // (lazy observer, SPA re-render), re-apply the data URL. Disconnects
-    // on its own — this is a guard, not a permanent watch. The guard
-    // only fires when the shown src is NOT the data URL, so re-applying
-    // cannot loop on its own mutation.
+    // Swap-back guard. The old guard disconnected after 5s — a lazy
+    // observer that fires when the picture scrolls into view minutes
+    // later restored the original silently, run already reported
+    // done — and within those 5s it re-applied the translation over
+    // ANY src change, including the site legitimately reusing the
+    // element for the next page (previous translation stuck over
+    // the new page). The guard now tells the two apart by identity
+    // against the stored original:
+    // - swap back to the original picture, or to a known
+    //   placeholder shape: re-apply the translation;
+    // - swap to a DIFFERENT picture: the element was reused —
+    //   disconnect and leave the new picture alone. A data: swap
+    //   that is not a known placeholder shape is a different
+    //   picture (canvas-generated next page): storeOriginal never
+    //   stores a data: original, so a data: swap can never be a
+    //   swap-back to the stored original (re-audit M4 — the old
+    //   guard fought every data: swap as a blur-up).
+    // With a stored original there is no fixed expiry: the lazy
+    // swap can come at any scroll depth, and identity decides.
+    // WITHOUT a stored original (placeholder original refused by
+    // storeOriginal, or no marker) identity cannot decide, so the
+    // guard is time-bounded (M4): an unknown-picture swap is only
+    // fought inside UNKNOWN_GUARD_MS of the render — the settling
+    // window in which the site's lazy observer / SPA re-render
+    // reacts to our src change — and after it the swap is treated
+    // as legit reuse. Derivation: confirmReplaced already watches
+    // 3s load + 500ms re-check for exactly this settling, and
+    // force-load waits up to 5s for direct lazy triggers; twice
+    // that direct-trigger wait covers observer debounce + a slow
+    // re-render, while legit reuse needs the user to finish the
+    // page and navigate, normally well past it. Tradeoff, stated:
+    // a reuse inside the window is fought (bounded by the re-apply
+    // cap), and a lazy swap-back after the window stands — with no
+    // identity there is no reading that avoids both. Placeholder
+    // swaps stay re-applied past the window (cap-bounded): a
+    // placeholder is never the legit next picture, and the real
+    // picture that follows it is then judged by the rules above.
+    // The watch is one attribute observer per translated element,
+    // replaced on re-render (stickGuards), and it ends on reuse,
+    // on disconnect, or after MAX_REAPPLIES re-applies — a site
+    // that keeps swapping back after that is insisting, and
+    // fighting it forever would break the page. 3 covers the
+    // observer re-evaluating on intersection + resize + re-render;
+    // beyond that the swap is deliberate.
     try {
+      const guards = (typeof stickGuards !== 'undefined') ? stickGuards : null;
+      if (guards) {
+        const prev = guards.get(im);
+        if (prev) { try { prev.disconnect(); } catch {} }
+      }
+      const original = im.dataset.ctOriginal || '';
+      const samePicture = (url) => {
+        if (!original || !url) return false;
+        if (url === original) return true;
+        return typeof imageIdentity === 'function' &&
+          imageIdentity(url) === imageIdentity(original);
+      };
+      const MAX_REAPPLIES = 3;
+      const UNKNOWN_GUARD_MS = 10000; // derivation in the comment above
+      const stuckAt = Date.now();
+      let reapplies = 0;
+      // Known placeholder shape for a data: swap. isPlaceholderUrl
+      // calls EVERY data: URL a placeholder (right for inventory,
+      // wrong here), so shape is judged directly: a tiny payload
+      // (1x1 gif/png data URLs run ~60-150 chars; 512 chars is
+      // ~384 decoded bytes, under any real page picture this guard
+      // protects — those are big pictures, 460px+) or an empty /
+      // rect-only SVG canvas (the sized-placeholder shape). A
+      // larger raster data: swap is a real picture (next page, or
+      // a blur-up LQIP — fighting a blur-up would also fight the
+      // canvas next page, and the two cannot be told apart by
+      // shape; the reuse reading wins, see M4).
+      const isKnownPlaceholderSwap = (cur) => {
+        if (!cur) return true; // src cleared: settling, not a picture
+        if (!/^data:/i.test(cur)) {
+          return typeof isPlaceholderUrl === 'function' && isPlaceholderUrl(cur);
+        }
+        if (cur.length <= 512) return true;
+        if (/^data:image\/svg\+xml/i.test(cur)) {
+          let text = cur.slice(cur.indexOf(',') + 1);
+          try {
+            text = /;base64,/i.test(cur) ? atob(text) : decodeURIComponent(text);
+          } catch {}
+          return !/<(path|image|text|use|circle|ellipse|polygon|polyline|line)\b/i.test(text);
+        }
+        return false;
+      };
       const obs = new MutationObserver(() => {
         if (!im.isConnected) { obs.disconnect(); return; }
         const cur = im.currentSrc || im.src || '';
-        if (!/^data:/i.test(cur)) im.src = dataUrl;
+        if (cur === dataUrl) return;
+        const reuse = () => {
+          obs.disconnect();
+          if (guards && guards.get(im) === obs) guards.delete(im);
+        };
+        if (!isKnownPlaceholderSwap(cur)) {
+          if (/^data:/i.test(cur)) { reuse(); return; }
+          if (original) {
+            if (!samePicture(cur)) { reuse(); return; }
+            // Swap back to the original: fall through to re-apply.
+          } else if (Date.now() - stuckAt > UNKNOWN_GUARD_MS) {
+            // No identity and past the settling window: legit reuse.
+            reuse();
+            return;
+          }
+          // No identity, inside the window: settling swap-back,
+          // fall through to re-apply (cap-bounded).
+        }
+        if (reapplies >= MAX_REAPPLIES) { obs.disconnect(); return; }
+        reapplies++;
+        im.removeAttribute('srcset');
+        im.src = dataUrl;
       });
       obs.observe(im, { attributes: true, attributeFilter: ['src', 'srcset'] });
-      setTimeout(() => obs.disconnect(), 5000);
+      if (guards) guards.set(im, obs);
     } catch { /* MutationObserver unavailable — the attribute fixes above still hold */ }
   }
 
@@ -1669,7 +2509,11 @@
     const shows = () => {
       if (!el.isConnected) return false;
       const cur = el.currentSrc || el.src || '';
-      if (!/^data:/i.test(cur) || !(el.naturalWidth > 0)) return false;
+      // Exact equality with THIS render's data URL: any data: URL
+      // used to pass, so a page swapping in its own data image
+      // (placeholder/blur-up) between replace and confirm read as
+      // success while the translation was not on screen.
+      if (cur !== dataUrl || !(el.naturalWidth > 0)) return false;
       // No layout-area requirement (re-audit 2026-12-14 M3, round 3
       // M9): the target slide can go visibility:hidden OR
       // display:none (zero rect) mid-run when the user swipes the
@@ -1685,15 +2529,28 @@
     if (!el.complete || el.naturalWidth === 0) {
       const loaded = await new Promise((res) => {
         let done = false;
-        const finish = (ok) => { if (!done) { done = true; res(ok); } };
+        // Named handlers, removed on EVERY exit: the {once:true}
+        // listeners used to leak on the timeout path until the
+        // element eventually loaded/errored, accumulating across
+        // renders on a never-loading element.
+        const onLoad = () => finish(true);
+        const onError = () => finish(false);
+        const finish = (ok) => {
+          if (done) return;
+          done = true;
+          clearTimeout(to);
+          try { el.removeEventListener('load', onLoad); } catch {}
+          try { el.removeEventListener('error', onError); } catch {}
+          res(ok);
+        };
         const to = setTimeout(() => finish(false), 3000);
         try {
-          el.addEventListener('load', () => { clearTimeout(to); finish(true); }, { once: true });
-          el.addEventListener('error', () => { clearTimeout(to); finish(false); }, { once: true });
+          el.addEventListener('load', onLoad);
+          el.addEventListener('error', onError);
         } catch { finish(false); }
         // The load may already have finished between the assignment and
         // this listener attach — re-check so we never wait the full 3s.
-        if (el.complete) { clearTimeout(to); finish(el.naturalWidth > 0); }
+        if (el.complete) finish(el.naturalWidth > 0);
       });
       if (!loaded && !shows()) return false;
     }
@@ -1780,6 +2637,9 @@
       if (!pill.isConnected || overlay) document.documentElement.appendChild(pill);
       return pill;
     }
+    // A stale pill from an orphaned previous copy (or a page
+    // element squatting the id) must not duplicate ours.
+    try { document.querySelectorAll('#ct-pill').forEach(el => el.remove()); } catch {}
     pill = document.createElement('div');
     pill.id = 'ct-pill';
     pill.style.cssText = 'position:fixed;right:16px;top:16px;z-index:2147483647;background:#1c1c22;color:#eee;' +
@@ -1899,10 +2759,19 @@
           if (r && r.ok) {
             // Granted — the worker re-runs the pipeline; hide the error.
             p.style.display = 'none';
-          } else {
+          } else if (r && r.ok === false) {
+            // Explicit denial only. A missing reply (channel closed,
+            // worker restarted mid-grant) is NOT a denial — the
+            // grant may have succeeded and the re-run may already
+            // be starting; relabeling it "denied" was a lie. Keep
+            // the Allow label and just re-enable for a retry.
             g.disabled = false;
             g.style.opacity = '';
             g.textContent = pillDeniedLabel();
+          } else {
+            void chrome.runtime.lastError;
+            g.disabled = false;
+            g.style.opacity = '';
           }
         });
       } catch {
@@ -2021,6 +2890,7 @@
     // return shown:false for the session. Drop it and rebuild.
     if (supportModal && !supportModal.isConnected) supportModal = null;
     if (supportModal) return false; // already showing
+    try { document.querySelectorAll('#ct-support-modal').forEach(el => el.remove()); } catch {}
     const wrap = document.createElement('div');
     wrap.id = 'ct-support-modal';
     wrap.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;';
@@ -2163,15 +3033,40 @@
   // the user allowed.
   const NEXT_LINK_TEXT = /^\s*[»›→>]*\s*(next(\s+page|\s+chapter)?|下一页|次へ|다음)\s*[»›→>]*\s*$/i;
   const NEXT_LINK_ARROW = /^\s*[»›→>]+\s*$/;
-  function nextUrlFromAnchors(anchors) {
+  // Same-site gate for every next-page candidate: pre-translation
+  // fetches the URL with credentials from the worker, and the
+  // extension only has host permission for sites the user allowed.
+  // A rel=next / "Next" link pointing cross-origin (or at a
+  // javascript:/data: URL) must never be handed over — the old
+  // code returned the first match unchecked despite the same-site
+  // comment above, and the worker does not re-check origin/scheme
+  // before fetching. A candidate equal to the current page (hash
+  // aside) is not a next page either.
+  function sameSiteNextUrl(href, currentUrl) {
+    let u;
+    try { u = new URL(href, currentUrl || undefined); } catch { return false; }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    if (currentUrl) {
+      let cur;
+      try { cur = new URL(currentUrl); } catch { return false; }
+      if (u.origin !== cur.origin) return false;
+      if (u.href.split('#')[0] === cur.href.split('#')[0]) return false;
+    }
+    return true;
+  }
+  function nextUrlFromAnchors(anchors, currentUrl) {
     // anchors: [{href, texts:[...], rel}] in document order.
+    const okNext = (typeof sameSiteNextUrl === 'function')
+      ? sameSiteNextUrl : (h) => /^https?:\/\//i.test(h || '');
     for (const a of anchors) {
-      if (a.rel && String(a.rel).toLowerCase().split(/\s+/).includes('next')) return a.href;
+      if (a.rel && String(a.rel).toLowerCase().split(/\s+/).includes('next') &&
+          okNext(a.href, currentUrl)) return a.href;
     }
     for (const a of anchors) {
       for (const t of (a.texts || [])) {
         const s = String(t || '').trim();
-        if (s && (NEXT_LINK_TEXT.test(s) || NEXT_LINK_ARROW.test(s))) return a.href;
+        if (s && (NEXT_LINK_TEXT.test(s) || NEXT_LINK_ARROW.test(s)) &&
+            okNext(a.href, currentUrl)) return a.href;
       }
     }
     return null;
@@ -2225,7 +3120,7 @@
         const texts = [a.textContent || '', a.getAttribute('aria-label') || '', a.getAttribute('title') || ''];
         for (const t of texts) {
           const s = String(t || '').replace(/\s+/g, ' ').trim().toLowerCase();
-          if (s && want.includes(s)) return { url: a.href, text: s };
+          if (s && want.includes(s) && sameSiteNextUrl(a.href, location.href)) return { url: a.href, text: s };
         }
       }
     } catch {}
@@ -2285,6 +3180,7 @@
         if (!img || !img.complete || !img.naturalWidth) return;
         const r = img.getBoundingClientRect();
         if (Math.max(r.width || 0, r.height || 0) < 120) return;
+        if (!sameSiteNextUrl(a.href, location.href)) return;
         const area = (r.width || 0) * (r.height || 0);
         if (area > bestArea) { bestArea = area; best = a.href; }
       });
@@ -2302,13 +3198,13 @@
           rel: a.getAttribute('rel') || '',
         });
       });
-      fromLink = nextUrlFromAnchors(anchors);
+      fromLink = nextUrlFromAnchors(anchors, location.href);
     } catch { /* fall through to the URL increment */ }
     // Same series, next page number, read from a link's href (see above).
     if (!fromLink) {
       try { fromLink = nextUrlFromLinkHrefs(anchors, location.href); } catch {}
     }
-    if (fromLink) return { url: fromLink, picLink: false };
+    if (fromLink && sameSiteNextUrl(fromLink, location.href)) return { url: fromLink, picLink: false };
     // Learned picture-link rule (active for this site): the link around
     // the biggest picture. A real link beats a guessed +1 URL, so it
     // comes before the increment.
@@ -2393,6 +3289,22 @@
   let tabKeepAlivePort = null;
   let tabKeepAliveRunId = null;
   let tabKeepAliveTimer = null;
+  let tabKeepAliveLastProgressAt = 0;
+  // A run that reports progress is alive however long it takes
+  // (50-picture strips, model downloads). The leak was the run
+  // that ends WITHOUT terminal progress (worker restarted and
+  // forgot it): the heartbeat then kept a worker alive for the
+  // document's life, self-perpetuating. Watchdog: no progress for
+  // 15 minutes closes the port — the worker itself treats a run
+  // wedged >15min as dead (its live-own backstop) and a run with
+  // no progress for >5min as not blocking, so 15min of silence
+  // cannot be an honest stage the worker still believes in.
+  const KEEPALIVE_SILENCE_MS = 15 * 60 * 1000;
+  function noteKeepAliveProgress(runId) {
+    if (tabKeepAlivePort && runId && tabKeepAliveRunId === runId) {
+      tabKeepAliveLastProgressAt = Date.now();
+    }
+  }
   function openTabKeepAlive(runId) {
     try {
       if (tabKeepAlivePort && tabKeepAliveRunId === runId) return;
@@ -2408,13 +3320,21 @@
       });
       tabKeepAlivePort = port;
       tabKeepAliveRunId = runId;
+      tabKeepAliveLastProgressAt = Date.now();
       // Heartbeat: a silent open port alone does not reliably reset idle
       // timers. One small message every 20s (under the ~30s idle clock)
       // is the activity that keeps the background alive during long runs.
       tabKeepAliveTimer = setInterval(() => {
         try {
-          if (tabKeepAlivePort) tabKeepAlivePort.postMessage({ type: 'ct-keepalive-tab', runId: tabKeepAliveRunId });
-          else if (tabKeepAliveTimer) { clearInterval(tabKeepAliveTimer); tabKeepAliveTimer = null; }
+          if (!tabKeepAlivePort) {
+            if (tabKeepAliveTimer) { clearInterval(tabKeepAliveTimer); tabKeepAliveTimer = null; }
+            return;
+          }
+          if (Date.now() - tabKeepAliveLastProgressAt > KEEPALIVE_SILENCE_MS) {
+            closeTabKeepAlive();
+            return;
+          }
+          tabKeepAlivePort.postMessage({ type: 'ct-keepalive-tab', runId: tabKeepAliveRunId });
         } catch { closeTabKeepAlive(); }
       }, 20000);
     } catch { closeTabKeepAlive(); }
@@ -2449,6 +3369,7 @@
         return;
       }
     }
+    try { document.querySelectorAll('#ct-overlay').forEach(el => el.remove()); } catch {}
     overlay = document.createElement('div');
     overlay.id = 'ct-overlay';
     // Debug UI floats over the page WITHOUT dimming it: the backdrop is
@@ -2557,21 +3478,24 @@
     // number the minImageSize gate uses, so a run on a small picture
     // explains itself here instead of in the log.
     if (stage === 'capture' && p.w != null && p.h != null) {
-      html += `<p style="color:#eee;margin:0 0 8px">size: <b>${p.w}×${p.h}</b>${p.bytes != null ? ` · ${Number(p.bytes).toLocaleString('en-US')} bytes` : ''}</p>`;
+      html += `<p style="color:#eee;margin:0 0 8px">size: <b>${esc(p.w)}×${esc(p.h)}</b>${p.bytes != null ? ` · ${Number(p.bytes).toLocaleString('en-US')} bytes` : ''}</p>`;
     }
     if (times && times.totalMs != null) {
-      html += `<p style="color:#eee;font-size:14px;margin:0 0 4px">total: <b>${times.totalMs}ms</b>`;
+      html += `<p style="color:#eee;font-size:14px;margin:0 0 4px">total: <b>${esc(times.totalMs)}ms</b>`;
       if (times.parallelMs != null && times.parallelMs > 0) {
-        html += ` <span style="color:#8f8;font-size:12px">(parallelism saved ${times.parallelMs}ms vs sequential ${times.seqMs}ms)</span>`;
+        html += ` <span style="color:#8f8;font-size:12px">(parallelism saved ${esc(times.parallelMs)}ms vs sequential ${esc(times.seqMs)}ms)</span>`;
       }
       html += `</p>`;
       if (times.breakdown) html += `<p style="color:#888;margin:0 0 8px">${esc(times.breakdown)}</p>`;
     }
     if (p.log) html += `<pre style="white-space:pre-wrap;word-break:break-all;text-align:left;color:#ddd;font:11px monospace;max-height:60vh;overflow:auto;border:1px solid #444;padding:8px">${esc(p.log)}</pre>`;
-    if (p.ms != null) html += `<p style="color:#888">${p.ms} ms</p>`;
+    if (p.ms != null) html += `<p style="color:#888">${esc(p.ms)} ms</p>`;
     if (p.error) html += `<p style="color:#f66">${esc(p.error)}</p>`;
-    if (p.image) html += `<img src="${p.image}" style="max-width:100%;border:1px solid #444">`;
-    if (p.mask) html += `<img src="${p.mask}" style="max-width:100%;border:1px solid #444">`;
+    // Payload URLs are escaped like every other payload field: a
+    // quote in a future payload must not break out of the src
+    // attribute into page DOM (debug mode or not).
+    if (p.image) html += `<img src="${esc(p.image)}" style="max-width:100%;border:1px solid #444">`;
+    if (p.mask) html += `<img src="${esc(p.mask)}" style="max-width:100%;border:1px solid #444">`;
     if (Array.isArray(p.boxes)) {
       html += `<p>${p.boxes.length} boxes (threshold ${esc(p.threshold)})</p>`;
       html += '<table style="width:100%;border-collapse:collapse">' +
@@ -2590,9 +3514,9 @@
     if (Array.isArray(p.blocks)) {
       html += '<table style="width:100%;border-collapse:collapse">' +
         p.blocks.map(b =>
-          `<tr><td style="border:1px solid #333;padding:2px">${b ? b.i : ''}</td>` +
+          `<tr><td style="border:1px solid #333;padding:2px">${b ? esc(b.i) : ''}</td>` +
           `<td style="border:1px solid #333;padding:2px">${esc(b && b.text_class)}</td>` +
-          `<td style="border:1px solid #333;padding:2px">${(b && Array.isArray(b.xyxy)) ? b.xyxy.join(',') : ''}</td></tr>`
+          `<td style="border:1px solid #333;padding:2px">${(b && Array.isArray(b.xyxy)) ? esc(b.xyxy.join(',')) : ''}</td></tr>`
         ).join('') + '</table>';
     }
     if (p.crops) {
@@ -2607,9 +3531,9 @@
         const looped = c.stopped === 'limit'
           ? ` <span style="color:#f88">⚠ hit the 128-token safety cap (output degenerate)</span>` : '';
         return `<div style="margin-bottom:8px;border-bottom:1px solid #333;padding-bottom:6px">` +
-          `<img src="${c.thumb}" style="max-width:100%;background:#fff">` +
-          `<div>#${c.id}: ${esc(c.text) || '<i style="color:#888">empty</i>'}</div>` +
-          `<div style="color:#888">${n} chars${cap}${looped}</div></div>`;
+          `<img src="${esc(c.thumb)}" style="max-width:100%;background:#fff">` +
+          `<div>#${esc(c.id)}: ${esc(c.text) || '<i style="color:#888">empty</i>'}</div>` +
+          `<div style="color:#888">${esc(n)} chars${cap}${looped}</div></div>`;
       }).join('');
     }
     if (p.rows) {
@@ -2662,7 +3586,16 @@
   // Capture phase, fire-and-forget — never blocks the click.
   document.addEventListener('click', (ev) => {
     try {
-      const a = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
+      // composedPath first: a link inside a shadow root retargets
+      // ev.target to the host, hiding the anchor (same retargeting
+      // as the long-press image lookup).
+      let a = null;
+      try {
+        if (typeof ev.composedPath === 'function') {
+          a = ev.composedPath().find(n => n && n.tagName === 'A' && n.href) || null;
+        }
+      } catch {}
+      if (!a) a = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
       if (!a || !a.href) return;
       const text = (a.textContent || '').replace(/\s+/g, ' ').trim();
       const hasImage = !!(a.querySelector && a.querySelector('img'));
@@ -2672,9 +3605,18 @@
   }, true);
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (!msg || typeof msg.type !== 'string' || !msg.type.startsWith('ct/')) return false;
-    // Fresh image scan per message ("run"): the DOM may have changed since
-    // the last scan (lazy-load, SPA navigation).
-    invalidateImageCache();
+    // Fresh image scan per image-reading message ("run"): the DOM
+    // may have changed since the last scan (lazy-load, SPA
+    // navigation). Broadcast/progress/pill messages do not read
+    // images — invalidating for them kept the cache cold, so the
+    // next real scan re-ran the full shadow-DOM walk on large pages.
+    if (msg.type === 'ct/find-image' || msg.type === 'ct/find-image-by-src' ||
+        msg.type === 'ct/get-image-pixels' || msg.type === 'ct/force-load-images' ||
+        msg.type === 'ct/list-images' || msg.type === 'ct/list-image-hosts' ||
+        msg.type === 'ct/get-image-pixels-by-uid' || msg.type === 'ct/run-started' ||
+        msg.type === 'ct/render') {
+      invalidateImageCache();
+    }
     if (msg.type === 'ct/find-image') {
       try { sendResponse({ ok: true, image: findMainImage() }); }
       catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
@@ -2772,34 +3714,9 @@
       // the same string route the render path uses for the translated PNG.
       (async () => {
         try {
-          // credentials:'include' — send the page's cookies like its own
-          // <img> does. Cookie-gated image hosts 403 without them.
-          const res = await fetch(msg.srcUrl, { credentials: 'include' });
-          if (!res.ok) throw new Error(pageFetchHttpMessage(res.status));
-          // Content-Type before decode: an HTML/JSON error page served
-          // as 200 fails here, not at decode, with its real type named.
-          const ctype = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
-          if (ctype && !/^image\//.test(ctype) && ctype !== 'application/octet-stream') {
-            throw new Error(`server returned ${ctype}, not an image`);
-          }
-          const expectedLen = Number(res.headers.get('content-length') || 0) || null;
-          let blob = await res.blob();
-          if (!blob.size) throw new Error('empty response body');
-          if (expectedLen && blob.size < expectedLen) {
-            // Truncated body: retry the same tier once, then report the
-            // shortfall instead of decoding a partial image.
-            const res2 = await fetch(msg.srcUrl, { credentials: 'include' });
-            if (!res2.ok) throw new Error(pageFetchHttpMessage(res2.status));
-            blob = await res2.blob();
-            if (!blob.size) throw new Error('empty response body');
-            if (blob.size < expectedLen) throw new Error(`truncated response body (expected ${expectedLen} got ${blob.size})`);
-          }
-          const dataUrl = await new Promise((resolve, reject) => {
-            const reader = new FileReader();
-            reader.onload = () => resolve(reader.result);
-            reader.onerror = () => reject(reader.error || new Error('read failed'));
-            reader.readAsDataURL(blob);
-          });
+          // Bounded download (size cap, deadline, checked retry):
+          // see pageFetchImageDataUrl.
+          const dataUrl = await pageFetchImageDataUrl(msg.srcUrl);
           sendResponse({ ok: true, dataUrl });
         } catch (e) {
           // A fetch TypeError with no status is the expected CORS
@@ -2861,16 +3778,38 @@
     if (msg.type === 'ct/run-progress') {
       if (!msg.direct) return false; // broadcasts are for the popup; the pill takes targeted copies
       const st = msg.stage;
+      noteKeepAliveProgress(msg.runId);
+      // Track the latest run's outcome/activity for the bfcache
+      // re-trigger and the stale-error rule below.
+      if (msg.runId && msg.runId === latestRunId) {
+        if (st === 'error' || st === 'done' || st === 'cancelled') {
+          ctLastRunOutcome = st;
+          ctLatestRunActive = false;
+        } else if (st && st !== 'idle') {
+          ctLatestRunActive = true;
+        }
+      }
       // FIX3: terminal progress ends the run — release the tab-held keep-alive.
       if (st === 'error' || st === 'done' || st === 'cancelled') closeTabKeepAlive(msg.runId);
       // 2.2.12: ignore progress from a stale run — a stale run's
       // done/error/cancelled used to overwrite the pill (and fire the
       // ding) after a newer run started. The keep-alive close above still
       // runs so a stale run's port is not leaked.
-      // 2.4.30 (B2): an error must always surface — a run that dies before
-      // its RUN_STARTED arrives (model wait, host check, join) would
-      // otherwise fail with no pill and no explanation at all.
-      if (msg.runId && latestRunId && msg.runId !== latestRunId && st !== 'error') return false;
+      // 2.4.30 (B2): an error must surface when nothing newer is
+      // running — a run that dies before its RUN_STARTED arrives
+      // (model wait, host check, join) would otherwise fail with no
+      // pill and no explanation at all. But a dead run's late error
+      // must not overwrite a NEWER run's live progress pill (its
+      // grant button would belong to a run that no longer exists):
+      // suppress it only while the latest run is actively
+      // reporting, and name it in the console instead.
+      if (msg.runId && latestRunId && msg.runId !== latestRunId) {
+        if (st !== 'error') return false;
+        if (ctLatestRunActive) {
+          try { console.warn('[ct] stale run error suppressed while a newer run is active: ' + (msg.error || st)); } catch {}
+          return false;
+        }
+      }
       if (st === 'error') showPillError(msg.error || stageLabel('error'),
         msg.grantHost ? { host: msg.grantHost, label: msg.grantLabel } : null);
       else if (st === 'done') { showPill('Comic Translate 4 Free — ' + esc(stageLabel('done')) + ' ✓' + (msg.cached ? ' (from cache)' : msg.backendLabel ? ' (' + esc(msg.backendLabel) + ')' : '')); maybeDing(); }
@@ -2883,6 +3822,8 @@
       // from any older run (a page the user already left) are ignored — they
       // must never touch this page's DOM.
       latestRunId = msg.runId;
+      ctLastRunOutcome = null;
+      ctLatestRunActive = true;
       // Remember which page this run belongs to, as origin+path
       // (pageIdentity — query/hash changes are the same page, same
       // convention as the ctPage marker). Prefer the worker's pageUrl
@@ -2931,6 +3872,7 @@
     }
     if (msg.type === 'ct/debug-stage') {
       if (msg.runId !== latestRunId) { sendResponse({ ok: false, error: 'stale run' }); return false; }
+      noteKeepAliveProgress(msg.runId);
       ensureOverlay();
       // New run: drop the previous run's stage payloads (each holds a data
       // URL image). Keeps memory bounded across runs.
@@ -2955,6 +3897,7 @@
       // A render from a run that is no longer current (user changed page and
       // a new run started, or this run was cancelled) must never touch the page.
       if (msg.runId !== latestRunId) { sendResponse({ ok: false, error: 'stale run' }); return false; }
+      noteKeepAliveProgress(msg.runId);
       // Same run, different page: the user SPA-navigated while this run
       // was in flight and the reader reused the <img>/uid for the next
       // page. runId alone cannot tell — compare the page the run
@@ -3218,4 +4161,7 @@
     }
     return false;
   });
+  // Setup completed: only now flag the page loaded (see the guard
+  // at the top — a throw above leaves re-injection possible).
+  window.__ctContentLoaded = true;
 })();

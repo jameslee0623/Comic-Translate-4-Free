@@ -8,7 +8,9 @@
 //     common distinctive characters (国/國, 语/語, …). Short texts with no
 //     distinctive chars are genuinely ambiguous -> null.
 //   Latin letters only -> English
-// detectPageLang takes a majority vote across blocks; ties -> null (the
+// detectPageLang takes a majority vote across blocks. Ties break by
+// script specificity (Tier 2, audit L6 — a tied Chinese page used to
+// fall back to Japanese); only an all-null page returns null (the
 // caller falls back to Japanese, the old default).
 
 const KANA_RE = /[぀-ヿㇰ-ㇿ]/;
@@ -70,17 +72,33 @@ export function detectBlockLang(text) {
   return null;
 }
 
-// Majority vote across a page's blocks. Ties / all-null -> null.
+// Majority vote across a page's blocks. All-null -> null.
+// Tie-breaking (Tier 2, audit L6): a tie used to return null and the
+// caller treated the page as Japanese — wrong script family for a
+// short Chinese page voting 1x zh-CN vs 1x zh-TW, or 1x zh vs 1x en.
+// Break ties by script specificity, most specific evidence first:
+// kana occurs only in Japanese, distinctive CJK variant characters
+// only in Chinese, while Latin (names, SFX, signage) occurs on pages
+// of every language. So ja beats zh/en, zh beats en. A zh-CN/zh-TW
+// tie goes to the variant with more distinctive characters summed
+// over the whole page (the block vote discards the counts); a still-
+// equal sum follows detectBlockLang's own s >= t rule (zh-CN).
 export function detectPageLang(texts) {
   const votes = { ja: 0, en: 0, 'zh-CN': 0, 'zh-TW': 0 };
+  let simpTotal = 0, tradTotal = 0;
   for (const t of texts || []) {
     const l = detectBlockLang(t);
     if (l) votes[l]++;
+    const { simp, trad } = chineseVariantCounts(t);
+    simpTotal += simp; tradTotal += trad;
   }
-  let best = null, bestN = 0, tie = false;
-  for (const l of Object.keys(votes)) {
-    if (votes[l] > bestN) { best = l; bestN = votes[l]; tie = false; }
-    else if (votes[l] === bestN && bestN > 0) tie = true;
-  }
-  return tie ? null : best;
+  const bestN = Math.max(...Object.values(votes));
+  if (!bestN) return null;
+  const tied = Object.keys(votes).filter(l => votes[l] === bestN);
+  if (tied.length === 1) return tied[0];
+  if (tied.includes('ja')) return 'ja';
+  const zhTied = tied.filter(l => l === 'zh-CN' || l === 'zh-TW');
+  if (zhTied.length === 2) return simpTotal >= tradTotal ? 'zh-CN' : 'zh-TW';
+  if (zhTied.length === 1) return zhTied[0];
+  return null;
 }

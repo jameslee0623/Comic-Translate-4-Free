@@ -275,12 +275,23 @@ const dropUntranslated = (settings) => settings?.backendFailover !== false;
 // translation is itself must not burn a second chance or a failover,
 // Chinese already in the target variant may stay identical, and a
 // kanji-only bubble with no distinctive characters （山田） is compatible
-// with either Chinese variant (re-audit M9).
+// with either Chinese variant (re-audit M9). Tier 2 (audit L1, closing
+// the residue): a Latin identity for a Japanese target (OK, a retained
+// name) is likewise not per-entry proof — an untranslated English
+// SENTENCE is caught by the batch prose check below, exactly as for a
+// Chinese target — and a CJK identity for a Latin-script target is bad
+// only at prose size (4+ CJK/hangul characters, the same name-vs-
+// sentence derivation as the English batch check: 田中 is a retained
+// name, a 4+ character identity is an untranslated sentence).
 // Kanji-only output that differs from the source and carries no
 // distinctive variant characters cannot be told apart from a real
 // Chinese translation, so it is accepted but noted (kanjiOnly).
 function checkSourceLanguageOutput(out, texts, targetLang) {
   let bad = -1, why = '', badCount = 0, kanjiOnly = false;
+  // Indices of the bad entries (Tier 2, audit L2): the guard error
+  // carries them so failover can re-translate ONLY those bubbles and
+  // keep the good ones, instead of discarding the whole batch.
+  const badIndices = [];
   const kanaRe = /[\u3040-\u309F\u30A0-\u30FF]/;
   const hangulRe = /[\uAC00-\uD7A3]/;
   const cjkRe = /[\u4E00-\u9FFF]/;
@@ -288,7 +299,7 @@ function checkSourceLanguageOutput(out, texts, targetLang) {
   const latinWords = (s) => s.match(/[A-Za-z\u00C0-\u024F]+(?:'[A-Za-z]+)?/g) || [];
   const isZh = targetLang === 'zh-TW' || targetLang === 'zh-CN';
   const entries = [];
-  const markBad = (i, reason) => { badCount++; if (bad < 0) { bad = i; why = reason; } };
+  const markBad = (i, reason) => { badCount++; badIndices.push(i); if (bad < 0) { bad = i; why = reason; } };
   (out || []).forEach((t, i) => {
     const s = (t || '').trim();
     const src = (texts[i] || '').trim();
@@ -313,7 +324,10 @@ function checkSourceLanguageOutput(out, texts, targetLang) {
     }
     if (s === src) {
       let identityBad;
-      if (targetLang === 'ja') identityBad = latinRe.test(src);
+      // Japanese target: Latin identity alone is not proof (OK / a
+      // retained name translate to themselves); an untranslated English
+      // sentence is condemned by the batch prose check below (L1).
+      if (targetLang === 'ja') identityBad = false;
       else if (targetLang === 'zh-TW' || targetLang === 'zh-CN') {
         // Bad only on positive wrong-variant evidence (same bar as the
         // variant check above). No distinctive characters （山田） or a
@@ -323,7 +337,10 @@ function checkSourceLanguageOutput(out, texts, targetLang) {
         identityBad = hangulRe.test(src) ||
           (targetLang === 'zh-TW' ? (simp >= 2 && simp > trad) : (trad >= 2 && trad > simp));
       }
-      else identityBad = kanaRe.test(src) || cjkRe.test(src) || hangulRe.test(src);
+      // Latin-script target: kana/hangul-only output is already
+      // condemned per-entry above; a CJK identity is bad only at prose
+      // size (4+ CJK/hangul chars — see header, L1).
+      else identityBad = (src.match(/[\u4E00-\u9FFF\uAC00-\uD7A3]/g) || []).length >= 4;
       if (identityBad) { markBad(i, 'identical to the source text'); return; }
     }
     if (cjkRe.test(s) && !kanaRe.test(s) && kanaRe.test(src)) {
@@ -336,11 +353,12 @@ function checkSourceLanguageOutput(out, texts, targetLang) {
   if (bad < 0 && isZh) {
     // Batch-summed variant evidence (round 3 M1).
     let simpTotal = 0, tradTotal = 0, firstWrong = -1, wrongEntries = 0;
+    const wrongIndices = [];
     for (const e of entries) {
       const { simp, trad } = chineseVariantCounts(e.s);
       simpTotal += simp; tradTotal += trad;
       const wrong = targetLang === 'zh-TW' ? simp : trad;
-      if (wrong) { wrongEntries++; if (firstWrong < 0) firstWrong = e.i; }
+      if (wrong) { wrongEntries++; wrongIndices.push(e.i); if (firstWrong < 0) firstWrong = e.i; }
     }
     const wrongTotal = targetLang === 'zh-TW' ? simpTotal : tradTotal;
     const rightTotal = targetLang === 'zh-TW' ? tradTotal : simpTotal;
@@ -350,6 +368,7 @@ function checkSourceLanguageOutput(out, texts, targetLang) {
         ? 'in Simplified Chinese, not Traditional'
         : 'in Traditional Chinese, not Simplified';
       badCount = wrongEntries;
+      badIndices.push(...wrongIndices);
     }
   }
   if (bad < 0) {
@@ -382,6 +401,7 @@ function checkSourceLanguageOutput(out, texts, targetLang) {
           bad = proseEntries[0].i;
           why = 'in Latin-script text, not the target language';
           badCount = proseEntries.length;
+          badIndices.push(...proseEntries.map(e => e.i));
         }
       }
     } else if (targetLang === 'en') {
@@ -396,11 +416,36 @@ function checkSourceLanguageOutput(out, texts, targetLang) {
       if (lettered.length && !hasLatin && cjkEntry && cjkChars >= 4) {
         bad = cjkEntry.i; why = 'not in English (no Latin text)';
         badCount = lettered.length;
+        badIndices.push(...lettered.map(e => e.i));
       }
     }
   }
   if (bad < 0 && !kanjiOnly) return null;
-  return { bad, why, badCount, kanjiOnly };
+  return { bad, why, badCount, badIndices, kanjiOnly };
+}
+// Partial salvage (Tier 2, audit L2/L3/L4): a failed batch/page need
+// not discard its good bubbles — failover re-translates ONLY the bad
+// indices and merges (translateBlocks). Salvage is offered only when
+// the KEPT entries pass the guard on their own: per-entry failures
+// skip the batch checks, so without this a page of English prose with
+// one kana bubble would keep the prose and paint/cache it as the
+// translation. The bad slots carry the source text as placeholder;
+// they are overwritten by the failover subset, or — only when the
+// user turned "Drop untranslated text" OFF — kept as source if every
+// backend fails. With the switch ON a failed failover still fails
+// the page: painting (and caching) untranslated text is exactly what
+// the switch exists to prevent.
+function partialSalvage(out, texts, badIndices, targetLang) {
+  if (!Array.isArray(badIndices) || !badIndices.length || badIndices.length >= texts.length) return null;
+  const badSet = new Set(badIndices);
+  const keptOut = [], keptTexts = [];
+  texts.forEach((t, i) => { if (!badSet.has(i)) { keptOut.push(out[i]); keptTexts.push(t); } });
+  const keptHit = checkSourceLanguageOutput(keptOut, keptTexts, targetLang);
+  if (keptHit && keptHit.bad >= 0) return null;
+  return {
+    results: texts.map((t, i) => (badSet.has(i) ? t : out[i])),
+    badIndices: [...badIndices].sort((a, b) => a - b),
+  };
 }
 function applySourceLanguageGuard(out, texts, settings, backend) {
   const hit = checkSourceLanguageOutput(out, texts, settings.targetLang);
@@ -431,6 +476,9 @@ function applySourceLanguageGuard(out, texts, settings, backend) {
   // the failing OCR off the log). Kept on the error, not logged here —
   // the failover notice below logs the one combined line.
   err.guardSource = String(texts[hit.bad] || '').replace(/\s+/g, ' ').slice(0, 200);
+  // Salvageable good entries (L2): failover redoes only the bad ones.
+  const partial = partialSalvage(out, texts, hit.badIndices, settings.targetLang);
+  if (partial) err.partial = partial;
   throw err;
 }
 
@@ -599,6 +647,15 @@ function langName(code) {
   return hit ? hit[1] : code;
 }
 
+// Redirect target for an error message, WITHOUT the query string
+// (Tier 2, audit L5): the gtx URL carries q=<OCR source text>, and the
+// error flows to the diagnostic log — user text must not leak there
+// incidentally. Origin + path still name where it redirected.
+function redirectTarget(url) {
+  try { const u = new URL(url); return u.origin + u.pathname; }
+  catch { return 'an unreadable URL'; }
+}
+
 async function googleFree(texts, src, dst, signal, deadlineAt, settings) {
   // One request per text, in order. Reverted 2026-11-26 (James): the
   // 2.3.62 multi-q batch does not work live — gtx returns 1 segment for
@@ -607,7 +664,20 @@ async function googleFree(texts, src, dst, signal, deadlineAt, settings) {
   // path now. Sequential, not pooled: each googleOne carries its own
   // retry loop, and a pool would only add abort-sharing complexity.
   if (!texts.length) return [];
-  const out = await googlePerText(texts, src, dst, signal, deadlineAt);
+  let out;
+  try {
+    out = await googlePerText(texts, src, dst, signal, deadlineAt);
+  } catch (e) {
+    // Partial progress (L3/L4): googlePerText attaches the bubbles it
+    // finished. They have not been through the guard yet, so offer
+    // salvage only if the kept entries pass it standalone (same rule
+    // as guard partials); otherwise failover redoes the whole page.
+    if (e && e.partial) {
+      const checked = partialSalvage(e.partial.results, texts, e.partial.badIndices, dst);
+      if (checked) e.partial = checked; else delete e.partial;
+    }
+    throw e;
+  }
   // Same source-language guard as Gemini/LM Studio (2026-12-14 audit M2):
   // Google is the default backend and the universal failover, yet its
   // results were never checked — an identity echo (source misdetected,
@@ -724,10 +794,14 @@ async function googleRequest(url, parse, signal, deadlineAt) {
       lastErr = e;
       resp = null;
     }
-    if (resp && resp.ok) break;
+    // Redirect check BEFORE the ok break (Tier 2, audit L5): fetch
+    // follows redirects, so a consent/block page arrives ok+redirected
+    // and the old order never reached this throw — it fell through to
+    // an "unreadable reply" parse error instead.
     if (resp && resp.redirected) {
-      throw new Error(`google translate: redirected to ${resp.url}`);
+      throw new Error(`google translate: redirected to ${redirectTarget(resp.url)}`);
     }
+    if (resp && resp.ok) break;
     if (resp) logRateLimitHeaders(resp, 'google');
     const status = resp ? resp.status : null;
     if (status === 429) {
@@ -800,7 +874,15 @@ async function googleOne(t, src, dst, signal, deadlineAt) {
   // Never send a GET the URL cannot hold: a very long q= comes back 414,
   // which is not rate-limiting and cannot be fixed by retrying.
   if (encodeURIComponent(t).length > 6000) {
-    throw new Error('google translate: text too long for Google URL — failing over to a POST backend');
+    // Marked so googlePerText can collect it and finish the other
+    // bubbles first (Tier 2, audit L4): one over-long narration box
+    // must not kill the page before the rest are translated. The
+    // bubble itself is never split (one box = one request, settled)
+    // and no unverified gtx POST is attempted; failover's POST
+    // backend (Gemini/LM Studio) takes just this bubble.
+    const err = new Error('google translate: text too long for Google URL — failing over to a POST backend');
+    err.tooLongForGoogle = true;
+    throw err;
   }
   // Same URL as before the 2.3.62 batch, and parseGtxTranslation joins
   // the sentence segments exactly as the old parse did.
@@ -825,10 +907,38 @@ async function googleOne(t, src, dst, signal, deadlineAt) {
 // (FAILOVER_RESERVE_MS in translateBlocks), not whatever remains.
 const GOOGLE_PER_BUBBLE_MS = 15000;
 async function googlePerText(texts, src, dst, signal, deadlineAt) {
-  const out = [];
+  const out = new Array(texts.length);
+  const tooLong = [];
   for (let i = 0; i < texts.length; i++) {
     const bubbleDeadlineAt = deadlineAt == null ? null : Math.min(deadlineAt, Date.now() + GOOGLE_PER_BUBBLE_MS);
-    out.push(await googleOne(texts[i], src, dst, signal, bubbleDeadlineAt));
+    try {
+      out[i] = await googleOne(texts[i], src, dst, signal, bubbleDeadlineAt);
+    } catch (e) {
+      if (e && e.tooLongForGoogle) {
+        // Skip-and-collect (L4): finish the remaining bubbles, then
+        // throw once with every over-long index for subset failover.
+        tooLong.push(i);
+        out[i] = texts[i]; // placeholder, overwritten by failover
+        continue;
+      }
+      // Late failure (L3): attach the finished prefix so failover
+      // redoes only this bubble onward instead of the whole page.
+      // Cancelled runs salvage nothing — the user left.
+      if (!(e && e.cancelled) && !(signal && signal.aborted)) {
+        const badIndices = [...tooLong];
+        for (let k = i; k < texts.length; k++) badIndices.push(k);
+        e.partial = {
+          results: texts.map((t, k) => (k < i && !tooLong.includes(k) ? out[k] : t)),
+          badIndices,
+        };
+      }
+      throw e;
+    }
+  }
+  if (tooLong.length) {
+    const err = new Error(`google translate: ${tooLong.length} text(s) too long for Google URL — failing over to a POST backend`);
+    err.partial = { results: out, badIndices: tooLong };
+    throw err;
   }
   return out;
 }
@@ -1003,6 +1113,7 @@ async function gemini(texts, settings, signal, deadlineAt, promptOverride = null
   const delays = [1500, 4000];
   let resp = null, lastErr = null, lastBodyText = '', lastParsed = null;
   let timeoutRetries = 0, networkRetries = 0, retries408 = 0, retries504 = 0, consecutive503NoRA = 0;
+  let mixedQuotaRetried = false; // M6 below: one bounded retry for a PerDay+PerMinute 429
   for (let attempt = 0; attempt <= delays.length; attempt++) {
     const remaining = remainingMs(deadlineAt);
     if (remaining <= 0) { lastErr = lastErr || new Error('gemini: translate timed out'); break; }
@@ -1041,10 +1152,10 @@ async function gemini(texts, settings, signal, deadlineAt, promptOverride = null
       lastErr = e;
       resp = null;
     }
-    if (resp && resp.ok) break;
     if (resp && resp.redirected) {
-      throw new Error(`gemini: redirected to ${resp.url}`);
+      throw new Error(`gemini: redirected to ${redirectTarget(resp.url)}`);
     }
+    if (resp && resp.ok) break;
     if (resp) logRateLimitHeaders(resp, 'gemini');
     const status = resp ? resp.status : null;
     let wait = null;
@@ -1056,31 +1167,47 @@ async function gemini(texts, settings, signal, deadlineAt, promptOverride = null
       lastBodyText = await readBodyBudgeted(resp, deadlineAt).catch(() => '');
       lastParsed = parseErrorBody(lastBodyText);
       if (status === 429) {
-        // Daily quota vs per-minute throttle: QuotaFailure.violations[]
-        // quotaId naming …PerDay… (or limit: 0) never clears today.
-        let daily = false;
-        try {
-          const data = JSON.parse(lastBodyText);
-          const details = (data && data.error && data.error.details) || [];
-          for (const d of details) {
-            if (d && d['@type'] === 'google.rpc.QuotaFailure' && Array.isArray(d.violations)) {
-              for (const v of d.violations) {
-                if (v && /PerDay/i.test(String(v.quotaId || ''))) daily = true;
-                if (v && /limit:\s*0\b/.test(String(v.quotaId || '') + ' ' + String(v.quotaValue || ''))) daily = true;
-              }
-            }
-          }
-          if (/PerDay/i.test(lastBodyText) && /limit:\s*0/.test(lastBodyText)) daily = true;
-        } catch {}
-        if (daily) {
-          throw new Error('gemini: Gemini daily quota used up (resets midnight Pacific)');
-        }
+        // Daily quota vs per-minute throttle (Tier 2 L12, re-audit M6).
+        // UNPROVEN SHAPE: no live daily-exhausted body has been captured,
+        // so quotaValue's meaning is inferred, not verified. The L12
+        // rule required a PerDay violation with quotaValue 0 — but
+        // quotaValue most plausibly IS the limit (e.g. 500/day), with
+        // usage over it; 0 would then mean "no allowance at all" (model
+        // outside the free tier), and real daily exhaustion (non-zero
+        // limit) was misread as per-minute: retry waits burned on
+        // every page, all day, before Google took over. Safe direction:
+        // a PerDay violation on a 429 is itself the daily proof,
+        // whatever quotaValue says — QuotaFailure lists VIOLATED
+        // quotas, so a PerDay entry means that quota was exceeded.
+        //   PerDay only          -> daily, fail over at once, no wait.
+        //   PerDay + PerMinute   -> ambiguous only if the API ever lists
+        //     a non-violated daily quota alongside a minute throttle
+        //     (the L12 invented shape). One bounded retry (the normal
+        //     wait, capped at RETRY_AFTER_MAX_MS) covers that; if the
+        //     retry also 429s with PerDay present, it is daily — no
+        //     second wait. Worst case for true daily exhaustion in
+        //     this shape is one capped wait per page, not the full
+        //     backoff ladder. A retryDelay past the cap, or no retry
+        //     left, also classifies daily: failover happens either
+        //     way, so the label costs nothing.
+        //   PerMinute only / none -> ordinary throttle, retry as before.
+        // The classification is logged with the quotaValues seen, so a
+        // real exhausted-key body in the diag log settles the shape.
+        let perDayValues = [], perMinute = false;
         // Largest of header / body RetryInfo / message tail wins.
         const cands = [retryAfterMs(resp)];
         try {
           const data = JSON.parse(lastBodyText);
           const details = (data && data.error && data.error.details) || [];
           for (const d of details) {
+            if (d && d['@type'] === 'google.rpc.QuotaFailure' && Array.isArray(d.violations)) {
+              for (const v of d.violations) {
+                if (!v) continue;
+                const id = `${v.quotaId || ''} ${v.quotaMetric || ''}`;
+                if (/PerDay/i.test(id)) perDayValues.push(String(v.quotaValue ?? '?'));
+                if (/PerMinute/i.test(id)) perMinute = true;
+              }
+            }
             if (d && d['@type'] === 'google.rpc.RetryInfo' && d.retryDelay) {
               const ms = parseRetryDelaySeconds(d.retryDelay);
               if (ms != null) cands.push(ms);
@@ -1090,12 +1217,23 @@ async function gemini(texts, settings, signal, deadlineAt, promptOverride = null
         const tail = lastBodyText.match(/Please retry in\s+(\d+(?:\.\d+)?)\s*s/i);
         if (tail) cands.push(Number(tail[1]) * 1000);
         const found = cands.filter(v => v != null);
-        if (found.length) {
-          wait = Math.max(...found);
-          if (wait > RETRY_AFTER_MAX_MS) {
-            tlog(`  Gemini asked to wait ${(wait / 1000).toFixed(1)}s — too long, failing over instead.`);
-            break;
+        if (found.length) wait = Math.max(...found);
+        if (perDayValues.length) {
+          const seen = `PerDay quotaValue=${perDayValues.join(',')}${perMinute ? ' + PerMinute' : ' only'}`;
+          const daily = !perMinute || mixedQuotaRetried ||
+            attempt === delays.length || (wait != null && wait > RETRY_AFTER_MAX_MS);
+          if (daily) {
+            tlog(`  Gemini 429 quota: ${seen} — daily quota used up, failing over without retry.`);
+            throw new Error('gemini: Gemini daily quota used up (resets midnight Pacific)');
           }
+          mixedQuotaRetried = true;
+          tlog(`  Gemini 429 quota: ${seen} — one bounded retry; daily if PerDay repeats.`);
+        } else if (perMinute) {
+          tlog('  Gemini 429 quota: PerMinute only — per-minute throttle, retrying.');
+        }
+        if (wait != null && wait > RETRY_AFTER_MAX_MS) {
+          tlog(`  Gemini asked to wait ${(wait / 1000).toFixed(1)}s — too long, failing over instead.`);
+          break;
         }
       }
       if (status === 504) {
@@ -1320,6 +1458,38 @@ function lmStudioBase(settings) {
   return (settings.lmStudioUrl || 'http://127.0.0.1:1234').replace(/\/+$/, '');
 }
 
+// Has the user ever actually configured LM Studio? (Tier 2, audit L7;
+// residual re-audit L8.) The settings defaults always carry a URL/API
+// flavour, so "configured" cannot mean "fields present". Real signals:
+// a remembered model id (only a successful connection check /
+// discovery writes one), a server key, a non-default URL, or the
+// non-default API flavour. A user who picked LM Studio as their
+// PRIMARY backend is unaffected — this only gates LM Studio as the
+// Google-primary failover alternate, where trying a never-configured
+// 127.0.0.1:1234 on a phone burned ~7-15s of connection-refused
+// retries before the run could fail.
+// RESIDUAL (L8, accepted): settings has NO explicit failover-backend
+// choice (backendFailover is the drop-untranslated switch; failover
+// itself is always on), and localhost host access is manifest-covered
+// (no grant signal — see ensureLmStudioHostAccess). So a user who set
+// LM Studio up purely as the alternate, kept the default URL/flavour,
+// and never ran a connection check is indistinguishable here from a
+// never-configured install; trying the default server for them would
+// re-impose the L7 phone delay on every Google-primary user. The loss
+// is therefore made non-silent instead: the no-alternate log line
+// names the one-time connection check that records a model id and
+// enables the alternate. A real fix needs a settings field (explicit
+// alternate choice or an "LM Studio set up" flag written by Settings),
+// which is outside this file.
+function lmStudioConfigured(settings) {
+  if ((settings.lmStudioModelId || '').trim()) return true;
+  if ((settings.lmStudioKey || '').trim()) return true;
+  const url = (settings.lmStudioUrl || '').trim().replace(/\/+$/, '');
+  if (url && url !== 'http://127.0.0.1:1234' && url !== 'http://localhost:1234') return true;
+  if (settings.lmStudioApi && settings.lmStudioApi !== 'lmstudio-v1') return true;
+  return false;
+}
+
 // Which server API the user points at. The two flavours differ in path,
 // request shape and reply envelope:
 // 'openai': POST <url>/chat/completions with {messages, temperature, ...},
@@ -1369,7 +1539,7 @@ async function lmReadBody(resp, deadlineAt, emptyOnError = false) {
   }
 }
 
-async function lmStudioDiscoverModel(ep, headers, signal, deadlineAt) {
+async function lmStudioDiscoverModel(ep, headers, signal, deadlineAt, prevModelId = '') {
   await ensureLmStudioHostAccess(ep.models);
   let resp;
   try {
@@ -1393,6 +1563,12 @@ async function lmStudioDiscoverModel(ep, headers, signal, deadlineAt) {
   // downloaded model the user didn't ask for.
   if (!loaded) throw new Error('LM Studio: no model is loaded — load one in LM Studio first, then translate again');
   const id = loaded.key || loaded.id;
+  // Name a model switch in the log (Tier 2, audit L8): rediscovery
+  // used to overwrite the remembered model silently, so translations
+  // could change model with no trace of when or to what.
+  if (prevModelId && prevModelId !== id) {
+    tlog(`  LM Studio model changed: ${prevModelId} → ${id} (rediscovered).`);
+  }
   try {
     await updateSettingsField('lmStudioModelId', id);
   } catch { /* remembering is best-effort; the id is still returned */ }
@@ -1466,7 +1642,7 @@ async function lmStudio(texts, settings, signal, deadlineMs) {
   if (!resp.ok && resp.status === 404) {
     // One-shot rediscover, like the v1 flavour: the model may have been
     // swapped/unloaded since the id was remembered. Retry once, then fail.
-    try { await lmStudioDiscoverModel(ep, headers, signal, deadlineAt); } catch {}
+    try { await lmStudioDiscoverModel(ep, headers, signal, deadlineAt, settings.lmStudioModelId); } catch {}
     try {
       resp = await lmStudioFetch(ep.chat, {
         method: 'POST',
@@ -1503,8 +1679,8 @@ async function lmStudioV1(texts, settings, ep, headers, signal, deadlineAt) {
       throw new Error('LM Studio: cannot reach ' + ep.chat + ' — is the server running? (' + String(e).slice(0, 100) + ')');
     }
   };
-  const fail = async (resp) => {
-    const t = await lmReadBody(resp, deadlineAt, true);
+  const fail = async (resp, bodyText) => {
+    const t = bodyText ?? await lmReadBody(resp, deadlineAt, true);
     throw new Error(lmHttpError(resp.status, t));
   };
   const n = texts.length;
@@ -1516,7 +1692,18 @@ async function lmStudioV1(texts, settings, ep, headers, signal, deadlineAt) {
   }
   let resp = await post(modelId);
   if (!resp.ok) {
-    resp = await post(await lmStudioDiscoverModel(ep, headers, signal, deadlineAt));
+    // Rediscover ONLY on a model-not-found type error (Tier 2, audit
+    // L8): the remembered model is gone (unloaded/swapped) — 404, or
+    // a body naming the model as not found / not loaded / unknown.
+    // Any other non-OK (a transient 500, a 401) is that error, not a
+    // reason to silently switch to whatever model is loaded first
+    // and retry the page on it.
+    const errText = await lmReadBody(resp, deadlineAt, true);
+    const modelGone = resp.status === 404 ||
+      /model[^"]{0,80}(not found|not loaded|unknown|does not exist|no longer)/i.test(errText) ||
+      /(not found|not loaded|unknown)[^"]{0,80}model/i.test(errText);
+    if (!modelGone) await fail(resp, errText);
+    resp = await post(await lmStudioDiscoverModel(ep, headers, signal, deadlineAt, modelId));
     if (!resp.ok) await fail(resp);
   }
   return applySourceLanguageGuard(parseLmStudioBody(await lmReadBody(resp, deadlineAt), n), texts, settings, 'LM Studio');
@@ -1532,10 +1719,15 @@ async function lmStudioV1(texts, settings, ep, headers, signal, deadlineAt) {
 // this: quoted strings are skipped (brackets inside text must not throw the
 // depth count) and escapes are honoured. Of several parseable windows the LAST
 // one with exactly `expected` entries wins — a reasoning model repeats its
-// draft and then restates the final version. Without a count the longest
-// parseable window wins.
+// draft and then restates the final version (Tier 2, audit L10: kept —
+// first-exact would pick the draft / quoted-back source, which is worse;
+// a trailing romaji/recap array is the residual risk, narrowed by the
+// source-language guard). One refinement: an exact-count array whose
+// entries are not all strings cannot be the translation (normalize
+// rejects it), so it never displaces an earlier all-string exact
+// array. Without a count the longest parseable window wins.
 function lmExtractJsonArray(raw, expected) {
-  let best = null, exact = null;
+  let best = null, exact = null, exactStrings = null;
   const counted = typeof expected === 'number' && expected >= 0;
   for (let i = 0; i < raw.length; i++) {
     if (raw[i] !== '[') continue;
@@ -1558,6 +1750,7 @@ function lmExtractJsonArray(raw, expected) {
             const parsed = JSON.parse(candidate);
             if (counted && Array.isArray(parsed) && parsed.length === expected) {
               exact = { candidate, parsed };
+              if (parsed.every(v => typeof v === 'string')) exactStrings = exact;
             } else if (!best || candidate.length > best.candidate.length) {
               best = { candidate, parsed };
             }
@@ -1567,7 +1760,7 @@ function lmExtractJsonArray(raw, expected) {
       }
     }
   }
-  return exact || best;
+  return exactStrings || exact || best;
 }
 
 // Pull the assistant's ANSWER out of a chat envelope, or null when this is
@@ -1814,11 +2007,22 @@ export async function translateBlocks(blocks, settings, onProgress, signal, dead
   // computed against the same budget LM Studio gets as deadlineMs.
   const startDateMs = Date.now();
   const primaryDeadlineAt = startDateMs + Math.min(PRIMARY_CAP_MS, deadlineMs);
-  const runBackend = async (b, attemptDeadlineMs, sig = signal, deadlineAt = primaryDeadlineAt) => {
-    if (b === 'gemini') return await gemini(texts, settings, sig, deadlineAt);
-    if (b === 'lmstudio') return await lmStudio(texts, settings, sig, attemptDeadlineMs ?? deadlineMs);
-    if (b === 'local-llm') return await localLlm(texts, settings, sig, deadlineAt);
-    return await googleFree(texts, settings.sourceLang, settings.targetLang, sig, deadlineAt, settings);
+  // useTexts is the full page normally, or just the bad/remaining
+  // subset on a partial-salvage failover (L2/L3/L4).
+  const runBackend = async (b, attemptDeadlineMs, sig = signal, deadlineAt = primaryDeadlineAt, useTexts = texts) => {
+    let r;
+    if (b === 'gemini') r = await gemini(useTexts, settings, sig, deadlineAt);
+    else if (b === 'lmstudio') r = await lmStudio(useTexts, settings, sig, attemptDeadlineMs ?? deadlineMs);
+    else if (b === 'local-llm') r = await localLlm(useTexts, settings, sig, deadlineAt);
+    else r = await googleFree(useTexts, settings.sourceLang, settings.targetLang, sig, deadlineAt, settings);
+    // Length assert before pairing (Tier 2, audit L9): every current
+    // backend guarantees alignment (Google per-text; Gemini/LM
+    // normalize throws), but a short/long array must fail over, never
+    // silently leave trailing bubbles empty or shift entries.
+    if (!Array.isArray(r) || r.length !== useTexts.length) {
+      throw new Error(`${b}: returned ${Array.isArray(r) ? r.length : 'no'} translation(s) for ${useTexts.length} source line(s) — refusing to pair them`);
+    }
+    return r;
   };
   const primaryLmCap = backend === 'lmstudio' ? Math.min(deadlineMs, 15000) : undefined;
   // Google primary deadline (Tier 1 item 18, 2.4.36): the OVERALL run
@@ -1868,9 +2072,9 @@ export async function translateBlocks(blocks, settings, onProgress, signal, dead
       // 4xx client error (TR-2: timeouts, network errors, CORS,
       // redirects, empty replies and too-long text all fail over now).
       // One alternate, once, inside the remaining budget: Gemini if a
-      // key is present, else LM Studio. Only give up when no alternate
-      // is configured (LM Studio is always configured — it has a
-      // default local URL — so in practice an alternate always exists).
+      // key is present, else LM Studio IF the user ever configured it
+      // (Tier 2, audit L7 — see lmStudioConfigured; a never-configured
+      // default 127.0.0.1:1234 on a phone only delays the error).
       if (backend === 'google') {
         // TR-2: fail over on anything that is NOT a 4xx client error —
         // timeouts, network errors, CORS, redirects, unparseable/empty
@@ -1887,7 +2091,12 @@ export async function translateBlocks(blocks, settings, onProgress, signal, dead
         const googleRetryable = !googleClientError;
         if (googleRetryable) {
           if ((settings.geminiApiKey || '').trim()) candidates.push('gemini');
-          else candidates.push('lmstudio');
+          else if (lmStudioConfigured(settings)) candidates.push('lmstudio');
+          // L8: name the remedy — a default-URL/flavour LM Studio with
+          // no remembered model looks never-configured (see
+          // lmStudioConfigured), so tell the user the one check that
+          // enables it instead of silently dropping the alternate.
+          else tlog('  Google failed and no alternate is configured (no Gemini key; LM Studio has no remembered model, key, or non-default URL/flavour) — not trying a default local server. If LM Studio is your intended alternate, run its Settings connection check once so a model is remembered.');
         }
       }
       // If the primary died by timeout-abort, the caller's signal is dead:
@@ -2005,7 +2214,23 @@ export async function translateBlocks(blocks, settings, onProgress, signal, dead
             failoverSource: primaryErr && primaryErr.guardFailure ? (primaryErr.guardSource || '') : '',
           });
           lastFallbackBackend = fb;
-          results = await runBackend(fb, lmCap, attemptSig, fbDeadlineAt);
+          // Partial salvage (L2/L3/L4): when the primary finished
+          // some bubbles, the alternate re-translates only the
+          // bad/remaining subset and the results merge. The subset
+          // passes its own backend guard; the merged page is guarded
+          // once more so no combination of kept + subset entries can
+          // paint wrong-language text the parts checks missed.
+          const partial = primaryErr && primaryErr.partial;
+          if (partial) {
+            const subsetTexts = partial.badIndices.map(i => texts[i]);
+            tlog(`  Keeping ${texts.length - subsetTexts.length} finished bubble(s); ${fb === 'google' ? 'Google' : fb === 'gemini' ? 'Gemini' : 'LM Studio'} redoes only the other ${subsetTexts.length}.`);
+            const subset = await runBackend(fb, lmCap, attemptSig, fbDeadlineAt, subsetTexts);
+            results = partial.results.slice();
+            partial.badIndices.forEach((idxAt, k) => { results[idxAt] = subset[k]; });
+            applySourceLanguageGuard(results, texts, settings, fb);
+          } else {
+            results = await runBackend(fb, lmCap, attemptSig, fbDeadlineAt);
+          }
           if (isUserCancelled?.()) {
             clearFailoverTimers();
             throw Object.assign(new Error('cancelled'), { cancelled: true });
@@ -2052,7 +2277,22 @@ export async function translateBlocks(blocks, settings, onProgress, signal, dead
         lastErr.message = `${lastErr.message} — failover goes to Google only`;
       }
     }
+    // Partial page, every backend failed (L3/L4): with "Drop
+    // untranslated text" OFF the user explicitly chose to keep
+    // untranslated text, so render the finished bubbles and keep the
+    // source in the rest instead of failing the whole page. With the
+    // switch ON (default) the page still fails — source-filled
+    // bubbles would render AND be page-cached as a translation.
+    if (lastErr && primaryErr.partial && !dropUntranslated(settings) && !isUserCancelled?.()) {
+      results = primaryErr.partial.results.slice();
+      tlog(`  All backends failed for ${primaryErr.partial.badIndices.length} bubble(s) — keeping the source text there (drop-untranslated is off).`);
+      lastErr = null;
+    }
     if (lastErr) throw lastErr;
+  }
+  // Final pairing assert (L9, defense in depth behind runBackend's).
+  if (!Array.isArray(results) || results.length !== texts.length) {
+    throw new Error(`translation returned ${Array.isArray(results) ? results.length : 'no'} result(s) for ${texts.length} source line(s) — refusing to pair them`);
   }
   results.forEach((t, k) => { translated[idx[k]] = t; });
   // Record which backend produced the translation (surfaced in debug rows).
