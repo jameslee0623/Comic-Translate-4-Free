@@ -11,4 +11,10 @@
 // on refresh. The cache key now uses the schema prefix (v2t2) instead, which
 // is bumped only when the translation pipeline itself changes what it outputs.
 // Shown in the popup/options footers only.
-export const BUILD = '2.0.18';
+// Keep this in sync with the root manifest.json version on every
+// bump (2026-12-14 audit L20: it sat at 2.0.18 through 2.4.48, so
+// loading unpacked from source — or a manifest-read failure, where
+// the footer falls back to BUILD — showed a wrong build identity in
+// bug reports). build.sh still rewrites each built copy's BUILD to
+// that browser's manifest version and asserts the rewrite landed.
+export const BUILD = '2.4.49';

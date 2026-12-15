@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Comic Translate 4 Free — Settings</title>
@@ -104,7 +104,7 @@
   </nav>
   <main>
   <div id="error" style="color:#ff7b72;font-size:13px;margin:0 0 8px"></div>
-  <select id="jumpTo" aria-label="Jump to section">
+  <select id="jumpTo" data-i18n-aria="jump_to" aria-label="Jump to section">
     <option value="" data-i18n="jump_to">Jump to…</option>
     <option value="siteSection" data-i18n="site_whitelist">Site access</option>
     <option value="langSection" data-i18n="languages">Languages</option>
@@ -119,48 +119,48 @@
 
   <h2 data-i18n="site_whitelist" id="siteSection">Site access</h2>
   <p style="color:#8a8a90;font-size:12px" data-i18n="whitelist_desc">Translation only runs on sites you allow. Add a site from the popup or type its hostname here.</p>
-  <div class="row"><label data-i18n="allow_all_sites" style="text-transform:uppercase">Translate any site</label><label class="switch"><input type="checkbox" id="allowAllSites"><span class="slider"></span></label></div>
+  <div class="row"><label for="allowAllSites" data-i18n="allow_all_sites" style="text-transform:uppercase">Translate any site</label><label class="switch"><input type="checkbox" id="allowAllSites"><span class="slider"></span></label></div>
   <p class="hint" data-i18n="allow_all_desc">Translate on any website without allowing each one first. This grants the extension access to all websites.</p>
   <ul id="allowedSites"></ul>
-  <div class="row wlrow"><input type="text" id="wlAdd" data-i18n-ph="wl_placeholder" placeholder="e.g. example.com" style="flex: 1; min-width: 0"><button id="wlAddBtn" data-i18n="add">Add</button></div>
+  <div class="row wlrow"><input type="text" id="wlAdd" data-i18n-ph="wl_placeholder" data-i18n-aria="site_whitelist" aria-label="Site access" placeholder="e.g. example.com" style="flex: 1; min-width: 0"><button id="wlAddBtn" data-i18n="add">Add</button></div>
 
   <h2 data-i18n="languages" id="langSection">Languages</h2>
   <div class="row langfields">
-    <div class="langfield"><label data-i18n="source_lang">Source language</label><select id="sourceLang"></select></div>
-    <div class="langfield"><label data-i18n="target_lang">Target language</label><select id="targetLang"></select></div>
+    <div class="langfield"><label for="sourceLang" data-i18n="source_lang">Source language</label><select id="sourceLang"></select></div>
+    <div class="langfield"><label for="targetLang" data-i18n="target_lang">Target language</label><select id="targetLang"></select></div>
   </div>
 
   <h2 data-i18n="translation_backend" id="engineSection">Translating engine</h2>
-  <div class="row"><label data-i18n="backend">Translating engine</label><select id="backend">
+  <div class="row"><label for="backend" data-i18n="backend">Translating engine</label><select id="backend">
     <option value="google" data-i18n="backend_google_opt">Google Translator (no key)</option>
     <option value="gemini" data-i18n="backend_gemini_opt">Gemini (key required, recommended)</option>
     <option value="lmstudio" data-i18n="backend_lmstudio_opt">LM Studio (local server)</option>
   </select></div>
   <p class="hint" id="googleNote" data-i18n="backend_google_note">Google needs no key and no setup.</p>
-  <div class="row" data-engine="gemini"><label data-i18n="gemini_key">Gemini API key</label><input type="password" id="geminiKey" autocomplete="off"></div>
+  <div class="row" data-engine="gemini"><label for="geminiKey" data-i18n="gemini_key">Gemini API key</label><input type="password" id="geminiKey" autocomplete="off"></div>
   <div class="row" data-engine="gemini"><label></label><button id="checkGemini" data-i18n="check_gemini">Check Gemini connection</button><span id="geminiResult" class="check-result"></span></div>
-  <div class="row" data-engine="lmstudio"><label data-i18n="lmstudio_url">LM Studio server URL</label><input type="text" id="lmStudioUrl" placeholder="http://127.0.0.1:1234" autocomplete="off"><button id="grantLmStudioHost" data-i18n="grant_host" title="Grant host access">Grant host access</button></div>
-  <div class="row" data-engine="lmstudio"><label data-i18n="lmstudio_api">LM Studio API</label><select id="lmStudioApi">
+  <div class="row" data-engine="lmstudio"><label for="lmStudioUrl" data-i18n="lmstudio_url">LM Studio server URL</label><input type="text" id="lmStudioUrl" placeholder="http://127.0.0.1:1234" autocomplete="off"><button id="grantLmStudioHost" data-i18n="grant_host" title="Grant host access">Grant host access</button></div>
+  <div class="row" data-engine="lmstudio"><label for="lmStudioApi" data-i18n="lmstudio_api">LM Studio API</label><select id="lmStudioApi">
     <option value="openai" data-i18n="lmstudio_api_openai">OpenAI-compatible (/v1/chat/completions)</option>
     <option value="lmstudio-v1" data-i18n="lmstudio_api_v1">LM Studio REST API v1 (/api/v1/chat)</option>
   </select></div>
-  <div class="row" data-engine="lmstudio"><label data-i18n="lmstudio_key">LM Studio API key (optional)</label><input type="password" id="lmStudioKey" autocomplete="off"></div>
+  <div class="row" data-engine="lmstudio"><label for="lmStudioKey" data-i18n="lmstudio_key">LM Studio API key (optional)</label><input type="password" id="lmStudioKey" autocomplete="off"></div>
   <div class="row" data-engine="lmstudio"><label></label><button id="checkLmStudio" data-i18n="check_lmstudio">Check LM Studio connection</button><span id="lmStudioResult" class="check-result"></span></div>
   <p class="hint" data-i18n="backend_hint" data-engine="lmstudio">LM Studio must be running with its OpenAI-compatible server enabled (default http://127.0.0.1:1234).</p>
 
   <h2 data-i18n="automation" id="automationSection">Automation</h2>
-  <div class="row"><label data-i18n="min_image_size">Minimum image size (px)</label><input type="number" id="minImageSize" min="100" max="4000"></div>
+  <div class="row"><label for="minImageSize" data-i18n="min_image_size">Minimum image size (px)</label><input type="number" id="minImageSize" min="100" max="4000"></div>
   <p class="hint" data-i18n="min_image_hint">Images smaller than this are skipped.</p>
-  <div class="row"><label data-i18n="play_ding">Play a sound when finishes</label><label class="switch"><input type="checkbox" id="playDing"><span class="slider"></span></label></div>
-  <div class="row"><span class="rowtitle"><label data-i18n="auto_translate">Auto-translate on page load</label><span class="protag">PRO</span></span><label class="switch"><input type="checkbox" id="autoTranslate"><span class="slider"></span></label></div>
+  <div class="row"><label for="playDing" data-i18n="play_ding">Play a sound when finishes</label><label class="switch"><input type="checkbox" id="playDing"><span class="slider"></span></label></div>
+  <div class="row"><span class="rowtitle"><label for="autoTranslate" data-i18n="auto_translate">Auto-translate on page load</label><span class="protag">PRO</span></span><label class="switch"><input type="checkbox" id="autoTranslate"><span class="slider"></span></label></div>
   <p class="hint" data-i18n="auto_hint">When on, allowed pages start translating automatically as soon as they finish loading.</p>
-  <div class="row"><span class="rowtitle"><label data-i18n="pretranslate_next">Pre-translate the next page</label><span class="protag">PRO</span></span><label class="switch"><input type="checkbox" id="pretranslateNext"><span class="slider"></span></label></div>
+  <div class="row"><span class="rowtitle"><label for="pretranslateNext" data-i18n="pretranslate_next">Pre-translate the next page</label><span class="protag">PRO</span></span><label class="switch"><input type="checkbox" id="pretranslateNext"><span class="slider"></span></label></div>
   <p class="hint" data-i18n="pretranslate_next_hint">While you read this page, the next page is translated in the background, so it is ready when you open it.</p>
 
   <h2 data-i18n="pro_title" id="proSection">Pro</h2>
   <p style="color:#8a8a90;font-size:12px" data-i18n="pro_desc">Auto-translate and pre-translate lock after 40 images a day without a subscription. Manual translate is always free. Pro unlocks unlimited auto-translate and pre-translate.</p>
   <div class="row" style="flex-direction:row"><span id="proStatus" style="color:#e8e8ea;font-size:13px"></span><a id="proGet" href="#" target="_blank" rel="noopener noreferrer" data-i18n="pro_get_short" style="font-size:13px;color:#8ab4f8">Get Pro</a></div>
-  <div class="row"><label data-i18n="pro_key">License key</label><input type="text" id="proKey" autocomplete="off" data-i18n-ph="pro_key_ph" placeholder="Paste your Pro license key"></div>
+  <div class="row"><label for="proKey" data-i18n="pro_key">License key</label><input type="text" id="proKey" autocomplete="off" data-i18n-ph="pro_key_ph" placeholder="Paste your Pro license key"></div>
   <div class="row"><label></label><button id="proActivate" data-i18n="pro_activate">Activate Pro</button><button id="proDeactivate" data-i18n="pro_deactivate" style="display:none">Deactivate</button><span id="proResult" class="check-result"></span></div>
 
   <h2 data-i18n="models" id="modelsSection">Models</h2>
@@ -186,7 +186,7 @@
        purpose). All other UI must be translated into all 17 locales. -->
   <div id="debugWrap" style="display:none">
   <h2 data-i18n="debug" id="debugSection">Debug</h2>
-  <div class="row"><label data-i18n="debug_mode">Debug mode (stage inspector)</label><label class="switch"><input type="checkbox" id="debugMode"><span class="slider"></span></label></div>
+  <div class="row"><label for="debugMode" data-i18n="debug_mode">Debug mode (stage inspector)</label><label class="switch"><input type="checkbox" id="debugMode"><span class="slider"></span></label></div>
   <p class="hint" data-i18n="debug_hint">Shows every pipeline stage's output in a side panel so each stage can be checked.</p>
   <div class="row"><span class="rowtitle"><label for="ocrDistilTest" data-i18n="ocr_distil_test">Use distil OCR for Japanese (test)</label></span><label class="switch"><input type="checkbox" id="ocrDistilTest"><span class="slider"></span></label></div>
   <p class="hint" data-i18n="ocr_distil_test_hint">Small fast OCR for Japanese pages only. Needs the distil model downloaded below. English and Chinese stay on the normal OCR.</p>
@@ -205,9 +205,9 @@
   </main>
   </div>
 
-  <div id="geminiSetupModal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.65);z-index:100;align-items:center;justify-content:center">
+  <div id="geminiSetupModal" role="dialog" aria-modal="true" aria-labelledby="geminiSetupTitle" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.65);z-index:100;align-items:center;justify-content:center">
     <div style="background:#1b1b1f;border:1px solid #3a3a40;border-radius:10px;max-width:480px;width:calc(100% - 48px);padding:20px 22px">
-      <h2 data-i18n="gemini_setup_title" style="margin:0 0 8px">Set up Gemini</h2>
+      <h2 id="geminiSetupTitle" data-i18n="gemini_setup_title" style="margin:0 0 8px">Set up Gemini</h2>
       <p data-i18n="gemini_setup_body" style="color:#c9c9ce;margin:0 0 10px">Gemini needs an API key to translate.</p>
       <ol style="margin:0 0 14px;padding-left:22px;color:#c9c9ce">
         <li><span data-i18n="gemini_setup_step1">Open Google AI Studio and create an API key.</span> <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer" style="color:#8ab4f8">aistudio.google.com/apikey</a></li>

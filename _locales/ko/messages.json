@@ -632,5 +632,28 @@
   "extension_off": {
     "message": "확장 프로그램 꺼짐",
     "description": "Popup status line while the master switch is off"
+  },
+  "allow_all_remove_failed": {
+    "message": "“모든 사이트 번역”을 끌 수 없습니다 — 브라우저가 여전히 모든 사이트에 대한 액세스를 허용하고 있습니다."
+  },
+  "promo_copy_failed": {
+    "message": "복사에 실패했습니다 — 코드: $CODE$. 결제 페이지를 열려면 다시 클릭하세요.",
+    "placeholders": {
+      "code": {
+        "content": "$1"
+      }
+    }
+  },
+  "pagecache_stats_unavailable": {
+    "message": "캐시 크기를 사용할 수 없습니다"
+  },
+  "whitelist_grant_denied": {
+    "message": "권한이 거부되었습니다 — 사이트가 추가되지 않았습니다."
+  },
+  "whitelist_already_added": {
+    "message": "이미 허용된 사이트입니다."
+  },
+  "site_revoke_failed": {
+    "message": "사이트는 제거되었지만 브라우저 액세스 권한을 취소하지 못했습니다."
   }
 }

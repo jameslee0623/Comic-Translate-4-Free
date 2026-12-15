@@ -632,5 +632,28 @@
   "extension_off": {
     "message": "Extensão desativada",
     "description": "Popup status line while the master switch is off"
+  },
+  "allow_all_remove_failed": {
+    "message": "Não foi possível desativar “Traduzir qualquer site” — o navegador ainda concede acesso a todos os sites."
+  },
+  "promo_copy_failed": {
+    "message": "Falha ao copiar — código: $CODE$. Clique novamente para abrir a página de pagamento.",
+    "placeholders": {
+      "code": {
+        "content": "$1"
+      }
+    }
+  },
+  "pagecache_stats_unavailable": {
+    "message": "Tamanho do cache indisponível"
+  },
+  "whitelist_grant_denied": {
+    "message": "Permissão negada — o site não foi adicionado."
+  },
+  "whitelist_already_added": {
+    "message": "Esse site já está permitido."
+  },
+  "site_revoke_failed": {
+    "message": "Site removido, mas não foi possível revogar o acesso no navegador."
   }
 }

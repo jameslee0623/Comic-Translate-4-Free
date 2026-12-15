@@ -632,5 +632,28 @@
   "extension_off": {
     "message": "Tiện ích đã tắt",
     "description": "Popup status line while the master switch is off"
+  },
+  "allow_all_remove_failed": {
+    "message": "Không thể tắt “Dịch bất kỳ trang web nào” — trình duyệt vẫn cấp quyền truy cập vào mọi trang web."
+  },
+  "promo_copy_failed": {
+    "message": "Sao chép thất bại — mã: $CODE$. Nhấp lại để mở trang thanh toán.",
+    "placeholders": {
+      "code": {
+        "content": "$1"
+      }
+    }
+  },
+  "pagecache_stats_unavailable": {
+    "message": "Không có thông tin kích thước bộ nhớ đệm"
+  },
+  "whitelist_grant_denied": {
+    "message": "Quyền bị từ chối — trang web chưa được thêm."
+  },
+  "whitelist_already_added": {
+    "message": "Trang web đó đã được cho phép."
+  },
+  "site_revoke_failed": {
+    "message": "Đã xóa trang web, nhưng không thu hồi được quyền truy cập của trình duyệt."
   }
 }

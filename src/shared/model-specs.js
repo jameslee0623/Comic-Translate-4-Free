@@ -10,7 +10,7 @@
 // Downloads verify against the pinned hash, not the server-supplied
 // header alone: a right-size wrong-content file is rejected instead of
 // being cached.
-import { openDb, idbGet, idbPut, idbDel, idbKeys, MSG } from './contracts.js';
+import { openDb, idbGet, idbPut, idbDel, idbKeys, MSG, MODELS_STORE } from './contracts.js';
 
 const hf = (repo, file) => `https://huggingface.co/${repo}/resolve/main/${file}`;
 
@@ -88,16 +88,72 @@ export const DISTIL_VOCAB_ASSET = 'src/offscreen/ml/dicts/distil-vocab.json';
 export const ALL_FILES = MODEL_GROUPS.flatMap(g =>
   g.files.map(f => ({ ...f, group: g.id, groupLabel: g.label })));
 
+// 2026-12-14 audit M15: "downloaded" used to count chunk RECORDS
+// (any `fileId#*` key >= manifest.chunks), so a missing chunk #0 plus a
+// stray #99 read as complete, the UI enabled Translate, the load failed
+// with "missing chunk", and the download early-exit short-circuited as
+// "intact" so the repair path never re-fetched. Chunk presence is now
+// checked as the exact required index set 0..chunks-1 from the key
+// list (keys only — reading chunk values here would materialize the
+// whole model on the popup's 3s status poll). Actual chunk SIZES are
+// verified where reading them is already paid for: readChunked at load
+// (against manifest.chunkSizes, recorded at download) and the download
+// early-exit repair path.
+function chunkKeyInfo(keys, fileId) {
+  const prefix = fileId + '#';
+  const indices = new Set();
+  const malformed = [];
+  for (const k of keys) {
+    if (typeof k !== 'string' || !k.startsWith(prefix)) continue;
+    const suffix = k.slice(prefix.length);
+    // Canonical indices only (reaudit LOW): '#00' used to parse as
+    // index 0, so hasExactChunkSet could report complete while the
+    // real '#0' record was missing, and strayChunkKeys reconstructed
+    // the normalized name so the actual stray record survived sweeps.
+    if (/^\d+$/.test(suffix) && suffix === String(Number(suffix))) indices.add(Number(suffix));
+    else malformed.push(k);
+  }
+  return { indices, malformed };
+}
+// Stray = chunk records the manifest does not reference (index beyond
+// the manifest, or a non-numeric suffix). They are unreachable garbage;
+// the download path deletes them, status reports the count.
+function strayChunkKeys(keys, fileId, chunks) {
+  const { indices, malformed } = chunkKeyInfo(keys, fileId);
+  const stray = [...malformed];
+  for (const i of indices) if (!(i < chunks)) stray.push(chunkKey(fileId, i));
+  return stray;
+}
+function hasExactChunkSet(keys, fileId, chunks) {
+  if (!Number.isInteger(chunks) || chunks <= 0) return false;
+  const { indices } = chunkKeyInfo(keys, fileId);
+  for (let i = 0; i < chunks; i++) if (!indices.has(i)) return false;
+  return true;
+}
+function contiguousChunkCount(keys, fileId) {
+  const { indices } = chunkKeyInfo(keys, fileId);
+  let n = 0;
+  while (indices.has(n)) n++;
+  return n;
+}
+// manifest.chunkSizes (recorded by the downloader since 2026-12-14) is
+// a claim until readChunked compares it to the stored records; here we
+// only check the claim is self-consistent. Legacy manifests have no
+// chunkSizes: null = unknown, not invalid.
+function manifestChunkSizesOk(rec) {
+  if (!rec || rec.chunkSizes === undefined) return null;
+  if (!Array.isArray(rec.chunkSizes) || rec.chunkSizes.length !== rec.chunks) return false;
+  let sum = 0;
+  for (const n of rec.chunkSizes) {
+    if (!Number.isInteger(n) || n <= 0) return false;
+    sum += n;
+  }
+  return sum === rec.bytes;
+}
+
 export async function getModelStatus(opts = {}) {
   const db = await openDb();
   const keys = await idbKeys(db).catch(() => []);
-  const chunkCount = (fileId) => {
-    let n = 0;
-    for (const k of keys) {
-      if (typeof k === 'string' && k.startsWith(fileId + '#')) n++;
-    }
-    return n;
-  };
   const out = [];
   for (const g of MODEL_GROUPS) {
     // 2.4.30 (A-D6): the Distil test model is optional — it is not a
@@ -119,16 +175,25 @@ export async function getModelStatus(opts = {}) {
       // rec.bytes is a claim, and a truncated record (claim full size,
       // data shorter) used to report downloaded=true and fail only at
       // load time. bytesOk is false for it, so it also sets sizeMismatch.
+      // M15: a chunked manifest whose recorded chunk sizes do not add up
+      // to the file size is likewise not bytesOk.
       const bytesOk = !!rec && rec.bytes === f.bytes &&
-        (!rec.data || rec.data.byteLength === f.bytes);
+        (!rec.data || rec.data.byteLength === f.bytes) &&
+        manifestChunkSizesOk(rec) !== false;
+      // M15: exact required chunk set, not a record count. Stray chunks
+      // alongside a complete set do not block use (the loader reads
+      // 0..chunks-1), but they are reported and the download path
+      // deletes them; a missing required chunk is not downloaded no
+      // matter how many strays pad the count.
+      const strayChunks = rec && !rec.data && Number.isInteger(rec.chunks)
+        ? strayChunkKeys(keys, f.id, rec.chunks).length : 0;
       if (rec && bytesOk) {
         if (rec.data) downloaded = true;
-        else if (typeof rec.chunks === 'number') downloaded = chunkCount(f.id) >= rec.chunks;
-        else downloaded = false;
+        else downloaded = hasExactChunkSet(keys, f.id, rec.chunks);
       }
       files.push({
         id: f.id, file: f.file, bytes: rec ? rec.bytes : 0,
-        expectedBytes: f.bytes, downloaded, bytesOk,
+        expectedBytes: f.bytes, downloaded, bytesOk, strayChunks,
         // 2.4.36 (M2): whether the cached bytes were verified against the
         // pinned SHA-256 (once per install — see downloadFileToIdb and
         // offscreen modelBuffer). Size-only bytesOk cannot tell a
@@ -165,50 +230,64 @@ export async function getModelStatus(opts = {}) {
 export async function getModelDownloadState(opts = {}) {
   const db = await openDb();
   const keys = await idbKeys(db).catch(() => []);
-  const chunkCount = (fileId) => {
-    let n = 0;
-    for (const k of keys) {
-      if (typeof k === 'string' && k.startsWith(fileId + '#')) n++;
-    }
-    return n;
-  };
   const files = [];
   for (const f of ALL_FILES) {
     const rec = await idbGet(db, f.id).catch(() => null);
-    let done = false, loaded = 0, started = false;
+    let done = false, loaded = 0, started = false, needsVerify = false;
     if (rec && rec.bytes === f.bytes) {
+      // Reaudit SH-1: a right-size file whose bytes were never
+      // verified against the CURRENT pinned SHA-256 (legacy install,
+      // or a hash-only pin change) is not "done" — download-all only
+      // starts state.missing, so calling it done made
+      // downloadFileToIdb's local re-verify/repair path unreachable
+      // and wrong-content bytes persisted until load failed. Mark
+      // it missing with needsVerify + loaded=full: the existing SW
+      // download-all/watchdog triggers downloadFileToIdb, which
+      // hash-verifies locally (no network when intact), stamps
+      // verifiedSha256, and only re-downloads on mismatch. Gated on
+      // crypto.subtle: without it verification returns null and
+      // never stamps, so needsVerify would re-trigger forever.
+      const unverified = !!f.sha256 && rec.verifiedSha256 !== f.sha256
+        && typeof crypto !== 'undefined' && !!(crypto.subtle && crypto.subtle.digest);
       if (rec.data) {
         // 2.4.35 (Tier 1-6): legacy single-record format — the data is
         // the file only when its length matches the spec. A truncated
         // record is not done (its bytes are unusable: the downloader
         // restarts from 0), so loaded is 0, not f.bytes.
         if (rec.data.byteLength === f.bytes) {
-          done = true; // legacy single-record format: the data is the file
           loaded = f.bytes;
+          if (unverified) { needsVerify = true; started = true; }
+          else done = true; // legacy single-record format: the data is the file
         } else {
           started = true;
         }
-      } else if (typeof rec.chunks === 'number') {
-        // Chunked format: trust "done" only when every chunk is present.
-        if (chunkCount(f.id) >= rec.chunks) {
-          done = true;
+      } else if (Number.isInteger(rec.chunks) && rec.chunks > 0) {
+        // Chunked format: trust "done" only when the exact required
+        // chunk set is present (M15 — a stray chunk must not pad the
+        // count over a missing required one) and the recorded chunk
+        // sizes add up. loaded estimates from the CONTIGUOUS prefix:
+        // resume refetches from the first gap, overwriting later
+        // chunks, so only the prefix is real progress.
+        if (hasExactChunkSet(keys, f.id, rec.chunks) && manifestChunkSizesOk(rec) !== false) {
           loaded = f.bytes;
+          if (unverified) { needsVerify = true; started = true; }
+          else done = true;
         } else {
           started = true;
-          loaded = Math.min(chunkCount(f.id) * IDB_CHUNK, f.bytes);
+          loaded = Math.min(contiguousChunkCount(keys, f.id) * IDB_CHUNK, f.bytes);
         }
       } else {
         // Manifest with no chunk count and no data: cannot verify — re-download.
         started = true;
       }
     } else {
-      const n = chunkCount(f.id);
-      if (n > 0) {
+      const n = contiguousChunkCount(keys, f.id);
+      if (n > 0 || chunkKeyInfo(keys, f.id).indices.size > 0) {
         started = true;
         loaded = Math.min(n * IDB_CHUNK, f.bytes);
       }
     }
-    files.push({ id: f.id, group: f.group, file: f.file, bytes: f.bytes, loaded, done, started });
+    files.push({ id: f.id, group: f.group, file: f.file, bytes: f.bytes, loaded, done, started, needsVerify });
   }
   // 2.4.30 (A-D6): the Distil test model is optional — files still lists
   // every file (per-file lookups keep working), but missing/totalBytes/
@@ -224,14 +303,68 @@ export async function getModelDownloadState(opts = {}) {
   };
 }
 
+// Deep repair check (reaudit SH-1, second half): a chunk whose
+// ACTUAL stored size is wrong while the manifest's chunkSizes claim
+// sums correctly reads as "done" in getModelDownloadState (keys
+// only — reading chunk values on the status poll would materialize
+// the model), and its verifiedSha256 stamp may still match the pin,
+// so downloadFileToIdb's repair path never runs and the load fails
+// in readChunked with no automatic repair. This reads the stored
+// chunk sizes of every done chunked file once; a file that fails
+// has its chunks + manifest deleted so the next download-all
+// re-downloads it. Returns { checked: [ids], repaired: [ids] }.
+// CALLER CONTRACT (SW): call once on install/startup when no model
+// download is in flight, before downloadAllMissingModels('install')
+// — never on a poll path. Best-effort per file: a read error leaves
+// the file alone (the load path still reports it).
+export async function verifyDownloadedModelFiles() {
+  const checked = [], repaired = [];
+  let db;
+  try { db = await openDb(); } catch { return { checked, repaired }; }
+  const keys = await idbKeys(db).catch(() => []);
+  for (const f of ALL_FILES) {
+    const rec = await idbGet(db, f.id).catch(() => null);
+    if (!rec || rec.data || rec.bytes !== f.bytes) continue;
+    if (!Number.isInteger(rec.chunks) || rec.chunks <= 0) continue;
+    if (!hasExactChunkSet(keys, f.id, rec.chunks)) continue; // already missing
+    if (manifestChunkSizesOk(rec) === false) continue; // already missing
+    checked.push(f.id);
+    let ok = true;
+    try { ok = await verifyStoredChunkSizes(db, f.id, rec); } catch { ok = true; }
+    if (!ok) {
+      try {
+        await deleteChunksByPrefix(db, f.id);
+        await idbDel(db, f.id);
+        repaired.push(f.id);
+      } catch { /* next startup retries */ }
+    }
+  }
+  return { checked, repaired };
+}
+
+// Delete tombstone (2026-12-14 audit L16): delete runs in the SW while
+// a download of the same file may be in flight in the offscreen
+// document — different contexts, so an in-memory flag cannot cross.
+// deleteModelGroup stamps `ct-deleted~<fileId>` FIRST; a download that
+// started before the stamp sees it change before its final manifest
+// put and aborts instead of resurrecting the deleted model. One tiny
+// record per deleted file, cleared by the next successful download.
+const deletedKey = (fileId) => 'ct-deleted~' + fileId;
+async function deletedAt(db, fileId) {
+  const rec = await idbGet(db, deletedKey(fileId)).catch(() => null);
+  return rec && Number.isFinite(rec.at) ? rec.at : 0;
+}
+
 export async function deleteModelGroup(groupId) {
   const db = await openDb();
   const g = MODEL_GROUPS.find(x => x.id === groupId);
   if (!g) return;
   for (const f of g.files) {
+    await idbPut(db, { id: deletedKey(f.id), at: Date.now() });
     // 2.2.12: delete chunks by key prefix even when there is no manifest
     // (a mid-download file has chunks but no manifest — the old code left
-    // them behind forever).
+    // them behind forever). Failures propagate (M16 class): the caller
+    // must not report a delete that did not happen.
     await deleteChunksByPrefix(db, f.id);
     await idbDel(db, f.id);
   }
@@ -246,28 +379,65 @@ export async function deleteModelGroup(groupId) {
 // before the v1.1 download so users don't carry ~70MB of stale weights.
 // Baberu v1.1 files (2026-10-26): superseded by v1.2 (-v12 IDs); pruned
 // before the v1.2 download so users don't carry ~122MB of stale weights.
-const PRUNED_MODEL_IDS = ['ocr-ppocr-latin', 'ocr-ppocr-eslav', 'ocr-pororo', 'ocr-ppocr-en', 'ocr-ppocr-chinese', 'ocr-ppocrv6', 'ocr-ppocr-ko', 'ocr-encoder', 'ocr-decoder-init', 'ocr-decoder-step', 'ocr-baberu-prefill', 'ocr-baberu-step', 'ocr-baberu-vision', 'ocr-baberu-prefill-v11', 'ocr-baberu-step-v11'];
+// 2026-12-14 audit M16: ocr-baberu-vision-v11 (~52MB) was missing from
+// the list — v1.1 users kept it forever with no UI row to delete it.
+const PRUNED_MODEL_IDS = ['ocr-ppocr-latin', 'ocr-ppocr-eslav', 'ocr-pororo', 'ocr-ppocr-en', 'ocr-ppocr-chinese', 'ocr-ppocrv6', 'ocr-ppocr-ko', 'ocr-encoder', 'ocr-decoder-init', 'ocr-decoder-step', 'ocr-baberu-prefill', 'ocr-baberu-step', 'ocr-baberu-vision', 'ocr-baberu-prefill-v11', 'ocr-baberu-step-v11', 'ocr-baberu-vision-v11'];
 export { PRUNED_MODEL_IDS };
-// Fingerprint of the model list (group + file IDs + expected sizes).
-// URLs are excluded on purpose: a URL-only change needs no re-download
-// (the downloader skips on matching size), while an ID or size change
-// means a new or changed file must be downloaded. Used by the SW's
-// onInstalled handler to lead the user to the models section only when
-// an update actually makes a download necessary.
+// Fingerprint of the model list (group + file IDs + expected sizes +
+// pinned SHA-256). URLs are excluded on purpose: a URL-only change
+// needs no re-download (the downloader skips on matching size), while
+// an ID, size, or hash change means a new or changed file must be
+// downloaded. 2026-12-14 audit M18: the hash was excluded, so a
+// same-id/same-size replacement (corrected pin, different weights)
+// changed neither this fingerprint nor the page-cache key — no
+// download was triggered and wrong-content bytes/translations
+// persisted. With the hash in, onInstalled triggers the download
+// check; getModelDownloadState marks a file whose verifiedSha256
+// differs from the pin as missing (needsVerify, reaudit SH-1), so
+// downloadFileToIdb's verified-flag comparison actually runs and
+// re-verifies the cached bytes against the new pin. Used by the SW's onInstalled
+// handler to lead the user to the models section only when an update
+// actually makes a download necessary.
 export function computeModelFingerprint() {
-  return JSON.stringify(MODEL_GROUPS.map(g => [g.id, g.files.map(f => [f.id, f.file, f.bytes])]));
+  return JSON.stringify(MODEL_GROUPS.map(g => [g.id, g.files.map(f => [f.id, f.file, f.bytes, f.sha256 || ''])]));
 }
+// Prune removed-model records. Returns {pruned:[id], failed:[{id,error}]}
+// (2026-12-14 audit M16): the old version swallowed per-id failures and
+// returned nothing, so settings.js recorded every pending id as pruned
+// and a failed deletion was never retried. CALLER CONTRACT: record only
+// result.pruned as done; result.failed must stay pending for the next
+// attempt. Success is proven by re-listing keys after the delete, not
+// assumed from the delete resolving.
+// L4: all chunk+manifest deletes run in ONE transaction (the old code
+// awaited one transaction per chunk on the getSettings read path).
 export async function pruneModelIds(ids) {
-  const db = await openDb();
-  for (const id of ids) {
-    try {
-      // 2.2.12: delete the chunks by key prefix even when there is no
-      // manifest — a mid-download file has chunk records but no manifest
-      // (it is written last), and the old `if (!rec) continue` deleted
-      // zero chunks, so the stall "prune and restart" was a no-op.
-      await deleteChunksByPrefix(db, id);
-      await idbDel(db, id);
-    } catch { /* best effort */ }
+  const wanted = [...new Set((ids || []).filter(id => typeof id === 'string' && id))];
+  if (!wanted.length) return { pruned: [], failed: [] };
+  const failAll = (e) => ({
+    pruned: [],
+    failed: wanted.map(id => ({ id, error: String((e && e.message) || e).slice(0, 160) })),
+  });
+  let db;
+  try { db = await openDb(); } catch (e) { return failAll(e); }
+  const isDoomed = (k) => typeof k === 'string' &&
+    wanted.some(id => k === id || k.startsWith(id + '#'));
+  try {
+    // 2.2.12: delete the chunks by key prefix even when there is no
+    // manifest — a mid-download file has chunk records but no manifest
+    // (it is written last), and the old `if (!rec) continue` deleted
+    // zero chunks, so the stall "prune and restart" was a no-op.
+    const keys = await idbKeys(db);
+    await deleteKeys(db, keys.filter(isDoomed));
+    const after = await idbKeys(db);
+    const pruned = [], failed = [];
+    for (const id of wanted) {
+      if (after.some(k => typeof k === 'string' && (k === id || k.startsWith(id + '#')))) {
+        failed.push({ id, error: 'records still present after prune' });
+      } else pruned.push(id);
+    }
+    return { pruned, failed };
+  } catch (e) {
+    return failAll(e);
   }
 }
 
@@ -282,33 +452,66 @@ export async function pruneModelIds(ids) {
 const IDB_CHUNK = 8 * 1024 * 1024;
 const chunkKey = (fileId, i) => `${fileId}#${i}`;
 
+// Delete keys in ONE transaction. Failures propagate: the old per-key
+// best-effort deletes let prune/delete/download-cleanup report success
+// while records remained (M16).
+function deleteKeys(db, keys) {
+  if (!keys.length) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(MODELS_STORE, 'readwrite');
+    const st = tx.objectStore(MODELS_STORE);
+    for (const k of keys) st.delete(k);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new DOMException('storage delete aborted', 'AbortError'));
+  });
+}
+
 async function deleteChunks(db, fileId, n) {
-  for (let i = 0; i < n; i++) {
-    try { await idbDel(db, chunkKey(fileId, i)); } catch { /* already gone */ }
-  }
+  const keys = [];
+  for (let i = 0; i < n; i++) keys.push(chunkKey(fileId, i));
+  await deleteKeys(db, keys);
 }
 
 // Delete every chunk record for a file by key prefix, whether or not a
 // manifest exists. Used by prune/delete so a mid-download file (chunks
 // but no manifest) is actually cleaned up.
 async function deleteChunksByPrefix(db, fileId) {
-  let keys = [];
-  try { keys = await idbKeys(db); } catch { /* best effort */ }
+  const keys = await idbKeys(db);
   const prefix = fileId + '#';
-  for (const k of keys) {
-    if (typeof k === 'string' && k.startsWith(prefix)) {
-      try { await idbDel(db, k); } catch { /* already gone */ }
-    }
-  }
+  await deleteKeys(db, keys.filter(k => typeof k === 'string' && k.startsWith(prefix)));
 }
 
 export async function readChunked(db, fileId, manifest) {
+  // L16: manifest.bytes/chunks are stored claims — validate before
+  // allocating. A corrupt manifest used to allocate manifest.bytes
+  // unvalidated (huge/NaN) and fail as an OOM or a confusing RangeError.
+  // The cap is derived, not magic: no legitimate file is larger than
+  // the largest spec file, and a known file must match its spec size.
+  const spec = ALL_FILES.find(f => f.id === fileId);
+  const maxBytes = spec ? spec.bytes : Math.max(...ALL_FILES.map(f => f.bytes));
+  if (!manifest || !Number.isInteger(manifest.bytes) || manifest.bytes <= 0 ||
+      manifest.bytes > maxBytes ||
+      !Number.isInteger(manifest.chunks) || manifest.chunks <= 0 ||
+      manifest.chunks > manifest.bytes ||
+      manifestChunkSizesOk(manifest) === false) {
+    throw new Error(`model "${fileId}" has a corrupt manifest (bytes=${manifest && manifest.bytes}, chunks=${manifest && manifest.chunks}) — delete it in the popup and download again`);
+  }
   const buf = new Uint8Array(manifest.bytes);
   let off = 0;
   for (let i = 0; i < manifest.chunks; i++) {
     const rec = await idbGet(db, chunkKey(fileId, i));
-    if (!rec || !rec.data) {
+    if (!rec || !rec.data || !Number.isInteger(rec.data.byteLength)) {
       throw new Error(`model "${fileId}" is missing chunk ${i} of ${manifest.chunks} — delete it in the popup and download again`);
+    }
+    // M15: exact per-chunk size when the manifest recorded it; the
+    // cumulative bound applies either way (a wrong-sized chunk used to
+    // surface only as a buf.set overflow or a final total mismatch).
+    if (Array.isArray(manifest.chunkSizes) && rec.data.byteLength !== manifest.chunkSizes[i]) {
+      throw new Error(`model "${fileId}" chunk ${i} is ${rec.data.byteLength} bytes but should be ${manifest.chunkSizes[i]} — delete it in the popup and download again`);
+    }
+    if (off + rec.data.byteLength > manifest.bytes) {
+      throw new Error(`model "${fileId}" chunks exceed ${manifest.bytes} bytes at chunk ${i} — delete it in the popup and download again`);
     }
     const u8 = new Uint8Array(rec.data);
     buf.set(u8, off);
@@ -394,15 +597,39 @@ function logRateLimit(fileId, headers) {
 // chunk's size, so the caller can discard it.
 async function contiguousChunks(db, fileId) {
   let count = 0, bytes = 0, lastBytes = 0;
+  const sizes = [];
   for (;;) {
     if (count > 4096) break; // safety bound, not a real limit (~26 max)
     const rec = await idbGet(db, chunkKey(fileId, count)).catch(() => null);
-    if (!rec || !rec.data) break;
+    // L16: a corrupt chunk record (string data, missing byteLength)
+    // used to yield NaN bytes and a `Range: bytes=NaN-` resume. A
+    // chunk whose size is not a positive integer ends the trustworthy
+    // prefix here; resume overwrites it and everything after.
+    if (!rec || !rec.data || !Number.isInteger(rec.data.byteLength) ||
+        rec.data.byteLength <= 0) break;
     lastBytes = rec.data.byteLength;
+    sizes.push(lastBytes);
     bytes += lastBytes;
     count++;
   }
-  return { count, bytes, lastBytes };
+  return { count, bytes, lastBytes, sizes };
+}
+
+// M15: verify the stored chunk records' actual sizes against the
+// manifest (exact per-chunk when chunkSizes was recorded, total
+// otherwise). Reads every chunk record — download repair path only,
+// never the status poll.
+async function verifyStoredChunkSizes(db, fileId, manifest) {
+  let sum = 0;
+  for (let i = 0; i < manifest.chunks; i++) {
+    const rec = await idbGet(db, chunkKey(fileId, i)).catch(() => null);
+    if (!rec || !rec.data || !Number.isInteger(rec.data.byteLength) ||
+        rec.data.byteLength <= 0) return false;
+    if (Array.isArray(manifest.chunkSizes) &&
+        rec.data.byteLength !== manifest.chunkSizes[i]) return false;
+    sum += rec.data.byteLength;
+  }
+  return sum === manifest.bytes;
 }
 
 // Verify reassembled bytes against the pinned SHA-256 for the file
@@ -465,7 +692,22 @@ export async function verifyBufferHash(buffer, expectedHash) {
 // are NOT touched here — they are a follow-up (see the audit fix report).
 export async function downloadFileToIdb(fileId, url, onProgress) {
   const spec = ALL_FILES.find(f => f.id === fileId);
+  // L16: an unknown fileId has no spec — no expected size, no pinned
+  // hash — so every size/integrity check below would silently skip and
+  // unbounded bytes would stream into IDB under an unowned id. Refuse.
+  if (!spec) throw new Error(`unknown model file "${fileId}" — the extension may need an update`);
   const db = await openDb();
+  // L16 delete-during-download: snapshot the delete tombstone now; if
+  // it changes before we write the manifest, the user deleted this
+  // model mid-download and finishing would resurrect it.
+  const deleteStampAtStart = await deletedAt(db, fileId);
+  const assertNotDeleted = async () => {
+    if (await deletedAt(db, fileId) !== deleteStampAtStart) {
+      await deleteChunksByPrefix(db, fileId).catch(() => {});
+      await idbDel(db, fileId).catch(() => {});
+      throw new Error(`download cancelled: ${fileId} was deleted during download`);
+    }
+  };
   // Already cached (either storage format) with the right size? Skip —
   // but only when the chunks are actually present. An orphaned manifest
   // (correct bytes, missing chunks) must NOT short-circuit: it would
@@ -482,13 +724,30 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
       // (no chunks exist for a legacy record, so it restarts from 0;
       // the final manifest put replaces the stale record).
       intact = existing.data.byteLength === spec.bytes;
-    } else if (typeof existing.chunks === 'number') {
+    } else if (Number.isInteger(existing.chunks) && existing.chunks > 0) {
+      // M15: exact required set, not a count (a stray #99 must not pad
+      // over a missing #0), self-consistent recorded sizes, and stray
+      // chunks deleted so they cannot accumulate. Actual chunk sizes
+      // are verified below when the hash check will not read them.
       const keys = await idbKeys(db).catch(() => []);
-      let n = 0;
-      for (const k of keys) {
-        if (typeof k === 'string' && k.startsWith(fileId + '#')) n++;
+      const stray = strayChunkKeys(keys, fileId, existing.chunks);
+      if (stray.length) {
+        try { await deleteKeys(db, stray); } catch { /* reported by status; usable set unaffected */ }
       }
-      intact = n >= existing.chunks;
+      intact = hasExactChunkSet(keys, fileId, existing.chunks) &&
+        manifestChunkSizesOk(existing) !== false;
+      if (intact && existing.verifiedSha256 === spec.sha256) {
+        // Verified flag matches, so no hash re-read will happen: verify
+        // the stored chunk sizes directly (this is the repair path —
+        // a wrong-sized chunk must re-download, not short-circuit).
+        // When the flag does not match, verifyFileHash's reassembly
+        // performs the same size checks while hashing.
+        intact = await verifyStoredChunkSizes(db, fileId, existing);
+        if (!intact) {
+          await deleteChunksByPrefix(db, fileId);
+          await idbDel(db, fileId);
+        }
+      }
     } else {
       intact = false; // manifest with no chunk count and no data: unverifiable
     }
@@ -530,6 +789,7 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
             // next call re-verifies once). A legacy single-record stamp
             // rewrites the whole record once; chunked stamps are a
             // small manifest put.
+            await assertNotDeleted();
             try { await idbPut(db, { ...existing, verifiedSha256: spec.sha256 }); } catch { /* re-verified next time */ }
           }
           // ok null = no usable hash (no pinned hash, or crypto.subtle
@@ -550,6 +810,15 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
     if (existing.chunks) await deleteChunks(db, fileId, existing.chunks);
     await deleteChunksByPrefix(db, fileId);
     await idbDel(db, fileId);
+  }
+  // L16: fresh bytes must pass the pinned SHA-256, which needs
+  // crypto.subtle. Without it the old code proceeded size-only and
+  // cached unverified bytes. Refuse before fetching (chunks already
+  // stored stay for resume); an already-cached file above still
+  // returns size-only, since refusing it would break a working model
+  // over a verification-tool outage.
+  if (spec.sha256 && (typeof crypto === 'undefined' || !crypto.subtle || !crypto.subtle.digest)) {
+    throw new Error(`cannot verify ${fileId}: crypto.subtle unavailable in this context — download not started`);
   }
   // 2.2.12: fetch with an inactivity timeout. A server that accepts the
   // connection but never sends data (or stalls mid-stream) used to hang
@@ -585,12 +854,18 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
     const kept = await contiguousChunks(db, fileId);
     let resumeFrom = kept.bytes;
     let idx = kept.count;
+    // M15: exact size of every chunk that will make up the file,
+    // recorded in the manifest so load/status can verify sizes
+    // instead of trusting a count. Kept-prefix sizes come from
+    // contiguousChunks (it reads those records anyway); flushChunk
+    // appends as it writes.
+    let chunkSizes = kept.sizes.slice();
     if (spec && spec.bytes && resumeFrom > spec.bytes) {
       // Stored chunks hold MORE than the file should be: wrong file.
       await deleteChunksByPrefix(db, fileId);
       await idbDel(db, fileId);
       trustedBytes = 0;
-      resumeFrom = 0; idx = 0;
+      resumeFrom = 0; idx = 0; chunkSizes = [];
     } else if (resumeFrom > 0) {
       // Discard the LAST chunk — but only when the stored prefix grew
       // since the last discard. It is the only chunk whose completeness
@@ -609,6 +884,7 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
         await idbDel(db, chunkKey(fileId, idx - 1));
         resumeFrom -= kept.lastBytes;
         idx -= 1;
+        chunkSizes.pop();
         trustedBytes = resumeFrom;
       }
     }
@@ -670,7 +946,7 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
         await deleteChunksByPrefix(db, fileId);
         await idbDel(db, fileId);
         trustedBytes = 0;
-        resumeFrom = 0; idx = 0; loaded = 0;
+        resumeFrom = 0; idx = 0; loaded = 0; chunkSizes = [];
         resp = null;
         continue;
       }
@@ -690,7 +966,7 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
             await deleteChunksByPrefix(db, fileId);
             await idbDel(db, fileId);
             trustedBytes = 0;
-            resumeFrom = 0; idx = 0; loaded = 0;
+            resumeFrom = 0; idx = 0; loaded = 0; chunkSizes = [];
             resp = null;
             continue;
           }
@@ -775,7 +1051,21 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
       let off = 0;
       for (const c of pending) { buf.set(c, off); off += c.length; }
       pending = []; pendingLen = 0;
-      await idbPut(db, { id: chunkKey(fileId, idx++), data: buf.buffer });
+      try {
+        await idbPut(db, { id: chunkKey(fileId, idx), data: buf.buffer });
+      } catch (e) {
+        // M17: classify a quota failure instead of propagating the raw
+        // IDB error. Retrying into a full disk cannot help; chunks
+        // already stored stay, so freeing space and retrying resumes.
+        // (SW retry classification is service-worker.js: it should
+        // treat "storage quota exceeded" as permanent for the run.)
+        if (e && e.name === 'QuotaExceededError') {
+          throw new Error(`storage quota exceeded while saving ${fileId} — free up disk space, then download again`);
+        }
+        throw e;
+      }
+      chunkSizes[idx] = buf.length;
+      idx++;
     };
     let streamError = null;
     for (;;) {
@@ -794,11 +1084,44 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
       const { done, value } = readResult;
       if (done) break;
       armInactivity(); // bytes arrived — the connection is alive, reset the timer
+      // M17: bound the stream by the expected size BEFORE writing. The
+      // old loop only rejected oversize after the stream ended, so a
+      // response with no Content-Length and an endless/wrong body
+      // filled IDB (and quota) with chunks first. One network chunk
+      // is already in memory when we see it, but it is never written.
+      if (loaded + value.length > spec.bytes) {
+        stopInactivity();
+        try { ctrl.abort(); } catch { /* already settled */ }
+        try { await reader.cancel(); } catch { /* stream already closed */ }
+        // Wrong file, not resumable: drop every chunk of it, including
+        // a resumed prefix the oversize stream just invalidated.
+        await deleteChunksByPrefix(db, fileId).catch(() => {});
+        await idbDel(db, fileId).catch(() => {});
+        throw new Error(
+          `downloaded ${fileId} exceeds ${spec.bytes} bytes — ` +
+          `the server sent more than the expected file. Please try again.`);
+      }
       pending.push(value);
       pendingLen += value.length;
       loaded += value.length;
       onProgress && onProgress(loaded, progressTotal || attemptTotal);
-      if (pendingLen >= IDB_CHUNK) await flushChunk();
+      if (pendingLen >= IDB_CHUNK) {
+        // L16: the inactivity timer measures network silence, not IDB
+        // speed — a slow flush (>60s on a busy phone) used to abort a
+        // healthy download. Pause it across the flush, re-arm after.
+        stopInactivity();
+        try {
+          await flushChunk();
+        } catch (e) {
+          // Flush failure (quota classified in flushChunk) ends the
+          // download: stop the stream instead of leaving it running
+          // behind the thrown error. Stored chunks stay for resume.
+          try { ctrl.abort(); } catch { /* already settled */ }
+          try { await reader.cancel(); } catch { /* stream already closed */ }
+          throw e;
+        }
+        armInactivity();
+      }
       // Some proxies/middleboxes deliver every byte but never terminate the
       // stream — without this, the download hangs at 100% forever. Once we
       // hold the advertised content-length, stop waiting for {done: true}.
@@ -887,9 +1210,26 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
     // early-exit path and the first load skip re-hashing this install.
     // Only stamped when the hash actually passed (hashVerified) — a
     // size-only pass (no usable hash) leaves the flag unset.
-    const manifest = { id: fileId, bytes: loaded, chunks: idx, downloadedAt: Date.now() };
+    const manifest = { id: fileId, bytes: loaded, chunks: idx, chunkSizes: chunkSizes.slice(0, idx), downloadedAt: Date.now() };
     if (hashVerified && spec && spec.sha256) manifest.verifiedSha256 = spec.sha256;
+    // L16: if the user deleted this model while it downloaded, do not
+    // resurrect it with this manifest put. Check before AND after the
+    // put: a delete landing between check and put deletes the chunks,
+    // and the second check then removes the orphaned manifest.
+    await assertNotDeleted();
     await idbPut(db, manifest);
+    await assertNotDeleted();
+    // M15: sweep stray chunk records (indices the manifest does not
+    // reference — leftovers of an interrupted earlier layout) so they
+    // do not linger as unreachable megabytes. Best effort: the model
+    // is complete either way, and status reports any that remain.
+    try {
+      const keys = await idbKeys(db);
+      const stray = strayChunkKeys(keys, fileId, idx);
+      if (stray.length) await deleteKeys(db, stray);
+    } catch { /* stray sweep is hygiene */ }
+    // Successful download supersedes an old delete tombstone.
+    try { await idbDel(db, deletedKey(fileId)); } catch { /* stamp comparison still guards */ }
     return loaded;
   }
   throw lastError || new Error(`download failed for ${fileId}`);

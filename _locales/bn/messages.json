@@ -632,5 +632,28 @@
   "extension_off": {
     "message": "এক্সটেনশন বন্ধ",
     "description": "Popup status line while the master switch is off"
+  },
+  "allow_all_remove_failed": {
+    "message": "“যেকোনো সাইট অনুবাদ করুন” বন্ধ করা যায়নি — ব্রাউজার এখনও সব সাইটে অ্যাক্সেস দিচ্ছে।"
+  },
+  "promo_copy_failed": {
+    "message": "কপি ব্যর্থ হয়েছে — কোড: $CODE$। চেকআউট খুলতে আবার ক্লিক করুন।",
+    "placeholders": {
+      "code": {
+        "content": "$1"
+      }
+    }
+  },
+  "pagecache_stats_unavailable": {
+    "message": "ক্যাশের আকার পাওয়া যাচ্ছে না"
+  },
+  "whitelist_grant_denied": {
+    "message": "অনুমতি প্রত্যাখ্যান করা হয়েছে — সাইটটি যোগ করা হয়নি।"
+  },
+  "whitelist_already_added": {
+    "message": "এই সাইটটি ইতিমধ্যে অনুমোদিত।"
+  },
+  "site_revoke_failed": {
+    "message": "সাইটটি সরানো হয়েছে, কিন্তু ব্রাউজার অ্যাক্সেস প্রত্যাহার করা যায়নি।"
   }
 }

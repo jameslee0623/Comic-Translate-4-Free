@@ -632,5 +632,28 @@
   "extension_off": {
     "message": "Ekstensi nonaktif",
     "description": "Popup status line while the master switch is off"
+  },
+  "allow_all_remove_failed": {
+    "message": "Tidak dapat mematikan “Terjemahkan situs apa pun” — browser masih memberikan akses ke semua situs."
+  },
+  "promo_copy_failed": {
+    "message": "Gagal menyalin — kode: $CODE$. Klik lagi untuk membuka halaman pembayaran.",
+    "placeholders": {
+      "code": {
+        "content": "$1"
+      }
+    }
+  },
+  "pagecache_stats_unavailable": {
+    "message": "Ukuran cache tidak tersedia"
+  },
+  "whitelist_grant_denied": {
+    "message": "Izin ditolak — situs tidak ditambahkan."
+  },
+  "whitelist_already_added": {
+    "message": "Situs itu sudah diizinkan."
+  },
+  "site_revoke_failed": {
+    "message": "Situs dihapus, tetapi pencabutan akses browsernya gagal."
   }
 }

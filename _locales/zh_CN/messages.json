@@ -632,5 +632,28 @@
   "extension_off": {
     "message": "扩展程序已关闭",
     "description": "Popup status line while the master switch is off"
+  },
+  "allow_all_remove_failed": {
+    "message": "无法关闭“翻译任何网站”——浏览器仍授予对所有网站的访问权限。"
+  },
+  "promo_copy_failed": {
+    "message": "复制失败——代码：$CODE$。再次点击打开结账页面。",
+    "placeholders": {
+      "code": {
+        "content": "$1"
+      }
+    }
+  },
+  "pagecache_stats_unavailable": {
+    "message": "缓存大小不可用"
+  },
+  "whitelist_grant_denied": {
+    "message": "权限被拒绝——网站未添加。"
+  },
+  "whitelist_already_added": {
+    "message": "该网站已获允许。"
+  },
+  "site_revoke_failed": {
+    "message": "网站已移除，但撤销其浏览器访问权限失败。"
   }
 }

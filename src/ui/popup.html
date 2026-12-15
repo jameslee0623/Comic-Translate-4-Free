@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
@@ -62,7 +62,7 @@
 </style>
 </head>
 <body>
-  <h1 class="head"><span class="head-left">Comic Translate 4 Free <label class="switch" data-i18n-title="extension_toggle_title" title="Turn extension on/off"><input type="checkbox" id="masterSwitch" checked><span class="slider"></span></label></span><a href="#" id="options" data-i18n="options_settings">⚙️ Settings</a></h1>
+  <h1 class="head"><span class="head-left">Comic Translate 4 Free <label class="switch" data-i18n-title="extension_toggle_title" title="Turn extension on/off"><input type="checkbox" id="masterSwitch" disabled data-i18n-aria="extension_toggle_title" aria-label="Turn extension on/off"><span class="slider"></span></label></span><a href="#" id="options" data-i18n="options_settings">⚙️ Settings</a></h1>
 
   <!-- Promo banner (2.4.14): the active promo from src/shared/promo.js.
        Shows only while the promo is live (begin <= now < end, local time),
@@ -71,9 +71,9 @@
        the code and discount from the promo); the English below is only the
        fallback when i18n is unavailable. Hidden by default. -->
   <div id="promoBanner" style="display:none;margin:0 0 12px;border:1px solid #f0b429;background:rgba(240,180,41,.12);border-radius:8px;padding:10px 12px">
-    <div id="promoTitle" style="font-weight:600;color:#fff;font-size:14px">🎄 Holiday Season — 50% off Pro</div>
-    <div id="promoBody" style="color:#c9c9ce;font-size:12px;margin:4px 0 8px">Unlimited auto-translate and pre-translate. Use code HOLIDAY26 at checkout.</div>
-    <button id="promoBtn" class="primary" style="width:100%">Get Pro — 50% off</button>
+    <div id="promoTitle" style="font-weight:600;color:#fff;font-size:14px">Pro sale</div>
+    <div id="promoBody" style="color:#c9c9ce;font-size:12px;margin:4px 0 8px">Unlimited auto-translate and pre-translate. Use the promo code at checkout.</div>
+    <button id="promoBtn" class="primary" style="width:100%">Get Pro</button>
   </div>
 
   <div class="sitebox">
@@ -81,7 +81,7 @@
       <span id="site">…</span>
     </div>
     <div class="row">
-      <button id="whitelistBtn" data-i18n="whitelist_add">Allow this site</button>
+      <button id="whitelistBtn" data-i18n="whitelist_add" disabled>Allow this site</button>
     </div>
     <div class="row" id="grantRow" style="display:none;margin-top:6px;border:1px solid #f0b429;background:rgba(240,180,41,.12);border-radius:8px;padding:8px">
       <span class="warn" style="font-size:12px" data-i18n="grant_warning">allowed, but the extension has no access to this site — translation can't start.</span>
@@ -91,8 +91,8 @@
 
   <h2 data-i18n="languages">Languages</h2>
   <div class="row langrow">
-    <select id="sourceLang" data-i18n-title="source_lang" title="Source language"></select>
-    <select id="targetLang" data-i18n-title="target_lang" title="Target language"></select>
+    <select id="sourceLang" data-i18n-title="source_lang" data-i18n-aria="source_lang" title="Source language" aria-label="Source language"></select>
+    <select id="targetLang" data-i18n-title="target_lang" data-i18n-aria="target_lang" title="Target language" aria-label="Target language"></select>
   </div>
 
   <div class="row" style="justify-content:space-between;margin-bottom:2px">
@@ -100,7 +100,7 @@
     <span id="cacheInfo" data-i18n-title="pagecache_title" title="Translated page cache" style="font-size:12px;color:#9a9aa0;white-space:nowrap">…</span>
   </div>
   <div class="enginerow">
-    <select id="backend">
+    <select id="backend" data-i18n-aria="translation_backend" aria-label="Translating engine">
       <option value="google" data-i18n="backend_google_opt">Google Translator (no key)</option>
       <option value="gemini" data-i18n="backend_gemini_opt">Gemini (key required, recommended)</option>
       <option value="lmstudio" data-i18n="backend_lmstudio_opt">LM Studio (local server)</option>
@@ -111,7 +111,7 @@
   <div class="bar"><div id="progress"></div></div>
   <div id="error"></div>
   <div class="actionrow">
-    <button id="translateBtn" class="primary" data-i18n="translate_page">Translate this page</button>
+    <button id="translateBtn" class="primary" data-i18n="translate_page" disabled>Translate this page</button>
     <button id="cancelBtn" class="danger" data-i18n="cancel" disabled>Cancel</button>
   </div>
   <div class="row" id="proRow" style="margin-top:12px;padding-top:10px;border-top:1px solid #2e2e33"><span id="proStatus" style="font-size:12px;color:#9a9aa0"></span><a href="#" id="proLink" data-i18n="pro_get_short" style="font-size:12px;color:#8ab4f8">Get Pro</a></div>

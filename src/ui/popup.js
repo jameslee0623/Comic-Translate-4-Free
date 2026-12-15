@@ -1,5 +1,5 @@
 // Popup: trigger runs, show progress, backend + language quick-switch, whitelist.
-import { baseDomain, imageHostOrigins, originAccessPatterns, displayHost, hostOf, isPublicSuffix, isSiteAllowed } from '../shared/site-access.js';
+import { imageHostOrigins, pageHostOrigins, originAccessPatterns, displayHost, hostOf, isSiteAllowed, sanitizeHost, originsToRevoke, recordGrantOwners, readGrantOwners, forgetGrantOwners } from '../shared/site-access.js';
 import { NATIVE_LANGS as LANGS, TARGET_LANGS, getSettings, updateSettings as writeSettings } from '../shared/settings.js';
 import { PRO_FREE_DAILY_LIMIT, DODO_CHECKOUT_URL, getProUsageCount, proIsActive } from '../shared/pro.js';
 import { PROMO_CALENDAR, getActivePromo } from '../shared/promo.js';
@@ -20,6 +20,10 @@ for (const k of Object.keys(STAGE_LABEL)) {
 }
 
 let currentHost = null;
+// Whitelist state as last rendered by refreshSite (null = not known
+// yet). The Translate handler reads it synchronously: a grant prompt
+// must never fire for a site that is not allowed (audit M11).
+let currentSiteAllowed = null;
 
 function setStatus(s) {
   $('status').textContent = s || '';
@@ -46,21 +50,25 @@ function setProgress(p) {
 // when the only run is elsewhere.
 let ownRunning = false;
 let otherRunning = false;
+// A Translate click is between the click and the worker's reply
+// (audit M22): the button disables at once, so a double-click cannot
+// send two ct/translate-page messages before any progress returns.
+let translateStarting = false;
 let extensionOn = true; // master switch (popup header): default on, matches DEFAULT_SETTINGS
 let modelsReady = null; // unknown until the first check returns: Translate is held disabled while unknown (2.4.30 D6), and fails open only if the check never completes (background unreachable — the run's own model-ready gate is the backstop)
 // Pure button state, so the harness can test it without a DOM:
 // returns {translateDisabled, cancelDisabled, cancelLabelKey}.
 // extensionOn (4th arg, default true) is the master switch: off disables
 // both buttons. The default keeps older 3-arg callers working.
-function computeButtonState(own, other, modelsOk, extensionOn = true) {
+function computeButtonState(own, other, modelsOk, extensionOn = true, starting = false) {
   return {
-    translateDisabled: !!(own || other || !modelsOk || !extensionOn),
+    translateDisabled: !!(own || other || !modelsOk || !extensionOn || starting),
     cancelDisabled: !(own || other) || !extensionOn,
     cancelLabelKey: (!own && other) ? 'cancel_other_tab' : 'cancel',
   };
 }
 function applyButtons() {
-  const s = computeButtonState(ownRunning, otherRunning, modelsReady, extensionOn);
+  const s = computeButtonState(ownRunning, otherRunning, modelsReady, extensionOn, translateStarting);
   $('translateBtn').disabled = s.translateDisabled;
   $('cancelBtn').disabled = s.cancelDisabled;
   $('cancelBtn').textContent = ctMsg(s.cancelLabelKey) ||
@@ -73,9 +81,15 @@ function applyButtons() {
 function applyExtensionState(on) {
   extensionOn = !!on;
   const sw = $('masterSwitch');
-  if (sw) sw.checked = extensionOn;
+  if (sw) { sw.checked = extensionOn; sw.disabled = false; }
   applyButtons();
   if (!extensionOn) setStatus(ctMsg('extension_off') || 'Extension off');
+  // Flipped back on (here or in another context): the "Extension off"
+  // line must not linger until the next 3s tick (audit L8).
+  else if ($('status').textContent === (ctMsg('extension_off') || 'Extension off')) {
+    setStatus('');
+    refreshStatus().catch(() => {});
+  }
 }
 // One-tab state, from the background (authoritative): which tab, if any,
 // has a foreground run.
@@ -96,8 +110,11 @@ async function refreshPopupTab() {
 // Model gate (2.3.14): ask the background which model groups are
 // downloaded. Unknown (background unreachable) leaves the button alone —
 // the run's own model-ready gate waits for the models instead.
+let modelsReadySeq = 0;
 async function refreshModelsReady() {
+  const seq = ++modelsReadySeq;
   const r = await bgMessage({ type: 'ct/get-models' });
+  if (seq !== modelsReadySeq) return; // a newer check already answered
   if (!r || !r.ok || !Array.isArray(r.models)) {
     // Background unreachable (or an old background): the first check never
     // completes, so fail open — the button must not stay disabled forever.
@@ -106,7 +123,10 @@ async function refreshModelsReady() {
     if (modelsReady === null) { modelsReady = true; applyButtons(); }
     return;
   }
-  const ready = r.models.every(g => g.downloaded && !g.sizeMismatch);
+  // The Distil OCR group is an optional debug test with a Baberu
+  // fallback (audit M27): its download must never gate Translate.
+  const required = r.models.filter(g => g.id !== 'ocr-distil');
+  const ready = required.every(g => g.downloaded && !g.sizeMismatch);
   if (ready === modelsReady) return;
   modelsReady = ready;
   applyButtons();
@@ -116,7 +136,7 @@ async function refreshModelsReady() {
     // identical to a healthy download in progress. The appended file ids
     // and error text are data, not UI strings.
     const missing = [];
-    for (const g of r.models) for (const f of (g.files || [])) if (!f.downloaded) missing.push(f.id);
+    for (const g of required) for (const f of (g.files || [])) if (!f.downloaded) missing.push(f.id);
     const errs = (r.errors && typeof r.errors === 'object') ? r.errors : {};
     const detail = missing.map(id => errs[id] ? id + ': ' + String(errs[id]).slice(0, 100) : id).join('; ');
     setStatus((ctMsg('models_downloading_auto') || 'Models are downloading automatically') + (detail ? ' — ' + detail : ''));
@@ -125,18 +145,37 @@ async function refreshModelsReady() {
 
 function fillLangs() {
   const autoLabel = ctMsg('source_auto') || 'Auto-detect';
-  $('sourceLang').innerHTML = [`<option value="auto">${autoLabel}</option>`,
-    ...LANGS.map(([c, n]) => `<option value="${c}">${ctLangName(c, n)}</option>`)].join('');
-  $('targetLang').innerHTML = TARGET_LANGS.map(([c, n]) => `<option value="${c}">${ctLangName(c, n)}</option>`).join('');
+  $('sourceLang').innerHTML = [`<option value="auto">${escHtml(autoLabel)}</option>`,
+    ...LANGS.map(([c, n]) => `<option value="${escHtml(c)}">${escHtml(ctLangName(c, n))}</option>`)].join('');
+  $('targetLang').innerHTML = TARGET_LANGS.map(([c, n]) => `<option value="${escHtml(c)}">${escHtml(ctLangName(c, n))}</option>`).join('');
 }
 
-async function saveLang(key, value) {
+// Last value storage is known to hold, per dropdown — the revert
+// target when a save fails (audit L7). Updated by refreshSettings
+// and by every successful save.
+const lastSavedControl = {};
+const saveControlSeq = {};
+async function saveControl(key, el) {
   markDirty(key);
-  // writeSettings now rejects on a storage failure (2.4.35 Tier 1) — a
-  // bare await here used to be safe because the write could never fail
-  // visibly; surface the failure instead of an unhandled rejection.
-  try { await writeSettings({ [key]: value }); }
-  catch (e) { $('error').textContent = 'Could not save settings: ' + String((e && e.message) || e).slice(0, 100); }
+  const value = el.value;
+  // Sequence per control (reaudit LOW): two quick changes raced —
+  // the first save failing after the second pick reverted the
+  // dropdown over the newer value. Only the latest save for a
+  // control may revert it, and only while it still shows the
+  // failed value.
+  const seq = (saveControlSeq[key] = (saveControlSeq[key] || 0) + 1);
+  // writeSettings rejects on a storage failure (2.4.35 Tier 1):
+  // surface it AND revert the dropdown, so it never shows a value
+  // the worker is not using.
+  const settingsKey = key === 'backend' ? 'translationBackend' : key;
+  try {
+    await writeSettings({ [settingsKey]: value });
+    if (saveControlSeq[key] === seq) lastSavedControl[key] = value;
+  } catch (e) {
+    $('error').textContent = 'Could not save settings: ' + String((e && e.message) || e).slice(0, 100);
+    if (saveControlSeq[key] === seq && el.value === value
+        && lastSavedControl[key] != null) el.value = lastSavedControl[key];
+  }
 }
 
 // All popup settings writes go through this chain. Concurrent
@@ -174,7 +213,7 @@ function bgMessage(msg, timeoutMs = 2500) {
 }
 async function refreshStatus() {
   const st = await bgMessage({ type: 'ct/get-status', ...(popupTabId != null ? { tabId: popupTabId } : {}) });
-  if (st && st.ok) {
+  if (st && st.ok && st.status && typeof st.status === 'object') {
     const s = st.status;
     lastStatus = s;
     // Master switch off: the status says so, not the stage label — the
@@ -201,7 +240,17 @@ async function refreshStatus() {
 }
 
 async function refreshSettings() {
-  const settings = await getSettings();
+  let settings;
+  try {
+    settings = await getSettings();
+  } catch (e) {
+    // Storage unreadable: say so, and finish init so the controls are
+    // not stuck in init-race mode forever (audit L8). The storage
+    // listener re-runs this when settings next change.
+    $('error').textContent = 'Could not load settings: ' + String((e && e.message) || e).slice(0, 100);
+    initDone = true;
+    return;
+  }
   // Reconcile the allow-all-sites flag with the real <all_urls> permission.
   // The permission prompt steals focus and can close the popup, killing this
   // JS context before permissions.request() resolves — the grant then never
@@ -239,6 +288,9 @@ async function refreshSettings() {
       if (settings.targetLang && TARGET_LANGS.some(([c]) => c === settings.targetLang)) $('targetLang').value = settings.targetLang;
       else $('targetLang').value = 'en';
     }
+    if (!keepUserValue('backend')) lastSavedControl.backend = $('backend').value;
+    if (!keepUserValue('sourceLang')) lastSavedControl.sourceLang = $('sourceLang').value;
+    if (!keepUserValue('targetLang')) lastSavedControl.targetLang = $('targetLang').value;
     // Master switch: never stomp a flip the user just made or is making
     // (same init race guards as the dropdowns above). A stored value is
     // always present (getSettings merges defaults); absent means on.
@@ -280,6 +332,7 @@ async function refreshPro() {
 // at end, with no manual switch. Between promos the banner hides. The
 // text comes from the promo_* locale keys, with the code and discount
 // from the active promo ($1).
+let promoCopyFailedCode = null;
 async function refreshPromo() {
   const banner = $('promoBanner'), btn = $('promoBtn');
   if (!banner) return;
@@ -297,19 +350,39 @@ async function refreshPromo() {
   if (btn) btn.textContent = ctMsg('promo_button', [String(promo.discount)]) || btn.textContent;
   banner.style.display = '';
   if (btn) {
+    // A failed copy must not send the user to checkout believing the
+    // code is on their clipboard (audit L11): the first click shows
+    // the code on the button, the second click opens checkout. The
+    // state lives outside refreshPromo — the 3s tick rebinds onclick
+    // and would otherwise wipe the message and reset the click.
+    if (promoCopyFailedCode === promo.code) {
+      btn.textContent = ctMsg('promo_copy_failed', [promo.code]) ||
+        `Copy failed — code: ${promo.code}. Click again to open checkout.`;
+    }
     btn.onclick = async () => {
-      try {
-        if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(promo.code);
-        else {
-          const ta = document.createElement('textarea');
-          ta.value = promo.code;
-          ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0;';
-          document.body.appendChild(ta);
-          ta.select();
-          document.execCommand('copy');
-          document.body.removeChild(ta);
+      if (promoCopyFailedCode !== promo.code) {
+        let copied = false;
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(promo.code);
+            copied = true;
+          } else {
+            const ta = document.createElement('textarea');
+            ta.value = promo.code;
+            ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0;';
+            document.body.appendChild(ta);
+            ta.select();
+            copied = document.execCommand('copy');
+            document.body.removeChild(ta);
+          }
+        } catch { copied = false; }
+        if (!copied) {
+          promoCopyFailedCode = promo.code;
+          btn.textContent = ctMsg('promo_copy_failed', [promo.code]) ||
+            `Copy failed — code: ${promo.code}. Click again to open checkout.`;
+          return;
         }
-      } catch {}
+      }
       if (DODO_CHECKOUT_URL && !DODO_CHECKOUT_URL.startsWith('REPLACE')) chrome.tabs.create({ url: DODO_CHECKOUT_URL });
       else chrome.runtime.openOptionsPage();
     };
@@ -325,8 +398,12 @@ async function refreshPromo() {
 // in-progress selection (the open language list collapses), so settings
 // controls update only here, at init, and on real storage changes.
 async function refresh() {
-  await refreshStatus();
-  await Promise.all([refreshSettings(), refreshPro(), refreshPromo()]);
+  await refreshStatus().catch(() => {});
+  await Promise.all([
+    refreshSettings().catch(() => {}),
+    refreshPro().catch(() => {}),
+    refreshPromo().catch(() => {}),
+  ]);
 }
 
 // The pictures often live on CDN hosts different from the page host; without
@@ -351,25 +428,81 @@ async function hasOriginAccess(host) {
   return false;
 }
 function requestSiteAccessNow(host) {
-  // Exact host always; the subdomain wildcard only when the host is a
-  // real site, never when it IS a public suffix — `*://*.co.uk/*` /
-  // `*://*.github.io/*` would grant every site under the suffix.
-  // (Picture hosts go through imageHostOrigins, which guards the same.)
-  const origins = [`*://${host}/*`];
-  if (!isPublicSuffix(host)) origins.push(`*://*.${host}/*`);
+  // pageHostOrigins: exact host always; the subdomain wildcard only
+  // for a real site — never a public suffix/TLD ('com', 'co.uk'),
+  // localhost, or an IP literal (audit M9).
+  const origins = [...pageHostOrigins(host)];
   // Every picture host gets the base-domain treatment: hosts with random
   // per-visit subdomains (e.g. *.hath.network) would otherwise need a fresh
-  // grant on every visit.
+  // grant on every visit. Each cached host is validated first
+  // (audit M11): one malformed entry (path, '*', userinfo) used to
+  // build an invalid pattern that could reject the WHOLE request,
+  // valid page-host grant included. Invalid hosts are dropped.
   for (const ih of cachedImageHosts) {
-    if (ih && ih !== host) origins.push(...imageHostOrigins(ih));
+    const clean = sanitizeHost(ih);
+    if (clean && clean !== host) origins.push(...imageHostOrigins(clean));
   }
+  const unique = [...new Set(origins)];
+  if (!unique.length) return Promise.resolve(false);
   if (chrome.permissions && chrome.permissions.request) {
-    return chrome.permissions.request({ origins }).catch(() => false);
+    return chrome.permissions.request({ origins: unique }).catch(() => false)
+      .then(async granted => {
+        // Provenance (reaudit UI-1): page + picture-host patterns
+        // belong to this site, so disallowing it later revokes
+        // exactly these — and a shared CDN pattern recorded for
+        // another remaining site is kept.
+        if (granted) await recordGrantOwners(unique, 'site:' + host);
+        return granted;
+      });
   }
   return Promise.resolve(false);
 }
 
-async function refreshSite(settings) {  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => [null]);
+// Give a removed site's host permission back (audit M10): revoke the
+// granted patterns provably owned by the removed entries (recorded
+// provenance — page + picture-CDN grants), keeping any pattern a
+// remaining entry still needs (reaudit UI-1). Failure is shown,
+// never silent, and never undoes the whitelist removal itself.
+async function revokeRemovedSiteOrigins(removed, remaining) {
+  if (!removed.length || !chrome.permissions || !chrome.permissions.getAll) return;
+  try {
+    const all = await chrome.permissions.getAll();
+    // Provenance + never-revoke sets (reaudit UI-1): manifest
+    // required patterns and the LM Studio grant are not site grants
+    // even when their host matches a removed entry.
+    let lmPatterns = [];
+    try {
+      const st = await getSettings();
+      const u = new URL((st && st.lmStudioUrl) || '');
+      if (u.protocol === 'http:' || u.protocol === 'https:') {
+        lmPatterns = [`${u.protocol}//${u.hostname}/*`];
+      }
+    } catch { /* no LM URL configured */ }
+    const origins = originsToRevoke(all && all.origins, removed, remaining, {
+      owners: await readGrantOwners(),
+      manifestOrigins: (chrome.runtime.getManifest() || {}).host_permissions || [],
+      protectedPatterns: lmPatterns,
+    });
+    if (origins.length) {
+      await chrome.permissions.remove({ origins });
+      await forgetGrantOwners(origins);
+    }
+  } catch (e) {
+    $('error').textContent = ctMsg('site_revoke_failed') ||
+      'Site removed, but revoking its browser access failed: ' + String((e && e.message) || e).slice(0, 100);
+  }
+}
+
+let refreshSiteSeq = 0;
+async function refreshSite(settings) {
+  // Sequence guard (reaudit LOW): overlapping refreshes could land
+  // out of order, leaving currentSiteAllowed / btn.onclick from a
+  // stale pass (grant prompt for a site just disallowed elsewhere).
+  // Only the latest refresh may mutate popup state.
+  const seq = ++refreshSiteSeq;
+  const stale = () => seq !== refreshSiteSeq;
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => [null]);
+  if (stale()) return;
   currentHost = tab ? hostOf(tab.url) : null;
   // Learn the page pictures' hosts now (not on click) so the grant click can
   // request them without any awaits first — pictures often live on CDN hosts
@@ -389,7 +522,9 @@ async function refreshSite(settings) {  const [tab] = await chrome.tabs.query({ 
     try {
       const r = await chrome.tabs.sendMessage(tab.id, { type: 'ct/list-image-hosts' }).catch(() => null);
       if (r && r.ok && Array.isArray(r.hosts)) {
-        cachedImageHosts = r.hosts.filter(h => h && h !== currentHost);
+        // Validate each host (audit M11): content-script strings are
+        // not trusted to be plain hostnames.
+        cachedImageHosts = [...new Set(r.hosts.map(sanitizeHost).filter(h => h && h !== currentHost))];
       }
     } catch { /* content script not injected yet — page host is enough to try */ }
     if (!cachedImageHosts.length) {
@@ -403,11 +538,12 @@ async function refreshSite(settings) {  const [tab] = await chrome.tabs.query({ 
       } catch { /* content script not injected yet — page host is enough to try */ }
     }
   }
+  if (stale()) return; // a newer refresh owns cachedImageHosts now
   try {
     const got = await chrome.storage.local.get('ct-missing-hosts');
     const missing = Array.isArray(got['ct-missing-hosts']) ? got['ct-missing-hosts'] : [];
     for (const h of missing) {
-      const lh = String(h || '').toLowerCase();
+      const lh = sanitizeHost(h);
       if (lh && lh !== currentHost && !cachedImageHosts.includes(lh)) cachedImageHosts.push(lh);
     }
   } catch { /* no recorded hosts — the content-script list is enough */ }
@@ -416,26 +552,34 @@ async function refreshSite(settings) {  const [tab] = await chrome.tabs.query({ 
   // covers every picture on the page — ask once, not once per host.
   if (lastStatus && Array.isArray(lastStatus.grantHosts)) {
     for (const h of lastStatus.grantHosts) {
-      const lh = String(h || '').toLowerCase();
+      const lh = sanitizeHost(h);
       if (lh && lh !== currentHost && !cachedImageHosts.includes(lh)) cachedImageHosts.push(lh);
     }
   }
+  // The single grantHost too, for runs that named only one host.
+  if (lastStatus && lastStatus.grantHost) {
+    const lh = sanitizeHost(lastStatus.grantHost);
+    if (lh && lh !== currentHost && !cachedImageHosts.includes(lh)) cachedImageHosts.push(lh);
+  }
+  if (stale()) return;
   const list = settings.siteWhitelist || [];
   const btn = $('whitelistBtn');
   if (!currentHost) {
-    $('site').innerHTML = ctMsg('no_site') || 'no site detected';
+    currentSiteAllowed = null;
+    $('site').textContent = ctMsg('no_site') || 'no site detected';
     btn.disabled = true;
     btn.classList.remove('remind');
     return;
   }
   const allowAll = !!settings.allowAllSites;
   const ok = allowAll || isSiteAllowed(currentHost, list);
+  currentSiteAllowed = ok;
   const hostHtml = `<b>${escHtml(currentHost)}</b>`;
   const statusHtml = allowAll
-    ? `<span class="ok">${ctMsg('all_sites_on') || 'all sites allowed ✓'}</span>`
+    ? `<span class="ok">${escHtml(ctMsg('all_sites_on') || 'all sites allowed ✓')}</span>`
     : ok
-      ? `<span class="ok">${ctMsg('whitelisted') || 'allowed ✓'}</span>`
-      : `<span class="warn">${ctMsg('not_whitelisted') || 'not allowed'}</span>`;
+      ? `<span class="ok">${escHtml(ctMsg('whitelisted') || 'allowed ✓')}</span>`
+      : `<span class="warn">${escHtml(ctMsg('not_whitelisted') || 'not allowed')}</span>`;
   // site_this = "this site: $HOST$ — $STATUS$" (word order localized per locale)
   $('site').innerHTML = ctMsg('site_this', [hostHtml, statusHtml]) || `this site: ${hostHtml} — ${statusHtml}`;
   if (allowAll) {
@@ -464,6 +608,7 @@ async function refreshSite(settings) {  const [tab] = await chrome.tabs.query({ 
     for (const ih of cachedImageHosts) {
       if (!(await hasOriginAccess(ih))) { missingHost = ih; break; }
     }
+    if (stale()) return;
     const missing = !pageHas ? currentHost : missingHost;
     if (missing) {
       grantRow.style.display = '';
@@ -493,7 +638,7 @@ async function refreshSite(settings) {  const [tab] = await chrome.tabs.query({ 
   if (grantRow.style.display === 'none' && lastStatus && lastStatus.stage === 'error' &&
       lastStatus.grantHost && chrome.permissions && chrome.permissions.request) {
     const gh = lastStatus.grantHost;
-    if (!(await hasOriginAccess(gh).catch(() => true))) {
+    if (!(await hasOriginAccess(gh).catch(() => true)) && !stale()) {
       const gl = lastStatus.grantLabel || displayHost(gh);
       grantRow.style.display = '';
       $('grantBtn').textContent = ctMsg('grant_access_to', [gl]) || `Grant access to ${gl}`;
@@ -547,12 +692,15 @@ async function refreshSite(settings) {  const [tab] = await chrome.tabs.query({ 
       let cur = null;
       try { (cur = await getSettings()); } catch { /* keep going */ }
       const wl2 = new Set((cur && cur.siteWhitelist) || []);
+      const removedEntries = [];
       if (granting) {
-        if (!granted) wl2.delete(currentHost); // denied: roll back the optimistic add
-        else wl2.add(currentHost);
+        if (!granted) {
+          wl2.delete(currentHost); // denied: roll back the optimistic add
+          $('error').textContent = ctMsg('whitelist_grant_denied') || 'Permission denied — site was not added.';
+        } else wl2.add(currentHost);
       } else for (const e of [...wl2]) {
         const w = String(e).toLowerCase();
-        if (currentHost === w || currentHost.endsWith('.' + w)) wl2.delete(e);
+        if (currentHost === w || currentHost.endsWith('.' + w)) { wl2.delete(e); removedEntries.push(e); }
       }
       const next = { ...(cur || {}), siteWhitelist: [...wl2] };
       // writeSettings now rejects on a storage failure (2.4.35 Tier 1):
@@ -560,6 +708,8 @@ async function refreshSite(settings) {  const [tab] = await chrome.tabs.query({ 
       // saved.
       try { await writeSettings({ siteWhitelist: next.siteWhitelist }); }
       catch (e) { $('error').textContent = 'Could not save settings: ' + String((e && e.message) || e).slice(0, 100); return; }
+      // Disallowed: give the site's host permission back too (M10).
+      if (removedEntries.length) await revokeRemovedSiteOrigins(removedEntries, next.siteWhitelist);
       refreshSite(next);
       try { chrome.runtime.sendMessage({ type: 'ct/sync-auto-start' }).catch(() => {}); } catch {}
     });
@@ -575,13 +725,17 @@ $('cancelBtn').onclick = async () => {
   // cancels that run instead of this tab's (which has none).
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => [null]);
   const other = !ownRunning && otherRunning;
-  chrome.runtime.sendMessage({ type: 'ct/cancel-run', tabId: tab ? tab.id : undefined, ...(other ? { otherTabs: true } : {}) }).catch(() => {});
+  chrome.runtime.sendMessage({ type: 'ct/cancel-run', tabId: tab ? tab.id : undefined, ...(other ? { otherTabs: true } : {}) })
+    .catch(e => { $('error').textContent = 'Could not cancel: ' + String((e && e.message) || e).slice(0, 100); });
   // Re-read the state at once: the 3s tick would leave Translate grayed
   // out until then, even though the other run is already cancelled.
   refreshStatus().catch(() => {});
 };
 
 $('translateBtn').onclick = async () => {
+  if (translateStarting) return; // double-click guard (audit M22)
+  translateStarting = true;
+  applyButtons();
   $('error').textContent = '';
   // 2.4.30 (D1): show "Starting…" at once, and never let the permission
   // prompt hang the click — chrome.permissions.request() can sit
@@ -596,15 +750,25 @@ $('translateBtn').onclick = async () => {
     // Uses the host cached at popup-open: no awaits before
     // permissions.request(), so Firefox's transient activation survives and
     // the prompt actually fires.
-    if (currentHost) {
+    // Only an allowed site gets the grant prompt (audit M11): on a
+    // never-allowed site the old code prompted for the page wildcard
+    // plus every CDN base, then the run was refused anyway. Unknown
+    // state (refreshSite has not run) also skips the prompt — the
+    // worker's gate and the grant row cover that path.
+    if (currentHost && currentSiteAllowed) {
       await Promise.race([
         requestSiteAccessNow(currentHost),
         new Promise(res => setTimeout(res, 3000)),
       ]);
     }
   } catch { /* optional; the pipeline reports what it can't read */ }
-  const r = await chrome.runtime.sendMessage({ type: 'ct/translate-page' }).catch(e => ({ ok: false, error: String(e) }));
-  if (!r || !r.ok) $('error').textContent = (r && r.error) || 'Translation failed';
+  try {
+    const r = await chrome.runtime.sendMessage({ type: 'ct/translate-page' }).catch(e => ({ ok: false, error: String(e) }));
+    if (!r || !r.ok) $('error').textContent = (r && r.error) || 'Translation failed';
+  } finally {
+    translateStarting = false;
+    applyButtons();
+  }
   refresh();
 };
 
@@ -622,7 +786,8 @@ $('masterSwitch').onchange = async e => {
     // tab. Pre-translate (a background job) is not touched by the
     // tab-scoped cancel — its entry gates stop anything new.
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => [null]);
-    chrome.runtime.sendMessage({ type: 'ct/cancel-run', tabId: tab ? tab.id : undefined }).catch(() => {});
+    chrome.runtime.sendMessage({ type: 'ct/cancel-run', tabId: tab ? tab.id : undefined })
+      .catch(e => { $('error').textContent = 'Could not cancel: ' + String((e && e.message) || e).slice(0, 100); });
   }
   // On: start nothing — the next page load auto-translates as usual.
   // Either way, re-read the run state at once so the buttons update
@@ -630,11 +795,7 @@ $('masterSwitch').onchange = async e => {
   refreshStatus().catch(() => {});
 };
 
-$('backend').onchange = e => {
-  markDirty('backend');
-  // Surface a failed write (2.4.35 Tier 1) instead of the old silent catch.
-  writeSettings({ translationBackend: e.target.value }).catch(err => { $('error').textContent = 'Could not save settings: ' + String((err && err.message) || err).slice(0, 100); });
-};
+$('backend').onchange = e => saveControl('backend', e.target);
 
 // ---- translated page cache (same stats as the Settings page) ----
 function fmtBytes(n) {
@@ -645,14 +806,16 @@ function fmtBytes(n) {
 }
 
 async function refreshCacheStats() {
-  let st = { count: 0, bytes: 0 };
-  try {
-    const r = await bgMessage({ type: 'ct/page-cache-stats' });
-    if (r && r.ok) st = r;
-  } catch { /* background unreachable — show zeros */ }
+  // A timeout/unreachable worker is "unavailable", never 0 images
+  // (audit L9): the old zeros claimed an empty cache for a full one.
+  const r = await bgMessage({ type: 'ct/page-cache-stats' }).catch(() => null);
+  if (!r || !r.ok) {
+    $('cacheInfo').textContent = ctMsg('pagecache_stats_unavailable') || 'Cache size unavailable';
+    return;
+  }
   $('cacheInfo').textContent =
-    ctMsg('pagecache_stats', [String(st.count), fmtBytes(st.bytes)]) ||
-    `${st.count} images · ${fmtBytes(st.bytes)}`;
+    ctMsg('pagecache_stats', [String(r.count), fmtBytes(r.bytes)]) ||
+    `${r.count} images · ${fmtBytes(r.bytes)}`;
 }
 
 $('clearCacheBtn').onclick = async () => {
@@ -661,7 +824,18 @@ $('clearCacheBtn').onclick = async () => {
   const old = btn.textContent;
   btn.textContent = ctMsg('pagecache_clearing') || 'Clearing…';
   try {
-    const r = await chrome.runtime.sendMessage({ type: 'ct/clear-page-cache' });
+    // Bounded wait (audit L9): a busy worker must not leave the
+    // button on "Clearing…" forever. 15s matches the Settings
+    // connection-check timeout for background round trips; if the
+    // clear lands after the timeout, the stats refresh shows it.
+    const r = await bgMessage({ type: 'ct/clear-page-cache' }, 15000);
+    if (!r) {
+      $('cacheInfo').textContent = ctMsg('pagecache_stats_unavailable') || 'Cache size unavailable';
+      setTimeout(refreshCacheStats, 4000);
+      btn.textContent = old;
+      btn.disabled = false;
+      return;
+    }
     if (r && r.ok) {
       $('cacheInfo').textContent =
         ctMsg('pagecache_cleared', [String(r.count), fmtBytes(r.bytes)]) ||
@@ -677,8 +851,8 @@ $('clearCacheBtn').onclick = async () => {
   btn.disabled = false;
 };
 
-$('sourceLang').onchange = e => saveLang('sourceLang', e.target.value);
-$('targetLang').onchange = e => saveLang('targetLang', e.target.value);
+$('sourceLang').onchange = e => saveControl('sourceLang', e.target);
+$('targetLang').onchange = e => saveControl('targetLang', e.target);
 
 // Sync with the Settings page (and any other settings writer): re-render when
 // settings change elsewhere. Our own writes echo back through here too, but
@@ -696,8 +870,14 @@ $('options').onclick = e => {
 
 chrome.runtime.onMessage.addListener(msg => {
   // A model download finishing (or failing) can flip the Translate gate.
-  if (msg && msg.type === 'ct/model-progress') { refreshModelsReady(); return; }
+  if (msg && msg.type === 'ct/model-progress') { refreshModelsReady().catch(() => {}); return; }
   if (msg && msg.type === 'ct/run-progress') {
+    // Only this tab's run drives the status/progress/error lines
+    // (audit M22): another tab finishing used to clear this popup's
+    // error and show Done while this tab still ran. Unknown tab
+    // (old background) keeps the old behaviour.
+    const ownTab = msg.tabId == null || popupTabId == null || msg.tabId === popupTabId;
+    if (ownTab) {
     setStatus(STAGE_LABEL[msg.stage] || msg.stage);
     setProgress(msg.progress);
     if (msg.stage === 'error') {
@@ -712,6 +892,7 @@ chrome.runtime.onMessage.addListener(msg => {
       }).catch(() => {});
     }
     else if (msg.stage === 'done') $('error').textContent = '';
+    }
     // Tab-aware fast path (2.3.85): the progress message carries the run's
     // tab, so the buttons update at once instead of waiting for the 3s
     // tick. The tick (refreshStatus) is the authority and reconciles.
@@ -737,7 +918,7 @@ applyButtons();
 // they finish waits for them instead.
 // Cache this tab's id first: refreshStatus needs it to split own/other runs.
 refreshPopupTab().then(() => Promise.all([refresh(), refreshModelsReady()])).catch(() => {});
-refreshCacheStats();
+refreshCacheStats().catch(() => {});
 // Pro status and the promo banner also refresh on the 3s tick (UI-5):
 // both are cheap storage/local reads, and the quota line / Get Pro row /
 // banner would otherwise go stale while the popup stays open.
@@ -745,7 +926,7 @@ refreshCacheStats();
 // that finishes while the popup is open must enable Translate without
 // reopening the popup.
 setInterval(() => {
-  refreshStatus();
+  refreshStatus().catch(() => {});
   refreshModelsReady().catch(() => {});
   refreshPro().catch(() => {});
   refreshPromo().catch(() => {});

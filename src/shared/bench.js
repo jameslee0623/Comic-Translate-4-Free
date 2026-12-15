@@ -14,6 +14,13 @@ export const BENCH_MAX = 100;
 // Serialise recordBenchRun writes through a promise chain: two runs
 // finishing at once (foreground + pre-translate overlap) would otherwise
 // both read the same stored array and one entry would be lost on set.
+// NOTE (2026-12-14 audit L10): the chain is per-JS-context, and that
+// is sufficient only because the service worker is the SOLE writer —
+// foreground and pre-translate both run there and share this chain
+// (verified: the only recordBenchRun caller is service-worker.js;
+// options.js only reads/formats/clears). Do not add a writer in
+// another context without changing the storage shape (e.g. one key
+// per entry): cross-context read-modify-write would lose entries.
 let benchWriteChain = Promise.resolve();
 
 export async function recordBenchRun(entry) {
@@ -43,14 +50,20 @@ export async function clearBenchLog() {
 
 const num = v => (Number.isFinite(v) ? Math.round(v) : 0);
 
+// One Markdown table cell (2026-12-14 audit L10): host/backend/etc.
+// were interpolated raw, so a '|' or newline in any field broke the
+// table's columns. Escape pipes, flatten line breaks.
+const cell = v => String(v == null ? '' : v).replace(/\r\n|\r|\n/g, ' ').replace(/\|/g, '\\|');
+
 // Markdown table: one row per run, one column per stage, so runs can be
 // compared side by side (before/after a fix, phone vs computer).
 export function formatBenchTable(entries) {
   const head = '| Date | Ver | Browser | Host | Image | Blocks | OCR eng | Backend | Tier | Cap | Det | Blk | OCR | Tr | Mask | Inp | Ren | Total |';
   const sep = '|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|';
-  const rows = (entries || []).map(e => {
+  const rows = (entries || []).map(raw => {
+    const e = (raw && typeof raw === 'object') ? raw : {}; // corrupt-storage null entry (reaudit LOW)
     const d = String(e.t || '').slice(0, 16).replace('T', ' ');
-    return `| ${d} | ${e.v || ''} | ${e.br || ''} | ${e.host || ''} | ${e.img || ''} | ${num(e.blk)} | ${e.ocr || ''} | ${e.be || ''} | ${e.tier || ''} | ${num(e.cap)} | ${num(e.det)} | ${num(e.blkMs)} | ${num(e.ocrMs)} | ${num(e.tr)} | ${num(e.mask)} | ${num(e.inp)} | ${num(e.ren)} | ${num(e.total)} |`;
+    return `| ${cell(d)} | ${cell(e.v)} | ${cell(e.br)} | ${cell(e.host)} | ${cell(e.img)} | ${num(e.blk)} | ${cell(e.ocr)} | ${cell(e.be)} | ${cell(e.tier)} | ${num(e.cap)} | ${num(e.det)} | ${num(e.blkMs)} | ${num(e.ocrMs)} | ${num(e.tr)} | ${num(e.mask)} | ${num(e.inp)} | ${num(e.ren)} | ${num(e.total)} |`;
   });
   return [head, sep, ...rows].join('\n');
 }

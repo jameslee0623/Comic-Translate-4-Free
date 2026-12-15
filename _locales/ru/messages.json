@@ -632,5 +632,28 @@
   "extension_off": {
     "message": "Расширение выключено",
     "description": "Popup status line while the master switch is off"
+  },
+  "allow_all_remove_failed": {
+    "message": "Не удалось выключить «Переводить любой сайт» — браузер по-прежнему разрешает доступ ко всем сайтам."
+  },
+  "promo_copy_failed": {
+    "message": "Не удалось скопировать — код: $CODE$. Нажмите ещё раз, чтобы открыть страницу оплаты.",
+    "placeholders": {
+      "code": {
+        "content": "$1"
+      }
+    }
+  },
+  "pagecache_stats_unavailable": {
+    "message": "Размер кэша недоступен"
+  },
+  "whitelist_grant_denied": {
+    "message": "В разрешении отказано — сайт не добавлен."
+  },
+  "whitelist_already_added": {
+    "message": "Этот сайт уже разрешён."
+  },
+  "site_revoke_failed": {
+    "message": "Сайт удалён, но отозвать его доступ в браузере не удалось."
   }
 }

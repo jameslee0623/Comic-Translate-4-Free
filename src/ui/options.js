@@ -1,8 +1,8 @@
 // Settings page: read/write settings + model management + connection checks.
 import { BUILD } from '../shared/version.js';
 import { storeUrlForFirefox } from '../shared/contracts.js';
-import { DEFAULT_SETTINGS, NATIVE_LANGS as LANGS, TARGET_LANGS, getSettings, updateSettings, readSettingsRaw, normalizeSettings } from '../shared/settings.js';
-import { isPublicSuffix } from '../shared/site-access.js';
+import { DEFAULT_SETTINGS, NATIVE_LANGS as LANGS, TARGET_LANGS, getSettings, updateSettings, normalizeSettings, browserTargetLang } from '../shared/settings.js';
+import { parseManualHostInput, pageHostOrigins, originsToRevoke, recordGrantOwners, readGrantOwners, forgetGrantOwners } from '../shared/site-access.js';
 import { PRO_FREE_DAILY_LIMIT, DODO_CHECKOUT_URL, DODO_PORTAL_URL, getProUsageCount, proIsActive, proCheckDue, canAutoOrPre, activateProLicense, validateProLicense, deactivateProLicense } from '../shared/pro.js';
 import { readBenchLog, clearBenchLog, formatBenchTable } from '../shared/bench.js';
 const $ = id => document.getElementById(id);
@@ -13,7 +13,7 @@ function fillLangs(sel, list, val) {
   // Don't rebuild a dropdown the user is interacting with right now — the
   // innerHTML reset would collapse their open list mid-selection.
   if (document.activeElement === sel) return;
-  sel.innerHTML = list.map(([c, n]) => `<option value="${c}">${ctLangName(c, n)}</option>`).join('');
+  sel.innerHTML = list.map(([c, n]) => `<option value="${escapeHtml(c)}">${escapeHtml(ctLangName(c, n))}</option>`).join('');
   sel.value = list.some(([c]) => c === val) ? val : list[0][0];
 }
 
@@ -42,48 +42,106 @@ function flashSaved() {
   clearTimeout(flashSaved.t);
   flashSaved.t = setTimeout(() => { el.style.opacity = 0; }, 1200);
 }
+function onSaveFailed(e) {
+  showSaveError(e);
+  // Controls must not keep showing values storage does not hold
+  // (audit L7): re-apply the last saved state. A text/password/
+  // number field being typed in is exempt — its text stays, the
+  // error line explains, and the next keystroke retries the save.
+  const ae = document.activeElement;
+  const typing = ae && (ae.type === 'text' || ae.type === 'password' || ae.type === 'number');
+  // A focused dropdown is exempt from applyToForm's setVal/fillLangs
+  // (mid-interaction protection), so it kept showing the unsaved
+  // pick after a failed save (reaudit LOW). The save already failed;
+  // blur it so the revert lands.
+  if (ae && ae.tagName === 'SELECT') ae.blur();
+  if (!typing && formLoaded) applyToForm(lastSettings);
+}
+// Saves are serialized (reaudit UI-3): a debounced autoSave in
+// flight and a saveNow used to compute patches concurrently, so the
+// older snapshot could enqueue after the newer one and win, and
+// lastSettings could land out of order. Every save now runs through
+// this chain in call order; the snapshot and its base are captured
+// at call time, lastSettings updates inside the chain.
+let saveChain = Promise.resolve();
+function queueSave(s, base) {
+  const run = saveChain.then(async () => {
+    await persistSettings(s, base);
+    lastSettings = s;
+    flashSaved();
+    return true;
+  });
+  saveChain = run.catch(() => {});
+  return run;
+}
 function autoSave() {
   if (!formLoaded) return;
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(async () => {
+  saveTimer = setTimeout(() => {
     const s = collect();
     if (!s) return; // invalid numerics — field is red, don't save or flash
-    try {
-      await persistSettings(s);
-      flashSaved();
-    } catch (e) { showSaveError(e); }
+    queueSave(s, lastSettings).catch(onSaveFailed);
   }, 400);
 }
+// Resolves true when the write landed, false when it failed (the
+// failure is already surfaced via onSaveFailed). Callers that act on
+// the saved state — site removal revoking host permission (reaudit
+// UI-2) — must check the result; fire-and-forget callers may ignore
+// it. Never rejects: an unhandled rejection in an event handler
+// would show nothing.
 function saveNow() {
-  if (!formLoaded) return Promise.resolve();
+  if (!formLoaded) return Promise.resolve(false);
   clearTimeout(saveTimer);
   const s = collect();
-  if (!s) return Promise.resolve(); // invalid — don't save or flash
-  // Surface a failed write via showSaveError and resolve anyway: callers
-  // are fire-and-forget event handlers, and a rejection here would be an
-  // unhandled rejection with no error shown.
-  return persistSettings(s).then(flashSaved).catch(showSaveError);
+  if (!s) return Promise.resolve(false); // invalid — don't save or flash
+  return queueSave(s, lastSettings).catch(e => { onSaveFailed(e); return false; });
 }
 
 // Flush any pending debounced save if the page is closed before the timer fires.
 // Guard: don't save until the form has been populated from storage, otherwise
 // closing the page early would overwrite settings with empty defaults.
 let formLoaded = false;
-window.addEventListener('pagehide', () => {
+function flushPendingSave() {
   if (!formLoaded) return;
   clearTimeout(saveTimer);
-  // collect() never returns null now (invalid numerics keep stored values),
-  // so closing the page always flushes the latest toggles and fields.
   const s = collect();
-  if (s) { try { persistSettings(s).catch(() => {}); } catch { /* ignore */ } }
+  if (!s) return;
+  const patch = {};
+  for (const k of OPTIONS_OWNED_KEYS) {
+    if (k in s && !sameSettingValue(s[k], lastSettings[k])) patch[k] = s[k];
+  }
+  if (Object.keys(patch).length) {
+    try { updateSettings(patch).catch(() => {}); } catch { /* page closing */ }
+    // Record the flushed state (reaudit LOW): without this a
+    // bfcache-restored page compared the next save against the
+    // pre-flush snapshot and could drop a revert-save as unchanged.
+    lastSettings = s;
+  }
+}
+window.addEventListener('pagehide', flushPendingSave);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') flushPendingSave();
 });
+
+// The LM Studio host grant pattern for the configured URL, so site
+// removal never revokes it (reaudit UI-1). Same shape the grant
+// button requests: scheme://hostname/*, no port.
+function lmStudioGrantPatterns() {
+  try {
+    const u = new URL((lastSettings && lastSettings.lmStudioUrl) || '');
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return [];
+    return [`${u.protocol}//${u.hostname}/*`];
+  } catch { return []; }
+}
 
 function renderSiteList() {
   const ul = $('allowedSites');
   ul.innerHTML = '';
   if (!allowedSites.length) {
-    const emptyMsg = ctMsg('whitelist_empty') || 'empty — translation is disabled everywhere until you add a site';
-    ul.innerHTML = `<li style="color:#8a8a90">${emptyMsg}</li>`;
+    const li = document.createElement('li');
+    li.style.color = '#8a8a90';
+    li.textContent = ctMsg('whitelist_empty') || 'empty — translation is disabled everywhere until you add a site';
+    ul.appendChild(li);
     return;
   }
   for (const h of allowedSites) {
@@ -92,7 +150,41 @@ function renderSiteList() {
     span.textContent = h;
     const b = document.createElement('button');
     b.textContent = ctMsg('remove') || 'Remove';
-    b.onclick = () => { allowedSites = allowedSites.filter(x => x !== h); renderSiteList(); saveNow(); syncAutoStart(); };
+    b.onclick = async () => {
+      allowedSites = allowedSites.filter(x => x !== h);
+      renderSiteList();
+      const saved = await saveNow();
+      // Reaudit UI-2: when the whitelist save failed, storage (and
+      // the reverted list) still shows the site allowed — revoking
+      // its host permission anyway left an allowed site with no
+      // grant. Only revoke after the removal actually persisted.
+      if (!saved) return;
+      // Give the site's host permission back (audit M10): revoke the
+      // granted patterns provably owned by this entry (recorded
+      // provenance — page + picture-CDN grants), keeping any a
+      // remaining entry still needs, the manifest's required
+      // patterns, and the LM Studio grant (reaudit UI-1). Failure
+      // is shown.
+      try {
+        if (chrome.permissions && chrome.permissions.getAll) {
+          const all = await chrome.permissions.getAll();
+          const origins = originsToRevoke(all && all.origins, [h], allowedSites, {
+            owners: await readGrantOwners(),
+            manifestOrigins: (chrome.runtime.getManifest() || {}).host_permissions || [],
+            protectedPatterns: lmStudioGrantPatterns(),
+          });
+          if (origins.length) {
+            await chrome.permissions.remove({ origins });
+            await forgetGrantOwners(origins);
+          }
+        }
+      } catch (e) {
+        const el = $('error');
+        if (el) el.textContent = ctMsg('site_revoke_failed') ||
+          'Site removed, but revoking its browser access failed: ' + String((e && e.message) || e).slice(0, 100);
+      }
+      syncAutoStart();
+    };
     li.appendChild(span); li.appendChild(b);
     ul.appendChild(li);
   }
@@ -106,25 +198,26 @@ function syncAutoStart() {
   try { chrome.runtime.sendMessage({ type: 'ct/sync-auto-start' }).catch(() => {}); } catch {}
 }
 
+let wlAddBusy = false;
 $('wlAddBtn').onclick = () => {
-  let h = $('wlAdd').value.trim().toLowerCase();
-  // Normalize: strip scheme, path, and a leading "*." — the origins below are
-  // built from the bare host, and "*.tumblr.com" in the allowlist would never
-  // match "www.tumblr.com".
-  h = h.replace(/^https?:\/\//, '').split('/')[0].replace(/^\*\./, '');
-  if (!h || allowedSites.includes(h)) { $('wlAdd').value = ''; renderSiteList(); return; }
-  // Reject a public suffix / bare TLD (2026-12-14 audit H1): storing
-  // 'co.uk', 'github.io', or 'com' would whitelist every site under
-  // it. isSiteAllowed() also refuses to parent-match such entries,
-  // but the entry must not be stored at all — say why instead of
-  // silently clearing the input. Single-label intranet names other
-  // than localhost are rejected the same way (indistinguishable from
-  // a TLD); IP literals are fine (exact host only).
-  const isIp = /^\d{1,3}(\.\d{1,3}){3}$/.test(h) || h.startsWith('[');
-  if (isPublicSuffix(h) || (!isIp && h !== 'localhost' && !h.includes('.'))) {
+  if (wlAddBusy) return; // double-click added the entry twice (reaudit LOW)
+  // Normalize what people paste (audit M28): full URL, host:port,
+  // user@host, host/path, host?query, '*.host', Unicode names
+  // (punycoded so they match hostOf()), localhost, IP literals.
+  // Anything that is not one site — a public suffix / bare TLD
+  // ('co.uk', 'com' would whitelist everything under it, audit H1),
+  // another scheme, malformed labels — is rejected with the
+  // invalid-host message and the typed text stays for fixing.
+  const h = parseManualHostInput($('wlAdd').value);
+  if (!h) {
     const el = $('error');
     if (el) el.textContent = ctMsg('whitelist_invalid_host') || 'That is not a site hostname — type the full site, e.g. example.com';
-    return; // keep the typed text so the user can fix it
+    return;
+  }
+  if (allowedSites.includes(h)) {
+    const el = $('error');
+    if (el) el.textContent = ctMsg('whitelist_already_added') || 'That site is already allowed.';
+    return;
   }
   // permissions.request() must run synchronously in the click turn: the
   // awaits the old code did first (tabs.query, content-script round trip)
@@ -134,22 +227,27 @@ $('wlAddBtn').onclick = () => {
   // The typed host's origins cover the page and its subdomains (which is
   // where pictures usually live). A picture on an unrelated CDN host is
   // covered by the popup's grant row or the error pill's Allow button.
-  // No subdomain wildcard when the typed host IS a public suffix —
-  // `*://*.co.uk/*` would grant every site under it; the exact host
-  // alone is all a page served from the suffix itself can need.
-  const origins = [`*://${h}/*`];
-  // No subdomain wildcard for IP literals / localhost either:
-  // '*://*.192.168.1.1/*' is not a valid pattern and can reject the
-  // whole permissions.request.
-  if (!isPublicSuffix(h) && !isIp && h !== 'localhost') origins.push(`*://*.${h}/*`);
+  // pageHostOrigins never wildcards a suffix/TLD/localhost/IP, and
+  // brackets IPv6 literals so the pattern is valid.
+  const origins = pageHostOrigins(h);
+  wlAddBusy = true;
   let req;
   try { req = chrome.permissions.request({ origins }); }
   catch { req = Promise.resolve(false); }
-  Promise.resolve(req).catch(() => false).then(granted => {
+  Promise.resolve(req).catch(() => false).then(async granted => {
+    wlAddBusy = false;
     // Only add the site if the permission was actually granted — otherwise
-    // it shows as "allowed" but translation can never start there.
-    if (!granted) { $('wlAdd').value = ''; renderSiteList(); return; }
-    allowedSites.push(h);
+    // it shows as "allowed" but translation can never start there. The
+    // typed text stays so the user can retry (audit M28).
+    if (!granted) {
+      const el = $('error');
+      if (el) el.textContent = ctMsg('whitelist_grant_denied') || 'Permission denied — site was not added.';
+      return;
+    }
+    // Record provenance so removing this site later can revoke
+    // exactly its own patterns (reaudit UI-1).
+    await recordGrantOwners(origins, 'site:' + h);
+    if (!allowedSites.includes(h)) allowedSites.push(h);
     $('wlAdd').value = '';
     renderSiteList();
     saveNow();
@@ -172,16 +270,43 @@ $('allowAllSites').onchange = e => {
   try {
     p = on
       ? chrome.permissions.request({ origins: ['<all_urls>'] })
-      : chrome.permissions.remove({ origins: ['<all_urls>'] }).catch(() => true);
+      : chrome.permissions.remove({ origins: ['<all_urls>'] });
   } catch {
     p = Promise.resolve(false);
   }
-  Promise.resolve(p).then(granted => {
+  Promise.resolve(p).then(async granted => {
     // If the user dismissed/denied the prompt, revert the checkbox.
     if (on && !granted) e.target.checked = false;
+    // permissions.remove resolving false can also mean there was
+    // nothing to remove (reaudit LOW): if <all_urls> is not held,
+    // OFF is the true state — save it instead of forcing the
+    // checkbox back ON with an error.
+    if (!on && !granted) {
+      const held = await chrome.permissions.contains({ origins: ['<all_urls>'] }).catch(() => true);
+      if (!held) granted = true;
+    }
+    if (!on && !granted) {
+      // Removal refused/failed (audit M12): the browser still grants
+      // <all_urls>, so the switch goes back ON and storage keeps
+      // saying so — saving OFF here is what let the next popup open
+      // silently flip allow-all back on via reconcile.
+      e.target.checked = true;
+      const el = $('error');
+      if (el) el.textContent = ctMsg('allow_all_remove_failed') ||
+        'Could not turn off “Translate any site” — the browser still grants access to all sites.';
+    }
     saveNow();
     syncAutoStart();
-  }).catch(() => { if (on) e.target.checked = false; saveNow(); syncAutoStart(); });
+  }).catch(() => {
+    e.target.checked = !on;
+    if (!on) {
+      const el = $('error');
+      if (el) el.textContent = ctMsg('allow_all_remove_failed') ||
+        'Could not turn off “Translate any site” — the browser still grants access to all sites.';
+    }
+    saveNow();
+    syncAutoStart();
+  });
 };
 
 // Write the settings object into every form control. Used by load() and by
@@ -265,9 +390,10 @@ async function load() {
   // no longer cleared here.
   const resetRateBtn = $('resetRatePopup');
   if (resetRateBtn) resetRateBtn.onclick = async () => {
-    try { await chrome.storage.local.remove(['ctSupportPopup', 'ctSupportRated', 'ctSupportPopupDismissed']); } catch {}
+    let ok = true;
+    try { await chrome.storage.local.remove(['ctSupportPopup', 'ctSupportRated', 'ctSupportPopupDismissed']); } catch { ok = false; }
     const old = resetRateBtn.textContent;
-    resetRateBtn.textContent = 'Reset ✓';
+    resetRateBtn.textContent = ok ? 'Reset ✓' : 'Reset failed';
     setTimeout(() => { resetRateBtn.textContent = old; }, 1500);
   };
   // Reset Gemini setup (Debug only): clears the "Don't show again" flag, so
@@ -278,9 +404,14 @@ async function load() {
   if (resetGeminiBtn) resetGeminiBtn.onclick = async () => {
     const base = lastSettings;
     const s = collect();
-    if (s) { s.geminiSetupDismissed = false; await persistSettings(s, base).catch(showSaveError); lastSettings = s; }
+    let ok = false;
+    if (s) {
+      s.geminiSetupDismissed = false;
+      try { await persistSettings(s, base); lastSettings = s; ok = true; }
+      catch (e) { showSaveError(e); }
+    }
     const old = resetGeminiBtn.textContent;
-    resetGeminiBtn.textContent = 'Reset ✓';
+    resetGeminiBtn.textContent = ok ? 'Reset ✓' : 'Reset failed';
     setTimeout(() => { resetGeminiBtn.textContent = old; }, 1500);
   };
   // Benchmark table (Debug only): every finished run is recorded with
@@ -295,17 +426,19 @@ async function load() {
   if (copyBenchBtn) copyBenchBtn.onclick = async () => {
     const log = await readBenchLog().catch(() => []);
     const text = log.length ? formatBenchTable(log) : '(no benchmark runs recorded yet)';
-    try { await navigator.clipboard.writeText(text); } catch { /* clipboard may be blocked */ }
+    let copied = false;
+    try { await navigator.clipboard.writeText(text); copied = true; } catch { /* clipboard may be blocked */ }
     const old = copyBenchBtn.textContent;
-    copyBenchBtn.textContent = log.length ? `Copied ${log.length} ✓` : 'Nothing to copy';
+    copyBenchBtn.textContent = !log.length ? 'Nothing to copy' : copied ? `Copied ${log.length} ✓` : 'Copy failed';
     setTimeout(() => { copyBenchBtn.textContent = old; }, 1500);
   };
   const clearBenchBtn = $('clearBenchLog');
   if (clearBenchBtn) clearBenchBtn.onclick = async () => {
-    await clearBenchLog().catch(() => {});
+    let ok = true;
+    try { await clearBenchLog(); } catch { ok = false; }
     await refreshBenchCount();
     const old = clearBenchBtn.textContent;
-    clearBenchBtn.textContent = 'Cleared ✓';
+    clearBenchBtn.textContent = ok ? 'Cleared ✓' : 'Clear failed';
     setTimeout(() => { clearBenchBtn.textContent = old; }, 1500);
   };
   refreshBenchCount();
@@ -325,10 +458,10 @@ async function load() {
 // whitelist removal silently reverted it (the Pro fields were
 // stripped, nothing else was). Now: fields Options does not own
 // (extensionEnabled, lmStudioModelId, pro*, migration flags) are
-// never written from here, and an owned field whose form value
-// still equals the snapshot it was collected from (base) is dropped
-// when fresh storage holds a different value — someone else changed
-// it since, and their newer value wins.
+// never written from here, and an owned field unchanged since the
+// snapshot it was collected from (base) is never written either
+// (reaudit UI-3) — a newer popup/worker value wins by construction.
+// Saves are serialized through queueSave above.
 // The returned promise rejects on a write failure — callers must surface
 // it (showSaveError), never swallow it.
 const OPTIONS_OWNED_KEYS = [
@@ -340,18 +473,24 @@ const OPTIONS_OWNED_KEYS = [
 ];
 const sameSettingValue = (a, b) => a === b || JSON.stringify(a) === JSON.stringify(b);
 async function persistSettings(s, base = lastSettings) {
-  const fresh = await readSettingsRaw();
+  // Changed-only patch (reaudit UI-3): write ONLY owned keys whose
+  // form value differs from the snapshot they were collected from.
+  // The old patch also carried unchanged owned keys, so a popup
+  // change landing between the fresh read and updateSettings' own
+  // re-read was overwritten with the stale form value. An unchanged
+  // key is never written from here — whoever changed it in storage
+  // wins by construction. (flushPendingSave already worked this way.)
   const patch = {};
   for (const k of OPTIONS_OWNED_KEYS) {
     if (!(k in s)) continue;
-    // Unchanged in this page but changed in storage since the
-    // snapshot: a newer write from popup/worker wins.
-    if (base && sameSettingValue(s[k], base[k]) && !sameSettingValue(fresh[k], s[k])) continue;
+    if (base && sameSettingValue(s[k], base[k])) continue;
     patch[k] = s[k];
   }
+  if (!Object.keys(patch).length) return;
   return updateSettings(patch);
 }
 
+let proValidateAttempted = false;
 // Pro (freemium): status line, today's usage, license activation.
 // The license key input is NOT part of collect() — it holds a new key to
 // activate, not the stored key. Activation stores the key via pro.js.
@@ -400,10 +539,17 @@ async function refreshPro() {
   }
   // Failover is free, not a Pro feature (2026-11-26): never locked.
   // Its checkbox always follows the stored setting (setChecked above).
-  // A stale Pro validation re-checks in the background.
-  if (active && proCheckDue(s)) {
+  // A stale Pro validation re-checks in the background — at most
+  // once per Settings page (audit M23). refreshPro runs on load,
+  // storage echoes, and usage ticks; without the guard each one
+  // spawned its own validate POST, and when the result write failed
+  // (still due) the ok-path refresh re-validated in a loop. One
+  // attempt per page is enough: validation is due every 24h, and
+  // reopening Settings re-checks.
+  if (active && proCheckDue(s) && !proValidateAttempted) {
+    proValidateAttempted = true;
     validateProLicense(s).then(r => {
-      if (r && r.ok) { refreshPro(); return; } // covers valid:false — Pro ended, refresh at once
+      if (r && r.ok) { refreshPro().catch(() => {}); return; } // covers valid:false — Pro ended, refresh at once
       if (r && r.ok === false) {
         // Unknown, not revoked: Dodo could not be reached or errored, or
         // the check is backed off — Pro stays on, say so without alarming.
@@ -440,6 +586,10 @@ $('proActivate').onclick = async () => {
       lastSettings = await getSettings().catch(() => lastSettings);
       refreshPro();
     }
+  } catch (e) {
+    // activateProLicense returns {ok:false} by contract; this is
+    // belt-and-braces so the button never sits on "activating…".
+    if (resultEl) { resultEl.className = 'check-result err'; resultEl.textContent = '✗ ' + String((e && e.message) || e).slice(0, 120); }
   } finally { if (btn) btn.disabled = false; }
 };
 $('proDeactivate').onclick = async () => {
@@ -475,6 +625,13 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (changes['ct-pro-usage'] && formLoaded && !changes.settings) { refreshPro(); return; }
   if (!changes.settings) return;
   const s = normalizeSettings({ ...DEFAULTS, ...((changes.settings && changes.settings.newValue) || {}) });
+  // No stored target language: the browser language, not the static
+  // 'en' default (audit L1) — settings writes no longer materialize
+  // targetLang, so this merge is where 'en' would sneak back in and
+  // then be saved by the next collect().
+  if (!(changes.settings && changes.settings.newValue && changes.settings.newValue.targetLang)) {
+    s.targetLang = browserTargetLang();
+  }
   lastSettings = s;
   if (formLoaded) applyToForm(s);
   if (formLoaded) refreshPro();
@@ -556,15 +713,35 @@ function geminiKeySet() {
   if (field.trim()) return true;
   return !!String((lastSettings && lastSettings.geminiApiKey) || '').trim();
 }
+let geminiModalReturnFocus = null;
 function showGeminiSetupModal() {
   if (lastSettings && lastSettings.geminiSetupDismissed) return;
   const m = $('geminiSetupModal');
-  if (m) m.style.display = 'flex';
+  if (!m || m.style.display === 'flex') return;
+  geminiModalReturnFocus = document.activeElement;
+  m.style.display = 'flex';
+  const close = $('geminiSetupClose');
+  if (close) close.focus();
 }
 function hideGeminiSetupModal() {
   const m = $('geminiSetupModal');
-  if (m) m.style.display = 'none';
+  if (!m || m.style.display === 'none') return;
+  m.style.display = 'none';
+  if (geminiModalReturnFocus && geminiModalReturnFocus.focus) geminiModalReturnFocus.focus();
+  geminiModalReturnFocus = null;
 }
+document.addEventListener('keydown', e => {
+  const m = $('geminiSetupModal');
+  if (!m || m.style.display !== 'flex') return;
+  if (e.key === 'Escape') { e.preventDefault(); hideGeminiSetupModal(); return; }
+  if (e.key !== 'Tab') return;
+  // Keep Tab inside the dialog while it is open.
+  const focusables = [...m.querySelectorAll('a[href], button:not(:disabled)')];
+  if (!focusables.length) return;
+  const first = focusables[0], last = focusables[focusables.length - 1];
+  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+});
 $('geminiSetupClose').onclick = hideGeminiSetupModal;
 $('geminiSetupModal').onclick = e => { if (e.target === $('geminiSetupModal')) hideGeminiSetupModal(); };
 $('geminiSetupDismiss').onclick = async () => {
@@ -642,6 +819,16 @@ $('grantLmStudioHost').onclick = async () => {
   try {
     const u = new URL(url);
     const host = u.hostname.toLowerCase();
+    // Match patterns take no port and only http/https here (audit
+    // L17): u.host included ':1234', and any scheme (file:, ftp:)
+    // was interpolated into the pattern. u.hostname is the bare
+    // host, bracketed for IPv6, userinfo stripped.
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+      out.className = 'check-result err';
+      out.textContent = 'Invalid URL — use http:// or https://.';
+      return;
+    }
+    if (!host) throw new Error('no host');
     // Manifest covers localhost/127.0.0.1 only — NOT [::1]. A [::1] URL
     // needs a grant like a LAN host; the pattern below handles it.
     if (host === 'localhost' || host === '127.0.0.1') {
@@ -649,7 +836,7 @@ $('grantLmStudioHost').onclick = async () => {
       out.textContent = 'localhost needs no grant — already covered.';
       return;
     }
-    pattern = `${u.protocol}//${u.host}/*`;
+    pattern = `${u.protocol}//${u.hostname}/*`;
   } catch {
     out.className = 'check-result err';
     out.textContent = 'Invalid URL.';
@@ -658,6 +845,8 @@ $('grantLmStudioHost').onclick = async () => {
   btn.disabled = true;
   try {
     const granted = await chrome.permissions.request({ origins: [pattern] });
+    // Provenance: site removal must never revoke this grant (UI-1).
+    if (granted) await recordGrantOwners([pattern], 'lmstudio');
     out.className = 'check-result ' + (granted ? 'ok' : 'err');
     out.textContent = granted ? `Granted access to ${pattern}` : 'Grant denied.';
   } catch (e) {
@@ -707,11 +896,11 @@ chrome.runtime.onMessage.addListener(msg => {
   } else if (msg.done) {
     delete dlErrors[msg.fileId];
     dlInFlight.delete(msg.fileId);
-    if (el) el.innerHTML = `<span style="color:#7ee787">${ctMsg('downloaded_short') || '✓ downloaded'}</span>`;
+    if (el) el.innerHTML = `<span style="color:#7ee787">${escapeHtml(ctMsg('downloaded_short') || '✓ downloaded')}</span>`;
     dlDoneCheck();
   } else if (el && msg.total > 0) {
     const pct = Math.round(100 * msg.loaded / msg.total);
-    el.innerHTML = `<span style="color:#58a6ff">${ctMsg('downloading', [String(pct)]) || `downloading… ${pct}%`} ` +
+    el.innerHTML = `<span style="color:#58a6ff">${escapeHtml(ctMsg('downloading', [String(pct)]) || `downloading… ${pct}%`)} ` +
       `(${(msg.loaded / 1048576).toFixed(0)}/${(msg.total / 1048576).toFixed(0)} MB)</span>`;
   }
 });
@@ -724,15 +913,26 @@ function fmtBytes(n) {
   return `${(n / 1048576).toFixed(1)} MB`;
 }
 
+// Background round trip with a bounded wait, like the popup's
+// bgMessage: a busy worker (Firefox WASM) must not hang the page or
+// make stats lie as zero (audit L9). Resolves null on timeout/error.
+function bgMessageTimeout(msg, timeoutMs = 15000) {
+  // 15s = the connection-check timeout already used on this page.
+  return Promise.race([
+    chrome.runtime.sendMessage(msg).catch(() => null),
+    new Promise(r => setTimeout(() => r(null), timeoutMs)),
+  ]);
+}
+
 async function refreshCacheStats() {
-  let st = { count: 0, bytes: 0 };
-  try {
-    const r = await chrome.runtime.sendMessage({ type: 'ct/page-cache-stats' });
-    if (r && r.ok) st = r;
-  } catch { /* background unreachable — show zeros */ }
+  const r = await bgMessageTimeout({ type: 'ct/page-cache-stats' });
+  if (!r || !r.ok) {
+    $('cacheStats').textContent = ctMsg('pagecache_stats_unavailable') || 'Cache size unavailable';
+    return;
+  }
   $('cacheStats').textContent =
-    ctMsg('pagecache_stats', [String(st.count), fmtBytes(st.bytes)]) ||
-    `${st.count} images · ${fmtBytes(st.bytes)}`;
+    ctMsg('pagecache_stats', [String(r.count), fmtBytes(r.bytes)]) ||
+    `${r.count} images · ${fmtBytes(r.bytes)}`;
 }
 
 async function onClearCacheClick() {
@@ -741,8 +941,13 @@ async function onClearCacheClick() {
   const old = btn.textContent;
   btn.textContent = ctMsg('pagecache_clearing') || 'Clearing…';
   try {
-    const r = await chrome.runtime.sendMessage({ type: 'ct/clear-page-cache' });
-    if (r && r.ok) {
+    const r = await bgMessageTimeout({ type: 'ct/clear-page-cache' });
+    if (!r) {
+      // Timed out, not necessarily failed: say unavailable and let
+      // the stats refresh show the truth when the worker answers.
+      $('cacheStats').textContent = ctMsg('pagecache_stats_unavailable') || 'Cache size unavailable';
+      setTimeout(refreshCacheStats, 4000);
+    } else if (r.ok) {
       $('cacheStats').textContent =
         ctMsg('pagecache_cleared', [String(r.count), fmtBytes(r.bytes)]) ||
         `Cache cleared (${r.count} images, ${fmtBytes(r.bytes)} freed)`;
@@ -823,9 +1028,9 @@ async function writeDiagLogToClipboard(text, btn, idleLabel) {
       ta.value = text;
       document.body.appendChild(ta);
       ta.select();
-      document.execCommand('copy');
+      const copied = document.execCommand('copy');
       ta.remove();
-      done('Copied');
+      done(copied ? 'Copied' : 'Copy failed');
     } catch { done('Copy failed'); }
   }
 }
@@ -862,16 +1067,20 @@ async function copyDiagLogFull() {
   return writeDiagLogToClipboard(text, btn, 'Copy full log (2000 lines)');
 }
 
+let refreshModelsSeq = 0;
 async function refreshModels() {
-  const r = await chrome.runtime.sendMessage({ type: 'ct/get-models' }).catch(e => ({ ok: false, error: 'sendMessage failed: ' + String((e && e.message) || e) }));
+  const seq = ++refreshModelsSeq;
+  const r = await bgMessageTimeout({ type: 'ct/get-models' })
+    .then(v => v || { ok: false });
+  if (seq !== refreshModelsSeq) return; // a newer refresh already rendered
   const box = $('models');
   box.innerHTML = '';
   const dlAll = $('downloadAll');
-  if (!r || !r.ok) {
+  if (!r || !r.ok || !Array.isArray(r.models)) {
     const detail = (r && r.error) ? ` — ${r.error}` : '';
     const bgMsg = ctMsg('bg_unreachable') || 'could not reach background service';
     const bgHint = ctMsg('bg_unreachable_hint') || 'Try reloading the extension at about:debugging, then reopen this page.';
-    box.innerHTML = `<span style="color:#f85149">${bgMsg}${detail}<br><span style="color:#9a9aa0;font-size:12px">${bgHint}</span></span>`;
+    box.innerHTML = `<span style="color:#f85149">${escapeHtml(bgMsg)}${escapeHtml(detail)}<br><span style="color:#9a9aa0;font-size:12px">${escapeHtml(bgHint)}</span></span>`;
     // Dead-button guard (UI-2): the button's handler is only assigned
     // below, after this early return — disable it and clear any stuck
     // "Downloading…" state so it can't sit enabled and do nothing.
@@ -977,22 +1186,31 @@ async function refreshModels() {
       ? `<span style="color:#f0b429">${escapeHtml(ctMsg('wrong_file', [bad.map(f => f.file).join(', ')]) || `⚠ wrong file cached (${bad.map(f => f.file).join(', ')}) — press Download below to fetch the correct one`)}</span>`
       : g.downloaded
         ? `<span style="color:#7ee787">${escapeHtml(sizeStr ? (ctMsg('downloaded', [sizeStr]) || `✓ downloaded (${sizeStr})`) : (ctMsg('downloaded_short') || '✓ downloaded'))}</span>`
-        : `<span style="color:#f0b429">${ctMsg('not_downloaded') || 'not downloaded'}</span>`;
+        : `<span style="color:#f0b429">${escapeHtml(ctMsg('not_downloaded') || 'not downloaded')}</span>`;
     const dlErr = g.files.map(f => dlErrors[f.id]).filter(Boolean)[0];
     if (dlErr) status += `<br><span style="color:#f85149">✗ ${escapeHtml(plainModelError(dlErr))}</span>`;
     const label = (g.labelKey && ctMsg(g.labelKey)) || g.label;
     // No "required" badge: all three model groups are required.
     div.innerHTML = `<div><b>${escapeHtml(label)}</b><div id="model-status-${g.id}" style="color:#9a9aa0;font-size:12px">${status}</div></div>`;
     const btnBox = document.createElement('div');
+    // A group with a download in flight gets no live Download/Delete
+    // button on re-render (audit L9): the recreated enabled button
+    // could start a second download, or delete files the running
+    // download then resurrects.
+    const groupBusy = g.files.some(f => dlInFlight.has(f.id));
     if (!g.downloaded || g.sizeMismatch) {
       const dl = document.createElement('button');
-      dl.textContent = ctMsg(g.sizeMismatch ? 'redownload' : 'download') || (g.sizeMismatch ? 'Re-download' : 'Download');
+      dl.textContent = groupBusy
+        ? (ctMsg('downloading_generic') || 'Downloading…')
+        : ctMsg(g.sizeMismatch ? 'redownload' : 'download') || (g.sizeMismatch ? 'Re-download' : 'Download');
+      dl.disabled = groupBusy;
       dl.onclick = () => { downloadGroups([g]); refreshModels(); };
       btnBox.appendChild(dl);
     }
     if (g.downloaded) {
       const b = document.createElement('button');
       b.textContent = ctMsg('delete') || 'Delete';
+      b.disabled = groupBusy;
       b.onclick = async () => {
         await chrome.runtime.sendMessage({ type: 'ct/delete-model', id: g.id });
         refreshModels();

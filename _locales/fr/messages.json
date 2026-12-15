@@ -632,5 +632,28 @@
   "extension_off": {
     "message": "Extension désactivée",
     "description": "Popup status line while the master switch is off"
+  },
+  "allow_all_remove_failed": {
+    "message": "Impossible de désactiver « Traduire n’importe quel site » : le navigateur accorde toujours l’accès à tous les sites."
+  },
+  "promo_copy_failed": {
+    "message": "Échec de la copie — code : $CODE$. Cliquez à nouveau pour ouvrir la page de paiement.",
+    "placeholders": {
+      "code": {
+        "content": "$1"
+      }
+    }
+  },
+  "pagecache_stats_unavailable": {
+    "message": "Taille du cache indisponible"
+  },
+  "whitelist_grant_denied": {
+    "message": "Autorisation refusée — le site n’a pas été ajouté."
+  },
+  "whitelist_already_added": {
+    "message": "Ce site est déjà autorisé."
+  },
+  "site_revoke_failed": {
+    "message": "Site supprimé, mais la révocation de son accès dans le navigateur a échoué."
   }
 }

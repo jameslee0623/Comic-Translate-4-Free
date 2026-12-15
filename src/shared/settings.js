@@ -22,6 +22,7 @@ export const DEFAULT_SETTINGS = {
   // because getSettings() below reads stored.settings._debugModeReset,
   // not the merged value.
   _debugModeReset: true,
+  _minImageSizeMigrated: false, // one-time 500/600 -> 460 default migration marker (2026-12-14 audit L3); once true, a deliberate 500/600 choice is respected
   detectionThreshold: 0.3,
   minImageSize: 460, // skip images smaller than this (max dimension, px)
   siteWhitelist: [], // hostnames with site access, e.g. ['example.com']
@@ -38,6 +39,8 @@ export const DEFAULT_SETTINGS = {
   proInstanceId: '', // Dodo license instance id, from activation
   proActive: false, // last validation said valid (re-checked at most once a day)
   proLastCheck: 0, // timestamp (ms) of the last Dodo validation
+  proLastErrorAt: 0, // timestamp (ms) of the last transient validate failure (back-off); declared here so whole-object writers cannot resurrect a stale value (2026-12-14 audit L22)
+  _prunedModelIds: [], // model ids already pruned by getSettings(); declared for the same reason (L22)
 };
 
 export const LANGS = [
@@ -231,6 +234,7 @@ const STRING_SETTING_KEYS = [
 const BOOLEAN_SETTING_KEYS = [
   'ocrDistilTest', 'bypassInpaint', 'backendFailover',
   'geminiSetupDismissed', 'debugMode', '_debugModeReset',
+  '_minImageSizeMigrated',
   'allowAllSites', 'autoTranslateOnLoad', 'pretranslateNextPage',
   'extensionEnabled', 'playDing', 'proActive',
 ];
@@ -249,11 +253,20 @@ export function normalizeSettings(s) {
   } else {
     out.siteWhitelist = out.siteWhitelist.filter(e => typeof e === 'string' && e);
   }
-  for (const k of ['detectionThreshold', 'minImageSize', 'proLastCheck']) {
+  for (const k of ['detectionThreshold', 'minImageSize', 'proLastCheck', 'proLastErrorAt']) {
     if (!Number.isFinite(out[k])) out[k] = DEFAULT_SETTINGS[k];
   }
-  if (out.proLastErrorAt !== undefined && !Number.isFinite(out.proLastErrorAt)) out.proLastErrorAt = 0;
-  if (out._prunedModelIds !== undefined && !Array.isArray(out._prunedModelIds)) out._prunedModelIds = [];
+  // Detector threshold floor is 0.3, never below (2026-12-14 audit
+  // L3): a corrupt/legacy stored 0.1 used to be honoured by the old
+  // [0.05, 0.9] clamp. Clamp here so every reader (not just the
+  // getSettings pipeline read) sees a sane value.
+  out.detectionThreshold = Math.min(0.9, Math.max(0.3, out.detectionThreshold));
+  // Copy, never alias the DEFAULT_SETTINGS array: an in-place push on
+  // the merged object would pollute the shared default for every
+  // later read in this context (L22).
+  out._prunedModelIds = Array.isArray(out._prunedModelIds)
+    ? out._prunedModelIds.filter(e => typeof e === 'string' && e)
+    : [];
   return out;
 }
 
@@ -269,14 +282,65 @@ export async function readSettingsRaw() {
   return s;
 }
 
+// The stored settings object exactly as persisted ({} when absent or
+// corrupt). Writes merge the patch into THIS, never into the
+// defaults-merged read view (2026-12-14 audit L1): the old write path
+// persisted readSettingsRaw()'s derived values, so any unrelated save
+// on a fresh install materialized targetLang (browser language at
+// that moment, locked in even if the browser language later changed)
+// and _debugModeReset:true (persisted before getSettings() could run
+// the one-time debug reset on an old install, so debug-on was never
+// reset). Defaults stay defaults until the user actually sets a
+// field; every reader merges DEFAULT_SETTINGS on read.
+async function readStoredSettingsObject() {
+  const stored = await chrome.storage.local.get('settings');
+  const s = stored && stored.settings;
+  return (s && typeof s === 'object' && !Array.isArray(s)) ? s : {};
+}
+
 // Serialized settings write: read-modify-write chained so concurrent
 // callers don't clobber each other (the translators.js lmStudioModelId
 // write-back raced the popup's writes before this).
-// NOTE: the chain is per-JS-context — the SW, popup, and options page each
-// have their own. Concurrent writes from DIFFERENT contexts can still race.
-// Keep full-patch writes rare (user-initiated saves); hot single-field
-// write-backs should use updateSettingsField() below.
+// The chain is per-JS-context, so cross-context writes (SW validate
+// vs an options-page activation, reaudit UI-4) additionally take a
+// Web Lock: navigator.locks is shared by every extension context
+// (SW, popup, options, offscreen), which makes the read-modify-write
+// atomic across contexts — a whole-object set can no longer revert
+// a write that landed between our read and our set, and
+// updateSettingsIf's predicate is checked against state no other
+// context can change mid-write. Where Web Locks are unavailable the
+// per-context chain is the fallback (the old behaviour).
+// Deadlock rule: the locked callback must never call updateSettings*
+// itself (the lock is not re-entrant); no caller does — predicates
+// are synchronous and patches are plain objects.
 let settingsWriteChain = Promise.resolve();
+async function withSettingsLock(fn) {
+  const locks = (typeof navigator !== 'undefined' && navigator.locks
+    && typeof navigator.locks.request === 'function') ? navigator.locks : null;
+  if (!locks) return fn();
+  let entered = false;
+  try {
+    return await locks.request('ct-settings-write', async () => {
+      entered = true;
+      return fn();
+    });
+  } catch (e) {
+    // The lock request itself failed (e.g. popup context tearing
+    // down): fall back to the unlocked write rather than failing a
+    // save that used to succeed. A throw from inside fn (entered)
+    // propagates — re-running it could double-apply.
+    if (entered) throw e;
+    return fn();
+  }
+}
+function queueSettingsWrite(fn) {
+  const w = settingsWriteChain.then(() => withSettingsLock(fn));
+  settingsWriteChain = w.catch(() => {});
+  return w;
+}
+// One model prune at a time per context (2026-12-14 audit L4); the prune
+// itself is fire-and-forget off the settings read path.
+let pruneInFlight = null;
 // The returned promise REJECTS when the write fails — callers that report
 // success must see the failure (2.4.35 Tier 1: the old `.catch(()=>{})`
 // here made every settings write look successful while nothing was saved,
@@ -284,12 +348,10 @@ let settingsWriteChain = Promise.resolve();
 // The chain itself is kept alive with a caught copy, so one failed write
 // does not poison every later write in this context.
 export function updateSettings(patch) {
-  const w = settingsWriteChain.then(async () => {
-    const s = await readSettingsRaw();
+  return queueSettingsWrite(async () => {
+    const s = await readStoredSettingsObject();
     await chrome.storage.local.set({ settings: { ...s, ...patch } });
   });
-  settingsWriteChain = w.catch(() => {});
-  return w;
 }
 
 // Single-field write-back for cross-context hot paths (e.g. translators.js
@@ -300,46 +362,69 @@ export function updateSettings(patch) {
 // updateSettings(), so concurrent field writes in this context serialise
 // instead of racing each other (a migration write-back used to be able to
 // clobber a Pro activation written between the read and the set).
-// NOTE: the chain is per-JS-context — the SW, popup, and options page each
-// have their own. Concurrent writes from DIFFERENT contexts can still race,
-// but each write now carries a fresh read, never a stale getSettings()
-// snapshot.
+// Cross-context atomicity comes from the Web Lock in
+// queueSettingsWrite (above); each write also carries a fresh read,
+// never a stale getSettings() snapshot.
 export function updateSettingsField(key, value) {
-  const w = settingsWriteChain.then(async () => {
-    const s = await readSettingsRaw();
+  return queueSettingsWrite(async () => {
+    const s = await readStoredSettingsObject();
     await chrome.storage.local.set({ settings: { ...s, [key]: value } });
   });
-  settingsWriteChain = w.catch(() => {});
-  return w;
 }
 
 // Conditional settings write (2026-12-14 audit M4): read fresh, check
 // the predicate against the FRESH object, and write the patch only if
-// it still holds — all inside one write-chain step. Pro validate /
+// it still holds — all inside one write-chain step under the
+// cross-context Web Lock (reaudit UI-4), so no other context's write
+// can land between the check and the set. Pro validate /
 // deactivate use it so a result for license A can never overwrite a
 // newer activation B that landed while the Dodo call was in flight.
 // Resolves true when written, false when the predicate rejected the
 // write (nothing stored). Rejects only on storage failure.
 export function updateSettingsIf(predicate, patch) {
-  const w = settingsWriteChain.then(async () => {
-    const s = await readSettingsRaw();
+  return queueSettingsWrite(async () => {
+    // One read, two views: the predicate sees the normalized,
+    // defaults-merged view (what callers compare against); the write
+    // merges into the raw stored object so defaults are not
+    // materialized (L1, above).
+    const raw = await readStoredSettingsObject();
+    const s = normalizeSettings({ ...DEFAULT_SETTINGS, ...raw });
+    if (!raw.targetLang) s.targetLang = browserTargetLang();
     if (!predicate(s)) return false;
-    await chrome.storage.local.set({ settings: { ...s, ...patch } });
+    await chrome.storage.local.set({ settings: { ...raw, ...patch } });
     return true;
   });
-  settingsWriteChain = w.catch(() => {});
-  return w;
 }
 
 // Best-effort migration write-back inside getSettings(): a failed persist
-// must not reject getSettings() (every pipeline read goes through it) and
-// must not loop — the stored value is unchanged, so the migration simply
-// retries on the next read. The failure is logged, not silent, so a
-// broken write still shows up in the diagnostic log.
-function bestEffortField(key, value) {
-  updateSettingsField(key, value).catch(e => {
-    try { console.warn('[ct] settings migration write failed (' + key + '): ' + String((e && e.message) || e)); } catch {}
+// must not reject getSettings() (every pipeline read goes through it).
+// The in-memory read is already corrected, so a failed persist only
+// means the migration runs again on a later read. Two rules from the
+// 2026-12-14 audit (L2):
+//  - Multi-field migrations write as ONE patch (one storage.set), so
+//    e.g. _debugModeReset can never land without debugMode:false —
+//    the old two writes could leave debug on permanently.
+//  - A patch that failed once in this context is not re-queued on
+//    every read (persistent storage failure used to re-fire migration
+//    writes + storage events on every pipeline read). It retries in
+//    the next context (SW restart, Settings open), which is soon and
+//    bounded. The failure is logged with the field names — never
+//    silent. (settings.js has no access to the SW diagnostic log, so
+//    console.warn is the visible channel here.)
+const failedMigrationPatches = new Set();
+function bestEffortPatch(patch) {
+  const sig = JSON.stringify(patch);
+  if (failedMigrationPatches.has(sig)) return;
+  updateSettings(patch).catch(e => {
+    failedMigrationPatches.add(sig);
+    try {
+      console.warn('[ct] settings migration write failed (' + Object.keys(patch).join(', ') + '): '
+        + String((e && e.message) || e).slice(0, 120));
+    } catch {}
   });
+}
+function bestEffortField(key, value) {
+  bestEffortPatch({ [key]: value });
 }
 
 export async function getSettings() {
@@ -351,16 +436,30 @@ export async function getSettings() {
   if (!stored.settings || !stored.settings.targetLang) s.targetLang = browserTargetLang();
   // One-time migration: the default minimum image size dropped 600 -> 500
   // -> 460 (460 fits a 360px-wide phone page, whose picture displays at
-  // 465px). Installs still sitting on an old default follow it; a value
-  // the user deliberately chose is left alone.
-  if (stored.settings && (stored.settings.minImageSize === 600 || stored.settings.minImageSize === 500)) {
-    s.minImageSize = 460;
-    // SC-2 (2026-12-01): persist via updateSettingsField (fresh re-read
-    // at write time), never the whole getSettings() snapshot — a
-    // concurrent write (e.g. a Pro activation) between the read and the
-    // set must not be reverted by a stale snapshot. Same for every
-    // migration write-back below.
-    bestEffortField('minImageSize', 460);
+  // 465px). Installs still sitting on an old default follow it — ONCE
+  // (2026-12-14 audit L3): the old code rewrote a stored 500/600 on
+  // every read forever, so a deliberate 500/600 choice could never be
+  // kept. A stored 500/600 is indistinguishable from the old default,
+  // so the migration runs a single time and records
+  // _minImageSizeMigrated in the same write; after that, whatever the
+  // user picks — including 500/600 — is respected. The marker is also
+  // recorded (once) for installs already on another value, so their
+  // first deliberate 500/600 is not eaten either. Fresh installs have
+  // no stored object and skip this; their first stored object comes
+  // from a real user write, and the marker lands on the next read.
+  if (stored.settings && !stored.settings._minImageSizeMigrated) {
+    if (stored.settings.minImageSize === 600 || stored.settings.minImageSize === 500) {
+      s.minImageSize = 460;
+      // SC-2 (2026-12-01): persist via a fresh re-read at write time
+      // (updateSettings), never the whole getSettings() snapshot — a
+      // concurrent write (e.g. a Pro activation) between the read and
+      // the set must not be reverted by a stale snapshot. Same for
+      // every migration write-back below.
+      bestEffortPatch({ minImageSize: 460, _minImageSizeMigrated: true });
+    } else {
+      bestEffortPatch({ _minImageSizeMigrated: true });
+    }
+    s._minImageSizeMigrated = true;
   }
   // One-time migration (2026-11-27, 2.4.16): debug mode default is off,
   // but a stored "on" wins over the default, so users who had it on from
@@ -368,9 +467,16 @@ export async function getSettings() {
   // reset from running again, so after this the user can turn debug back
   // on (the switch / 5-click) and it stays on.
   if (stored.settings && !stored.settings._debugModeReset) {
-    if (stored.settings.debugMode === true) { s.debugMode = false; bestEffortField('debugMode', false); }
+    // ONE write for both fields (2026-12-14 audit L2): the old two
+    // separate writes could land _debugModeReset without
+    // debugMode:false, leaving debug on permanently.
+    if (stored.settings.debugMode === true) {
+      s.debugMode = false;
+      bestEffortPatch({ debugMode: false, _debugModeReset: true });
+    } else {
+      bestEffortPatch({ _debugModeReset: true });
+    }
     s._debugModeReset = true;
-    bestEffortField('_debugModeReset', true);
   }
   // One-time migration (2026-09-28): Latin/Russian source languages were
   // removed. A stored sourceLang that's no longer offered falls back to
@@ -390,21 +496,44 @@ export async function getSettings() {
   }
   // Prune removed models. Tracks which IDs were pruned so newly added
   // removals are picked up on installs where an earlier prune already ran.
-  try {
-    const { PRUNED_MODEL_IDS, pruneModelIds } = await import('./model-specs.js');
-    const doneIds = Array.isArray(s._prunedModelIds) ? s._prunedModelIds : [];
-    const pending = PRUNED_MODEL_IDS.filter(id => !doneIds.includes(id));
-    if (pending.length) {
-      await pruneModelIds(pending);
-      s._prunedModelIds = [...new Set([...doneIds, ...pending])];
-      bestEffortField('_prunedModelIds', s._prunedModelIds);
-    }
-  } catch { /* best effort */ }
+  // Fire-and-forget (2026-12-14 audit L4): a slow/blocked IDB delete must
+  // not stall every pipeline settings read. Only ids pruneModelIds proves
+  // deleted are recorded (audit M16) — failed ids stay pending and retry
+  // on a later read; the in-flight guard keeps concurrent reads from
+  // stacking duplicate prunes in this context.
+  if (!pruneInFlight) {
+    pruneInFlight = (async () => {
+      try {
+        const { PRUNED_MODEL_IDS, pruneModelIds } = await import('./model-specs.js');
+        const doneIds = Array.isArray(s._prunedModelIds) ? s._prunedModelIds : [];
+        const pending = PRUNED_MODEL_IDS.filter(id => !doneIds.includes(id));
+        if (pending.length) {
+          const result = await pruneModelIds(pending);
+          const pruned = (result && Array.isArray(result.pruned)) ? result.pruned : [];
+          if (pruned.length) {
+            bestEffortField('_prunedModelIds', [...new Set([...doneIds, ...pruned])]);
+          }
+          const failed = (result && Array.isArray(result.failed)) ? result.failed : [];
+          if (failed.length) {
+            try { console.warn('[ct] model prune incomplete, will retry: ' + failed.map(f => f.id).join(',')); } catch {}
+          }
+        }
+      } catch (e) {
+        // Best effort, but never silent (2026-12-14 audit L2): a prune
+        // that keeps failing must leave a trace.
+        try { console.warn('[ct] model prune failed: ' + String((e && e.message) || e).slice(0, 120)); } catch {}
+      } finally {
+        pruneInFlight = null;
+      }
+    })();
+  }
   // Safety-net clamps (mirrors options.js validNum): stored values are
   // trusted, but a corrupt write must never produce NaN thresholds or
   // absurd sizes downstream. No storage write here — just sanitize the read.
   const clamp = (v, lo, hi, fb) => Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : fb;
-  s.detectionThreshold = clamp(+s.detectionThreshold, 0.05, 0.9, DEFAULT_SETTINGS.detectionThreshold);
+  // Floor 0.3, never below (2026-12-14 audit L3; normalizeSettings
+  // already clamps, this is the pipeline-read safety net).
+  s.detectionThreshold = clamp(+s.detectionThreshold, 0.3, 0.9, DEFAULT_SETTINGS.detectionThreshold);
   s.minImageSize = Math.round(clamp(+s.minImageSize, 100, 4000, DEFAULT_SETTINGS.minImageSize));
   // One-time migration (2026-09-30, fixed 2026-11-23): the Local LLM
   // (WebLLM) backend does not work and is hidden from the UI. A stored

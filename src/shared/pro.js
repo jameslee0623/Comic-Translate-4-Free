@@ -59,6 +59,25 @@ export const DODO_PRODUCT_IDS = [
 // every auto/pre run, so a Dodo outage is not hammered by retries.
 export const DODO_FETCH_TIMEOUT_MS = 15000;
 export const PRO_VALIDATE_ERROR_BACKOFF_MS = 60 * 60 * 1000;
+// Cap on honouring a 429 Retry-After (activate/deactivate retry once).
+export const DODO_RETRY_AFTER_CAP_MS = 60000;
+// Cross-context activation claim lifetime (2026-12-14 audit L6;
+// reaudit UI-5 headroom). Inner worst case: first attempt fetch
+// (15s timeout) + max Retry-After wait (60s cap) + second attempt
+// fetch (15s) + one seat-release call (15s) = 105s. The claim also
+// has to cover what surrounds that: claim acquire + read-back,
+// dynamic import of settings.js, save + read-back, and hidden-tab
+// timer throttling stretching the Retry-After sleep (a backgrounded
+// Settings tab's timers are clamped, so a 60s sleep can take
+// materially longer than 60s of wall time). Headroom = one more
+// Retry-After cap (60s) for that stretch + the storage/import
+// steps: TTL = 3*15s + 2*60s = 165s. A claim older than that
+// belongs to a crashed/closed page and may be taken over; the cost
+// of the headroom is only that a crashed claim blocks a retry for
+// up to 165s instead of expiring mid-activation and letting a
+// second page burn a second seat.
+export const PRO_ACTIVATION_CLAIM_TTL_MS =
+  DODO_FETCH_TIMEOUT_MS * 3 + DODO_RETRY_AFTER_CAP_MS * 2;
 
 // How long a successful validation stays trusted before re-checking (24h).
 export const PRO_VALID_TTL_MS = 24 * 60 * 60 * 1000;
@@ -159,6 +178,13 @@ export function addProUsageForImages(entries) {
         return key ? { key, pages: 1 } : null;
       }
       if (e && typeof e === 'object') {
+        // Cache serves never count (2026-12-14 audit L21): a picture
+        // served from the page cache did no new translation work
+        // today. The service worker already excludes cache hits from
+        // its counting entries; honouring an explicit cached flag
+        // here makes the rule part of this module's contract, so a
+        // future caller passing cache hits cannot charge quota.
+        if (e.cached) return null;
         const key = proUsageKey(e.key || e.url || e.src || '');
         if (!key) return null;
         return { key, pages: pagesForImage(e.w, e.h) };
@@ -218,10 +244,25 @@ export function proIsActive(settings) {
   return settings.proActive === true;
 }
 
+// A stored Pro timestamp, sanity-checked (2026-12-14 audit M5): a
+// future stamp (clock set forward during activation/validation, then
+// corrected, or a corrupt value) made Date.now() - last negative, so
+// revalidation and the error back-off were suppressed for as long as
+// the skew — a cancelled subscription could stay Pro for months. A
+// future stamp is untrustworthy, so it reads as "never": validation
+// is due now, and no back-off applies. The next successful validate
+// overwrites the stamp with a sane one. (A few seconds of honest
+// clock skew costs at most one extra validate call, which the
+// back-off then bounds.)
+export function saneProTimestamp(v) {
+  const n = Number(v) || 0;
+  return (n > 0 && n <= Date.now()) ? n : 0;
+}
+
 // True when a re-validation is due (last check older than 24h).
 export function proCheckDue(settings) {
   if (!settings || !settings.proLicenseKey || !settings.proInstanceId) return false;
-  const last = Number(settings.proLastCheck) || 0;
+  const last = saneProTimestamp(settings.proLastCheck);
   return Date.now() - last >= PRO_VALID_TTL_MS;
 }
 
@@ -236,10 +277,12 @@ export async function canAutoOrPre(settings) {
 
 // Remaining free images today (2026-12-14 audit M1). canAutoOrPre is
 // only a start gate: at 39/40 a 200-image chapter passes and finishes
-// entirely, because counting happens after the run. A per-picture
-// stop needs the pipeline (background) to consult this between
-// pictures and count as it goes; this helper is the shared-module
-// half of that fix.
+// entirely, because counting happens after the run. Whether a run
+// should stop mid-chapter at the limit is the owner's UX decision
+// (flagged to him 2026-12-14, not yet decided) — do NOT wire a
+// mid-run stop without that decision. This helper is verified
+// correct and kept ready: Pro -> remaining Infinity; free ->
+// limit - used (fail-closed usage read gives remaining 0).
 export async function getProQuotaState(settings) {
   if (proIsActive(settings)) return { pro: true, used: 0, limit: PRO_FREE_DAILY_LIMIT, remaining: Infinity };
   const used = await getProUsageCount();
@@ -371,9 +414,94 @@ function dodoInstanceId(data) {
   return String(data.id || data.license_key_instance_id || data.instance_id || '');
 }
 
+// --- Concurrent-activation guard (2026-12-14 audit L6) ---
+// The Options button disable is per-page: the same key activated in
+// two Settings windows at once created two Dodo instances, one
+// overwritten locally, seat leaked. One activation at a time per
+// device, enforced across contexts:
+//  - Web Locks (navigator.locks) where available: exact, same-origin
+//    extension pages share the lock; ifAvailable so the second page
+//    fails fast with a clear message instead of queueing a second
+//    seat-burning activation behind the first.
+//  - Otherwise a storage claim with expiry (PRO_ACTIVATION_CLAIM_TTL_MS,
+//    derived above from the Dodo timeouts): read, write own token,
+//    read back — the loser of a simultaneous write sees the winner's
+//    token and backs out. Storage has no compare-and-swap, so this
+//    narrows the race to the read-back window rather than closing it
+//    mathematically; Web Locks is the exact path where present.
+//  - A same-context in-flight flag covers double calls in one page.
+// The claim stores no license key — only a random token + expiry.
+const ACTIVATION_CLAIM_KEY = 'ct-pro-activation-claim';
+let activationInFlight = false;
+
+async function acquireActivationClaim() {
+  try {
+    const stored = await chrome.storage.local.get(ACTIVATION_CLAIM_KEY);
+    const claim = stored && stored[ACTIVATION_CLAIM_KEY];
+    if (claim && Number(claim.expiresAt) > Date.now()) return null; // held
+    const token = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+    await chrome.storage.local.set({
+      [ACTIVATION_CLAIM_KEY]: { token, expiresAt: Date.now() + PRO_ACTIVATION_CLAIM_TTL_MS },
+    });
+    const back = await chrome.storage.local.get(ACTIVATION_CLAIM_KEY);
+    const mine = back && back[ACTIVATION_CLAIM_KEY];
+    return (mine && mine.token === token) ? token : null;
+  } catch {
+    // Storage itself is broken: the activation save will fail (and
+    // the seat be released) on its own; do not misreport that as
+    // "already in progress". '' = proceed without a claim.
+    return '';
+  }
+}
+
+async function releaseActivationClaim(token) {
+  if (!token) return;
+  try {
+    const stored = await chrome.storage.local.get(ACTIVATION_CLAIM_KEY);
+    const claim = stored && stored[ACTIVATION_CLAIM_KEY];
+    if (claim && claim.token === token) await chrome.storage.local.remove(ACTIVATION_CLAIM_KEY);
+  } catch { /* expiry frees it */ }
+}
+
+const ACTIVATION_BUSY = {
+  ok: false, busy: true,
+  error: 'Activation is already in progress in another Settings window — wait for it to finish, then check here before retrying',
+};
+
 // Activate a license key: POST to Dodo, check business_id, store key+instance.
 // Returns { ok: true } or { ok: false, error }.
 export async function activateProLicense(key) {
+  if (activationInFlight) return { ...ACTIVATION_BUSY };
+  activationInFlight = true;
+  try {
+    const locks = (typeof navigator !== 'undefined' && navigator.locks
+      && typeof navigator.locks.request === 'function') ? navigator.locks : null;
+    if (locks) {
+      try {
+        return await locks.request('ct-pro-activation', { ifAvailable: true },
+          async lock => (lock ? activateProLicenseInner(key) : { ...ACTIVATION_BUSY }));
+      } catch (e) {
+        // locks.request itself rejecting (or an unexpected throw
+        // escaping the inner flow) must not propagate to the Options
+        // handler, which has no catch and would sit on "activating…"
+        // forever (reaudit LOW).
+        dodoLog('activate lock error: ' + String((e && e.message) || e).slice(0, 80));
+        return { ok: false, error: 'activation could not start — try again' };
+      }
+    }
+    const token = await acquireActivationClaim();
+    if (token === null) return { ...ACTIVATION_BUSY };
+    try {
+      return await activateProLicenseInner(key);
+    } finally {
+      await releaseActivationClaim(token);
+    }
+  } finally {
+    activationInFlight = false;
+  }
+}
+
+async function activateProLicenseInner(key) {
   const licenseKey = String(key || '').trim();
   if (!licenseKey) return { ok: false, error: 'empty key' };
   // Up to two attempts: the second only after a 429 (honouring
@@ -406,8 +534,8 @@ export async function activateProLicense(key) {
     if (res.status === 429) {
       if (attempt === 0) {
         const wait = dodoRetryAfterMs(res);
-        dodoLog('activate 429, waiting ' + ((wait == null ? 5000 : Math.min(wait, 60000)) / 1000) + 's before retry');
-        await dodoSleep(wait == null ? 5000 : Math.min(wait, 60000));
+        dodoLog('activate 429, waiting ' + ((wait == null ? 5000 : Math.min(wait, DODO_RETRY_AFTER_CAP_MS)) / 1000) + 's before retry');
+        await dodoSleep(wait == null ? 5000 : Math.min(wait, DODO_RETRY_AFTER_CAP_MS));
         continue;
       }
       return { ok: false, error: 'Dodo is busy — try again in a minute' };
@@ -453,17 +581,33 @@ export async function activateProLicense(key) {
       // product_id confirmed by the official SDK types and a third-party
       // client). A key for a different product of the same business must
       // not unlock Pro — the accepted ids are DODO_PRODUCT_IDS (collection
-      // + free + Pro Annual + Pro Monthly). When the product object (or its
-      // id) is absent, the check is skipped — absence must not block
-      // activation.
+      // + free + Pro Annual + Pro Monthly).
+      // Every place a product id can plausibly appear is checked
+      // (2026-12-14 audit M7): product.product_id, product.id, a bare
+      // product string, and a top-level product_id. The key is
+      // accepted when ANY candidate id is a known Pro product (so a
+      // response carrying both the collection id and a single-product
+      // id still passes) and rejected when candidates exist but none
+      // is known. When NO candidate is present at all, the check is
+      // still skipped — deliberately: the live response shape for a
+      // product-less key is unproven, and failing closed on a shape
+      // guess could lock out paying users whose activate response
+      // omits the product. The skip is logged so the shape is visible
+      // in diagnostics if it ever happens.
+      const productCandidates = [];
       if (data.product && typeof data.product === 'object') {
-        const pid = typeof data.product.product_id === 'string' ? data.product.product_id
-          : (typeof data.product.id === 'string' ? data.product.id : '');
-        if (pid && !DODO_PRODUCT_IDS.includes(pid)) {
-          dodoLog('activate product mismatch: got ' + pid);
-          if (instanceId) await dodoReleaseSeat(licenseKey, instanceId);
-          return { ok: false, error: 'this key is not for the Pro subscription — check you bought the right product' };
-        }
+        if (typeof data.product.product_id === 'string' && data.product.product_id) productCandidates.push(data.product.product_id);
+        if (typeof data.product.id === 'string' && data.product.id) productCandidates.push(data.product.id);
+      } else if (typeof data.product === 'string' && data.product) {
+        productCandidates.push(data.product);
+      }
+      if (typeof data.product_id === 'string' && data.product_id) productCandidates.push(data.product_id);
+      if (!productCandidates.length) {
+        dodoLog('activate response carried no product id — product check skipped');
+      } else if (!productCandidates.some(pid => DODO_PRODUCT_IDS.includes(pid))) {
+        dodoLog('activate product mismatch: got ' + productCandidates.join(',').slice(0, 120));
+        if (instanceId) await dodoReleaseSeat(licenseKey, instanceId);
+        return { ok: false, error: 'this key is not for the Pro subscription — check you bought the right product' };
       }
       if (!instanceId) {
         dodoLog('activate HTTP ' + res.status + ' with no instance id — seat may be held');
@@ -477,13 +621,20 @@ export async function activateProLicense(key) {
       // A read-back then proves the write actually persisted before any
       // success is reported; a failed save returns ok:false, so no seat
       // is ever burned while looking successful.
-      const { updateSettings, readSettingsRaw } = await import('./settings.js');
       try {
+        // Import inside the try (reaudit LOW): an import failure
+        // after Dodo created the seat used to throw past the
+        // seat-release path below, leaking the seat.
+        const { updateSettings, readSettingsRaw } = await import('./settings.js');
         await updateSettings({
           proLicenseKey: licenseKey,
           proInstanceId: String(instanceId),
           proActive: true,
           proLastCheck: Date.now(),
+          // Clear any old validate-error stamp (2026-12-14 audit L5):
+          // a stale proLastErrorAt backed off the first due validation
+          // of the newly activated license.
+          proLastErrorAt: 0,
         });
         const saved = await readSettingsRaw();
         if (saved.proLicenseKey !== licenseKey || saved.proInstanceId !== String(instanceId) || saved.proActive !== true) {
@@ -565,7 +716,7 @@ export async function validateProLicense(settings) {
   if (!key || !instanceId) return { ok: false, error: 'no license' };
   // Back-off inside pro.js: if the last validate failed with a transient
   // error less than an hour ago, do not fetch at all.
-  const lastErr = Number(settings.proLastErrorAt) || 0;
+  const lastErr = saneProTimestamp(settings.proLastErrorAt);
   if (lastErr && Date.now() - lastErr < PRO_VALIDATE_ERROR_BACKOFF_MS) {
     return { ok: false, transient: true, backedOff: true, error: 'validate backed off (recent error)' };
   }
@@ -697,8 +848,8 @@ export async function deactivateProLicense(settings) {
       if (res.status === 429) {
         if (attempt === 0) {
           const wait = dodoRetryAfterMs(res);
-          dodoLog('deactivate 429, waiting ' + ((wait == null ? 5000 : Math.min(wait, 60000)) / 1000) + 's before retry');
-          await dodoSleep(wait == null ? 5000 : Math.min(wait, 60000));
+          dodoLog('deactivate 429, waiting ' + ((wait == null ? 5000 : Math.min(wait, DODO_RETRY_AFTER_CAP_MS)) / 1000) + 's before retry');
+          await dodoSleep(wait == null ? 5000 : Math.min(wait, DODO_RETRY_AFTER_CAP_MS));
           continue;
         }
         dodoLog('deactivate still 429 after retry');
@@ -736,7 +887,9 @@ export async function deactivateProLicense(settings) {
     // the old seat.
     const written = await updateSettingsIf(
       s => (s.proLicenseKey || '') === (key || '') && (s.proInstanceId || '') === (instanceId || ''),
-      { proLicenseKey: '', proInstanceId: '', proActive: false, proLastCheck: 0 });
+      // proLastErrorAt cleared too (2026-12-14 audit L5): the next
+      // activation must not inherit this license's error back-off.
+      { proLicenseKey: '', proInstanceId: '', proActive: false, proLastCheck: 0, proLastErrorAt: 0 });
     if (!written) {
       dodoLog('deactivate: stored license changed during deactivation — newer activation kept');
       return { ok: true, warned: 'The previous license was deactivated, but a newer activation on this device was kept.' };

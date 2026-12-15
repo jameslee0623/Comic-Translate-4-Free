@@ -632,5 +632,28 @@
   "extension_off": {
     "message": "擴充功能已關閉",
     "description": "Popup status line while the master switch is off"
+  },
+  "allow_all_remove_failed": {
+    "message": "無法關閉「翻譯任何網站」——瀏覽器仍授予對所有網站的存取權限。"
+  },
+  "promo_copy_failed": {
+    "message": "複製失敗——代碼：$CODE$。再次點擊開啟結帳頁面。",
+    "placeholders": {
+      "code": {
+        "content": "$1"
+      }
+    }
+  },
+  "pagecache_stats_unavailable": {
+    "message": "快取大小無法取得"
+  },
+  "whitelist_grant_denied": {
+    "message": "權限被拒絕——網站未新增。"
+  },
+  "whitelist_already_added": {
+    "message": "該網站已獲允許。"
+  },
+  "site_revoke_failed": {
+    "message": "網站已移除，但撤銷其瀏覽器存取權限失敗。"
   }
 }

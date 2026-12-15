@@ -80,6 +80,12 @@ const MULTI_LEVEL_PUBLIC_SUFFIXES = new Set([
   // each subdomain is a different user's site, so a grant/whitelist
   // entry for the bare suffix would cover the whole platform.
   'deno.dev', 'replit.dev', 'glitch.me', 'surge.sh', 'sch.uk',
+  // Same class, added with the M9 residual fix: user-site platforms
+  // where the subdomain is the site (Replit/Streamlit/HF Spaces apps,
+  // docs, blogs, shops). Adding an entry only ever narrows a grant.
+  'repl.co', 'replit.app', 'streamlit.app', 'hf.space',
+  'readthedocs.io', 'gitbook.io', 'notion.site', 'webflow.io',
+  'ghost.io', 'substack.com', 'myshopify.com',
 ]);
 
 /**
@@ -217,28 +223,119 @@ function bracketIPv6(host) {
 }
 
 /**
+ * True when a normalised host is safe to put in a match pattern:
+ * a hostname of well-formed labels, an IPv4/IPv6 literal, or a
+ * single label ('localhost', an intranet name, a bare TLD). Anything
+ * carrying pattern/URL syntax ('*', '/', '?', '#', '@', whitespace,
+ * empty labels, a label starting/ending with '-') is rejected, so a
+ * malformed host from a content script or storage can never poison a
+ * whole permissions.request with an invalid pattern (audit M11).
+ * Underscore labels pass: real intranet/CDN hostnames use them and
+ * URL parsing accepts them; they cannot widen a pattern.
+ */
+export function isValidHost(host) {
+  const h = normalizeHost(host);
+  if (!h || h.length > 253) return false; // 253 = max DNS name length
+  if (isIPv6Literal(h)) {
+    // Let the URL parser judge IPv6 syntax (zone ids, '::' placement).
+    if (h.includes('%')) return false; // zone ids have no match pattern
+    try { return !!new URL(`http://[${h}]`).hostname; } catch { return false; }
+  }
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) return h.split('.').every(o => Number(o) <= 255);
+  return h.split('.').every(label =>
+    label.length >= 1 && label.length <= 63 && // 63 = max DNS label length
+    /^[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?$/.test(label));
+}
+
+/**
+ * Validate a host string from an untrusted source (content script,
+ * storage, a failed run's grant list): returns the normalised host,
+ * or null when it is not a plain hostname. A ':port' suffix is
+ * stripped by normalizeHost; path/query/userinfo/'*' make it null
+ * instead of being silently salvaged into a different host.
+ */
+export function sanitizeHost(host) {
+  if (typeof host !== 'string') return null;
+  // Userinfo must never be salvaged into a different host (reaudit
+  // LOW): normalizeHost strips ':port' at the first colon, so
+  // 'evil.com:80@good.com' used to come back as 'evil.com'. '@' (and
+  // backslash, a URL separator some parsers honour) reject outright.
+  if (/[@\\]/.test(host)) return null;
+  const h = normalizeHost(host);
+  return h && isValidHost(h) ? h : null;
+}
+
+/**
+ * Parse a hostname the user typed in Settings (audit M28): accepts
+ * the forms people actually paste — a full http(s) URL, host:port,
+ * user@host, host/path, host?query, '*.host', a Unicode name
+ * (punycoded, so it can match the hostname hostOf() returns),
+ * 'localhost', and IPv4/IPv6 literals — and returns the bare
+ * normalised host. Returns null for anything that is not one site:
+ * another scheme, a public suffix / bare TLD ('co.uk', 'com'), a
+ * single label other than localhost (indistinguishable from a TLD),
+ * or malformed labels. The caller shows the invalid-host message and
+ * keeps the typed text; nothing is silently cleared or stored.
+ */
+export function parseManualHostInput(raw) {
+  let s = String(raw || '').trim();
+  if (!s) return null;
+  s = s.replace(/^\*\./, '');
+  // A scheme other than http(s) is not a site the extension can run
+  // on; without a scheme, parse as http so URL does the punycode /
+  // port / userinfo / path stripping exactly like hostOf() does.
+  const scheme = s.match(/^([a-z][a-z0-9+.-]*):\/\//i);
+  if (scheme && !/^https?$/i.test(scheme[1])) return null;
+  let hostname;
+  try {
+    hostname = new URL(scheme ? s : 'http://' + s).hostname;
+  } catch { return null; }
+  const h = normalizeHost(hostname);
+  if (!h || !isValidHost(h)) return null;
+  const isIp = /^\d{1,3}(\.\d{1,3}){3}$/.test(h) || isIPv6Literal(h);
+  if (isIp || h === 'localhost') return h;
+  if (!h.includes('.') || isPublicSuffix(h)) return null;
+  return h;
+}
+
+/**
  * Origins to request for an image host: base domain, its subdomains, and
  * the exact host (covers the no-subdomain case). One grant then survives
  * random per-visit subdomains.
  */
 export function imageHostOrigins(host) {
-  const h = normalizeHost(host);
+  const h = sanitizeHost(host);
   if (!h) return [];
-  // A bare public suffix has no registrable parent: never grant a
-  // wildcard over it — `*://*.co.uk/*` would cover every .co.uk site.
-  // Grant the exact host only.
-  if (isPublicSuffix(h)) return [`*://${bracketIPv6(h)}/*`];
-  const base = baseDomain(h);
-  // 2.2.12: no subdomain wildcard for IP literals — `*://*.192.168.1.5/*`
-  // is not a valid pattern (subdomains of an IP cannot exist), and if
-  // Chrome rejects the whole permissions.request over it, the grant fails
-  // entirely for that page.
+  // Exact host only when there is no registrable parent to wildcard:
+  // a bare public suffix ('*://*.co.uk/*' would cover every .co.uk
+  // site), a single label ('com' -> '*://*.com/*' would cover every
+  // .com site; 'localhost' has no subdomains to grant), and IP
+  // literals ('*://*.192.168.1.5/*' is not a valid pattern, and one
+  // invalid pattern can reject the whole permissions.request).
   const isIp = /^\d{1,3}(\.\d{1,3}){3}$/.test(h) || isIPv6Literal(h);
+  if (isIp || !h.includes('.') || isPublicSuffix(h)) return [`*://${bracketIPv6(h)}/*`];
+  const base = baseDomain(h);
   const hb = bracketIPv6(h), bb = bracketIPv6(base);
-  const out = [`*://${bb}/*`];
-  if (!isIp) out.push(`*://*.${bb}/*`);
+  const out = [`*://${bb}/*`, `*://*.${bb}/*`];
   if (bb !== hb) out.push(`*://${hb}/*`);
   return [...new Set(out)];
+}
+
+/**
+ * Origins to request for a PAGE host: the exact host, plus its
+ * subdomain wildcard only when the host is a real site that may
+ * parent-match. A bare suffix/TLD ('com', 'co.uk'), a single label
+ * ('localhost'), and IP literals get the exact host only — the old
+ * popup builder wildcarded all of them, including the invalid
+ * '*://*.[::1]/*' for an IPv6 page (audit M9).
+ */
+export function pageHostOrigins(host) {
+  const h = sanitizeHost(host);
+  if (!h) return [];
+  const hb = bracketIPv6(h);
+  const out = [`*://${hb}/*`];
+  if (whitelistEntryCanParentMatch(h)) out.push(`*://*.${hb}/*`);
+  return out;
 }
 
 /**
@@ -248,12 +345,22 @@ export function imageHostOrigins(host) {
  * re-prompt after this change, unless the host itself is random per visit.
  */
 export function originAccessPatterns(host) {
-  const h = normalizeHost(host);
+  const h = sanitizeHost(host);
   if (!h) return [];
   const base = baseDomain(h);
   const hb = bracketIPv6(h), bb = bracketIPv6(base);
   const pats = [`*://${hb}/*`, `http://${hb}/*`, `https://${hb}/*`];
-  if (base && bb !== hb) pats.push(`*://${bb}/*`, `*://*.${bb}/*`);
+  // The base wildcard only counts when the base may parent-match:
+  // for 'img.com' the base is the TLD itself, and a '*://*.com/*'
+  // grant must never satisfy the check (audit M9). The base-EXACT
+  // pattern is deliberately absent (reaudit LOW): '*://example.com/*'
+  // does not cover 'a.img.example.com', so counting it hid the grant
+  // row while the image host stayed uncovered. imageHostOrigins
+  // requests exact+wildcard together, so a real base grant always
+  // holds the wildcard too.
+  if (base && bb !== hb && whitelistEntryCanParentMatch(base)) {
+    pats.push(`*://*.${bb}/*`);
+  }
   return pats;
 }
 
@@ -317,4 +424,138 @@ export function isSiteAllowed(host, list) {
     if (h === w) return true;
     return whitelistEntryCanParentMatch(w) && h.endsWith('.' + w);
   });
+}
+
+// --- Grant provenance (reaudit UI-1) -----------------------------------
+// A granted pattern's shape does not prove who asked for it: an
+// image-CDN base grant ('*://shared-cdn.com/*' + wildcard, requested
+// for allowed site A) is indistinguishable from the page grant for a
+// whitelist entry 'shared-cdn.com', the LM Studio grant is
+// 'http://192.168.1.10/*', and permissions.getAll() also lists the
+// manifest's required host_permissions. Revoking by shape alone
+// broke remaining sites' CDNs, the LM Studio backend, and (unproven
+// browser behaviour) possibly whole remove() batches containing a
+// required pattern. So every grant request now records its owner:
+// 'site:<host>' for a page host and its picture hosts, 'lmstudio'
+// for the LM Studio grant. originsToRevoke only revokes a pattern
+// whose recorded owners are all removed sites (plus the narrow
+// legacy shapes below that are provable without a record).
+export const GRANT_OWNERS_KEY = 'ct-grant-owners';
+
+// Best-effort: a failed record only means the grant is treated as
+// legacy (kept) at revoke time — never block the grant itself.
+export async function recordGrantOwners(patterns, owner) {
+  try {
+    if (!Array.isArray(patterns) || !patterns.length || !owner) return;
+    const stored = await chrome.storage.local.get(GRANT_OWNERS_KEY);
+    const map = (stored && stored[GRANT_OWNERS_KEY]
+      && typeof stored[GRANT_OWNERS_KEY] === 'object'
+      && !Array.isArray(stored[GRANT_OWNERS_KEY])) ? stored[GRANT_OWNERS_KEY] : {};
+    for (const pat of patterns) {
+      if (typeof pat !== 'string' || !pat) continue;
+      const owners = Array.isArray(map[pat]) ? map[pat] : [];
+      if (!owners.includes(owner)) owners.push(owner);
+      map[pat] = owners;
+    }
+    await chrome.storage.local.set({ [GRANT_OWNERS_KEY]: map });
+  } catch { /* provenance is best-effort */ }
+}
+
+export async function readGrantOwners() {
+  try {
+    const stored = await chrome.storage.local.get(GRANT_OWNERS_KEY);
+    const map = stored && stored[GRANT_OWNERS_KEY];
+    return (map && typeof map === 'object' && !Array.isArray(map)) ? map : {};
+  } catch { return {}; }
+}
+
+// Drop records for patterns actually revoked, so a later re-grant of
+// the same shape starts with fresh provenance.
+export async function forgetGrantOwners(patterns) {
+  try {
+    if (!Array.isArray(patterns) || !patterns.length) return;
+    const map = await readGrantOwners();
+    let changed = false;
+    for (const pat of patterns) {
+      if (pat in map) { delete map[pat]; changed = true; }
+    }
+    if (changed) await chrome.storage.local.set({ [GRANT_OWNERS_KEY]: map });
+  } catch { /* stale records only make revoke keep the pattern */ }
+}
+
+/**
+ * Which granted origin patterns to revoke when whitelist entries are
+ * removed (audit M10: disallowing a site never gave its host
+ * permission back; reaudit UI-1: shape alone does not prove
+ * ownership). Pure: the caller passes chrome.permissions
+ * .getAll().origins, the provenance map (readGrantOwners), the
+ * manifest's required host_permissions, and any protected patterns
+ * (the current LM Studio grant), and hands the result to
+ * permissions.remove().
+ *
+ * A pattern is revoked only when ownership is provable:
+ *  - Recorded: every recorded owner is 'site:<removed entry>' and
+ *    none is a remaining entry or 'lmstudio'. This covers the page
+ *    grant AND the site's picture-CDN grants (their hosts differ
+ *    from the site host). A pattern another remaining site also
+ *    recorded (shared CDN) is kept.
+ *  - Legacy scheme-specific ('https://example.com/*', the shape
+ *    Firefox records): CDN grants are always '*://', so a
+ *    scheme-specific pattern for a removed entry is a page grant —
+ *    unless it is a manifest pattern or the protected LM Studio
+ *    pattern, which are never revoked.
+ *  - Legacy '*://' (page or CDN, ambiguous): revoked only when no
+ *    whitelist entries remain — nothing left could own it as a CDN
+ *    grant. With entries remaining it is kept (orphan grant, safe
+ *    direction) until provenance records cover it.
+ * '<all_urls>' and the all-hosts wildcard are never revoked here
+ * (allow-all has its own toggle). A pattern is also kept when it
+ * still covers a remaining whitelist entry — removing 'example.com'
+ * must not revoke '*://*.example.com/*' while 'img.example.com'
+ * stays allowed.
+ */
+export function originsToRevoke(grantedOrigins, removedEntries, remainingEntries, opts = {}) {
+  const removed = (Array.isArray(removedEntries) ? removedEntries : [])
+    .map(e => sanitizeHost(e)).filter(Boolean);
+  if (!removed.length || !Array.isArray(grantedOrigins)) return [];
+  const remaining = (Array.isArray(remainingEntries) ? remainingEntries : [])
+    .map(e => sanitizeHost(e)).filter(Boolean);
+  const owners = (opts && opts.owners && typeof opts.owners === 'object') ? opts.owners : {};
+  const never = new Set([
+    ...(Array.isArray(opts && opts.manifestOrigins) ? opts.manifestOrigins : []),
+    ...(Array.isArray(opts && opts.protectedPatterns) ? opts.protectedPatterns : []),
+  ]);
+  const out = [];
+  for (const pattern of grantedOrigins) {
+    if (typeof pattern !== 'string' || pattern === '<all_urls>') continue;
+    if (never.has(pattern)) continue; // manifest-required / LM Studio
+    // Match pattern shape: scheme://host/path — host may be
+    // '*.base', a hostname, or a bracketed IPv6 literal.
+    const m = pattern.match(/^([a-z*]+):\/\/(\*\.)?([^/]+)\//i);
+    if (!m) continue;
+    const scheme = m[1].toLowerCase();
+    const wildcard = !!m[2];
+    const patternHost = sanitizeHost(m[3]);
+    if (!patternHost) continue; // '*', malformed: never ours to revoke
+    // Still needed: the pattern covers a remaining entry. A wildcard
+    // '*.base' covers base itself and every subdomain (Chrome match
+    // pattern semantics); an exact pattern covers only its host.
+    const needed = remaining.some(r =>
+      r === patternHost || (wildcard && r.endsWith('.' + patternHost)));
+    if (needed) continue;
+    const recorded = Array.isArray(owners[pattern])
+      ? owners[pattern].filter(o => typeof o === 'string') : null;
+    if (recorded && recorded.length) {
+      const provable = recorded.every(o =>
+        o.startsWith('site:') && removed.includes(o.slice(5))
+        && !remaining.includes(o.slice(5)));
+      if (provable) out.push(pattern);
+      continue;
+    }
+    // Legacy (no provenance record): only the provable shapes.
+    if (!removed.includes(patternHost)) continue;
+    if (scheme !== '*') out.push(pattern); // Firefox page-grant shape
+    else if (!remaining.length) out.push(pattern); // nothing left to own a CDN grant
+  }
+  return [...new Set(out)];
 }

@@ -23,6 +23,14 @@ export function makeTextBlock(o = {}) {
   };
 }
 
+// A usable box: [x1,y1,x2,y2] of finite numbers. Detector output should
+// always qualify; anything else is corrupt state and must not poison
+// sorts/merges with NaN comparisons (audit L13).
+function isFiniteBox(xyxy) {
+  return Array.isArray(xyxy) && xyxy.length >= 4 &&
+    xyxy.slice(0, 4).every(v => Number.isFinite(v));
+}
+
 export function center(b) {
   const [x1, y1, x2, y2] = b.xyxy;
   return [(x1 + x2) / 2, (y1 + y2) / 2];
@@ -35,15 +43,22 @@ export function center(b) {
 // (row, x). Blocks without xyxy are dropped — they carry no position
 // to order by and would throw in center().
 export function sortBlocks(blocks, rtl = true) {
-  const placed = (blocks || []).filter(b => b && b.xyxy);
+  const placed = (blocks || []).filter(b => b && isFiniteBox(b.xyxy));
   const byY = [...placed].sort((a, b) => center(a)[1] - center(b)[1]);
   const rows = []; // [{cy, h, items:[]}]
   for (const b of byY) {
     const cy = center(b)[1];
-    const h = b.xyxy[3] - b.xyxy[1];
-    let row = null;
+    // abs: an inverted box (y2<y1) must not make the row test
+    // |Δcy| < negative, which silently exiles the block to its own row.
+    const h = Math.abs(b.xyxy[3] - b.xyxy[1]);
+    // Best qualifying row (smallest |Δcy|), not first match: with mixed
+    // tall/short rows a block can qualify for two rows and belongs to the
+    // nearer one. The row anchor (cy/h of its first block) stays fixed so
+    // rows cannot drift/chain downward as items join.
+    let row = null, rowDist = Infinity;
     for (const r of rows) {
-      if (Math.abs(cy - r.cy) < Math.min(h, r.h) * 0.5) { row = r; break; }
+      const d = Math.abs(cy - r.cy);
+      if (d < Math.min(h, r.h) * 0.5 && d < rowDist) { row = r; rowDist = d; }
     }
     if (!row) { row = { cy, h, items: [] }; rows.push(row); }
     row.items.push(b);
@@ -63,6 +78,7 @@ export function sortBlocks(blocks, rtl = true) {
 // 70% of the box's width/height (15% per side), NOT 40% (30% per side).
 // Same semantics as the copy in content.js.
 export function shrinkBbox(xyxy, pct) {
+  if (!isFiniteBox(xyxy) || !Number.isFinite(pct)) return xyxy;
   const [x1, y1, x2, y2] = xyxy;
   const cx = (x1 + x2) / 2, cy = (y1 + y2) / 2;
   const w = (x2 - x1) * (1 - pct), h = (y2 - y1) * (1 - pct);
@@ -71,6 +87,7 @@ export function shrinkBbox(xyxy, pct) {
 }
 
 export function clampBox(xyxy, w, h) {
+  if (!isFiniteBox(xyxy) || !Number.isFinite(w) || !Number.isFinite(h)) return xyxy;
   let [x1, y1, x2, y2] = xyxy;
   x1 = Math.max(0, Math.min(w, x1)); x2 = Math.max(0, Math.min(w, x2));
   y1 = Math.max(0, Math.min(h, y1)); y2 = Math.max(0, Math.min(h, y2));
@@ -79,6 +96,7 @@ export function clampBox(xyxy, w, h) {
 
 // adjust_text_line_coordinates port: expand by x%/y% of box size, clamp to image.
 export function adjustTextLineCoords(xyxy, expXpct, expYpct, imgW, imgH) {
+  if (!isFiniteBox(xyxy)) return [0, 0, 0, 0];
   const [x1, y1, x2, y2] = xyxy;
   const w = x2 - x1, h = y2 - y1;
   const ex = (w * expXpct) / 100, ey = (h * expYpct) / 100;
@@ -92,6 +110,7 @@ function boxArea(xyxy) {
 }
 
 export function boxIoU(a, b) {
+  if (!isFiniteBox(a) || !isFiniteBox(b)) return 0;
   const ix1 = Math.max(a[0], b[0]), iy1 = Math.max(a[1], b[1]);
   const ix2 = Math.min(a[2], b[2]), iy2 = Math.min(a[3], b[3]);
   const inter = Math.max(0, ix2 - ix1) * Math.max(0, iy2 - iy1);
@@ -99,17 +118,33 @@ export function boxIoU(a, b) {
   return inter / (boxArea(a) + boxArea(b) - inter);
 }
 
+// Pair-evaluation budgets (audit L13): the merges/dedup below are
+// quadratic (cost merge cubic-ish in rounds x pairs). Realistic detector
+// counts — tens of boxes, low hundreds on a dense strip — finish orders
+// of magnitude below these budgets, so they only bite on pathological
+// input, where stopping degrades gracefully: greedy merges run
+// best-first, and unmerged/un-deduped boxes are still valid downstream,
+// just more of them. Sizes from measured pair costs on the dev VM
+// (boxIoU ~0.1us/pair, patchCostMs ~0.2us/pair): each budget bounds the
+// stall to a few hundred ms worst case instead of unbounded seconds at
+// n=10k.
+const MAX_IOU_PAIRS = 2_000_000;
+const MAX_COST_PAIRS = 200_000;
+
 // Merge overlapping text boxes (port of merge_overlapping_boxes, IoU-based).
 export function mergeOverlappingBoxes(boxes, iouThresh = 0.3) {
-  const boxesLeft = boxes.map(b => [...b]);
+  const thresh = Number.isFinite(iouThresh) ? iouThresh : 0.3;
+  const boxesLeft = (boxes || []).filter(isFiniteBox).map(b => [...b]);
   const merged = [];
+  let pairs = 0;
   while (boxesLeft.length) {
     const cur = boxesLeft.pop();
     let didMerge = true;
-    while (didMerge) {
+    while (didMerge && pairs < MAX_IOU_PAIRS) {
       didMerge = false;
       for (let i = boxesLeft.length - 1; i >= 0; i--) {
-        if (boxIoU(cur, boxesLeft[i]) > iouThresh) {
+        pairs++;
+        if (boxIoU(cur, boxesLeft[i]) > thresh) {
           const o = boxesLeft.splice(i, 1)[0];
           cur[0] = Math.min(cur[0], o[0]); cur[1] = Math.min(cur[1], o[1]);
           cur[2] = Math.max(cur[2], o[2]); cur[3] = Math.max(cur[3], o[3]);
@@ -118,6 +153,7 @@ export function mergeOverlappingBoxes(boxes, iouThresh = 0.3) {
       }
     }
     merged.push(cur);
+    if (pairs >= MAX_IOU_PAIRS) { merged.push(...boxesLeft); break; }
   }
   return merged;
 }
@@ -125,7 +161,10 @@ export function mergeOverlappingBoxes(boxes, iouThresh = 0.3) {
 // Two boxes from a seam-split bubble? Their edges abut at the same seam
 // line (within tolerance) on opposite sides, with >50% overlap on the
 // perpendicular axis.
-export function seamAdjacent(a, b, seams, vertical, tol = 24) {
+const SEAM_TOL = 24;
+export function seamAdjacent(a, b, seams, vertical, tol = SEAM_TOL) {
+  if (!a || !b || !isFiniteBox(a.xyxy) || !isFiniteBox(b.xyxy)) return false;
+  if (!Array.isArray(seams)) return false;
   // Same label only: a bubble above a seam and a text box below it must
   // never merge into one box — text boxes live inside bubble boxes and
   // the merge would lose one detection.
@@ -133,6 +172,7 @@ export function seamAdjacent(a, b, seams, vertical, tol = 24) {
   const [ax1, ay1, ax2, ay2] = a.xyxy;
   const [bx1, by1, bx2, by2] = b.xyxy;
   for (const s of seams) {
+    if (!Number.isFinite(s)) continue;
     let touches = false, overlap = 0, minSpan = 1;
     if (vertical) {
       // Horizontal seam at y=s: A above / B below, or vice versa.
@@ -160,13 +200,27 @@ export function seamAdjacent(a, b, seams, vertical, tol = 24) {
 // the same coordinate space as the boxes; `vertical` means the slices were
 // stacked vertically (seams are horizontal lines at y=s).
 export function dedupAndMergeSeams(boxes, seams, vertical) {
-  const all = [...boxes].sort((a, b) => b.score - a.score);
+  const seamList = (Array.isArray(seams) ? seams : []).filter(Number.isFinite);
+  // Corrupt entries (non-finite box/score) would poison the score sort
+  // with NaN and survive every comparison; drop them up front.
+  const all = (boxes || [])
+    .filter(b => b && isFiniteBox(b.xyxy) && Number.isFinite(b.score))
+    .sort((a, b) => b.score - a.score);
+  let pairs = 0;
   const kept = [];
   for (const b of all) {
     // IoU dedup, same label only: a text box nested in a tight bubble
     // (IoU >= 0.5) is a real detection, not a duplicate of the bubble.
-    if (kept.some(k => k.label === b.label && boxIoU(k.xyxy, b.xyxy) >= 0.5)) continue;
-    kept.push(b);
+    // Past the pair budget, keep the box un-deduped (a duplicate is
+    // OCR'd twice; stalling the worker is worse).
+    let dup = false;
+    if (pairs < MAX_IOU_PAIRS) {
+      for (const k of kept) {
+        pairs++;
+        if (k.label === b.label && boxIoU(k.xyxy, b.xyxy) >= 0.5) { dup = true; break; }
+      }
+    }
+    if (!dup) kept.push(b);
   }
   // Containment dedup (same label only): a slice may see a partial bubble
   // while another slice sees the whole bubble. Their IoU is ~0.49 (below the
@@ -181,6 +235,7 @@ export function dedupAndMergeSeams(boxes, seams, vertical) {
     for (let j = 0; j < kept.length; j++) {
       if (i === j || contained.has(j)) continue;
       if (kept[i].label !== kept[j].label) continue;
+      if (++pairs > MAX_IOU_PAIRS) break;
       const [ax1, ay1, ax2, ay2] = kept[i].xyxy;
       const [bx1, by1, bx2, by2] = kept[j].xyxy;
       const ix1 = Math.max(ax1, bx1), iy1 = Math.max(ay1, by1);
@@ -190,28 +245,69 @@ export function dedupAndMergeSeams(boxes, seams, vertical) {
       const areaJ = (bx2 - bx1) * (by2 - by1);
       if (areaI > 0 && areaI < areaJ && inter / areaI >= 0.8) { contained.add(i); break; }
     }
+    if (pairs > MAX_IOU_PAIRS) break;
   }
   const deduped = kept.filter((_, i) => !contained.has(i));
-  const merged = [];
-  const consumed = new Set();
-  for (let i = 0; i < deduped.length; i++) {
-    if (consumed.has(i)) continue;
-    let cur = deduped[i];
-    for (let j = i + 1; j < deduped.length; j++) {
-      if (consumed.has(j)) continue;
-      if (seamAdjacent(cur, deduped[j], seams, vertical)) {
-        const [ax1, ay1, ax2, ay2] = cur.xyxy;
-        const [bx1, by1, bx2, by2] = deduped[j].xyxy;
-        cur = {
-          xyxy: [Math.min(ax1, bx1), Math.min(ay1, by1), Math.max(ax2, bx2), Math.max(ay2, by2)],
-          label: cur.label,
-          score: Math.max(cur.score, deduped[j].score),
+
+  // Seam merge to a FIXPOINT (audit M26). The old single left-to-right
+  // pass merged each box only with later boxes and never rechecked the
+  // merged result against boxes already emitted: B(y100-200,x50-150),
+  // A(y0-100,x0-100), C(y100-200,x0-100) at seam y=100 emitted B, then
+  // merged A+C into y0-200 — a box overlapping half of B, so duplicate/
+  // overlapping detections survived to OCR/render. Now any pair can
+  // merge, repeatedly, until nothing merges:
+  //   - seamAdjacent pairs (the split-bubble halves), or
+  //   - a seam-merged product vs a same-label box whose majority
+  //     (>= half its area, or half the product's) lies inside the other:
+  //     the merged box now claims that region, so the other box is a
+  //     duplicate detection of part of it and joins the union instead of
+  //     being emitted alongside. Half is the majority line — below it
+  //     the boxes mostly claim different regions (distinct neighbours).
+  // Only boxes touching a seam, and products of merges, can ever merge,
+  // so pair scans stay over that candidate set, not every box.
+  const touchesSeam = (b) => seamList.some(sm => vertical
+    ? Math.abs(b.xyxy[1] - sm) < SEAM_TOL || Math.abs(b.xyxy[3] - sm) < SEAM_TOL
+    : Math.abs(b.xyxy[0] - sm) < SEAM_TOL || Math.abs(b.xyxy[2] - sm) < SEAM_TOL);
+  const items = deduped.map(b => ({ box: b, product: false, candidate: touchesSeam(b) }));
+  const overlapMajority = (a, b) => {
+    const ix = Math.max(0, Math.min(a[2], b[2]) - Math.max(a[0], b[0]));
+    const iy = Math.max(0, Math.min(a[3], b[3]) - Math.max(a[1], b[1]));
+    const inter = ix * iy;
+    if (!inter) return false;
+    const minArea = Math.min(boxArea(a), boxArea(b));
+    return minArea > 0 && inter >= minArea * 0.5;
+  };
+  let mergedAny = true;
+  while (mergedAny && pairs < MAX_IOU_PAIRS) {
+    mergedAny = false;
+    outer:
+    for (let i = 0; i < items.length; i++) {
+      if (!items[i].candidate) continue;
+      for (let j = i + 1; j < items.length; j++) {
+        if (!items[j].candidate) continue;
+        if (items[i].box.label !== items[j].box.label) continue;
+        pairs++;
+        const a = items[i].box, b = items[j].box;
+        const join = seamAdjacent(a, b, seamList, vertical) ||
+          ((items[i].product || items[j].product) && overlapMajority(a.xyxy, b.xyxy));
+        if (!join) continue;
+        items[i] = {
+          box: {
+            xyxy: [Math.min(a.xyxy[0], b.xyxy[0]), Math.min(a.xyxy[1], b.xyxy[1]),
+                   Math.max(a.xyxy[2], b.xyxy[2]), Math.max(a.xyxy[3], b.xyxy[3])],
+            label: a.label,
+            score: Math.max(a.score, b.score),
+          },
+          product: true,
+          candidate: true,
         };
-        consumed.add(j);
+        items.splice(j, 1);
+        mergedAny = true;
+        break outer; // restart: the new union must be rechecked vs all
       }
     }
-    merged.push(cur);
   }
+  const merged = items.map(it => it.box);
   merged.sort((a, b) => b.score - a.score);
   return merged;
 }
@@ -230,9 +326,13 @@ export const TILE_OVERLAP = 128;
 // Tile origins/sizes covering [0, len): first tile starts at 0, last ends at
 // len, neighbours overlap by >= TILE_OVERLAP, no tile exceeds tileMax.
 export function tileOrigins(len, tileMax = TILE_MAX) {
+  if (!Number.isFinite(len) || len <= 0 || !Number.isFinite(tileMax) || tileMax <= 0) {
+    throw new RangeError(`tileOrigins: len/tileMax must be positive, got ${len}/${tileMax}`);
+  }
   if (len <= tileMax) return [{ o: 0, n: len }];
-  const step = tileMax - TILE_OVERLAP;
-  const count = Math.ceil((len - TILE_OVERLAP) / step);
+  const overlap = tileMax > TILE_OVERLAP ? TILE_OVERLAP : Math.floor(tileMax / 2);
+  const step = tileMax - overlap;
+  const count = Math.ceil((len - overlap) / step);
   const tiles = [];
   for (let i = 0; i < count; i++) {
     const o = Math.round(i * (len - tileMax) / (count - 1));
@@ -269,6 +369,10 @@ export const INPAINT_COST_SPREAD = 1.3;
 // Predicted ms for one patch (w x h) at the given tile size: sum over its
 // tiles of (fixedMs + perPxMs * tile area). Same tiling the pipeline uses.
 export function patchCostMs(w, h, tileMax, fixedMs, perPxMs) {
+  if (![w, h, tileMax, fixedMs, perPxMs].every(Number.isFinite) || tileMax <= 0) {
+    throw new RangeError(`patchCostMs: bad args ${w}x${h} tileMax=${tileMax}`);
+  }
+  if (w <= 0 || h <= 0) return 0;
   const xs = tileOrigins(w, tileMax), ys = tileOrigins(h, tileMax);
   let ms = 0;
   for (const x of xs) for (const y of ys) ms += fixedMs + perPxMs * x.n * y.n;
@@ -291,18 +395,32 @@ export function patchCostMs(w, h, tileMax, fixedMs, perPxMs) {
 // was never merged. 2.0.27: counts lets the caller learn the spread from
 // merged patches only, since only a merge used the spread.)
 export function mergeBoxesByCost(entries, { tileMax, fixedMs, perPxMs, spread = INPAINT_COST_SPREAD }) {
+  if (!Array.isArray(entries)) throw new TypeError('mergeBoxesByCost: entries must be an array');
+  for (const e of entries) {
+    if (!e || !isFiniteBox(e.bounds) || e.bounds[2] < e.bounds[0] || e.bounds[3] < e.bounds[1]) {
+      throw new RangeError(`mergeBoxesByCost: bad entry bounds ${e && e.bounds}`);
+    }
+  }
   const boxes = entries.map((e) => e.bounds.slice());
   const counts = entries.map(() => 1);
   const cost = (b, k) => patchCostMs(b[2] - b[0], b[3] - b[1], tileMax, fixedMs, k);
+  // Single-box costs are cached and recomputed only for a merged box;
+  // the old code repriced both boxes for every pair of every round.
+  const costs = boxes.map(b => cost(b, perPxMs));
+  // Pair budget (L13): rounds x pairs is cubic in entry count. Greedy
+  // takes the largest saving first, so stopping at the budget loses the
+  // least valuable merges and keeps every box valid, just unmerged.
+  let pairs = 0;
   let changed = true;
-  while (changed && boxes.length > 1) {
+  while (changed && boxes.length > 1 && pairs < MAX_COST_PAIRS) {
     changed = false;
     let bestI = -1, bestJ = -1, bestSaving = 0;
     for (let i = 0; i < boxes.length; i++) {
       for (let j = i + 1; j < boxes.length; j++) {
+        pairs++;
         const a = boxes[i], b = boxes[j];
         const u = [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])];
-        const saving = cost(a, perPxMs) + cost(b, perPxMs) - cost(u, perPxMs * spread);
+        const saving = costs[i] + costs[j] - cost(u, perPxMs * spread);
         if (saving > bestSaving) { bestSaving = saving; bestI = i; bestJ = j; }
       }
     }
@@ -310,13 +428,15 @@ export function mergeBoxesByCost(entries, { tileMax, fixedMs, perPxMs, spread = 
       const a = boxes[bestI], b = boxes[bestJ];
       boxes[bestI] = [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])];
       counts[bestI] += counts[bestJ];
+      costs[bestI] = cost(boxes[bestI], perPxMs);
       boxes.splice(bestJ, 1);
       counts.splice(bestJ, 1);
+      costs.splice(bestJ, 1);
       changed = true;
     }
   }
   let predictedMs = 0;
-  for (const b of boxes) predictedMs += cost(b, perPxMs);
+  for (const c of costs) predictedMs += c;
   return { boxes, predictedMs, counts };
 }
 

@@ -1,7 +1,26 @@
 // Low-level image ops for the ML host. All typed-array based, no DOM needed.
 // Binary masks are Uint8Array with values 0/1 unless noted.
+//
+// Input validation (audit L14): dims/kernels/bins are programmer-supplied,
+// so a bad shape throws instead of silently producing a wrong mask (a
+// negative kernel used to dilate to all-zero / erode to all-one, bins<=0
+// indexed hist[-1], a short buffer read as background). Current callers
+// all pass sane values; these guards only fire on a future caller bug.
+function checkDims(fn, w, h) {
+  if (!Number.isInteger(w) || !Number.isInteger(h) || w < 1 || h < 1) {
+    throw new RangeError(`${fn}: w/h must be positive integers, got ${w}x${h}`);
+  }
+}
+function checkLen(fn, arr, need) {
+  if (!arr || typeof arr.length !== 'number' || arr.length < need) {
+    throw new RangeError(`${fn}: buffer too short, need ${need} elements, got ${arr ? arr.length : arr}`);
+  }
+}
 
 export function resizeBilinearRGBA(src, sw, sh, dw, dh) {
+  checkDims('resizeBilinearRGBA src', sw, sh);
+  checkDims('resizeBilinearRGBA dst', dw, dh);
+  checkLen('resizeBilinearRGBA', src, sw * sh * 4);
   const out = new Uint8ClampedArray(dw * dh * 4);
   const xr = sw / dw, yr = sh / dh;
   for (let y = 0; y < dh; y++) {
@@ -26,6 +45,8 @@ export function resizeBilinearRGBA(src, sw, sh, dw, dh) {
 
 // RGBA Uint8 -> Float32 NCHW RGB, /255
 export function toNCHW(rgba, w, h) {
+  checkDims('toNCHW', w, h);
+  checkLen('toNCHW', rgba, w * h * 4);
   const out = new Float32Array(3 * h * w);
   for (let i = 0; i < w * h; i++) {
     const s = i * 4;
@@ -37,6 +58,8 @@ export function toNCHW(rgba, w, h) {
 }
 
 export function toGrayU8(rgba, w, h) {
+  checkDims('toGrayU8', w, h);
+  checkLen('toGrayU8', rgba, w * h * 4);
   const out = new Uint8ClampedArray(w * h);
   for (let i = 0; i < w * h; i++) {
     out[i] = 0.299 * rgba[i * 4] + 0.587 * rgba[i * 4 + 1] + 0.114 * rgba[i * 4 + 2];
@@ -46,8 +69,9 @@ export function toGrayU8(rgba, w, h) {
 
 // Otsu's method -> threshold in [0,255]
 export function otsuThreshold(gray) {
+  if (!gray || !gray.length) throw new RangeError('otsuThreshold: empty input');
   const hist = new Uint32Array(256);
-  for (let i = 0; i < gray.length; i++) hist[gray[i]]++;
+  for (let i = 0; i < gray.length; i++) hist[Math.max(0, Math.min(255, gray[i] | 0))]++;
   const total = gray.length;
   let sum = 0;
   for (let t = 0; t < 256; t++) sum += t * hist[t];
@@ -68,6 +92,11 @@ export function otsuThreshold(gray) {
 // Two-pass connected components with stats (union-find). Returns labels Int32Array
 // (0 = background, 1..N) and stats array indexed by label.
 export function connectedComponentsWithStats(binary, w, h, connectivity = 8) {
+  checkDims('connectedComponentsWithStats', w, h);
+  checkLen('connectedComponentsWithStats', binary, w * h);
+  if (connectivity !== 4 && connectivity !== 8) {
+    throw new RangeError(`connectedComponentsWithStats: connectivity must be 4 or 8, got ${connectivity}`);
+  }
   const labels = new Int32Array(w * h);
   const parent = [0];
   const find = (a) => { while (parent[a] !== a) { parent[a] = parent[parent[a]]; a = parent[a]; } return a; };
@@ -105,25 +134,53 @@ export function connectedComponentsWithStats(binary, w, h, connectivity = 8) {
   for (let i = 0; i < w * h; i++) {
     if (!labels[i]) continue;
     const r = find(labels[i]);
-    if (!remap[r]) { remap[r] = ++n; stats.push({ left: w, top: h, width: 0, height: 0, area: 0 }); }
+    if (!remap[r]) {
+      remap[r] = ++n;
+      stats.push({ left: w, top: h, width: 0, height: 0, area: 0, _right: -1, _bottom: -1 });
+    }
     const nl = remap[r];
     labels[i] = nl;
     const st = stats[nl], x = i % w, y = (i / w) | 0;
     st.area++;
     if (x < st.left) st.left = x;
     if (y < st.top) st.top = y;
-    if (x > st.left + st.width) st.width = x - st.left;
-    if (y > st.top + st.height) st.height = y - st.top;
+    if (x > st._right) st._right = x;
+    if (y > st._bottom) st._bottom = y;
   }
-  // width/height are currently max offsets; convert to spans
-  for (let k = 1; k < stats.length; k++) { stats[k].width++; stats[k].height++; }
+  for (let k = 1; k < stats.length; k++) {
+    const st = stats[k];
+    st.width = st._right - st.left + 1;
+    st.height = st._bottom - st.top + 1;
+    delete st._right;
+    delete st._bottom;
+  }
   return { numLabels: n, labels, stats };
 }
 
+// Normalize a morphology kernel size. Kernels are odd squares centred on
+// the pixel, so an even k has no centre: round UP to the next odd size,
+// which is the effective kernel the old r=floor(k/2) code already applied
+// (k=4 ran a 5-wide kernel) — now explicit instead of accidental. k<=1 is
+// the identity. A non-finite k is a caller bug and throws: the old code
+// turned k<0 into an empty loop (dilate all-zero, erode all-one).
+function kernelRadius(fn, src, w, h, k, iterations) {
+  checkDims(fn, w, h);
+  checkLen(fn, src, w * h);
+  if (!Number.isFinite(k)) throw new RangeError(`${fn}: kernel size must be finite, got ${k}`);
+  if (!Number.isInteger(iterations) || iterations < 0) {
+    throw new RangeError(`${fn}: iterations must be an integer >= 0, got ${iterations}`);
+  }
+  let kk = Math.floor(k);
+  if (kk > 1 && kk % 2 === 0) kk++;
+  return kk <= 1 ? 0 : (kk - 1) / 2;
+}
+
 // Binary dilate with square kernel kx×ky, iterations. Input/output Uint8 0/1.
-// Border: replicate (clamped coordinates).
+// Border: replicate (clamped coordinates). Always returns a fresh array
+// (the old iterations=0 path returned `src` itself, aliasing the caller).
 export function dilate(src, w, h, k, iterations = 1) {
-  const r = Math.floor(k / 2);
+  const r = kernelRadius('dilate', src, w, h, k, iterations);
+  if (r === 0 || iterations === 0) return Uint8Array.from(src.slice(0, w * h));
   let cur = src;
   for (let it = 0; it < iterations; it++) {
     const out = new Uint8Array(w * h);
@@ -146,7 +203,8 @@ export function dilate(src, w, h, k, iterations = 1) {
 }
 
 export function erode(src, w, h, k, iterations = 1) {
-  const r = Math.floor(k / 2);
+  const r = kernelRadius('erode', src, w, h, k, iterations);
+  if (r === 0 || iterations === 0) return Uint8Array.from(src.slice(0, w * h));
   let cur = src;
   for (let it = 0; it < iterations; it++) {
     const out = new Uint8Array(w * h);
@@ -180,6 +238,13 @@ export function morphClose(src, w, h) {
 
 // Fill holes in a binary mask (0/1): flood fill background from borders, invert.
 export function fillHoles(src, w, h) {
+  if (!Number.isInteger(w) || !Number.isInteger(h) || w < 0 || h < 0) {
+    throw new RangeError(`fillHoles: w/h must be integers >= 0, got ${w}x${h}`);
+  }
+  // An empty mask has no holes; the old border seeding pushed negative
+  // indices ((h-1)*w+x with h=0) into the flood stack.
+  if (w === 0 || h === 0) return new Uint8Array(0);
+  checkLen('fillHoles', src, w * h);
   const visited = new Uint8Array(w * h);
   const stack = [];
   for (let x = 0; x < w; x++) { stack.push(x); stack.push((h - 1) * w + x); }
@@ -200,6 +265,12 @@ export function fillHoles(src, w, h) {
 }
 
 export function padToMod(rgba, w, h, mod) {
+  checkDims('padToMod', w, h);
+  if (!Number.isInteger(mod) || mod < 1) {
+    throw new RangeError(`padToMod: mod must be a positive integer, got ${mod}`);
+  }
+  checkLen('padToMod', rgba, w * h * 4);
+  if (typeof rgba.subarray !== 'function') throw new TypeError('padToMod: rgba must be a typed array');
   const pw = Math.ceil(w / mod) * mod, ph = Math.ceil(h / mod) * mod;
   if (pw === w && ph === h) return { data: rgba, w, h };
   const out = new Uint8ClampedArray(pw * ph * 4).fill(0);
@@ -211,6 +282,12 @@ export function padToMod(rgba, w, h, mod) {
 
 // Histogram of u8 data -> {bgVal} dominant bin center over `bins` bins in [0,256)
 export function dominantBinCenter(data, bins = 16) {
+  // bins is a histogram over the 256 gray levels: 1..256. bins<=0 used to
+  // index hist[-1] and return a centre from an empty histogram.
+  if (!Number.isInteger(bins) || bins < 1 || bins > 256) {
+    throw new RangeError(`dominantBinCenter: bins must be an integer in 1..256, got ${bins}`);
+  }
+  if (!data || !data.length) throw new RangeError('dominantBinCenter: empty input');
   const hist = new Uint32Array(bins);
   for (let i = 0; i < data.length; i++) hist[Math.min(bins - 1, (data[i] * bins) >> 8)]++;
   let bi = 0;
@@ -222,6 +299,7 @@ export function dominantBinCenter(data, bins = 16) {
 // an all-black (or empty) capture fed to the detector yields 2 bogus
 // full-page boxes, so the pipeline validates this before detecting.
 export function meanBrightness(rgba) {
+  if (!rgba || !rgba.length) return 0;
   const n = rgba.length >>> 2;
   if (!n) return 0;
   let sum = 0;

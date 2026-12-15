@@ -632,5 +632,28 @@
   "extension_off": {
     "message": "Extensie dezactivată",
     "description": "Popup status line while the master switch is off"
+  },
+  "allow_all_remove_failed": {
+    "message": "Nu s-a putut dezactiva „Tradu orice site” — browserul acordă în continuare acces la toate site-urile."
+  },
+  "promo_copy_failed": {
+    "message": "Copierea a eșuat — cod: $CODE$. Faceți clic din nou pentru a deschide pagina de plată.",
+    "placeholders": {
+      "code": {
+        "content": "$1"
+      }
+    }
+  },
+  "pagecache_stats_unavailable": {
+    "message": "Dimensiunea memoriei cache nu este disponibilă"
+  },
+  "whitelist_grant_denied": {
+    "message": "Permisiune refuzată — site-ul nu a fost adăugat."
+  },
+  "whitelist_already_added": {
+    "message": "Acest site este deja permis."
+  },
+  "site_revoke_failed": {
+    "message": "Site eliminat, dar revocarea accesului în browser a eșuat."
   }
 }

@@ -7,7 +7,7 @@ export const MSG = {
   TRANSLATE_PAGE: 'ct/translate-page',   // {} -> {ok} | {ok:false, error} (fire-and-forget: the run starts in the background; progress/error arrive via ct/run-progress broadcasts)
   CANCEL_RUN: 'ct/cancel-run',           // {} -> {ok}
   GET_STATUS: 'ct/get-status',           // {} -> {ok, status:{stage, progress, ...}, ownTabRunning, otherTabRunning}
-  GET_MODELS: 'ct/get-models',           // {} -> {models:[{id,label,sizeMb,downloaded,bytes}]}
+  GET_MODELS: 'ct/get-models',           // {} -> {ok, models:[{id,label,labelKey,required,downloaded,sizeMismatch,files:[{id,file,bytes,expectedBytes,downloaded,bytesOk,verified,strayChunks}]}], errors} (getModelStatus shape, model-specs.js)
   DOWNLOAD_MODEL: 'ct/download-model',   // {fileId} -> {ok} (progress via MODEL_PROGRESS)
   DOWNLOAD_ALL_MODELS: 'ct/download-all-models', // {groups?} -> {ok, started:[fileId], skippedGaveUp:[{id, reason}]} (progress via MODEL_PROGRESS; groups scopes it to those model groups — the per-file Download button)
   DELETE_MODEL: 'ct/delete-model',       // {id} -> {ok}
@@ -88,11 +88,29 @@ export function storeUrlForFirefox(isFirefox) {
 // v2 adds store 'page-cache' (keyPath 'id') for translated pages; see
 // shared/page-cache.js for its record shape.
 const IDB_NAME = 'ct-db';
-const IDB_STORE = 'models';
+export const MODELS_STORE = 'models';
+const IDB_STORE = MODELS_STORE;
 export const PAGE_CACHE_STORE = 'page-cache';
 
+// 2026-12-14 audit M24: one cached connection per context, not a fresh
+// connection per call. getModelStatus/getModelDownloadState run on the
+// popup's 3s poll, and every call used to open a connection nobody ever
+// closed — long-lived contexts accumulated them, and each one blocked a
+// future DB version upgrade. The cached connection closes itself on
+// versionchange (another context upgrading) so it never blocks that
+// upgrade, and the cache resets on close/error so the next openDb()
+// reopens instead of handing back a dead handle. NOTE: callers that cache
+// the returned handle themselves (offscreen, pixel-bus, page-cache) still
+// hold the closed handle after a versionchange — their next transaction
+// throws InvalidStateError rather than blocking the upgrade forever,
+// which is the correct failure for a schema change. No version bump is
+// introduced here: the DB stays at v2.
+let dbPromise = null;
 export function openDb() {
-  return new Promise((resolve, reject) => {
+  if (dbPromise) return dbPromise;
+  let promise;
+  let blocked = false;
+  promise = new Promise((resolve, reject) => {
     const req = indexedDB.open(IDB_NAME, 2);
     req.onupgradeneeded = () => {
       const db = req.result;
@@ -103,15 +121,42 @@ export function openDb() {
         db.createObjectStore(PAGE_CACHE_STORE, { keyPath: 'id' });
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      const db = req.result;
+      // Reaudit LOW: a blocked open rejected + reset the cache, but
+      // the pending request later succeeded uncached and never
+      // closed — an orphan connection blocking the next version
+      // upgrade, the exact failure onblocked exists to surface.
+      if (blocked) { try { db.close(); } catch { /* already closed */ } return; }
+      db.onversionchange = () => {
+        // Another context is upgrading the DB: close so we do not block
+        // it, and drop the cache so the next openDb() reopens at the
+        // new version.
+        if (dbPromise === promise) dbPromise = null;
+        try { db.close(); } catch { /* already closed */ }
+      };
+      db.onclose = () => {
+        // Abnormal close (storage evicted, browser shutting the DB
+        // down): do not hand this handle out again.
+        if (dbPromise === promise) dbPromise = null;
+      };
+      resolve(db);
+    };
+    req.onerror = () => { if (dbPromise === promise) dbPromise = null; reject(req.error); };
     // A version upgrade (v1 -> v2) blocks until every other context closes its
     // connection. Without this the promise would never settle and the caller
     // would hang with no error — the offscreen document keeps its connection
     // cached for its whole lifetime, so this is reachable in practice.
-    req.onblocked = () => reject(new Error(
-      'another extension context is still holding the model database open — close other tabs of this extension and retry'));
+    // (Connections opened through openDb now close on versionchange, so
+    // this only fires for a context still running older code.)
+    req.onblocked = () => { blocked = true; if (dbPromise === promise) dbPromise = null; reject(new Error(
+      'another extension context is still holding the model database open — close other tabs of this extension and retry')); };
   });
+  dbPromise = promise;
+  // A failed open must not poison the cache (also covers a synchronous
+  // throw inside the executor, before the handlers above could reset).
+  promise.catch(() => { if (dbPromise === promise) dbPromise = null; });
+  return dbPromise;
 }
 
 export async function idbGet(db, id) {
@@ -120,6 +165,9 @@ export async function idbGet(db, id) {
     const rq = tx.objectStore(IDB_STORE).get(id);
     rq.onsuccess = () => resolve(rq.result || null);
     rq.onerror = () => reject(rq.error);
+    // M24: an aborted read fires neither request handler reliably —
+    // without this the promise can hang unsettled.
+    tx.onabort = () => reject(tx.error || new DOMException('storage read aborted', 'AbortError'));
   });
 }
 
@@ -155,5 +203,6 @@ export async function idbKeys(db) {
     const rq = tx.objectStore(IDB_STORE).getAllKeys();
     rq.onsuccess = () => resolve(rq.result || []);
     rq.onerror = () => reject(rq.error);
+    tx.onabort = () => reject(tx.error || new DOMException('storage read aborted', 'AbortError'));
   });
 }

@@ -632,5 +632,28 @@
   "extension_off": {
     "message": "الإضافة متوقفة",
     "description": "Popup status line while the master switch is off"
+  },
+  "allow_all_remove_failed": {
+    "message": "تعذّر إيقاف «ترجمة أي موقع» — ما يزال المتصفح يمنح الوصول إلى جميع المواقع."
+  },
+  "promo_copy_failed": {
+    "message": "فشل النسخ — الرمز: $CODE$. انقر مرة أخرى لفتح صفحة الدفع.",
+    "placeholders": {
+      "code": {
+        "content": "$1"
+      }
+    }
+  },
+  "pagecache_stats_unavailable": {
+    "message": "حجم ذاكرة التخزين المؤقت غير متاح"
+  },
+  "whitelist_grant_denied": {
+    "message": "تم رفض الإذن — لم تتم إضافة الموقع."
+  },
+  "whitelist_already_added": {
+    "message": "هذا الموقع مسموح به بالفعل."
+  },
+  "site_revoke_failed": {
+    "message": "تمت إزالة الموقع، لكن تعذّر إلغاء وصوله في المتصفح."
   }
 }

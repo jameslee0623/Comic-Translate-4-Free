@@ -30,23 +30,45 @@ const SESSION_MARKER = 'ct-page-cache-session';
 // all await it, so a lookup can never serve a previous session's entry while
 // the wipe is still in flight.
 let readyPromise = null;
+// 2026-12-14 audit M14: fail closed for real. If this is (or might be) a
+// fresh browser session and the wipe of the previous session's entries
+// cannot be PROVEN — marker read failed AND the defensive clear failed,
+// or marker absent and the clear failed — the cache is disabled for this
+// SW lifetime: gets miss, puts are dropped, stats read zero. Serving
+// possibly-previous-session pages would break the session-scoping
+// privacy premise above; a session without cache only costs
+// re-translation. An explicit clearPageCache() that succeeds proves the
+// store empty and re-enables the cache.
+let cacheDisabled = false;
+export function pageCacheDisabled() { return cacheDisabled; }
 export function initPageCache() {
   if (!readyPromise) {
     readyPromise = (async () => {
+      let markerSeen = false;
       try {
         const got = await chrome.storage.session.get(SESSION_MARKER);
-        if (!got || !got[SESSION_MARKER]) {
-          await clearStore();
-          await chrome.storage.session.set({ [SESSION_MARKER]: 1 });
-        }
+        markerSeen = !!(got && got[SESSION_MARKER]);
       } catch (e) {
-        // 2.2.12: fail closed — wipe defensively. The old code logged and
-        // continued without wiping, so a previous session's entries
-        // persisted and could be served, silently breaking the
-        // session-scoping (and its privacy premise).
+        // Marker state unknown: this might be a fresh launch whose
+        // previous session's entries are still on disk. Fall through to
+        // the wipe below — only a proven wipe enables the cache.
         console.warn('[ct] page-cache startup check failed:',
           String((e && e.message) || e).slice(0, 120));
-        try { await clearStore(); } catch { /* best effort */ }
+      }
+      if (!markerSeen) {
+        try {
+          await clearStore();
+        } catch (e) {
+          cacheDisabled = true;
+          console.warn('[ct] page-cache wipe failed, cache disabled this session:',
+            String((e && e.message) || e).slice(0, 120));
+          return; // no prune/backfill either: do not touch a store we
+                  // could not prove is ours to keep
+        }
+        // Wipe proven. Marker write is best-effort: if it fails, the
+        // next SW lifetime wipes again (losing this session's entries,
+        // never serving a previous session's).
+        try { await chrome.storage.session.set({ [SESSION_MARKER]: 1 }); } catch { /* re-wipe next lifetime */ }
       }
       // Prune dead entries (best-effort hygiene, never fails init): the
       // old v2t1 keys carried the build stamp, and the v2t2 keys predate
@@ -169,14 +191,24 @@ export async function contentDigest(rgba) {
   return cached;
 }
 
+// Model identity component of both cache keys. The file ID is part of
+// the key, not just name + size: a model update can keep both (Baberu
+// v1.1 to v1.2 changed only the IDs), and without the ID a page cached
+// with the old model would serve its old OCR. 2026-12-14 audit M18: the
+// pinned SHA-256 is included too — a same-id/same-size/same-filename
+// replacement (a corrected pin for different weights) must invalidate
+// cached pages, not just trigger a re-download. Adding the hash changes
+// every key once: entries cached before this build simply miss and are
+// evicted/wiped as usual (session-scoped store; one re-translation).
+function modelsKeyComponent() {
+  return MODEL_GROUPS
+    .map(g => g.id + ':' + g.files.map(f => f.id + '@' + f.file + '@' + f.bytes + '@' + (f.sha256 || '')).join(','))
+    .join('|');
+}
+
 export async function buildCacheKey(rgba, w, h, settings) {
   const hash = await contentDigest(rgba);
-  // The file ID is part of the key, not just name + size: a model update
-  // can keep both (Baberu v1.1 to v1.2 changed only the IDs), and without
-  // the ID a page cached with the old model would serve its old OCR.
-  const models = MODEL_GROUPS
-    .map(g => g.id + ':' + g.files.map(f => f.id + '@' + f.file + '@' + f.bytes).join(','))
-    .join('|');
+  const models = modelsKeyComponent();
   // SC-3 (2026-12-01): the OCR engine choice (ocrDistilTest) and the
   // inpaint choice (bypassInpaint) change the cached output, so they are
   // key components — without them a toggle flip kept serving the old
@@ -199,7 +231,7 @@ export async function buildCacheKey(rgba, w, h, settings) {
     models,
     String(!!settings.ocrDistilTest),
     String(!!settings.bypassInpaint),
-    settings.lmStudioModelId || '',
+    modelIdSegment(settings),
     // 2026-12-14 audit M13: drop-untranslated + backend identity
     // change the output, so they are key components (appended at the
     // end; baseImageKey's fixed-index mapping is unchanged, and old
@@ -222,22 +254,28 @@ export const GEMINI_MODEL_ID = 'gemini-3.5-flash-lite';
 function backendIdentity(settings, backend) {
   if (backend === 'gemini') return GEMINI_MODEL_ID;
   if (backend === 'lmstudio') {
-    return String(settings.lmStudioUrl || '') + '|' + String(settings.lmStudioApi || '');
+    // URI-encode the free-text parts (reaudit LOW): a '~' in the
+    // LM Studio URL (http://127.0.0.1:1234/~user) split the key
+    // into 15 segments, and the startup prune deleted the entry as
+    // a dead format — the cache never hit across SW restarts.
+    return encodeKeySegment(settings.lmStudioUrl)
+      + '|' + encodeKeySegment(settings.lmStudioApi);
   }
   return '';
 }
+// encodeURIComponent leaves '~' (the segment separator) unescaped,
+// so encode it explicitly.
+const encodeKeySegment = (v) => encodeURIComponent(String(v || '')).replace(/~/g, '%7E');
+// lmStudioModelId is likewise free text (a model id can contain
+// '~'); encode it wherever it is a key segment.
+const modelIdSegment = (settings) => encodeKeySegment(settings.lmStudioModelId);
 
 // Two-tier cache (P2): Tier 1 is target-independent (inpainted base + OCR'd
 // blocks). Tier 2 adds the target language + backend. A Tier-1 hit with a
 // new targetLang translates only — skipping detect/OCR/inpaint (minutes).
 export async function buildCacheKeyTier1(rgba, w, h, settings) {
   const hash = await contentDigest(rgba);
-  // The file ID is part of the key, not just name + size: a model update
-  // can keep both (Baberu v1.1 to v1.2 changed only the IDs), and without
-  // the ID a page cached with the old model would serve its old OCR.
-  const models = MODEL_GROUPS
-    .map(g => g.id + ':' + g.files.map(f => f.id + '@' + f.file + '@' + f.bytes).join(','))
-    .join('|');
+  const models = modelsKeyComponent();
   // SC-3 (2026-12-01): same toggle components as the v2 key above — the
   // inpainted base + OCR blocks are exactly what those toggles change.
   // Prefix bumped v2t2 -> v2t3 with them, so pre-toggle entries can never
@@ -272,7 +310,7 @@ export function buildCacheKeyTier2(tier1Key, settings, actualBackend) {
     tier1Key,
     't2',
     settings.targetLang, backend,
-    settings.lmStudioModelId || '',
+    modelIdSegment(settings),
     String(settings.backendFailover !== false),
     backendIdentity(settings, backend),
   ].join('~');
@@ -310,13 +348,14 @@ function scanMeta(d) {
   // [{id, bytes, createdAt, lastUsed}] — meta records only; payloads
   // are never materialized.
   return new Promise((resolve, reject) => {
-    const rq = d.transaction(PAGE_CACHE_STORE, 'readonly')
-      .objectStore(PAGE_CACHE_STORE).getAll(metaRange());
+    const t = d.transaction(PAGE_CACHE_STORE, 'readonly');
+    const rq = t.objectStore(PAGE_CACHE_STORE).getAll(metaRange());
     rq.onsuccess = () => resolve((rq.result || []).map(m => ({
       id: String(m.id).slice(META_PREFIX.length),
       bytes: m.bytes || 0, createdAt: m.createdAt || 0, lastUsed: m.lastUsed || 0,
     })));
     rq.onerror = () => reject(rq.error);
+    t.onabort = () => reject(t.error || new DOMException('page-cache scan aborted', 'AbortError'));
   });
 }
 
@@ -358,6 +397,7 @@ function backfillMeta(d) {
 // errors after resolve are swallowed.
 export async function pageCacheGet(key) {
   await initPageCache();
+  if (cacheDisabled) return null; // M14: never serve unproven-session entries
   const d = await db();
   return new Promise((resolve, reject) => {
     const t = d.transaction(PAGE_CACHE_STORE, 'readwrite');
@@ -382,6 +422,24 @@ export async function pageCacheGet(key) {
   });
 }
 
+// Honest byte estimate for a stored entry (2026-12-14 audit M29). The
+// old estimate was JSON length ×2 ("IDB stores UTF-16"), but the bulk
+// of an entry is an ASCII base64 data URL, and both Chrome's and
+// Firefox's IDB store one-byte strings at one byte per character — so
+// ASCII was charged double, the effective cap was ~256 MB of payload
+// against a stated 512 MB, and stats showed the inflated number.
+// Count ASCII code units as 1 byte and non-ASCII as 2 (UTF-16 code
+// units; a surrogate pair is 2 units = 4 bytes, matching UTF-16).
+// Entries written before this change carry the old ×2 count in their
+// meta record until rewritten — the store is session-scoped, so the
+// mix lasts at most one browser session.
+export function estimateEntryBytes(entry) {
+  const json = JSON.stringify(entry);
+  let bytes = 0;
+  for (let i = 0; i < json.length; i++) bytes += json.charCodeAt(i) < 128 ? 1 : 2;
+  return bytes;
+}
+
 // entry: Tier-1 {imageDataUrl, width, height, blocks, mode} or
 // Tier-2 {translations, targetLang, backend} — shape-agnostic.
 // SC-8 (2026-12-01): LRU eviction (~200 entries / 512 MB) — eviction is
@@ -391,10 +449,16 @@ export async function pageCacheGet(key) {
 // decide no eviction is needed and push the store past the limits.
 export async function pageCachePut(key, entry) {
   await initPageCache();
+  if (cacheDisabled) return; // M14: do not write into an unproven store
+  const bytes = estimateEntryBytes(entry);
+  // M29: an entry larger than the whole cap is not stored at all. The
+  // old code evicted EVERYTHING trying to fit it and then stored it
+  // anyway, exceeding the cap it claimed to enforce.
+  if (bytes > PAGE_CACHE_MAX_BYTES) {
+    console.warn(`[ct] page-cache entry ${bytes} bytes exceeds the ${PAGE_CACHE_MAX_BYTES}-byte cap, not caching`);
+    return;
+  }
   const d = await db();
-  // IDB stores strings as UTF-16; ×2 is the honest estimate for stats.
-  // Shape-agnostic: works for Tier-1 (image+blocks) and Tier-2 (translations).
-  const bytes = JSON.stringify(entry).length * 2;
   const now = Date.now();
   return new Promise((resolve, reject) => {
     const t = d.transaction(PAGE_CACHE_STORE, 'readwrite');
@@ -445,7 +509,14 @@ function clearStore() {
 
 export async function clearPageCache() {
   await initPageCache();
-  return clearStore();
+  await clearStore();
+  // A proven-empty store is safe to use again (M14): re-enable and set
+  // the session marker so the next SW lifetime does not wipe entries
+  // written from here on.
+  if (cacheDisabled) {
+    cacheDisabled = false;
+    try { await chrome.storage.session.set({ [SESSION_MARKER]: 1 }); } catch { /* re-wipe next lifetime */ }
+  }
 }
 
 // Distinct-image key for stats: collapse each Tier-2 entry into its Tier-1
@@ -477,6 +548,9 @@ export function baseImageKey(id) {
 
 export async function pageCacheStats() {
   await initPageCache();
+  // M14: a disabled cache serves nothing, so it reports nothing — the
+  // unproven entries still on disk are not this session's cache.
+  if (cacheDisabled) return { count: 0, entries: 0, bytes: 0 };
   const metas = await scanMeta(await db());
   const distinct = new Set(metas.map(m => baseImageKey(m.id)));
   return {

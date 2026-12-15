@@ -632,5 +632,28 @@
   "extension_off": {
     "message": "拡張機能オフ",
     "description": "Popup status line while the master switch is off"
+  },
+  "allow_all_remove_failed": {
+    "message": "「すべてのサイトを翻訳」をオフにできませんでした — ブラウザがまだすべてのサイトへのアクセスを許可しています。"
+  },
+  "promo_copy_failed": {
+    "message": "コピーに失敗しました — コード: $CODE$。もう一度クリックすると購入ページが開きます。",
+    "placeholders": {
+      "code": {
+        "content": "$1"
+      }
+    }
+  },
+  "pagecache_stats_unavailable": {
+    "message": "キャッシュサイズを取得できません"
+  },
+  "whitelist_grant_denied": {
+    "message": "許可が拒否されました — サイトは追加されませんでした。"
+  },
+  "whitelist_already_added": {
+    "message": "そのサイトはすでに許可されています。"
+  },
+  "site_revoke_failed": {
+    "message": "サイトは削除されましたが、ブラウザのアクセス権を取り消せませんでした。"
   }
 }

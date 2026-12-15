@@ -13,11 +13,29 @@ import {
 } from './image-ops.js';
 import { adjustTextLineCoords } from './textblock.js';
 
+function isFiniteBox(xyxy) {
+  return Array.isArray(xyxy) && xyxy.length >= 4 &&
+    xyxy.slice(0, 4).every(v => Number.isFinite(v));
+}
+function maskAny(mask) {
+  for (let i = 0; i < mask.length; i++) if (mask[i]) return true;
+  return false;
+}
+
 // ---- detect_content_mask_in_bbox ------------------------------------------------
 // Otsu on grayscale, dual polarity (dark text + light text), CC filtering:
 // keep (area > 10 OR (area >= 4 AND w,h <= 6)) AND 1px border margin AND
 // (area < 50% of crop when crop > 150 px). Returns 0/255 mask.
 export function detectContentMaskInBbox(cropRgba, w, h, minArea = 10, margin = 1) {
+  if (!Number.isInteger(w) || !Number.isInteger(h) || w < 1 || h < 1) {
+    throw new RangeError(`detectContentMaskInBbox: w/h must be positive integers, got ${w}x${h}`);
+  }
+  if (!cropRgba || cropRgba.length < w * h * 4) {
+    throw new RangeError(`detectContentMaskInBbox: crop too short for ${w}x${h} RGBA`);
+  }
+  if (!Number.isFinite(minArea) || minArea < 0 || !Number.isFinite(margin) || margin < 0) {
+    throw new RangeError(`detectContentMaskInBbox: bad minArea/margin ${minArea}/${margin}`);
+  }
   const gray = toGrayU8(cropRgba, w, h);
   const t = otsuThreshold(gray);
   let mn = 255, mx = 0;
@@ -59,7 +77,7 @@ function maskFromComponentStats(binary, w, h, minArea, margin) {
 // ---- crop bounds ----------------------------------------------------------------
 function resolveBlockCropBounds(imgW, imgH, blk, defaultPadding = 5) {
   let [cx1, cy1, cx2, cy2] = adjustTextLineCoords(blk.xyxy, 10, 10, imgW, imgH);
-  if (blk.text_class === 'text_bubble' && blk.bubble_xyxy && blk.bubble_xyxy.length >= 4) {
+  if (blk.text_class === 'text_bubble' && isFiniteBox(blk.bubble_xyxy)) {
     const [bx1, by1, bx2, by2] = blk.bubble_xyxy.map(v => Math.round(v));
     const margin = Math.max(4, Math.min(defaultPadding + 3, 12));
     const insetY = Math.max(2, Math.min(defaultPadding + 1, 8));
@@ -282,23 +300,29 @@ function cropPageRgba(pageRgba, pageW, x1, y1, x2, y2) {
 // ---- build_block_mask_data ----------------------------------------------------------
 // Returns {mask: 0/255 Uint8Array, w, h, bounds:[x1,y1,x2,y2]} or null.
 export function buildBlockMaskData(pageRgba, pageW, pageH, pageGray, blk, defaultPadding = 5) {
-  if (!blk.text && !blk.translation) return null;
+  if (!blk || (!blk.text && !blk.translation)) return null;
   // No text box: resolveBlockCropBounds -> adjustTextLineCoords would
   // throw destructuring null, killing the whole mask stage for every
-  // block. Skip this block instead.
-  if (!blk.xyxy) return null;
+  // block. Skip this block instead. Non-finite coords are the same
+  // class: NaN comparisons used to return null only by accident, after
+  // NaN crop bounds had flowed through the arithmetic (audit L14).
+  if (!isFiniteBox(blk.xyxy)) return null;
+  if (!Number.isInteger(pageW) || !Number.isInteger(pageH) || pageW < 1 || pageH < 1 ||
+      !pageRgba || pageRgba.length < pageW * pageH * 4 ||
+      !pageGray || pageGray.length < pageW * pageH) {
+    throw new RangeError(`buildBlockMaskData: bad page shape ${pageW}x${pageH}`);
+  }
+  if (!Number.isFinite(defaultPadding) || defaultPadding < 0) defaultPadding = 5;
   const [cx1, cy1, cx2, cy2] = resolveBlockCropBounds(pageW, pageH, blk, defaultPadding);
   const cw = cx2 - cx1, ch = cy2 - cy1;
   if (cw <= 0 || ch <= 0) return null;
   const crop = cropPageRgba(pageRgba, pageW, cx1, cy1, cx2, cy2);
 
   let cropMask = detectContentMaskInBbox(crop, cw, ch);
-  let any = false;
-  for (let i = 0; i < cropMask.length; i++) { if (cropMask[i]) { any = true; break; } }
-  if (!any) return null;
+  if (!maskAny(cropMask)) return null;
   cropMask = from01(morphClose(to01(cropMask), cw, ch));
 
-  const isBubble = blk.text_class === 'text_bubble' && blk.bubble_xyxy && blk.bubble_xyxy.length >= 4;
+  const isBubble = blk.text_class === 'text_bubble' && isFiniteBox(blk.bubble_xyxy);
   const [tx1, ty1, tx2, ty2] = blk.xyxy.map(v => Math.round(v));
   const textBounds = [tx1 - cx1, ty1 - cy1, tx2 - cx1, ty2 - cy1];
   const searchPadding = Math.max(16, Math.min(defaultPadding + 23, 32));
@@ -314,9 +338,7 @@ export function buildBlockMaskData(pageRgba, pageW, pageH, pageGray, blk, defaul
   // empty mask would be returned as a valid entry and the original text
   // would never be inpainted. Fall back to the pre-select mask, which is
   // known non-empty.
-  let anySelected = false;
-  for (let i = 0; i < cropMask.length; i++) { if (cropMask[i]) { anySelected = true; break; } }
-  if (!anySelected) cropMask = preSelectMask;
+  if (!maskAny(cropMask)) cropMask = preSelectMask;
 
   const k = Math.min(defaultPadding, 3), iters = 2;
   let dilated;
@@ -329,14 +351,33 @@ export function buildBlockMaskData(pageRgba, pageW, pageH, pageGray, blk, defaul
     const ex1 = Math.max(0, tx1 - cx1 - fp), ey1 = Math.max(0, ty1 - cy1 - fp);
     const ex2 = Math.min(cw, tx2 - cx1 + fp), ey2 = Math.min(ch, ty2 - cy1 + fp);
     const halo = dilate(to01(cropMask), cw, ch, 5, 1);
-    const out = new Uint8Array(cw * ch);
-    for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) {
-      const inEnv = x >= ex1 && x < ex2 && y >= ey1 && y < ey2;
-      out[y * cw + x] = (inEnv || halo[y * cw + x]) ? dilated[y * cw + x] : 0;
+    const applyEnvelope = (m) => {
+      const out = new Uint8Array(cw * ch);
+      for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) {
+        const inEnv = x >= ex1 && x < ex2 && y >= ey1 && y < ey2;
+        out[y * cw + x] = (inEnv || halo[y * cw + x]) ? m[y * cw + x] : 0;
+      }
+      return out;
+    };
+    dilated = applyEnvelope(dilated);
+    // Audit M25: the bubble clip can zero the mask (no component overlaps
+    // the clip when the bubble segmentation misfires, e.g. background
+    // colour matches the page), and the envelope can finish the job.
+    // Returning that as a valid entry inpaints nothing and leaves the
+    // original text under the translation, silently. Fall back to the
+    // pre-clip mask (known non-empty) through the same envelope — the
+    // envelope+halo still bounds it to the detector box neighbourhood.
+    if (!maskAny(dilated)) {
+      console.warn('[mask] bubble clip produced an empty mask; falling back to pre-clip mask');
+      dilated = applyEnvelope(from01(dilate(to01(cropMask), cw, ch, k, iters)));
     }
-    dilated = out;
   } else {
     dilated = from01(dilate(to01(cropMask), cw, ch, k, iters));
+  }
+  // Final invariant: never hand back an all-zero mask as a valid entry.
+  if (!maskAny(dilated)) {
+    console.warn('[mask] empty mask after all stages; dropping block mask');
+    return null;
   }
   return { mask: dilated, w: cw, h: ch, bounds: [cx1, cy1, cx2, cy2] };
 }
@@ -344,8 +385,17 @@ export function buildBlockMaskData(pageRgba, pageW, pageH, pageGray, blk, defaul
 // ---- generate_mask ------------------------------------------------------------------
 // Full-page 0/255 mask from all blocks.
 export function generateMask(pageRgba, pageW, pageH, pageGray, blkList, defaultPadding = 5) {
+  if (!Number.isInteger(pageW) || !Number.isInteger(pageH) || pageW < 1 || pageH < 1 ||
+      !pageRgba || pageRgba.length < pageW * pageH * 4 ||
+      !pageGray || pageGray.length < pageW * pageH) {
+    throw new RangeError(`generateMask: bad page shape ${pageW}x${pageH}`);
+  }
   const full = new Uint8Array(pageW * pageH);
   const entries = [];
+  // No blocks is a valid page (nothing to mask), not a crash (audit L14:
+  // a null list used to throw). A non-array truthy value is a caller bug.
+  if (blkList == null) return { mask: full, entries };
+  if (!Array.isArray(blkList)) throw new TypeError('generateMask: blkList must be an array');
   for (const blk of blkList) {
     const e = buildBlockMaskData(pageRgba, pageW, pageH, pageGray, blk, defaultPadding);
     if (!e) continue;

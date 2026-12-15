@@ -632,5 +632,28 @@
   "extension_off": {
     "message": "एक्सटेंशन बंद है",
     "description": "Popup status line while the master switch is off"
+  },
+  "allow_all_remove_failed": {
+    "message": "“किसी भी साइट का अनुवाद करें” बंद नहीं हो सका — ब्राउज़र अभी भी सभी साइटों तक पहुँच दे रहा है।"
+  },
+  "promo_copy_failed": {
+    "message": "कॉपी विफल — कोड: $CODE$। चेकआउट खोलने के लिए फिर क्लिक करें।",
+    "placeholders": {
+      "code": {
+        "content": "$1"
+      }
+    }
+  },
+  "pagecache_stats_unavailable": {
+    "message": "कैश का आकार उपलब्ध नहीं है"
+  },
+  "whitelist_grant_denied": {
+    "message": "अनुमति अस्वीकार कर दी गई — साइट नहीं जोड़ी गई।"
+  },
+  "whitelist_already_added": {
+    "message": "यह साइट पहले से अनुमत है।"
+  },
+  "site_revoke_failed": {
+    "message": "साइट हटाई गई, लेकिन ब्राउज़र पहुँच रद्द नहीं हो सकी।"
   }
 }
