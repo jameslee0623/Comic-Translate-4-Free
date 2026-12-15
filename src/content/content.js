@@ -389,11 +389,22 @@
           // tries find-by-uid first.
           const freshSrc = realSrc(img) || src;
           const uid = ensureImgUid(img);
-          chrome.runtime.sendMessage({ type: 'ct/translate-image', srcUrl: freshSrc, uid }, () => {
-            // The worker never replies {ok} — it returns the run promise,
-            // so a reply only means the channel closed after the run. Only
-            // a lastError means the tap never reached the background.
-            try { if (chrome.runtime.lastError) reshowLpIcon(); } catch {}
+          chrome.runtime.sendMessage({ type: 'ct/translate-image', srcUrl: freshSrc, uid }, (r) => {
+            // The worker replies {ok:true} as soon as the tap lands
+            // (the run itself reports through the status pill). Re-show
+            // the pill only on an explicit failure reply, or when the
+            // message never reached a listener at all (no receiving end /
+            // invalidated context — a dead tap the user must see and be
+            // able to retry). A closed port with no reply is NOT a dead
+            // tap: older workers returned the run promise without
+            // replying, and treating that lastError as "never reached
+            // the background" re-showed the pill after a successful tap,
+            // so a second tap cancelled the run it just started.
+            try {
+              if (r && r.ok === false) { reshowLpIcon(); return; }
+              const err = chrome.runtime.lastError;
+              if (err && /receiving end does not exist|could not establish connection|extension context invalidated/i.test(err.message || '')) reshowLpIcon();
+            } catch { reshowLpIcon(); }
           });
         } catch { reshowLpIcon(); }
       });
@@ -717,6 +728,74 @@
     return lazy || cur;
   }
 
+  // Which picture does this element show RIGHT NOW, as a URL identity?
+  // A live real URL is the truth (the element was recycled to a new
+  // picture — a stale ctOriginal marker must not vouch for it). Only
+  // when the live src is our rendered data URL or a placeholder does
+  // identity fall back to realSrc's lazy/marker resolution (re-render
+  // of an already-translated picture, lazy picture not yet swapped in).
+  function elementIdentitySrc(im) {
+    const live = im.currentSrc || im.src || '';
+    if (live && !/^data:/i.test(live) && !isPlaceholderUrl(live)) return live;
+    return realSrc(im) || live;
+  }
+  // Picture identity for URL comparison: origin + path, query and
+  // hash ignored, relative/protocol-relative resolved against the
+  // page. Honest same-picture URL changes during a run — srcset size
+  // params (?w=800 -> ?w=1600 on resize/DPR change), a CDN token
+  // query appearing at lazy swap, a relative data-src swapped in as
+  // an absolute live src — must not refuse capture/render (re-audit
+  // round 3 M4). An explicit size marker in the path (-800x600,
+  // _w1600, -thumb) is stripped for the same reason; a bare number
+  // suffix is NOT (p100.jpg vs p101.jpg are different pages). A
+  // different origin or a different path is a different picture and
+  // still refuses. data: URLs compare exactly (the payload IS the
+  // identity). Unparseable URLs fall back to query/hash-stripped
+  // string comparison.
+  function imageIdentity(url) {
+    const s = String(url || '');
+    if (/^data:/i.test(s)) return s;
+    try {
+      const u = new URL(s, location.href);
+      const path = u.pathname.replace(
+        /[-_](?:\d{2,5}x\d{2,5}|w\d{2,5}|h\d{2,5}|small|medium|large|thumb|thumbnail|original|full)(?=\.[a-z0-9]+$)/i, '');
+      return u.origin + path;
+    } catch { return s.split('#')[0].split('?')[0]; }
+  }
+  // Uid identity check (re-audit 2026-12-14 H2): the worker sends the
+  // srcUrl it inventoried/captured for; the uid element must still show
+  // THAT picture before capture reads its pixels or render paints over
+  // it. Same-URL element recycling (carousel slide reuse, virtualized
+  // row reuse) keeps the uid and the page URL — only this check sees
+  // the swap. Comparison is normalized (imageIdentity, round 3 M4) so
+  // an honest srcset/token/relative URL change of the same picture
+  // passes while a different picture still refuses. No srcUrl (old
+  // worker / auto path) = no check, old behavior.
+  function uidIdentityMatches(im, srcUrl) {
+    if (!srcUrl) return true;
+    const cur = elementIdentitySrc(im);
+    if (!cur) return false;
+    return cur === srcUrl || imageIdentity(cur) === imageIdentity(srcUrl);
+  }
+  // Last uid-identity miss, for the render reply diag: a fallback
+  // re-find by src can still succeed, and that success must not be
+  // silent about the recycled element it avoided.
+  let lastRenderIdentityDiag = '';
+
+  // Page identity for render/marker comparisons: origin + path only.
+  // Query strings carry tracking params and reader state that change
+  // without the page (or its pictures) changing — full-URL equality
+  // refused honest renders after a tracking-param appendState
+  // (re-audit 2026-12-14 M6). A path change is a different page; a
+  // hash change always was the same page. Falls back to hash-stripped
+  // string for unparseable URLs.
+  function pageIdentity(url) {
+    try {
+      const u = new URL(String(url || ''), location.href);
+      return u.origin + u.pathname;
+    } catch { return String(url || '').split('#')[0].split('?')[0]; }
+  }
+
   function findMainImage() {
     const imgs = allImages().filter(im => {
       if (!im.isConnected || !im.complete || !im.naturalWidth) return false;
@@ -760,15 +839,150 @@
   // script load, so a re-injection never collides with uids already in the DOM.
   const IMG_UID_PREFIX = 'ct' + Math.random().toString(36).slice(2, 8) + '_';
   let imgUidSeq = 0;
+  // Truly hidden by style: display:none or visibility:hidden/collapse.
+  // (An ancestor's display:none also zeroes the rect, which the size
+  // floors already exclude; visibility is inherited, so the computed
+  // value on the element itself is the truth.) Opacity is NOT here:
+  // lazy fade-in galleries hold below-fold pictures at opacity:0 until
+  // reveal, and those pictures must still qualify — opacity only
+  // demotes a copy in pickVisibleCopy's ranking below.
+  function imgStyleHidden(im) {
+    try {
+      if (typeof getComputedStyle !== 'function') return false;
+      const cs = getComputedStyle(im);
+      return cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse';
+    } catch { return false; }
+  }
+  function imgOpacityZero(im) {
+    try {
+      if (typeof getComputedStyle !== 'function') return false;
+      // Opacity is NOT inherited in computed style: fade carousels put
+      // opacity:0 on the slide WRAPPER, so the element itself reads
+      // opaque while the copy is invisible. Walk ancestors (bounded —
+      // slide wrappers are near the img; 10 levels covers nested
+      // carousel markup without a full-tree style read per copy).
+      let el = im;
+      for (let depth = 0; el && depth < 10; depth++) {
+        if (parseFloat(getComputedStyle(el).opacity) === 0) return true;
+        el = el.parentElement;
+      }
+      return false;
+    } catch { return false; }
+  }
+  // Copy ranking score, lexicographic (first differing slot decides):
+  // [style-visible, opaque, displayed area, visible fraction].
+  // Style-visible first: a display:none/visibility:hidden copy must
+  // never take the render. Opaque second (re-audit round 3 M5): an
+  // opacity:0 copy is invisible however large — the inactive
+  // carousel slide / preload hero displayed bigger than the visible
+  // copy used to win on area and confirm passed on it, screen
+  // unchanged. Area third: the main picture below the fold beats an
+  // in-viewport sidebar thumbnail of the same picture (re-audit
+  // 2026-12-14 M1). Visible fraction last (round 3 M6): the share of
+  // the copy's own area inside the viewport, not a boolean — equal-
+  // area carousel clones tie on area, and a 1px sliver of the edge
+  // clone must not count as in-viewport like the fully shown slide.
+  function copyScore(im) {
+    let area = 0, fraction = 0;
+    try {
+      const r = im.getBoundingClientRect();
+      area = Math.max(0, r.width) * Math.max(0, r.height);
+      const vw = window.innerWidth || 0, vh = window.innerHeight || 0;
+      if (area > 0 && vw && vh) {
+        const iw = Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0));
+        const ih = Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));
+        fraction = (iw * ih) / area;
+      }
+    } catch {}
+    return [
+      imgStyleHidden(im) ? 0 : 1,
+      imgOpacityZero(im) ? 0 : 1,
+      area,
+      fraction,
+    ];
+  }
+  function scoreBeats(a, b) {
+    for (let i = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) return a[i] > b[i];
+    }
+    return false;
+  }
+  // Among copies of the same picture, the one the user actually sees
+  // (copyScore). Shared by every path that must choose between
+  // duplicates (find, capture, render, uid lookup, inventory dedupe).
+  function pickVisibleCopy(cands) {
+    let best = null, bestScore = null;
+    for (const im of cands) {
+      const score = copyScore(im);
+      if (!bestScore || scoreBeats(score, bestScore)) { best = im; bestScore = score; }
+    }
+    return best;
+  }
+  // A copy the user cannot see at all: style-hidden, opacity:0
+  // (self or ancestor), or zero layout area. Inventory dedupe may
+  // drop such a copy of a picture that is also listed visibly; a
+  // visible copy is a genuine showing and is never deduped away
+  // (re-audit round 3 M7).
+  function copyHidden(im) {
+    if (imgStyleHidden(im) || imgOpacityZero(im)) return true;
+    try {
+      const r = im.getBoundingClientRect();
+      return !(r.width > 0 && r.height > 0);
+    } catch { return true; }
+  }
+  // A copy whose pixels are the real picture right now: loaded, live
+  // src is a real URL — not a lazy placeholder (capture would read
+  // placeholder pixels) and not our rendered data URL (already
+  // translated; keeping it hides the untranslated copy). Inventory
+  // dedupe prefers a usable copy over a placeholder/translated one
+  // whatever their sizes (re-audit round 3 M8).
+  function copyUsable(im) {
+    if (!im.complete || !im.naturalWidth) return false;
+    const live = im.currentSrc || im.src || '';
+    return !!live && !/^data:/i.test(live) && !isPlaceholderUrl(live);
+  }
   function ensureImgUid(im) {
-    if (!im.dataset.ctUid) im.dataset.ctUid = IMG_UID_PREFIX + (++imgUidSeq);
+    const cur = im.dataset.ctUid;
+    if (!cur) {
+      im.dataset.ctUid = IMG_UID_PREFIX + (++imgUidSeq);
+      return im.dataset.ctUid;
+    }
+    // Clone collision: carousel/loop readers clone <img> nodes with
+    // their attributes, so a clone carries the original's uid and uid
+    // lookup/render can land on the off-screen clone while confirm
+    // passes. Guarantee uniqueness among live images: the visible
+    // copy keeps the uid (a worker already holding it renders onto
+    // the copy on screen), every other duplicate is re-stamped now.
+    try {
+      const dupes = allImages().filter(other => other.isConnected && other.dataset.ctUid === cur);
+      if (dupes.length > 1) {
+        const keep = (typeof pickVisibleCopy === 'function' && pickVisibleCopy(dupes)) || dupes[0];
+        for (const d of dupes) {
+          if (d !== keep) {
+            d.dataset.ctUid = IMG_UID_PREFIX + (++imgUidSeq);
+            // The clone also copied our original marker: left in place,
+            // src matching (replaceImageBySrc / findImageBySrc) can
+            // land on the clone via ctOriginal, and inventory reads
+            // the clone as an already-translated copy of the picture.
+            // A re-stamped duplicate is a fresh element — clear both
+            // marker fields (re-audit 2026-12-14 M5).
+            delete d.dataset.ctOriginal;
+            delete d.dataset.ctPage;
+          }
+        }
+      }
+    } catch { /* uniqueness is best-effort; imgElByUid still prefers the visible copy */ }
     return im.dataset.ctUid;
   }
   function imgElByUid(uid) {
     if (!uid) return null;
     // allImages() descends into shadow roots — querySelector does not.
-    const el = allImages().find(im => im.dataset.ctUid === uid);
-    return el && el.isConnected ? el : null;
+    // Duplicates (clones that appeared after the last ensureImgUid):
+    // prefer the visible copy, never the first in DOM order.
+    const dupes = allImages().filter(im => im.isConnected && im.dataset.ctUid === uid);
+    if (!dupes.length) return null;
+    if (dupes.length === 1) return dupes[0];
+    return (typeof pickVisibleCopy === 'function' && pickVisibleCopy(dupes)) || dupes[0];
   }
   // One <img> as the worker sees it. Displayed size is what the gate uses
   // (2.1.28), so w/h are on-screen, not file size. Already translated in
@@ -1001,6 +1215,7 @@
   let lastBigSrcs = [];
   function collectPageImages() {
     const all = allImages();
+    let diagLeftOut = 0, diagWhy = [];
     // Diagnostic — best-effort only. It must NEVER break the inventory:
     // if any read throws, the diag is replaced by an error note and the
     // filter below still runs.
@@ -1022,6 +1237,13 @@
         } catch { /* attributes unreadable — treat as 0 */ }
         const isBig = Math.max(im.naturalWidth || 0, im.naturalHeight || 0) >= 500 || Math.max(attrW, attrH) >= 500;
         const r = im.getBoundingClientRect();
+        // No blanket visibility:hidden exclusion (re-audit 2026-12-14
+        // M4): lazy-reveal galleries hold loaded pictures at
+        // visibility:hidden until intersection, and excluding them
+        // emptied the inventory on those pages. Inactive carousel
+        // slides are the same picture as the active slide, so the
+        // same-src dedupe below removes the duplicate copies (and
+        // their quota burn) without dropping unique hidden pictures.
         const inList = !!(im.isConnected && im.complete && im.naturalWidth && r.width >= 120 && r.height >= 120);
         // Count reasons only for big pictures LEFT OUT of the list: the
         // diag reports why big pictures were left out, so tiny pictures
@@ -1046,20 +1268,16 @@
       }
       // Only the left-out big pictures matter: a picture in the list shows
       // up as a Picture block in the run. Nothing left out -> empty string,
-      // so a normal run logs nothing here.
-      const leftOut = nBig - nBigIn;
-      if (!leftOut) {
-        lastInventoryDiag = '';
-      } else {
-        const why = [];
-        if (reasons.notConn) why.push(reasons.notConn + ' not connected');
-        if (reasons.notComplete) why.push(reasons.notComplete + ' not loaded yet');
-        if (reasons.noNat) why.push(reasons.noNat + ' no image data');
-        if (reasons.dispSmall) why.push(reasons.dispSmall + ' too small on screen');
-        lastInventoryDiag = leftOut + ' big picture' + (leftOut === 1 ? '' : 's') + ' not listed' + (why.length ? ' (' + why.join(', ') + ')' : '');
-      }
+      // so a normal run logs nothing here. Finalized after the dedupe
+      // below so duplicate copies are named in the same line.
+      diagLeftOut = nBig - nBigIn;
+      if (reasons.notConn) diagWhy.push(reasons.notConn + ' not connected');
+      if (reasons.notComplete) diagWhy.push(reasons.notComplete + ' not loaded yet');
+      if (reasons.noNat) diagWhy.push(reasons.noNat + ' no image data');
+      if (reasons.dispSmall) diagWhy.push(reasons.dispSmall + ' too small on screen');
     } catch (e) {
       lastInventoryDiag = 'Inventory check failed: ' + String((e && e.message) || e).slice(0, 120);
+      diagLeftOut = -1; // diag already set; do not overwrite below
     }
     const imgs = all.filter(im => {
       if (!im.isConnected || !im.complete || !im.naturalWidth) return false;
@@ -1070,7 +1288,68 @@
       const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
       return (ra.top - rb.top) || (ra.left - rb.left);
     });
-    return imgs.map(describeImage);
+    // Same-src dedupe (re-audit 2026-12-14 M4/M5, round 3 M7/M8):
+    // copies of one picture (inactive carousel slides, loop clones,
+    // preload copies) qualify individually and would each burn quota
+    // translating the same picture. But a picture genuinely SHOWN
+    // twice (flashback/recap panel in a long strip, CSS-cropped
+    // views of one URL) is two showings — deduping it leaves the
+    // second occurrence original next to its translated twin. So a
+    // same-src copy is dropped only when it duplicates a kept copy:
+    // either copy is hidden (style/opacity/zero-rect — an inactive
+    // slide next to the active one), both sit at the same position
+    // (stacked preload copy), or one is a placeholder/already-
+    // translated copy of the other's loaded picture (not a showing
+    // of its own). Two visible copies at different positions both
+    // list. The kept copy is ranked usable-first (loaded, non-
+    // placeholder, untranslated — round 3 M8: a full-size placeholder
+    // box must not beat the loaded copy and feed capture placeholder
+    // pixels), then by copyScore, at the earliest copy's position.
+    // Placeholder/data: keys never dedupe: a shared placeholder is
+    // many different pictures.
+    const deduped = [];
+    const keptAt = new Map(); // key -> [indices into deduped]
+    let dupSkipped = 0;
+    const dedupeScore = (im) => [copyUsable(im) ? 1 : 0, ...copyScore(im)];
+    for (const im of imgs) {
+      const live = im.currentSrc || im.src || '';
+      const key = (im.dataset.ctOriginal && /^data:/i.test(live)) ? im.dataset.ctOriginal : realSrc(im);
+      if (!key || /^data:/i.test(key) || isPlaceholderUrl(key)) {
+        deduped.push(im);
+        continue;
+      }
+      const slots = keptAt.get(key) || [];
+      let dupSlot = -1;
+      for (const at of slots) {
+        const kept = deduped[at];
+        let samePos = false;
+        try {
+          const ra = kept.getBoundingClientRect(), rb = im.getBoundingClientRect();
+          samePos = Math.abs(ra.top - rb.top) <= 1 && Math.abs(ra.left - rb.left) <= 1;
+        } catch {}
+        if (samePos || copyHidden(im) || copyHidden(kept) ||
+            copyUsable(im) !== copyUsable(kept)) { dupSlot = at; break; }
+      }
+      if (dupSlot < 0) {
+        slots.push(deduped.length);
+        keptAt.set(key, slots);
+        deduped.push(im);
+        continue;
+      }
+      dupSkipped++;
+      if (scoreBeats(dedupeScore(im), dedupeScore(deduped[dupSlot]))) {
+        deduped[dupSlot] = im;
+      }
+    }
+    if (diagLeftOut >= 0) {
+      const why = diagWhy.slice();
+      if (dupSkipped) why.push(dupSkipped + ' duplicate cop' + (dupSkipped === 1 ? 'y' : 'ies') + ' skipped');
+      const leftOut = diagLeftOut + dupSkipped;
+      lastInventoryDiag = !leftOut ? '' :
+        leftOut + ' big picture' + (leftOut === 1 ? '' : 's') + ' not listed' +
+        (why.length ? ' (' + why.join(', ') + ')' : '');
+    }
+    return deduped.map(describeImage);
   }
 
   // The image the user right-clicked ("Send to Comic Translate 4 Free"): match
@@ -1098,10 +1377,10 @@
   // the FIRST element with that URL — on a page holding a hidden copy
   // of the same picture (preload / off-screen) the translation landed
   // there and the screen never changed, while the run said "done"
-  // (James, Vivaldi). Among URL matches, take the one with the largest
-  // displayed area: the picture on screen. A hidden copy has zero
-  // area. The reply says how it matched, so the worker logs it and a
-  // pasted log shows which path ran.
+  // (James, Vivaldi). Among URL matches, pickVisibleCopy takes the
+  // copy on screen (style-visible, opaque, largest displayed area,
+  // then visible fraction). The reply says how it matched, so the worker logs
+  // it and a pasted log shows which path ran.
   function findImageBySrc(srcUrl, uid) {
     if (uid) {
       const byUid = imgElByUid(uid);
@@ -1121,17 +1400,8 @@
     }
     if (!srcUrl) return null;
     const imgs = allImages().filter(im => im.isConnected);
-    const pickVisible = (cands) => {
-      let best = null, bestArea = -1;
-      for (const im of cands) {
-        let area = 0;
-        try { const r = im.getBoundingClientRect(); area = Math.max(0, r.width) * Math.max(0, r.height); } catch {}
-        if (area > bestArea) { bestArea = area; best = im; }
-      }
-      return best;
-    };
-    let im = pickVisible(imgs.filter(im => realSrc(im) === srcUrl || im.dataset.ctOriginal === srcUrl));
-    if (!im) im = pickVisible(imgs.filter(im => (im.currentSrc || im.src || '') === srcUrl));
+    let im = pickVisibleCopy(imgs.filter(im => realSrc(im) === srcUrl || im.dataset.ctOriginal === srcUrl));
+    if (!im) im = pickVisibleCopy(imgs.filter(im => (im.currentSrc || im.src || '') === srcUrl));
     if (!im) return null;
     const cur = realSrc(im);
     // Live src, not realSrc(), for the data: test — see findMainImage.
@@ -1203,7 +1473,10 @@
   async function mainImagePixels(srcUrl) {
     let im = null;
     if (srcUrl) {
-      im = allImages().find(im => {
+      // Visible copy among URL matches, never the first: copies can be
+      // CSS-cropped differently, so capturing a hidden copy can feed
+      // the pipeline different pixels than the picture on screen.
+      im = pickVisibleCopy(allImages().filter(im => {
         if (!im.isConnected || !im.complete || !im.naturalWidth) return false;
         // 2.2.12: match by realSrc too — for a lazy image the manual-send
         // path resolves the real URL (data-src), and the old live-src-only
@@ -1211,7 +1484,7 @@
         // unavailable for lazy images.
         const cur = im.currentSrc || im.src || '';
         return realSrc(im) === srcUrl || cur === srcUrl || im.dataset.ctOriginal === srcUrl;
-      });
+      }));
       // Background-tab fallback: the tab IS the image (a single <img>).
       // If the image URL redirected, the exact match above fails even
       // though the picture is right there — use the only picture on the
@@ -1237,11 +1510,26 @@
     return captureElementPixels(im);
   }
 
-  // Multi-pic: pixels for the <img> a run named by uid.
-  async function imagePixelsByUid(uid) {
+  // Multi-pic: pixels for the <img> a run named by uid. When the
+  // worker names the expected srcUrl, verify the element still shows
+  // that picture before AND after the async encode (re-audit
+  // 2026-12-14 H2): a recycled element's pixels under the old
+  // picture's name would translate the wrong picture and cache it.
+  // Mismatch throws — the worker's download tiers fetch by URL and
+  // cannot read the wrong element. The reply carries src/original so
+  // the worker's own identity check on the reply is real, not a
+  // always-pass on empty fields.
+  async function imagePixelsByUid(uid, srcUrl) {
     const im = imgElByUid(uid);
     if (!im) throw new Error('image left the page before translation finished — reload the page to retry');
-    return captureElementPixels(im);
+    if (!uidIdentityMatches(im, srcUrl)) {
+      throw new Error('picture element was reused for a different picture (identity check)');
+    }
+    const r = await captureElementPixels(im);
+    if (!uidIdentityMatches(im, srcUrl)) {
+      throw new Error('picture element was reused for a different picture during capture (identity check)');
+    }
+    return { ...r, src: elementIdentitySrc(im), original: im.dataset.ctOriginal || '' };
   }
 
   // 2.4.30 (render confirm): returns the replaced element (null when
@@ -1259,7 +1547,7 @@
   function storeOriginal(im, url) {
     if (!url || /^data:/i.test(url)) return;
     im.dataset.ctOriginal = url;
-    im.dataset.ctPage = location.href.split('#')[0];
+    im.dataset.ctPage = pageIdentity(location.href);
   }
 
   // 2.4.30 (E-E8): a replaced src alone does not stick — the page's
@@ -1319,9 +1607,22 @@
   // Multi-pic: swap the exact <img> a run named by uid. The stored element
   // can go stale over a long pipeline (page re-rendered the <img>); uid
   // lookup re-queries, so that case is covered too.
+  // Identity (re-audit 2026-12-14 H2): when the render names srcUrl,
+  // the uid element must still show that picture. A recycled element
+  // (same uid, same page URL, different picture) is a MISS — return
+  // null so the caller re-finds by src or reports the miss, and never
+  // paint the previous picture's translation over the new picture or
+  // overwrite its original marker.
   function replaceImageByUid(uid, dataUrl, srcUrl) {
     const im = imgElByUid(uid);
     if (!im) return null;
+    if (!uidIdentityMatches(im, srcUrl)) {
+      lastRenderIdentityDiag = 'Render by uid refused: the picture element was reused for a ' +
+        'different picture (uid ' + uid + ', expected ' + srcUrl + ', now shows ' +
+        elementIdentitySrc(im) + '); re-finding by src instead.';
+      try { console.warn('[ct] ' + lastRenderIdentityDiag); } catch {}
+      return null;
+    }
     // Always refresh the marker: on SPA-reused elements the old marker
     // points at a previous picture. Prefer the render message's srcUrl
     // (the real url the worker ran on); fall back to the real src.
@@ -1331,15 +1632,23 @@
   }
 
   // In-place replace for the manual-send path: swap the <img> matching
-  // srcUrl (live src, shown data URL, or stashed original).
+  // srcUrl (live src, shown data URL, or stashed original). Among
+  // matches take the VISIBLE copy (pickVisibleCopy), never the first
+  // in DOM order: this fallback runs exactly when the site swapped
+  // the <img> between inventory and render, and a hidden/preload/
+  // clone copy earlier in the DOM used to take the render while
+  // confirmReplaced confirmed that hidden element — run "done",
+  // screen unchanged. Same silent failure as the 2.4.47 menu bug,
+  // one layer down; the find side was fixed then, this is the
+  // render side.
   function replaceImageBySrc(srcUrl, dataUrl) {
-    const im = allImages().find(im => {
+    const im = pickVisibleCopy(allImages().filter(im => {
       if (!im.isConnected) return false;
       const cur = im.currentSrc || im.src || '';
       // Match by realSrc too: for a lazy image the live src is the
       // placeholder while srcUrl is the real data-src URL.
       return cur === srcUrl || realSrc(im) === srcUrl || im.dataset.ctOriginal === srcUrl;
-    });
+    }));
     if (!im) return null;
     // Always refresh the marker to this render's original (srcUrl): on
     // SPA-reused elements the old marker points at a previous picture.
@@ -1360,7 +1669,18 @@
     const shows = () => {
       if (!el.isConnected) return false;
       const cur = el.currentSrc || el.src || '';
-      return /^data:/i.test(cur) && el.naturalWidth > 0;
+      if (!/^data:/i.test(cur) || !(el.naturalWidth > 0)) return false;
+      // No layout-area requirement (re-audit 2026-12-14 M3, round 3
+      // M9): the target slide can go visibility:hidden OR
+      // display:none (zero rect) mid-run when the user swipes the
+      // carousel, and the paint is honestly in place for when it
+      // returns — failing it reported a false render error and redid
+      // the work. Picking the wrong (hidden) copy is prevented
+      // upstream: pickVisibleCopy ranks style-hidden and opacity:0
+      // copies below visible ones, and the uid identity check
+      // refuses a recycled element, so confirm only has to prove
+      // THIS element holds the decoded translation.
+      return true;
     };
     if (!el.complete || el.naturalWidth === 0) {
       const loaded = await new Promise((res) => {
@@ -1424,7 +1744,9 @@
   // when the panel is hidden the pill shows. Tap the pill to reopen the
   // panel (only while debug mode is still on).
   function isDebugPanelVisible() {
-    try { return !!(debugPanel && debugPanel.style.display && debugPanel.style.display !== 'none'); } catch { return false; }
+    // A detached panel (SPA DOM wipe) is not visible — counting it as
+    // showing would suppress the pill forever with nothing on screen.
+    try { return !!(debugPanel && debugPanel.isConnected && debugPanel.style.display && debugPanel.style.display !== 'none'); } catch { return false; }
   }
   function showPillFromLast() {
     if (!lastPillHtml) return;
@@ -1447,11 +1769,15 @@
   }
   function ensurePill() {
     if (pill) {
+      // SPA DOM wipe: the latched pill node can be detached while the
+      // variable still points at it — every later show would set
+      // display:block on a node not in the page, silently. Re-append
+      // the same node (handlers survive) before showing.
       // The debug overlay shares the pill's max z-index but is appended
       // later, so it paints on top and hides the pill in debug mode.
       // Re-appending the pill moves it after the overlay, so it stays
       // visible even with the panel open.
-      if (overlay) document.documentElement.appendChild(pill);
+      if (!pill.isConnected || overlay) document.documentElement.appendChild(pill);
       return pill;
     }
     pill = document.createElement('div');
@@ -1471,6 +1797,7 @@
             const s = (res && res.settings) || {};
             if (!s.debugMode) return;
             if (!overlay || !debugPanel) return;
+            ensureOverlay(); // re-append/recreate if an SPA wipe detached it
             overlay.style.display = 'flex';
             debugPanel.style.display = 'flex';
             debugPanelSuppressed = false;
@@ -1554,9 +1881,12 @@
   // showPillError and showPillFromLast: innerHTML rebuilds the elements,
   // so the handlers must be (re-)bound every time the HTML is set.
   function bindPillButtons(p, grant) {
-    const x = document.getElementById('ct-pill-x');
+    // Scoped to the pill node: a page element (or a second injected
+    // copy) carrying the same id earlier in the DOM must not steal
+    // the handlers and leave the pill's buttons dead.
+    const x = p.querySelector('#ct-pill-x');
     if (x) x.onclick = e => { e.preventDefault(); p.style.display = 'none'; };
-    const g = document.getElementById('ct-pill-grant');
+    const g = p.querySelector('#ct-pill-grant');
     if (g && grant && grant.host) g.onclick = e => {
       e.preventDefault();
       g.disabled = true;
@@ -1686,6 +2016,10 @@
     } catch { /* best-effort — the modal still closes in this render */ }
   }
   function showSupportModal(rated, checkoutUrl) {
+    // A detached latch (SPA DOM wipe removed the modal node) is not
+    // "already showing" — it would make every later ct/show-support
+    // return shown:false for the session. Drop it and rebuild.
+    if (supportModal && !supportModal.isConnected) supportModal = null;
     if (supportModal) return false; // already showing
     const wrap = document.createElement('div');
     wrap.id = 'ct-support-modal';
@@ -2040,6 +2374,7 @@
   const stageOrder = ['capture', 'detect', 'blocks', 'ocr', 'mask', 'inpaint', 'translate', 'render', 'diaglog'];
   let currentRunId = null;
   let latestRunId = null;   // run the service worker last started for this tab
+  let latestRunPageUrl = null; // page identity (origin+path) the current run started on — renders for it must not paint after an SPA navigation
   let debugPanelSuppressed = false; // user hid the panel with X; auto-show stays off until a new run or a pill tap
 
   // FIX3: content-script-held keep-alive Port. FIX2's self-connect Port
@@ -2101,7 +2436,19 @@
   }
 
   function ensureOverlay() {
-    if (overlay) return;
+    if (overlay) {
+      // SPA DOM wipe: re-append the latched overlay (panel, tabs and
+      // stage payloads survive) instead of styling a detached node.
+      // If the panel itself was removed from inside a still-connected
+      // overlay, the latch is half-dead — drop it and rebuild below.
+      if (debugPanel && !debugPanel.isConnected && overlay.isConnected) {
+        try { overlay.remove(); } catch {}
+        overlay = null; debugPanel = null; debugBody = null; debugStatus = null; dbgBtn = null;
+      } else {
+        if (!overlay.isConnected) document.documentElement.appendChild(overlay);
+        return;
+      }
+    }
     overlay = document.createElement('div');
     overlay.id = 'ct-overlay';
     // Debug UI floats over the page WITHOUT dimming it: the backdrop is
@@ -2385,7 +2732,7 @@
       return false;
     }
     if (msg.type === 'ct/get-image-pixels-by-uid') {
-      imagePixelsByUid(msg.uid).then(
+      imagePixelsByUid(msg.uid, msg.srcUrl).then(
         r => sendResponse({ ok: true, ...r }),
         e => sendResponse({ ok: false, error: String((e && e.message) || e) })
       );
@@ -2536,6 +2883,17 @@
       // from any older run (a page the user already left) are ignored — they
       // must never touch this page's DOM.
       latestRunId = msg.runId;
+      // Remember which page this run belongs to, as origin+path
+      // (pageIdentity — query/hash changes are the same page, same
+      // convention as the ctPage marker). Prefer the worker's pageUrl
+      // (the page the run actually started on) over the location when
+      // this message arrived. An SPA navigation inside the same run
+      // reuses elements/uids for the next page; the render handler
+      // compares against this and refuses to plaster the previous
+      // page's translation onto it.
+      latestRunPageUrl = (typeof msg.pageUrl === 'string' && msg.pageUrl)
+        ? pageIdentity(msg.pageUrl)
+        : pageIdentity(location.href);
       openTabKeepAlive(msg.runId); // FIX3: tab-held keep-alive for this run.
       // Clear stale original-image markers from a previous run (SPA
       // navigation can leave them behind; a new run must not resolve
@@ -2562,7 +2920,7 @@
           // the element, so its original belongs to the old page). A
           // marker with no stored page (older version) keeps the old
           // data-URL rule.
-          if ((im.dataset.ctPage && im.dataset.ctPage !== location.href.split('#')[0]) || !/^data:/i.test(cur)) {
+          if ((im.dataset.ctPage && pageIdentity(im.dataset.ctPage) !== pageIdentity(location.href)) || !/^data:/i.test(cur)) {
             delete im.dataset.ctOriginal;
             delete im.dataset.ctPage;
           }
@@ -2597,6 +2955,25 @@
       // A render from a run that is no longer current (user changed page and
       // a new run started, or this run was cancelled) must never touch the page.
       if (msg.runId !== latestRunId) { sendResponse({ ok: false, error: 'stale run' }); return false; }
+      // Same run, different page: the user SPA-navigated while this run
+      // was in flight and the reader reused the <img>/uid for the next
+      // page. runId alone cannot tell — compare the page the run
+      // started on (msg.pageUrl when the worker sends it, else the
+      // run-started record) with the page now. Mismatch: log + skip,
+      // never paint the previous page's translation onto this one.
+      const runPageUrl = (typeof msg.pageUrl === 'string' && msg.pageUrl)
+        ? pageIdentity(msg.pageUrl) : latestRunPageUrl;
+      // Origin+path compare: a query-only change (tracking params,
+      // reader state) during the run is the same page and must not
+      // refuse the render (re-audit 2026-12-14 M6).
+      const renderPageChanged = () => !!(runPageUrl && pageIdentity(location.href) !== runPageUrl);
+      if (renderPageChanged()) {
+        const diag = 'Render skipped: page changed since the run started (' + runPageUrl +
+          ' -> ' + location.href.split('#')[0] + '), translation not painted onto the new page.';
+        try { console.warn('[ct] ' + diag); } catch {}
+        sendResponse({ ok: false, error: 'page changed since run started', diag });
+        return false;
+      }
       (async () => {
         try {
           if (currentRunId !== msg.runId) debugPanelSuppressed = false;
@@ -2680,10 +3057,20 @@
             // then miss an element that is right there in the DOM.
             invalidateImageCache();
             replaced = false;
+            lastRenderIdentityDiag = '';
             let replacedEl = null;
-            if (msg.uid) replacedEl = replaceImageByUid(msg.uid, dataUrl, msg.srcUrl);
-            if (!replacedEl && msg.srcUrl) replacedEl = replaceImageBySrc(msg.srcUrl, dataUrl);
-            if (!replacedEl && !msg.uid && !msg.srcUrl) replacedEl = replaceMainImage(dataUrl);
+            // Re-check the page right before painting: the compose
+            // awaits above are long enough for an SPA navigation, and
+            // the entry check cannot see it. On mismatch replacedEl
+            // stays null and the miss path below reports it.
+            const pageChangedMidRender = renderPageChanged();
+            if (pageChangedMidRender) {
+              try { console.warn('[ct] Render skipped: page changed during compose (' + runPageUrl + ' -> ' + location.href.split('#')[0] + ').'); } catch {}
+            } else {
+              if (msg.uid) replacedEl = replaceImageByUid(msg.uid, dataUrl, msg.srcUrl);
+              if (!replacedEl && msg.srcUrl) replacedEl = replaceImageBySrc(msg.srcUrl, dataUrl);
+              if (!replacedEl && !msg.uid && !msg.srcUrl) replacedEl = replaceMainImage(dataUrl);
+            }
             replaced = !!replacedEl;
             // 2.4.10: verify the visible main picture actually shows the
             // translation. On a page change the put-back above can succeed
@@ -2694,7 +3081,10 @@
             // the main picture (auto path: no uid/srcUrl, or the uid names
             // the main picture); a multi-pic render for another picture
             // must not touch it.
-            if (mode === 'replace') {
+            // Skipped entirely when the page changed mid-render: the
+            // uid match below would otherwise paint the old page's
+            // translation onto the reused element.
+            if (mode === 'replace' && !pageChangedMidRender) {
               try {
                 // Fresh scan before the verify step, same reason as above.
                 invalidateImageCache();
@@ -2753,9 +3143,18 @@
             }
             if (replaced) {
               if (overlay) overlay.style.display = 'none';
+              // Landed via the src fallback after a uid identity miss:
+              // success, but the diag still rides the reply so the
+              // recycled element is named in the worker log.
+              if (lastRenderIdentityDiag) renderMissDiag = lastRenderIdentityDiag;
             } else {
               showPillError(pillMsg('pill_err_page_changed'));
               renderMissDiag = buildRenderMissDiag(msg);
+              if (lastRenderIdentityDiag) renderMissDiag += ' ' + lastRenderIdentityDiag;
+              if (pageChangedMidRender) {
+                renderMissDiag += ' Page changed during render (' + runPageUrl + ' -> ' +
+                  location.href.split('#')[0] + '); translation deliberately not painted.';
+              }
             }
           } else {
             showPillError(pillMsg('pill_err_render_mode'));

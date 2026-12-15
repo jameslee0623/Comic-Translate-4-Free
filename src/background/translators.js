@@ -1,6 +1,7 @@
 // Translation backends. translateBlocks(blocks, settings) -> aligned [string].
 // Empty source texts map to empty translations. Throws with a human message.
 import { LANGS, TARGET_LANGS, updateSettingsField } from '../shared/settings.js';
+import { chineseVariantCounts } from '../shared/lang-detect.js';
 
 // Plain sleep primitive: waits for wall-clock time to pass. No event,
 // callback or promise can replace it — elapsed time is the thing being
@@ -237,30 +238,167 @@ function parseRetryDelaySeconds(v) {
 // of this switch (see translateBlocks).
 const dropUntranslated = (settings) => settings?.backendFailover !== false;
 
-// Source-language guard, shared by Gemini and LM Studio (audit 3b item 14).
+// Source-language guard, shared by Gemini, LM Studio and Google
+// (audit 3b item 14; widened 2026-12-14, whole-extension audit M1/M2).
 // Returns { bad, why, badCount, kanjiOnly } or null when the output is clean.
-// An empty translation for a non-empty source counts as bad. When the
-// target is Japanese, identity against a non-Japanese source counts as bad
-// instead of skipping the guard entirely. Kanji-only output that differs
-// from the source cannot be told apart from a real Chinese translation,
-// so it is accepted but noted (kanjiOnly) for the diagnostic log.
+// An empty translation for a non-empty source counts as bad. Wrong-script
+// evidence is judged per entry where one entry alone proves it: kana for a
+// non-Japanese target, hangul with no target script, and Chinese output
+// with positive wrong-variant evidence: at least two distinctive
+// characters of the other variant, outnumbering the target variant's
+// (Simplified for a Traditional target or the reverse). A single
+// distinctive character never condemns — retained names/signage and
+// characters valid in both variants （只 in 只有我一個人） are not proof
+// (re-audit 2026-12-14 H1). Variant evidence is ALSO summed over the
+// batch (re-audit round 3 M1): ten short Simplified bubbles at one
+// distinctive character each slip the per-entry margin, but in
+// aggregate they are proof — total wrong-variant distinctive >= 2 and
+// more than the target variant's total condemns. Correct Traditional
+// containing 只 still passes: 只 is counted in neither list.
+// Script ABSENCE is judged per batch: a model that ignored the prompt
+// answers the page in English, while one Latin name/SFX bubble among
+// Chinese translations is legitimate. Latin SENTENCE prose — two or
+// more Latin words with at least one all-lowercase word, no target
+// script in the entry — is the evidence; all-caps signage (TOKYO
+// STATION), Capitalized names (John Smith) and single tokens (OK,
+// BANG) are retained labels, not prose (round 3 M2: this no longer
+// depends on the source script, so an English source page answered in
+// English for a Chinese/Japanese target condemns too). Prose condemns
+// when prose entries are at least half of the lettered entries AND
+// target-script text is a minority of the lettered characters (round
+// 3 M3: one retained CJK name no longer shields a page of English,
+// and one prose bubble among Chinese translations still passes). A
+// batch with no Latin at all is bad for an English target, except a
+// short retained CJK name among symbols (re-audit M8). Identity
+// counts as bad only on positive wrong-script/wrong-variant evidence:
+// a symbol/number/Latin-token bubble (……, 100, OK) whose correct
+// translation is itself must not burn a second chance or a failover,
+// Chinese already in the target variant may stay identical, and a
+// kanji-only bubble with no distinctive characters （山田） is compatible
+// with either Chinese variant (re-audit M9).
+// Kanji-only output that differs from the source and carries no
+// distinctive variant characters cannot be told apart from a real
+// Chinese translation, so it is accepted but noted (kanjiOnly).
 function checkSourceLanguageOutput(out, texts, targetLang) {
   let bad = -1, why = '', badCount = 0, kanjiOnly = false;
   const kanaRe = /[\u3040-\u309F\u30A0-\u30FF]/;
-  const japaneseRe = /[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]/;
+  const hangulRe = /[\uAC00-\uD7A3]/;
+  const cjkRe = /[\u4E00-\u9FFF]/;
+  const latinRe = /[A-Za-z\u00C0-\u024F]/;
+  const latinWords = (s) => s.match(/[A-Za-z\u00C0-\u024F]+(?:'[A-Za-z]+)?/g) || [];
+  const isZh = targetLang === 'zh-TW' || targetLang === 'zh-CN';
+  const entries = [];
+  const markBad = (i, reason) => { badCount++; if (bad < 0) { bad = i; why = reason; } };
   (out || []).forEach((t, i) => {
     const s = (t || '').trim();
     const src = (texts[i] || '').trim();
     if (!src) return;
-    if (!s) { badCount++; if (bad < 0) { bad = i; why = 'empty translation for a non-empty source'; } return; }
-    if (targetLang === 'ja') {
-      if (s === src && !japaneseRe.test(src)) { badCount++; if (bad < 0) { bad = i; why = 'identical to a non-Japanese source'; } }
-      return;
+    entries.push({ i, s, src });
+    if (!s) { markBad(i, 'empty translation for a non-empty source'); return; }
+    if (targetLang !== 'ja' && kanaRe.test(s)) { markBad(i, 'still contains Japanese kana'); return; }
+    if (isZh) {
+      const { simp, trad } = chineseVariantCounts(s);
+      // Positive evidence with margin: >=2 wrong-variant distinctive
+      // characters AND more of them than target-variant ones. One
+      // character (or a tie) is not proof — see header.
+      if (targetLang === 'zh-TW' && simp >= 2 && simp > trad) { markBad(i, 'in Simplified Chinese, not Traditional'); return; }
+      if (targetLang === 'zh-CN' && trad >= 2 && trad > simp) { markBad(i, 'in Traditional Chinese, not Simplified'); return; }
     }
-    if (kanaRe.test(s)) { badCount++; if (bad < 0) { bad = i; why = 'still contains Japanese kana'; } return; }
-    if (src && s === src) { badCount++; if (bad < 0) { bad = i; why = 'identical to the source text'; } return; }
-    if (/[\u4E00-\u9FFF]/.test(s) && !kanaRe.test(s) && kanaRe.test(src)) kanjiOnly = true;
+    // Hangul with none of the target script: Korean output for a
+    // Chinese/Japanese/English target. (Mixed into target-script text it
+    // can be a retained Korean name, so presence alone does not fail.)
+    if ((isZh || targetLang === 'ja' || targetLang === 'en') && hangulRe.test(s) &&
+        !cjkRe.test(s) && !kanaRe.test(s) && !latinRe.test(s)) {
+      markBad(i, 'in Korean, not the target language'); return;
+    }
+    if (s === src) {
+      let identityBad;
+      if (targetLang === 'ja') identityBad = latinRe.test(src);
+      else if (targetLang === 'zh-TW' || targetLang === 'zh-CN') {
+        // Bad only on positive wrong-variant evidence (same bar as the
+        // variant check above). No distinctive characters （山田） or a
+        // target-variant majority means the identical text is already
+        // compatible with the target — not untranslated (re-audit M9).
+        const { simp, trad } = chineseVariantCounts(src);
+        identityBad = hangulRe.test(src) ||
+          (targetLang === 'zh-TW' ? (simp >= 2 && simp > trad) : (trad >= 2 && trad > simp));
+      }
+      else identityBad = kanaRe.test(src) || cjkRe.test(src) || hangulRe.test(src);
+      if (identityBad) { markBad(i, 'identical to the source text'); return; }
+    }
+    if (cjkRe.test(s) && !kanaRe.test(s) && kanaRe.test(src)) {
+      const { simp, trad } = chineseVariantCounts(s);
+      if (!simp && !trad) kanjiOnly = true;
+    }
   });
+  // Batch checks (see header): only when no per-entry failure already
+  // condemned the batch.
+  if (bad < 0 && isZh) {
+    // Batch-summed variant evidence (round 3 M1).
+    let simpTotal = 0, tradTotal = 0, firstWrong = -1, wrongEntries = 0;
+    for (const e of entries) {
+      const { simp, trad } = chineseVariantCounts(e.s);
+      simpTotal += simp; tradTotal += trad;
+      const wrong = targetLang === 'zh-TW' ? simp : trad;
+      if (wrong) { wrongEntries++; if (firstWrong < 0) firstWrong = e.i; }
+    }
+    const wrongTotal = targetLang === 'zh-TW' ? simpTotal : tradTotal;
+    const rightTotal = targetLang === 'zh-TW' ? tradTotal : simpTotal;
+    if (wrongTotal >= 2 && wrongTotal > rightTotal) {
+      bad = firstWrong;
+      why = targetLang === 'zh-TW'
+        ? 'in Simplified Chinese, not Traditional'
+        : 'in Traditional Chinese, not Simplified';
+      badCount = wrongEntries;
+    }
+  }
+  if (bad < 0) {
+    const lettered = entries.filter(e => e.s &&
+      (latinRe.test(e.s) || cjkRe.test(e.s) || kanaRe.test(e.s) || hangulRe.test(e.s)));
+    if (isZh || targetLang === 'ja') {
+      // Latin sentence prose (round 3 M2/M3): >= 2 Latin words, at
+      // least one all-lowercase word of 2+ letters, and no target
+      // script in the entry. All-caps signage and Capitalized names
+      // are retained labels, not prose.
+      const isProse = (s) => {
+        if (cjkRe.test(s) || kanaRe.test(s)) return false;
+        const words = latinWords(s);
+        return words.length >= 2 &&
+          words.some(w => w.length >= 2 && w === w.toLowerCase());
+      };
+      const proseEntries = lettered.filter(e => isProse(e.s));
+      if (proseEntries.length && proseEntries.length * 2 >= lettered.length) {
+        // Target-script share of the lettered characters: CJK (plus
+        // kana for a Japanese target) against all Latin/CJK/kana/
+        // hangul letters in the batch.
+        let targetChars = 0, letteredChars = 0;
+        for (const e of lettered) {
+          targetChars += (e.s.match(targetLang === 'ja'
+            ? /[\u4E00-\u9FFF\u3040-\u309F\u30A0-\u30FF]/g
+            : /[\u4E00-\u9FFF]/g) || []).length;
+          letteredChars += (e.s.match(/[A-Za-z\u00C0-\u024F\u4E00-\u9FFF\u3040-\u309F\u30A0-\u30FF\uAC00-\uD7A3]/g) || []).length;
+        }
+        if (targetChars * 2 < letteredChars) {
+          bad = proseEntries[0].i;
+          why = 'in Latin-script text, not the target language';
+          badCount = proseEntries.length;
+        }
+      }
+    } else if (targetLang === 'en') {
+      const hasLatin = lettered.some(e => latinRe.test(e.s));
+      // A short retained CJK name among symbols is not wrong-language
+      // prose: condemn only when the CJK output is prose-sized (4+
+      // CJK/hangul characters across the batch — a name is 2-3, a
+      // sentence is not). Whole-page Chinese dialogue still condemns.
+      const cjkChars = lettered.reduce((n, e) =>
+        n + (e.s.match(/[\u4E00-\u9FFF\uAC00-\uD7A3]/g) || []).length, 0);
+      const cjkEntry = lettered.find(e => cjkRe.test(e.s) || hangulRe.test(e.s));
+      if (lettered.length && !hasLatin && cjkEntry && cjkChars >= 4) {
+        bad = cjkEntry.i; why = 'not in English (no Latin text)';
+        badCount = lettered.length;
+      }
+    }
+  }
   if (bad < 0 && !kanjiOnly) return null;
   return { bad, why, badCount, kanjiOnly };
 }
@@ -268,7 +406,7 @@ function applySourceLanguageGuard(out, texts, settings, backend) {
   const hit = checkSourceLanguageOutput(out, texts, settings.targetLang);
   if (!hit) return out;
   if (hit.kanjiOnly && hit.bad < 0) {
-    tlog(`  ${backend === 'gemini' ? 'Gemini' : backend === 'lmstudio' ? 'LM Studio' : backend} returned kanji-only text — cannot tell if it is translated, kept as-is.`);
+    tlog(`  ${backend === 'gemini' ? 'Gemini' : backend === 'lmstudio' ? 'LM Studio' : backend === 'google' ? 'Google' : backend} returned kanji-only text — cannot tell if it is translated, kept as-is.`);
     return out;
   }
   // Switch OFF (James, 2026-11-26): guard off — log the would-be failure
@@ -461,7 +599,7 @@ function langName(code) {
   return hit ? hit[1] : code;
 }
 
-async function googleFree(texts, src, dst, signal, deadlineAt) {
+async function googleFree(texts, src, dst, signal, deadlineAt, settings) {
   // One request per text, in order. Reverted 2026-11-26 (James): the
   // 2.3.62 multi-q batch does not work live — gtx returns 1 segment for
   // a multi-q request, so the batch always fell back to per-text and the
@@ -469,7 +607,14 @@ async function googleFree(texts, src, dst, signal, deadlineAt) {
   // path now. Sequential, not pooled: each googleOne carries its own
   // retry loop, and a pool would only add abort-sharing complexity.
   if (!texts.length) return [];
-  return googlePerText(texts, src, dst, signal, deadlineAt);
+  const out = await googlePerText(texts, src, dst, signal, deadlineAt);
+  // Same source-language guard as Gemini/LM Studio (2026-12-14 audit M2):
+  // Google is the default backend and the universal failover, yet its
+  // results were never checked — an identity echo (source misdetected,
+  // text returned unchanged) or wrong-language output rendered and was
+  // cached as a translation. The Debug "Drop untranslated text" switch
+  // governs this exactly as on the other backends.
+  return applySourceLanguageGuard(out, texts, settings || { targetLang: dst }, 'google');
 }
 
 // Build the gtx URL for one text. This is exactly the URL googleOne used
@@ -488,8 +633,8 @@ function googleUrl(t, src, dst) {
 function gtxSegmentText(seg) {
   if (!seg) return '';
   if (typeof seg === 'string') return seg;
-  if (Array.isArray(seg[0])) return seg.map(s => (s && s[0]) || '').join('');
-  return (seg[0] || '');
+  if (Array.isArray(seg[0])) return seg.map(s => (s && typeof s[0] === 'string' ? s[0] : '')).join('');
+  return typeof seg[0] === 'string' ? seg[0] : '';
 }
 
 // Parse a gtx reply for one text: data[0] holds the sentence segments,
@@ -503,7 +648,26 @@ function parseGtxTranslation(data) {
   // An empty data[0] is an empty reply, not a translation — never return
   // '' for a non-empty source.
   if (!Array.isArray(data[0]) || data[0].length === 0) throw new Error('google translate: empty reply');
-  return data[0].map(gtxSegmentText).join('');
+  // A segment whose source text is non-empty but whose translation is
+  // null/missing/non-string (2026-12-14 audit M2: [[null,"source",...]])
+  // is a broken reply, not an empty bubble: accepting it rendered ''
+  // (or a silently truncated partial translation when other segments
+  // were present) and the page cache stored it. Throw so the caller
+  // fails over. Segments for whitespace-only source carry no text and
+  // may legitimately translate to ''.
+  for (const seg of data[0]) {
+    const subs = Array.isArray(seg) && Array.isArray(seg[0]) ? seg : [seg];
+    for (const sub of subs) {
+      const subSrc = Array.isArray(sub) && typeof sub[1] === 'string' ? sub[1] : '';
+      const subDst = Array.isArray(sub) ? sub[0] : sub;
+      if (subSrc.trim() && (typeof subDst !== 'string' || !subDst.trim())) {
+        throw new Error('google translate: empty segment in reply');
+      }
+    }
+  }
+  const joined = data[0].map(gtxSegmentText).join('');
+  if (!joined.trim()) throw new Error('google translate: empty reply');
+  return joined;
 }
 
 // One gtx GET with the full retry machinery: `parse` turns the JSON body
@@ -769,7 +933,29 @@ function geminiNormalizeTranslations(list, expected) {
     throw new Error('Gemini returned ' + list.length + ' translation(s) for ' + expected +
       ' source line(s) — refusing to pair them, because shifted entries would paint the wrong text into the wrong bubble.');
   }
-  return list.map(v => (v === null || v === undefined ? '' : String(v)));
+  return normalizeTranslationEntries(list, 'Gemini');
+}
+
+// Entries must be strings (2026-12-14 audit M3). A model answering with
+// an array of objects ([{"text":"…"}, …], a common LLM shape), nested
+// arrays, numbers or booleans used to String() into "[object Object]" /
+// "123" / "true", pass every check, render into bubbles and cache. A
+// non-string entry is a bad reply: reject the batch. The error carries
+// the guard-failure marker so Gemini earns its one second chance with a
+// correction note and LM Studio fails over, exactly like untranslated
+// output. null/undefined stay '' — the source-language guard then treats
+// the entry as an empty translation on the same path.
+function normalizeTranslationEntries(list, label) {
+  return list.map((v) => {
+    if (typeof v === 'string') return v;
+    if (v === null || v === undefined) return '';
+    const err = new Error(label + ' returned a non-string translation entry (' +
+      (Array.isArray(v) ? 'array' : typeof v) + ') — refusing to render it.');
+    err.guardFailure = true;
+    err.guardWhy = 'non-string entry in the reply array';
+    err.guardBadCount = list.filter(x => x !== null && x !== undefined && typeof x !== 'string').length;
+    throw err;
+  });
 }
 
 // Minimum remaining budget (ms) worth spending on a Gemini second chance.
@@ -970,7 +1156,9 @@ async function gemini(texts, settings, signal, deadlineAt, promptOverride = null
     const meta = JSON.parse(bodyText).usageMetadata;
     if (meta) tlog(`  Gemini used ${meta.promptTokenCount ?? '?'} prompt + ${meta.candidatesTokenCount ?? '?'} output tokens.`);
   } catch {}
-  const out = parseGeminiBody(bodyText, texts.length);
+  // Parse inside the guard try below: a non-string entry rejection
+  // carries the guard-failure marker (normalizeTranslationEntries) and
+  // must earn the same second chance as untranslated output.
   // 2.3.28: Gemini sometimes ignores the prompt and echoes the source
   // language (James, 2026-11-23: Japanese out when the target is
   // Traditional Chinese). A "translation" that is still Japanese is a
@@ -987,6 +1175,7 @@ async function gemini(texts, settings, signal, deadlineAt, promptOverride = null
   // retry loop above and never reach this catch. A second guard failure
   // throws as before (guardRetried=true blocks a third try).
   try {
+    const out = parseGeminiBody(bodyText, texts.length);
     return applySourceLanguageGuard(out, texts, settings, 'gemini');
   } catch (e) {
     // Second chance follows the Debug "Drop untranslated text" switch
@@ -1008,20 +1197,45 @@ async function gemini(texts, settings, signal, deadlineAt, promptOverride = null
 
 
 // Probe helper (Settings connection checks): one 10s-timed request, retried
-// once on 429/5xx after ~1.5s. An AbortError is a timeout, not "server
-// down" — it throws a distinct timed-out error the caller surfaces.
+// once on 429/5xx after ~1.5s. Returns { resp, bodyText } with the body
+// already read inside the same 10s bound. An AbortError is a timeout, not
+// "server down" — it throws a distinct timed-out error the caller surfaces.
 async function probeRequest(makeRequest) {
   let lastErr = null;
   for (let attempt = 0; attempt <= 1; attempt++) {
     if (attempt > 0) await sleep(1500);
     const ctrl = new AbortController();
+    const deadlineAt = Date.now() + 10000;
     const timer = setTimeout(() => { try { ctrl.abort(); } catch {} }, 10000);
     try {
       const resp = await makeRequest(ctrl.signal);
-      if (resp.ok || attempt === 1) return resp;
-      if (resp.status === 429 || resp.status >= 500) { lastErr = new Error('HTTP ' + resp.status); continue; }
-      return resp;
+      if (!resp.ok && attempt === 0 && (resp.status === 429 || resp.status >= 500)) {
+        lastErr = new Error('HTTP ' + resp.status);
+        continue;
+      }
+      // Read the body INSIDE the 10s bound (2026-12-14 audit M4): the
+      // timer used to clear when the headers arrived and the caller's
+      // resp.text() then hung unbounded on a trickling body, leaving
+      // Settings stuck on "checking…". A body that outlives the bound
+      // is the same probe timeout as a hung request. A plain read error
+      // stays best-effort '' as before.
+      let bodyText;
+      try {
+        bodyText = await readBodyBudgeted(resp, deadlineAt);
+      } catch (e) {
+        if (e && e.bodyTimedOut) {
+          try { ctrl.abort(); } catch {}
+          const t = new Error('timed out after 10s — server is slow or stuck');
+          t.probeTimeout = true;
+          throw t;
+        }
+        bodyText = '';
+      }
+      return { resp, bodyText };
     } catch (e) {
+      // A body-read timeout already carries the probe-timeout shape;
+      // surface it at once instead of retrying into a second 10s wait.
+      if (e && e.probeTimeout) throw e;
       if (e && e.name === 'AbortError') {
         const t = new Error('timed out after 10s — server is slow or stuck');
         t.probeTimeout = true;
@@ -1062,7 +1276,7 @@ export async function checkGemini(settings) {
     // 10s timeout (probeRequest): fetch() has no built-in timeout, so a
     // timer + AbortController is the only bound. 10s is an app-chosen UX
     // bound (a one-word probe should answer in ~1s), not a server SLA.
-    const resp = await probeRequest((signal) => fetch(GEMINI_API_URL, {
+    const { resp, bodyText } = await probeRequest((signal) => fetch(GEMINI_API_URL, {
       method: 'POST',
       signal,
       headers: {
@@ -1074,7 +1288,6 @@ export async function checkGemini(settings) {
         generationConfig: { temperature: 0 },
       }),
     }));
-    const bodyText = await resp.text().catch(() => '');
     if (!resp.ok) {
       const parsed = parseErrorBody(bodyText);
       if (resp.status === 429) {
@@ -1137,6 +1350,25 @@ function lmStudioEndpoints(settings) {
 // is gone (unloaded/swapped in LM Studio), the caller rediscovers once and
 // retries. Prefers the native v1 shape (key + loaded_instances), falls back
 // to older {id, state} shapes.
+// Read an LM Studio response body inside the call deadline
+// (2026-12-14 audit M4). lmStudioFetch's timer only covers until the
+// headers arrive, so a server that then trickles/hangs the body used to
+// stall the translate past its deadline until the caller's 60s backstop
+// killed the run — no failover. Race the read against the same absolute
+// deadline the fetch used (readBodyBudgeted, as Google/Gemini do) and
+// surface a body timeout as the LM Studio timeout it is, so failover
+// treats it like any other LM Studio stall. emptyOnError keeps the old
+// best-effort '' for error/garbled bodies; a timeout always throws.
+async function lmReadBody(resp, deadlineAt, emptyOnError = false) {
+  try {
+    return await readBodyBudgeted(resp, deadlineAt);
+  } catch (e) {
+    if (e && e.bodyTimedOut) throw new Error('LM Studio: translate timed out');
+    if (emptyOnError) return '';
+    throw e;
+  }
+}
+
 async function lmStudioDiscoverModel(ep, headers, signal, deadlineAt) {
   await ensureLmStudioHostAccess(ep.models);
   let resp;
@@ -1149,7 +1381,7 @@ async function lmStudioDiscoverModel(ep, headers, signal, deadlineAt) {
   if (!resp.ok) throw new Error(`LM Studio: HTTP ${resp.status} from ${ep.models}`);
   // A garbled (non-JSON) models reply is not "no model loaded" — the
   // server answered, but its reply cannot be read.
-  const modelsText = await resp.text().catch(() => '');
+  const modelsText = await lmReadBody(resp, deadlineAt, true);
   let data;
   try { data = JSON.parse(modelsText); } catch {
     throw new Error('LM Studio: models reply was not JSON (server answered, but garbled)');
@@ -1230,7 +1462,7 @@ async function lmStudio(texts, settings, signal, deadlineMs) {
   // Read as text, not res.json(): the reply is not reliably JSON, an error
   // status carries the real reason in its body, and json() consumes the stream
   // even when the parse then throws.
-  let bodyText = await resp.text().catch(() => '');
+  let bodyText = await lmReadBody(resp, deadlineAt, true);
   if (!resp.ok && resp.status === 404) {
     // One-shot rediscover, like the v1 flavour: the model may have been
     // swapped/unloaded since the id was remembered. Retry once, then fail.
@@ -1241,7 +1473,7 @@ async function lmStudio(texts, settings, signal, deadlineMs) {
         headers,
         body: JSON.stringify(body),
       }, signal, 'chat', deadlineAt);
-      bodyText = await resp.text().catch(() => '');
+      bodyText = await lmReadBody(resp, deadlineAt, true);
     } catch (e) {
       if (e && e.cancelled) throw e;
       throw new Error('LM Studio: cannot reach ' + ep.chat + ' (' + ep.label + ') — is the server running? (' + String(e).slice(0, 100) + ')');
@@ -1272,7 +1504,7 @@ async function lmStudioV1(texts, settings, ep, headers, signal, deadlineAt) {
     }
   };
   const fail = async (resp) => {
-    const t = await resp.text().catch(() => '');
+    const t = await lmReadBody(resp, deadlineAt, true);
     throw new Error(lmHttpError(resp.status, t));
   };
   const n = texts.length;
@@ -1280,14 +1512,14 @@ async function lmStudioV1(texts, settings, ep, headers, signal, deadlineAt) {
   if (!modelId) {
     const resp = await post(await lmStudioDiscoverModel(ep, headers, signal, deadlineAt));
     if (!resp.ok) await fail(resp);
-    return applySourceLanguageGuard(parseLmStudioBody(await resp.text(), n), texts, settings, 'LM Studio');
+    return applySourceLanguageGuard(parseLmStudioBody(await lmReadBody(resp, deadlineAt), n), texts, settings, 'LM Studio');
   }
   let resp = await post(modelId);
   if (!resp.ok) {
     resp = await post(await lmStudioDiscoverModel(ep, headers, signal, deadlineAt));
     if (!resp.ok) await fail(resp);
   }
-  return applySourceLanguageGuard(parseLmStudioBody(await resp.text(), n), texts, settings, 'LM Studio');
+  return applySourceLanguageGuard(parseLmStudioBody(await lmReadBody(resp, deadlineAt), n), texts, settings, 'LM Studio');
 }
 
 // --- LM Studio reply parsing (ported from lensLocalEngine.js in the author's own
@@ -1417,7 +1649,7 @@ function lmNormalizeTranslations(data, expected) {
     throw new Error('LM Studio returned ' + list.length + ' translation(s) for ' + expected +
       ' source line(s) — refusing to pair them, because shifted entries would paint the wrong text into the wrong bubble.');
   }
-  return list.map(v => (v === null || v === undefined ? '' : String(v)));
+  return normalizeTranslationEntries(list, 'LM Studio');
 }
 
 function parseLmStudioBody(bodyText, expected) {
@@ -1491,19 +1723,18 @@ export async function checkLmStudio(settings) {
   catch (e) {
     return { ok: false, error: e && e.message ? e.message : String(e), needsHostGrant: !!(e && e.needsHostGrant), hostPattern: e && e.hostPattern };
   }
-  let resp;
+  let resp, bodyText;
   try {
     // 10s timeout (probeRequest): the old plain fetch hung forever if
     // the server accepted the connection but never responded, leaving
     // the Settings button stuck on "checking…". 10s is an app-chosen
     // UX bound (a local-server probe should answer in well under a
     // second), not a server SLA.
-    resp = await probeRequest((signal) => fetch(ep.models, { signal }));
+    ({ resp, bodyText } = await probeRequest((signal) => fetch(ep.models, { signal })));
   } catch (e) {
     if (e && e.probeTimeout) return { ok: false, error: e.message };
     return { ok: false, error: 'cannot reach ' + ep.models + ' (' + ep.label + ') — start the LM Studio server first' };
   }
-  const bodyText = await resp.text().catch(() => '');
   if (!resp.ok) {
     if (resp.status === 429) {
       const secs = probeRateLimitSeconds(resp, bodyText);
@@ -1540,7 +1771,7 @@ export async function checkLmStudio(settings) {
 async function localLlm(texts, settings, signal, deadlineAt) {
   // WebLLM runtime removed from the bundle (was 6.6 MB). A stale stored
   // 'local-llm' pref falls back to Google instead of hard-failing.
-  return googleFree(texts, settings.sourceLang, settings.targetLang, signal, deadlineAt);
+  return googleFree(texts, settings.sourceLang, settings.targetLang, signal, deadlineAt, settings);
 }
 
 export async function translateBlocks(blocks, settings, onProgress, signal, deadlineMs = 30000, isUserCancelled) {
@@ -1587,7 +1818,7 @@ export async function translateBlocks(blocks, settings, onProgress, signal, dead
     if (b === 'gemini') return await gemini(texts, settings, sig, deadlineAt);
     if (b === 'lmstudio') return await lmStudio(texts, settings, sig, attemptDeadlineMs ?? deadlineMs);
     if (b === 'local-llm') return await localLlm(texts, settings, sig, deadlineAt);
-    return await googleFree(texts, settings.sourceLang, settings.targetLang, sig, deadlineAt);
+    return await googleFree(texts, settings.sourceLang, settings.targetLang, sig, deadlineAt, settings);
   };
   const primaryLmCap = backend === 'lmstudio' ? Math.min(deadlineMs, 15000) : undefined;
   // Google primary deadline (Tier 1 item 18, 2.4.36): the OVERALL run
