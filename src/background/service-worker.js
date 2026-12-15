@@ -22,7 +22,7 @@ import {
   pageCacheGet, pageCachePut,
   pageCacheStats, clearPageCache,
 } from '../shared/page-cache.js';
-import { baseDomain, displayHost, hostOf, isSiteAllowed, imageHostOrigins, originAccessPatterns } from '../shared/site-access.js';
+import { baseDomain, displayHost, hostOf, isSiteAllowed, isPublicSuffix, imageHostOrigins, originAccessPatterns } from '../shared/site-access.js';
 import { urlShape, applyPattern, patternNumber, observeRules, observeLinkRules, observePicLinkRules, activeRuleFor, activeLinkTexts, activePicLinkRule, noteLearnResult } from '../shared/next-page-learn.js';
 
 // Skip-inpaint is a Debug setting now (settings.bypassInpaint), not a
@@ -577,7 +577,56 @@ function hostAccessError(host) {
 // API just means the old behavior. Always unregister-then-register, so
 // a removed site or a toggled allow-all cannot leave a stale script.
 const AUTO_START_SCRIPT_ID = 'ct-auto-start';
-async function syncAutoStartRegistrations() {
+// Match patterns for one whitelisted host, validated before they reach
+// registerContentScripts / contextMenus: that API validates the WHOLE
+// matches array as one call, so one invalid pattern (a subdomain
+// wildcard over an IP literal or a public suffix, an unbracketed IPv6
+// host, a malformed entry typed in Settings) rejects the entire
+// registration and the auto-start script ends up on NO page — the
+// previously working registration is already unregistered by then.
+// Same guards as imageHostOrigins (site-access.js): no wildcard for IP
+// literals or public suffixes, IPv6 bracketed. Returns [] for an entry
+// that cannot form a valid pattern at all; the caller logs the skip.
+function hostMatchPatterns(host) {
+  let h = String(host || '').trim().toLowerCase();
+  if (!h) return [];
+  // IPv6 literal (bracketed or not): exact host only, bracketed.
+  const bare6 = h.startsWith('[') && h.endsWith(']') ? h.slice(1, -1) : h;
+  if ((bare6.match(/:/g) || []).length >= 2) {
+    return /^[0-9a-f:.]+$/.test(bare6) ? [`*://[${bare6}]/*`] : [];
+  }
+  h = h.replace(/\.$/, ''); // a trailing dot is the same host
+  // IPv4 literal: exact host only — subdomains of an IP cannot exist,
+  // and `*://*.192.168.1.5/*` is not a valid pattern.
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) {
+    return h.split('.').every(o => Number(o) <= 255) ? [`*://${h}/*`] : [];
+  }
+  // Hostname: dot-separated labels of letters/digits/hyphens, no label
+  // starting or ending with a hyphen. Anything else (spaces, slashes,
+  // a scheme or port typed into Settings, a wildcard) cannot form a
+  // match pattern and is skipped instead of poisoning the whole call.
+  if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/.test(h)) return [];
+  // A bare public suffix (co.uk, github.io) or a single label
+  // (localhost) gets the exact host only: a wildcard over a public
+  // suffix would cover every site under it and exceeds any grant the
+  // options page would request, so the whole registration would fail.
+  if (!h.includes('.') || isPublicSuffix(h)) return [`*://${h}/*`];
+  return [`*://${h}/*`, `*://*.${h}/*`];
+}
+// Serialized: concurrent syncs (worker wake + settings change + grant
+// handler) used to interleave read/unregister/register, so a sync that
+// read the OLD settings could unregister the newer registration and
+// put the stale matches back — a removed site kept the script, or a
+// newly allowed site had none, until some later sync happened to run.
+// Each sync now queues behind the previous one and re-reads settings
+// when it actually runs, so the last sync always wins with fresh data.
+let syncAutoStartChain = Promise.resolve();
+function syncAutoStartRegistrations() {
+  const run = syncAutoStartChain.then(() => syncAutoStartRegistrationsInner());
+  syncAutoStartChain = run.catch(() => {});
+  return run;
+}
+async function syncAutoStartRegistrationsInner() {
   try {
     const sc = chrome.scripting;
     if (!sc || typeof sc.registerContentScripts !== 'function') return;
@@ -590,13 +639,24 @@ async function syncAutoStartRegistrations() {
     } else {
       for (const host of (settings.siteWhitelist || [])) {
         if (!host) continue;
+        const patterns = hostMatchPatterns(host);
+        if (!patterns.length) {
+          // One bad entry must not kill registration for every site:
+          // skip it, name it once, register the rest.
+          diagPushOnce('Content-script registration: skipped invalid site entry "' + String(host).slice(0, 60) + '" — it cannot form a match pattern').catch(() => {});
+          continue;
+        }
         let ok = false;
-        try { ok = await chrome.permissions.contains({ origins: [`*://${host}/*`] }); } catch {}
-        if (ok) matches.push(`*://${host}/*`, `*://*.${host}/*`);
+        try { ok = await chrome.permissions.contains({ origins: [patterns[0]] }); } catch {}
+        if (ok) matches.push(...patterns);
       }
     }
+    // Duplicate patterns (the same host listed twice, a parent and its
+    // subdomain) carry no meaning and may reject the whole call on
+    // some browsers — register each pattern once.
+    const uniqueMatches = [...new Set(matches)];
     try { await sc.unregisterContentScripts({ ids: [AUTO_START_SCRIPT_ID] }); } catch {}
-    if (!matches.length) {
+    if (!uniqueMatches.length) {
       // 2.4.48: sites are configured but no host grant backs them —
       // the auto-start script is then on NO page and every content
       // trigger is dead, with no trace (the 2.4.47 log's shape).
@@ -616,7 +676,7 @@ async function syncAutoStartRegistrations() {
     try {
       await sc.registerContentScripts([{
         id: AUTO_START_SCRIPT_ID,
-        matches,
+        matches: uniqueMatches,
         js: ['src/content/content.js'],
         // document_end, not document_idle: the auto-start must fire as soon
         // as the DOM is parsed, not after the browser goes idle (on an
@@ -1374,18 +1434,42 @@ async function loadPipelineImagePixels(tabId, info, settings, tabUrl, opts = {})
       // canvas-ready event.
       const p = await Promise.race([
         chrome.tabs.sendMessage(tabId,
-          info.uid ? { type: 'ct/get-image-pixels-by-uid', uid: info.uid } : { type: 'ct/get-image-pixels', srcUrl: info.src }),
+          // srcUrl rides along with the uid so the page can verify the
+          // element still shows THIS picture before reading its pixels:
+          // an SPA reader can recycle the <img> for a different picture
+          // between inventory and capture, and uid alone would then
+          // capture the wrong picture under this picture's name.
+          info.uid ? { type: 'ct/get-image-pixels-by-uid', uid: info.uid, srcUrl: info.src } : { type: 'ct/get-image-pixels', srcUrl: info.src }),
         new Promise((_, rej) => setTimeout(() => rej(new Error('page canvas timed out after ' + CAPTURE_CANVAS_TIMEOUT_MS + 'ms')), CAPTURE_CANVAS_TIMEOUT_MS)),
       ]);
       if (p && p.ok && typeof p.dataUrl === 'string') {
-        const { rgba, w, h } = await dataUrlToRGBA(p.dataUrl);
-        // A blank (all-black) capture fed to the detector yields 2 bogus
-        // full-page boxes, so validate the pixels before accepting them.
-        if (meanBrightness(rgba) >= 0.004) {
-          attempts.push({ tier: 'page-canvas', ms: Math.round(performance.now() - a0), ok: true });
-          return { rgba, w, h, mode: 'replace', tier: 'page-canvas', attempts };
+        // Identity check on the reply: when the page reports which
+        // picture it actually read (src / original marker), it must be
+        // the picture the inventory named. A mismatch means the
+        // element was recycled — fall through to the download tiers,
+        // which fetch by URL and cannot read the wrong element.
+        const readSrc = (typeof p.src === 'string' && p.src) || (typeof p.original === 'string' && p.original) || '';
+        if (readSrc && info.src && readSrc !== info.src) {
+          failures.push('page canvas element now shows a different picture (identity check)');
+          diagPush('  Page canvas skipped: the picture element was reused for a different picture; downloading by URL instead.');
+        } else {
+          const { rgba, w, h } = await dataUrlToRGBA(p.dataUrl);
+          // Same decoded-size sanity the download tiers get: canvas
+          // pixels wildly unlike the size the page reported mean the
+          // element no longer shows the inventoried picture.
+          const mismatch = decodedSizeMismatch(w, h, info);
+          if (mismatch) {
+            failures.push('page canvas: ' + mismatch);
+            diagPush('  ' + mismatch + ' (page canvas).');
+          // A blank (all-black) capture fed to the detector yields 2 bogus
+          // full-page boxes, so validate the pixels before accepting them.
+          } else if (meanBrightness(rgba) >= 0.004) {
+            attempts.push({ tier: 'page-canvas', ms: Math.round(performance.now() - a0), ok: true });
+            return { rgba, w, h, mode: 'replace', tier: 'page-canvas', attempts };
+          } else {
+            failures.push('page canvas returned blank pixels');
+          }
         }
-        failures.push('page canvas returned blank pixels');
       } else {
         failures.push('page canvas: ' + String((p && p.error) || 'no pixels').slice(0, 100));
       }
@@ -1835,10 +1919,14 @@ function queueRecordOp(op) {
   recordQueue = p.catch(() => {});
   return p;
 }
-// extra carries auto-resume info at run start ({ resumes, url }); later
-// stage updates preserve it from the previous record so it is not lost.
-// resumes = how many times this run has already been auto-resumed (loop
-// guard); url = the tab's address at run start (same-page check).
+// extra carries auto-resume info at run start ({ resumes, url, auto,
+// pageUrl }); later stage updates preserve it from the previous record
+// so it is not lost. resumes = how many times this run has already been
+// auto-resumed (loop guard); url = the tab's address at run start
+// (same-page check); auto = auto-translate run or manual (orphan
+// recovery resumes with the same flag — a resumed manual run must never
+// count quota, a resumed auto run still does); pageUrl = the live page
+// address the run started on, when the trigger knew it (render guard).
 async function persistRunRecord(runId, tabId, stage, extra) {
   return queueRecordOp(async () => {
     try {
@@ -1850,6 +1938,8 @@ async function persistRunRecord(runId, tabId, stage, extra) {
         updatedAt: Date.now(),
         resumes: (extra && extra.resumes != null) ? extra.resumes : ((prev && prev.resumes) || 0),
         url: (extra && extra.url) || (prev && prev.url) || '',
+        auto: (extra && extra.auto != null) ? !!extra.auto : (prev && prev.auto != null ? !!prev.auto : undefined),
+        pageUrl: (extra && extra.pageUrl) || (prev && prev.pageUrl) || '',
       };
       await chrome.storage.local.set({ [ACTIVE_RUNS_KEY]: all });
       persistedStageByRun.set(runId, stage);
@@ -2062,20 +2152,32 @@ async function isIncognitoTab(tabId) {
 // extra.srcUrl names the exact <img> by URL; extra.uid names it by uid.
 // The render tries uid first, then srcUrl — the uid is a DOM attribute
 // lost if the site swaps the <img> between inventory and render, but the
-// src survives the swap. The no-uid/no-src auto path replaces the
-// detected main image.
+// src survives the swap. Identity: srcUrl rides along so the page can
+// verify the uid element still shows THIS picture before painting (an
+// SPA reader can recycle the element for a different picture during a
+// long run); on mismatch it must re-find by src, preferring the visible
+// copy, or refuse — painting by uid alone put one picture's translation
+// over another and overwrote its original marker. The no-uid/no-src
+// auto path replaces the detected main image.
 async function sendRender(tabId, runId, mode, imageDataUrl, w, h, blocks, timings, debug, extra = {}) {
   // DIAGNOSTIC (temporary): delivery is the decisive step — log the
   // attempt, any send failure, and the reply, so the log shows whether
   // the run finished inpaint and failed only at delivery.
   let renderRes;
   try {
+    // pageUrl: the page this run started on (runs entry, stamped by
+    // runPipeline from the trigger's live URL) — the page compares it
+    // with its current location and refuses to paint after an SPA
+    // navigation. Absent when the trigger had no live URL; the page
+    // then falls back to its RUN_STARTED record.
+    const pageUrl = extra.pageUrl || runs.get(runId)?.pageUrl || '';
     renderRes = await withTimeout(chrome.tabs.sendMessage(tabId, {
       type: MSG.RENDER, runId, mode,
       imageDataUrl, width: w, height: h,
       blocks, timings, debug,
       ...(extra.srcUrl ? { srcUrl: extra.srcUrl } : {}),
       ...(extra.uid ? { uid: extra.uid } : {}),
+      ...(pageUrl ? { pageUrl } : {}),
     }), DATA_TIMEOUT_MS, 'render');
   } catch (e) {
     diagPush('Could not send the finished picture to the page: ' + String((e && e.message) || e).slice(0, 120));
@@ -2093,6 +2195,11 @@ async function sendRender(tabId, runId, mode, imageDataUrl, w, h, blocks, timing
     if (renderRes.diag) diagPush(String(renderRes.diag).slice(0, 800));
     throw new Error('render failed: could not find the page image to replace');
   }
+  // A render that landed via a fallback (uid element reused for another
+  // picture, re-found by src) is a success, but not a silent one: the
+  // page's diag names the path, so a pasted log shows the identity
+  // check fired instead of leaving "done, screen unchanged" unexplained.
+  if (renderRes.diag) diagPush(String(renderRes.diag).slice(0, 800));
   return renderRes;
 }
 
@@ -2104,7 +2211,7 @@ async function sendRender(tabId, runId, mode, imageDataUrl, w, h, blocks, timing
 // skipping detect/OCR/inpaint entirely. Stores the Tier-2 entry for next time.
 // uid names the <img> for the multi-pic render; onProgress maps the stage
 // onto this image's slice of the run (defaults to the whole run).
-async function renderFromTier1(tabId, runId, tier1Entry, tier2Key, settings, timings, srcUrl, rgba, w, h, mode, tier, uid, onProgress) {
+async function renderFromTier1(tabId, runId, tier1Entry, tier1Key, settings, timings, srcUrl, rgba, w, h, mode, tier, uid, onProgress) {
   checkCancelled(runId);
   const progress = onProgress || ((stage, frac, extra) => setProgress(runId, stage, frac, extra || {}));
   progress('translate', 0.5);
@@ -2161,10 +2268,15 @@ async function renderFromTier1(tabId, runId, tier1Entry, tier2Key, settings, tim
       // 2.3.6: never store an all-empty tier-2 entry — it would count
       // as a hit (an empty array is truthy) and re-render the original.
       if (Array.isArray(translated) && translated.some(t => typeof t === 'string' && t.trim())) {
-        await pageCachePut(tier2Key, {
+        // Key by the backend that REALLY produced the text (blocks carry
+        // backendUsed from translateBlocks), like writePageCache: keying
+        // by the selected backend cached failover output under it, to be
+        // served as its work after recovery (2026-12-14 audit M13).
+        const actualBackend = blocks.find(b => b && b.backendUsed)?.backendUsed;
+        await pageCachePut(buildCacheKeyTier2(tier1Key, settings, actualBackend), {
           translations: translated,
           targetLang: settings.targetLang,
-          backend: settings.translationBackend,
+          backend: actualBackend || settings.translationBackend,
         });
       }
     }
@@ -2226,6 +2338,51 @@ const modelDownloadInflight = new Map(); // fileId -> { startedAt, lastProgressA
 // attempt; their handlers are gone with the old lifetime, so nothing
 // compares against them.
 let modelDownloadAttemptSeq = 0;
+// Attempts whose host call is still unsettled in THIS worker lifetime
+// (fileId -> { attempt, startedAt }). downloadFileToIdb waits out a
+// 429/5xx INSIDE the call — 3 to 5 minutes per wait, up to two waits
+// (3 attempts), broadcasting no progress and recording no error — so
+// every 3-min stall/stale branch used to read a healthy rate-limit
+// wait as a dead download, delete the in-flight mark, and start a
+// SECOND concurrent downloadFileToIdb for the same file. The two
+// writers race the same chunk keys; their interleaved deletes can
+// manufacture SHA-256 mismatches, and two in one call classify
+// permanent — a healthy file earned a persisted 24h give-up.
+// While the attempt is unsettled AND its silence is within what the
+// in-function waits can explain, it is provably alive: no branch may
+// delete its mark or restart it. The silence bound is derived from
+// downloadFileToIdb's own constants (model-specs.js), worst-case
+// continuous silence with zero bytes ever arriving (so no progress
+// broadcast refreshes lastProgressAt):
+//   attempt 1: Range fetch hangs to just under the 60s inactivity
+//     abort, answers 200 (Range ignored, partial discarded), second
+//     fetch hangs ~60s, answers 429, wait capped at 5 min
+//     (DOWNLOAD_MAX_RETRY_WAIT_MS)              = 60+60+300 = 420s
+//   attempt 2: fetch hangs ~60s, 429, wait 5 min = 60+300   = 360s
+//   attempt 3: fetch hangs 60s, inactivity abort throws      =  60s
+//   total                                                    = 840s
+// (Network back-offs, 10s/20s, replace a wait in their attempt, never
+// add to it; a resume progress broadcast at an attempt start only
+// shortens the silence.) Plus one 60s heartbeat window of slack for
+// the local IDB work between attempts (chunk scans/deletes, existing-
+// file hash verify) and timer granularity: 900s. The clock is
+// refreshed when the ML_DOWNLOAD host call begins (triggerModelDownload),
+// so ensureMlHost's 60s start budget is not counted against this bound.
+// The old 12-min bound
+// counted only the two waits plus one inactivity period, so it
+// expired mid-wait on exactly this stack and the duplicate-download
+// race reopened. Silence past the bound with the call still unsettled
+// means a wedged host, and the stall branches own it again (the
+// 15-min callMl timeout settles it either way). After a worker
+// restart this map is empty and the persisted mark's freshness gates
+// restarts, as before.
+const modelDownloadLiveAttempts = new Map(); // fileId -> { attempt, startedAt }
+function modelDownloadAttemptLive(fileId) {
+  const live = modelDownloadLiveAttempts.get(fileId);
+  if (!live) return false;
+  const lastActive = Math.max(live.startedAt || 0, modelDownloadLastActive(modelDownloadInflight.get(fileId)));
+  return Date.now() - lastActive <= MODEL_DL_MAX_SILENCE_MS;
+}
 // TODO: 15 min overall cap / 3 min stall have no measured basis in the
 // code — no download-time data for slow connections is recorded anywhere.
 // If a legitimately slow download ever hits the 15-min cap, the number to
@@ -2234,6 +2391,9 @@ let modelDownloadAttemptSeq = 0;
 // live byte progress (ct/model-progress broadcasts), not chunk flushes.
 const MODEL_DOWNLOAD_WAIT_MS = 15 * 60 * 1000; // overall cap for one run's wait
 const MODEL_DOWNLOAD_STALL_MS = 3 * 60 * 1000; // no progress for this long = dead download, restart it
+// Live-attempt silence bound (see modelDownloadLiveAttempts): worst-case
+// in-function silence 420+360+60s, plus 60s local-work slack = 900s.
+const MODEL_DL_MAX_SILENCE_MS = ((2 * 60 + 5 * 60) + (60 + 5 * 60) + 60 + 60) * 1000;
 // 2.4.38 M3: re-persist a live download's mark at most this often (the
 // progress broadcast fires on every read — persisting each one would
 // hammer storage). 60s leaves 2 min of slack inside the 3-min stall
@@ -2728,6 +2888,11 @@ function triggerModelDownload(fileId) {
   // a download that dies later still gets retried (2.3.2).
   ensureModelWatchdog();
   if (modelDownloadInflight.has(fileId)) return null;
+  // Per-file concurrency guard at the single entry point: an attempt
+  // whose host call has not settled is still downloading (or waiting
+  // out a rate limit inside the call) even if its mark was cleared —
+  // starting another would write the same chunk keys concurrently.
+  if (modelDownloadAttemptLive(fileId)) return null;
   // 2.4.41 M3-F1: a new attempt starts — a later error for it is genuine
   // again, so the completed marker from any earlier attempt goes. (A
   // per-file retry and a delete + re-download both come through here.)
@@ -2735,9 +2900,26 @@ function triggerModelDownload(fileId) {
   // 2.4.41 M3-F1b: stamp this attempt's identity on the mark (see above).
   const attempt = ++modelDownloadAttemptSeq;
   modelDownloadInflight.set(fileId, { startedAt: Date.now(), attempt });
+  modelDownloadLiveAttempts.set(fileId, { attempt, startedAt: Date.now() });
   persistModelDownloadInflight();
   const p = ensureMlHost().then(
-    () => callMl({ type: MSG.ML_DOWNLOAD, fileId }),
+    () => {
+      // Silence clock starts when the host call actually begins, not
+      // at trigger: ensureMlHost can burn its full 60s start budget
+      // before ML_DOWNLOAD is even sent, and counting that against
+      // MODEL_DL_MAX_SILENCE_MS ate the whole local-work slack —
+      // worst stack (840s in-function silence + 60s ensure + local
+      // pre-attempt work) expired the bound while attempt 3 was
+      // still unsettled and reopened the duplicate-download race.
+      // Refreshed here, the bound covers only downloadFileToIdb's
+      // own silence (840s) plus its 60s local-work slack. During
+      // ensure the trigger stamp stands: ensure settles within its
+      // 60s budget, far inside the bound, so no branch can expire
+      // the attempt while the host is still starting.
+      const live = modelDownloadLiveAttempts.get(fileId);
+      if (live && live.attempt === attempt) live.startedAt = Date.now();
+      return callMl({ type: MSG.ML_DOWNLOAD, fileId });
+    },
     (e) => {
       // 2.4.41 M3-F1b: only clear the mark when it is still this
       // attempt's — a late host-start failure from a superseded attempt
@@ -2751,6 +2933,7 @@ function triggerModelDownload(fileId) {
     },
   );
   p.then(() => {
+    if ((modelDownloadLiveAttempts.get(fileId) || {}).attempt === attempt) modelDownloadLiveAttempts.delete(fileId);
     // 2.4.41 M3-F2: only the live attempt clears the mark/maps. A zombie
     // success used to delete a newer attempt's mark, byte progress and
     // error unconditionally; the mark is what the stall branches read,
@@ -2775,6 +2958,7 @@ function triggerModelDownload(fileId) {
     // error from the still-running attempt is not recorded for it.
     modelDownloadCompleted.add(fileId);
   }, (e) => {
+    if ((modelDownloadLiveAttempts.get(fileId) || {}).attempt === attempt) modelDownloadLiveAttempts.delete(fileId);
     // 2.3.4: a hard failure (the worker replied with an error) means the
     // download is really dead — clear the mark at once so the next run
     // start or watchdog tick restarts it immediately. The old code only
@@ -2906,7 +3090,12 @@ async function downloadAllMissingModels(source, groupIds, includeDistil) {
       // Fresh mark = a live (or just-started) download — never duplicate
       // it. A stale mark = a dead attempt — clear it so the trigger fires.
       // Freshness is last activity (2.4.38 M3), not the start: a download
-      // progressing past 3 min is live, not dead.
+      // progressing past 3 min is live, not dead. An attempt whose host
+      // call is still unsettled is live however old its last byte is —
+      // it may be waiting out a 429/5xx inside the call (see
+      // modelDownloadLiveAttempts), and clearing its mark here is what
+      // started the duplicate concurrent download.
+      if (modelDownloadAttemptLive(f.id)) continue;
       if (Date.now() - modelDownloadLastActive(inflight) <= MODEL_DOWNLOAD_STALL_MS) continue;
       modelDownloadInflight.delete(f.id);
       persistModelDownloadInflight();
@@ -3015,6 +3204,10 @@ async function waitForModels(runId, includeDistil) {
       // same way as an unstarted re-trigger (permanent gives up, 429/5xx
       // backs off, network gives up after one restart).
       if (f.started && !modelDownloadInflight.has(f.id)) {
+        // Mark gone but the attempt's host call is still unsettled
+        // (waiting out a rate limit inside the call): it is alive, and
+        // restarting would duplicate it. Wait for it to settle.
+        if (modelDownloadAttemptLive(f.id)) continue;
         if (modelDownloadErrors.has(f.id)) {
           const decision = modelRestartDecision(f.id, restartCounts, gaveUp);
           if (decision === 'gaveup') throw new Error(modelWaitGiveUpMessage(f.id, gaveUp));
@@ -3028,6 +3221,7 @@ async function waitForModels(runId, includeDistil) {
       if (f.started) continue;
       const inflight = modelDownloadInflight.get(f.id);
       if (!inflight) {
+        if (modelDownloadAttemptLive(f.id)) continue;
         // A file with a recorded hard failure is a re-trigger, not a first
         // attempt: a 404 used to re-trigger every second until the 15-min
         // cap. Gate it — permanent gives up at once, 429/5xx backs off.
@@ -3038,7 +3232,10 @@ async function waitForModels(runId, includeDistil) {
         }
         triggerModelDownload(f.id); continue;
       }
-      if (Date.now() - modelDownloadLastActive(inflight) > MODEL_DOWNLOAD_STALL_MS) {
+      // A live attempt with no bytes yet may be waiting out a 429/5xx
+      // inside the call — its silence is the wait, not death. Only a
+      // settled attempt's stale mark means the trigger died.
+      if (!modelDownloadAttemptLive(f.id) && Date.now() - modelDownloadLastActive(inflight) > MODEL_DOWNLOAD_STALL_MS) {
         const decision = modelRestartDecision(f.id, restartCounts, gaveUp);
         if (decision === 'gaveup') throw new Error(modelWaitGiveUpMessage(f.id, gaveUp));
         if (decision === 'backoff') continue;
@@ -3075,6 +3272,12 @@ async function waitForModels(runId, includeDistil) {
       // 3 min. Only the files that are actually stalled are restarted —
       // a slow file that is still progressing is left alone.
       for (const f of stalled) {
+        // Bytes stopped but the attempt is still unsettled: it is
+        // waiting out a 429/5xx inside the call (3-5 min, no progress
+        // broadcast). Restarting now duplicates the download; the
+        // stall decision waits until the call settles. The progress
+        // stamp stays, so a settled-then-silent file restarts at once.
+        if (modelDownloadAttemptLive(f.id)) continue;
         const decision = modelRestartDecision(f.id, restartCounts, gaveUp);
         if (decision === 'gaveup') throw new Error(modelWaitGiveUpMessage(f.id, gaveUp));
         if (decision === 'backoff') continue; // keep perFileProgress: restart promptly once the back-off expires
@@ -3116,13 +3319,26 @@ async function waitForModels(runId, includeDistil) {
 // — it is not retried every minute forever.
 const MODEL_WATCHDOG_ALARM = 'ct-model-watchdog';
 const modelWatchdogProgress = new Map(); // fileId -> { loaded, at }
+let ensureModelWatchdogPending = null;
 function ensureModelWatchdog() {
-  try {
-    if (typeof chrome !== 'undefined' && chrome.alarms) {
-      const p = chrome.alarms.create(MODEL_WATCHDOG_ALARM, { periodInMinutes: 1 });
-      if (p && p.catch) p.catch(() => {});
-    }
-  } catch {}
+  // Create only when missing: alarms.create with an existing name
+  // replaces the alarm and restarts its period, and this runs at every
+  // worker load and every download trigger — on Vivaldi Android, where
+  // the worker restarts constantly, the 1-min tick was postponed
+  // forever, the exact failure the watchdog exists to catch (same fix
+  // as the 2.4.48 auto-watch alarm). Concurrent ensures share one
+  // check, so two racing callers cannot both create.
+  if (ensureModelWatchdogPending) return ensureModelWatchdogPending;
+  ensureModelWatchdogPending = (async () => {
+    try {
+      if (typeof chrome === 'undefined' || !chrome.alarms) return;
+      const existing = (typeof chrome.alarms.get === 'function')
+        ? await chrome.alarms.get(MODEL_WATCHDOG_ALARM).catch(() => null)
+        : null;
+      if (!existing) await chrome.alarms.create(MODEL_WATCHDOG_ALARM, { periodInMinutes: 1 });
+    } catch {}
+  })().finally(() => { ensureModelWatchdogPending = null; });
+  return ensureModelWatchdogPending;
 }
 function clearModelWatchdog() {
   try {
@@ -3169,6 +3385,7 @@ async function modelWatchdogTick() {
     if (!f.started) {
       const inflight = modelDownloadInflight.get(f.id);
       if (!inflight) {
+        if (modelDownloadAttemptLive(f.id)) continue; // alive, waiting out a rate limit inside the call
         // A file with a recorded hard failure is a re-trigger, not a
         // first attempt — gate it the same way as the stall branch.
         if (modelDownloadErrors.has(f.id)) {
@@ -3179,7 +3396,7 @@ async function modelWatchdogTick() {
         }
         triggerModelDownload(f.id); continue;
       }
-      if (Date.now() - modelDownloadLastActive(inflight) > MODEL_DOWNLOAD_STALL_MS) {
+      if (!modelDownloadAttemptLive(f.id) && Date.now() - modelDownloadLastActive(inflight) > MODEL_DOWNLOAD_STALL_MS) {
         if (modelDownloadGaveUp.has(f.id)) continue;
         const decision = modelRestartDecision(f.id, modelWatchdogRestarts, modelDownloadGaveUp);
         if (decision === 'gaveup') { diagPush('Model download gave up (' + f.id + '): ' + ((modelDownloadGaveUp.get(f.id) || {}).reason || 'too many restarts')); continue; }
@@ -3194,6 +3411,7 @@ async function modelWatchdogTick() {
     // background restart) — restart it at once, no 3-minute wait. The
     // stall window below only applies to files that ARE in flight.
     if (!modelDownloadInflight.has(f.id)) {
+      if (modelDownloadAttemptLive(f.id)) continue; // alive, waiting out a rate limit inside the call
       if (modelDownloadGaveUp.has(f.id)) continue;
       if (modelDownloadErrors.has(f.id)) {
         const decision = modelRestartDecision(f.id, modelWatchdogRestarts, modelDownloadGaveUp);
@@ -3228,6 +3446,9 @@ async function modelWatchdogTick() {
       if (prev && loaded > prev.loaded && !(lastErr && lastErr.error && isPermanentModelDownloadError(lastErr.error))) modelWatchdogRestarts.delete(f.id);
       modelWatchdogProgress.set(f.id, { loaded, at: Date.now() });
     } else if (Date.now() - prev.at > MODEL_DOWNLOAD_STALL_MS) {
+      // Bytes stopped but the attempt is unsettled: waiting out a
+      // 429/5xx inside the call, not dead. Restarting duplicates it.
+      if (modelDownloadAttemptLive(f.id)) continue;
       if (modelDownloadGaveUp.has(f.id)) continue;
       const decision = modelRestartDecision(f.id, modelWatchdogRestarts, modelDownloadGaveUp);
       if (decision === 'gaveup') { diagPush('Model download gave up (' + f.id + '): ' + ((modelDownloadGaveUp.get(f.id) || {}).reason || 'too many restarts')); continue; }
@@ -3242,6 +3463,16 @@ async function modelWatchdogTick() {
   // (via modelRestartDecision) — persist them so a background restart
   // does not forget a give-up and retry a dead file from scratch.
   persistModelDownloadGaveUp();
+  // Nothing downloadable remains — every missing file is gave-up. The
+  // alarm used to tick every minute forever in that state, waking the
+  // worker and scanning IndexedDB for files it would only skip. Clear
+  // it; the next download trigger (run, Settings, install) re-arms it
+  // via ensureModelWatchdog, and a give-up that expires is retried
+  // from those entry points, not by a perpetual wake.
+  if (state.missing.every(f => modelDownloadGaveUp.has(f.id))) {
+    modelWatchdogProgress.clear();
+    clearModelWatchdog();
+  }
 }
 
 // 2.3.4: the watchdog alarm must exist from background load, not only
@@ -3312,7 +3543,7 @@ async function maybeShowSupportPopupAtLimit(tabId) {
 // Shared page-cache lookup (normal runs + pre-translation): Tier 1 first,
 // then Tier 2; legacy v1 as fallback. Same shapes the callers already use:
 // a full hit returns the entry (blocks with translations), a Tier-1-only
-// hit returns {tier1Only, entry, tier2Key}, a legacy hit returns the entry,
+// hit returns {tier1Only, entry, tier1Key}, a legacy hit returns the entry,
 // a miss returns null. `tier` is only for the diag lines.
 async function lookupPageCache(rgba, w, h, settings, tabId, tier) {
   try {
@@ -3354,7 +3585,11 @@ async function lookupPageCache(rgba, w, h, settings, tabId, tier) {
       // to a full miss so the pipeline re-detects instead of
       // re-rendering the original forever.
       if (hasBlocks) {
-        return { tier1Only: true, entry: tier1Entry, tier2Key };
+        // tier1Key, not the lookup's tier2Key: the Tier-2 write after
+        // translating must key by the backend that REALLY produced the
+        // text (failover), so the writer recomputes the Tier-2 key from
+        // tier1Key + blocks' backendUsed (see renderFromTier1).
+        return { tier1Only: true, entry: tier1Entry, tier1Key };
       }
       // Poisoned entry (a transient failure saved as "no text") — worth
       // one line, so a picture that keeps re-running the full pipeline
@@ -3407,11 +3642,16 @@ async function writePageCache(rgba, w, h, finalDataUrl, blocks, effSettings, set
     });
     const translations = blocks.map(b => b.translation || '');
     if (!translations.some(t => t.trim())) return;
-    const t2Key = buildCacheKeyTier2(t1Key, settings);
+    // Key by the backend that REALLY produced the text (blocks carry
+    // backendUsed from translateBlocks): failover output cached under
+    // the selected backend would be served as its work after recovery
+    // (2026-12-14 audit M13).
+    const actualBackend = blocks.find(b => b && b.backendUsed)?.backendUsed;
+    const t2Key = buildCacheKeyTier2(t1Key, settings, actualBackend);
     await pageCachePut(t2Key, {
       translations,
       targetLang: settings.targetLang,
-      backend: settings.translationBackend,
+      backend: actualBackend || settings.translationBackend,
     });
     // No legacy v1 write: the v1 backfill duplicated the image a third
     // time and counted as a second image in stats (its key shape differs
@@ -3436,6 +3676,50 @@ async function writePageCache(rgba, w, h, finalDataUrl, blocks, effSettings, set
 // instead, by URL.
 let pretranslateJob = null; // {url, runId, done} | null
 const pretranslateDoneUrls = new Set(); // session: URLs already pre-translated
+// Soft-failure backoff: a next page that keeps failing soft (403, no
+// picture, not exactly one, all-empty translations) used to re-fetch
+// and re-translate on EVERY run-finish trigger — page fetch + picture
+// download each time, and Gemini quota burn on the all-empty Tier-1
+// path. Record consecutive soft failures per next-page URL and skip
+// re-triggering until the backoff expires; a success resets the count.
+// In-memory, same scope as pretranslateDoneUrls: a worker restart
+// clears it and allows one retry, which is wanted after an update,
+// and persisting it would block a site that fixed itself with no
+// user-visible way to clear the block. A backend/language settings
+// change clears it too (maybeClearPretranslateBackoff, wired in
+// storage.onChanged): fixing the backend or key must retry the next
+// page on the next trigger, not after the backoff or a restart.
+// Schedule reuses the page-fetch skip magnitudes: first retry after
+// the 5-min transient window, doubling per consecutive failure, capped
+// at the 30-min dead-host window — bounded rate, never a permanent ban.
+const pretranslateSoftFails = new Map(); // nextUrl -> { fails, retryAt }
+function pretranslateSoftFailBackoffMs(fails) {
+  return Math.min(PAGE_FETCH_DEAD_SHORT_MS * (2 ** Math.max(0, fails - 1)), PAGE_FETCH_DEAD_MS);
+}
+function notePretranslateSoftFail(nextUrl) {
+  const prev = pretranslateSoftFails.get(nextUrl);
+  const fails = (prev ? prev.fails : 0) + 1;
+  const backoffMs = pretranslateSoftFailBackoffMs(fails);
+  pretranslateSoftFails.set(nextUrl, { fails, retryAt: Date.now() + backoffMs });
+  while (pretranslateSoftFails.size > 20) pretranslateSoftFails.delete(pretranslateSoftFails.keys().next().value);
+  diagPush('Pre-translate: soft failure ' + fails + ' for ' + nextUrl.slice(0, 80) + ' — not retrying for ' + Math.round(backoffMs / 60000) + ' min.');
+}
+// Settings keys whose change can fix a soft failure (backend, its
+// credentials/endpoint, failover, languages). Unrelated saves (popup
+// toggles, Pro validation writes) must not clear the backoff, or the
+// retry storm the backoff exists to stop comes back through them.
+const PRETRANSLATE_BACKOFF_RESET_KEYS = [
+  'translationBackend', 'backendFailover', 'geminiApiKey',
+  'lmStudioUrl', 'lmStudioKey', 'lmStudioApi', 'lmStudioModelId',
+  'localLlmModel', 'sourceLang', 'targetLang',
+];
+function maybeClearPretranslateBackoff(newValue, oldValue) {
+  const nv = newValue || {};
+  const ov = oldValue || {};
+  if (PRETRANSLATE_BACKOFF_RESET_KEYS.some(k => nv[k] !== ov[k])) {
+    pretranslateSoftFails.clear();
+  }
+}
 
 // Learned next-page rules (URL-only learning, part of pre-translate; no
 // toggle). nextPageRules: { [shape]: { pattern, count, misses } }, kept in
@@ -3599,6 +3883,22 @@ async function observeNextPageChange(tabId, oldUrl, newUrl) {
 function extractNextPageImages(html, baseUrl) {
   const out = [];
   const seen = new Set();
+  // Attribute values in HTML are entity-encoded: a signed URL written
+  // correctly as ?token=a&amp;exp=123 must be fetched as
+  // ?token=a&exp=123. Taken verbatim, the literal &amp; breaks the
+  // query and the signed URL rejects — pre-translate silently never
+  // worked on sites that emit valid HTML. One decode pass (a regex
+  // replace never rescans its own output, so &amp;amp; decodes once).
+  const decodeEntities = (s) => String(s || '').replace(/&(#x[0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos);/gi, (whole, body) => {
+    const b = body.toLowerCase();
+    if (b === 'amp') return '&';
+    if (b === 'lt') return '<';
+    if (b === 'gt') return '>';
+    if (b === 'quot') return '"';
+    if (b === 'apos') return "'";
+    const n = b.startsWith('#x') ? parseInt(b.slice(2), 16) : parseInt(b.slice(1), 10);
+    return Number.isFinite(n) && n > 0 && n <= 0x10FFFF ? String.fromCodePoint(n) : whole;
+  });
   const tagRe = /<img\b[^>]*>/gi;
   let m;
   while ((m = tagRe.exec(html)) !== null) {
@@ -3606,7 +3906,7 @@ function extractNextPageImages(html, baseUrl) {
     const attr = (name) => {
       const r = new RegExp('(?:^|\\s)' + name + '\\s*=\\s*("([^"]*)"|\'([^\']*)\'|([^\\s>]+))', 'i');
       const a = r.exec(tag);
-      return a ? (a[2] || a[3] || a[4] || '') : '';
+      return a ? decodeEntities(a[2] || a[3] || a[4] || '') : '';
     };
     let src = attr('data-src') || attr('data-original') || attr('data-lazy-src') || attr('src');
     if (!src) {
@@ -3694,12 +3994,31 @@ function startPretranslateJob(nextUrl, sourceTabId, sourceUrl, settings, learned
   persistPretranslateJob({ nextUrl, sourceUrl, sourceTabId, learnedKey: job.learnedKey, startedAt, attempts });
   job.done = (async () => {
     try {
-      await runPretranslate(job, sourceTabId, settings);
-      pretranslateDoneUrls.add(nextUrl);
-      if (pretranslateDoneUrls.size > 20) pretranslateDoneUrls.delete(pretranslateDoneUrls.values().next().value);
+      // Only a real success (translated and cached, or already cached)
+      // marks the page done. Soft failures resolve too — no picture,
+      // not exactly one, download failed, blank, no text, extension
+      // off — and marking those done blocked every retry for the rest
+      // of the worker's lifetime, so one transient 403 permanently
+      // killed pre-translate for that page.
+      const doneOk = await runPretranslate(job, sourceTabId, settings);
+      if (doneOk) {
+        pretranslateDoneUrls.add(nextUrl);
+        if (pretranslateDoneUrls.size > 20) pretranslateDoneUrls.delete(pretranslateDoneUrls.values().next().value);
+        pretranslateSoftFails.delete(nextUrl); // success resets the backoff
+      } else {
+        // Soft failure (403/no picture/all-empty/...): back off instead
+        // of re-fetching + re-translating on every later trigger.
+        notePretranslateSoftFail(nextUrl);
+      }
     } catch (e) {
       if (e && e.cancelled) diagPush('Pre-translate cancelled for ' + nextUrl);
-      else diagPush('Pre-translate skipped ' + nextUrl + ': ' + String((e && e.message) || e).slice(0, 120));
+      else {
+        diagPush('Pre-translate skipped ' + nextUrl + ': ' + String((e && e.message) || e).slice(0, 120));
+        // A thrown failure (next-page 403/404/429, fetch error) is the
+        // same retry-storm shape as a soft false — same backoff. A
+        // cancel is not a failure: the user navigated, retry stays free.
+        notePretranslateSoftFail(nextUrl);
+      }
     } finally {
       runs.delete(runId);
       keepAliveStop(runId);
@@ -3836,6 +4155,15 @@ async function pretranslateNextPage(sourceTabId, sourceUrl, settings) {
     return;
   }
   if (pretranslateDoneUrls.has(nextUrl)) return;
+  // Soft-failure backoff: this next page failed recently — do not
+  // re-fetch/re-translate it on every trigger. (The restart-resume
+  // path is not gated here: it is a bounded continuation, and its own
+  // failure records the backoff for future triggers.)
+  const softFail = pretranslateSoftFails.get(nextUrl);
+  if (softFail && Date.now() < softFail.retryAt) {
+    diagPush('Pre-translate: skipping ' + nextUrl.slice(0, 80) + ' — soft-failure backoff (' + softFail.fails + ' failure(s), retry in ' + Math.max(1, Math.round((softFail.retryAt - Date.now()) / 60000)) + ' min).');
+    return;
+  }
   // Remember the prediction so the next navigation can score it.
   if (learned) predictedNext.set(sourceTabId, { url: nextUrl, key: learned.key, sourceUrl, pattern: learned.pattern });
   startPretranslateJob(nextUrl, sourceTabId, sourceUrl, settings, learned ? learned.key : null);
@@ -3943,7 +4271,7 @@ async function runPretranslate(job, sourceTabId, settings) {
   if (!candidates.length && /\.(jpe?g|png|webp|avif|gif)(\?|#|$)/i.test(nextUrl)) {
     candidates = [{ url: nextUrl, w: 0, h: 0 }];
   }
-  if (!candidates.length) { diagPush('Pre-translate: no pictures on ' + nextUrl); return; }
+  if (!candidates.length) { diagPush('Pre-translate: no pictures on ' + nextUrl); return false; }
   // ---- resolve sizes: declared dims first; download the rest (cap 8) until
   // 2 qualify — then there is no single picture to translate, stop early.
   const minSize = settings.minImageSize || 460;
@@ -3975,9 +4303,9 @@ async function runPretranslate(job, sourceTabId, settings) {
   const target = pickSingleQualifying(withSize, minSize);
   if (!target) {
     diagPush(`Pre-translate: ${withSize.filter(x => Math.max(x.w, x.h) >= minSize).length} qualifying pictures on ${nextUrl} (need exactly 1) — skipping.`);
-    return;
+    return false;
   }
-  await pretranslateImage(job, target.url, nextUrl, sourceTabId, settings);
+  return await pretranslateImage(job, target.url, nextUrl, sourceTabId, settings);
 }
 
 // Translate one picture headlessly into the page cache: no tab, no pill,
@@ -3989,7 +4317,7 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings) 
   // Master switch: a job that started before the flip must not translate
   // this picture. (The entry gate in pretranslateNextPage re-reads fresh;
   // this is the backstop for a job already running.)
-  if (settings && settings.extensionEnabled === false) { diagPush('Extension off — skipping pre-translate.'); return; }
+  if (settings && settings.extensionEnabled === false) { diagPush('Extension off — skipping pre-translate.'); return false; }
   const pxKeys = [];
   try {
     // ---- capture: worker-fetch first, background tab on 403/blocked.
@@ -4005,18 +4333,18 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings) 
       // Skip the candidate instead.
       if (e && (e.status === 404 || e.status === 429)) {
         diagPush('Pre-translate: picture download failed, skipping (' + (e.status === 404 ? 'image link no longer exists, HTTP 404' : 'image host rate-limiting, HTTP 429') + '): ' + imageUrl.slice(0, 80));
-        return;
+        return false;
       }
       try {
         ({ rgba, w, h } = await fallbackCaptureViaTab(sourceTabId, imageUrl, true));
         diagPush('Pre-translate: download blocked, read via background tab.');
       } catch (e2) {
         diagPush('Pre-translate: picture download failed, skipping: ' + String((e2 && e2.message) || e2).slice(0, 120));
-        return;
+        return false;
       }
     }
     checkCancelled(runId);
-    if (meanBrightness(rgba) < 0.004) { diagPush('Pre-translate: blank picture, skipping.'); return; }
+    if (meanBrightness(rgba) < 0.004) { diagPush('Pre-translate: blank picture, skipping.'); return false; }
     {
       const cs = renderScale(w, h);
       if (cs < 1) {
@@ -4028,9 +4356,13 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings) 
     // ---- cache lookup: a hit means there is nothing to do.
     const cacheHit = await lookupPageCache(rgba, w, h, settings, sourceTabId, 'pretranslate');
     if (cacheHit) {
-      if (cacheHit.tier1Only) await pretranslateTier1Only(job, cacheHit.entry, cacheHit.tier2Key, settings, imageUrl);
+      // Already cached is a real done — unless the Tier-1-only path
+      // produced all-empty translations, which stored nothing usable
+      // and must stay retryable.
+      let cachedOk = true;
+      if (cacheHit.tier1Only) cachedOk = await pretranslateTier1Only(job, cacheHit.entry, cacheHit.tier1Key, settings, imageUrl);
       diagPush('Pre-translate: already cached ' + imageUrl.slice(0, 80));
-      return;
+      return cachedOk;
     }
     checkCancelled(runId);
     // ---- detection (+ tall-image slicing)
@@ -4049,7 +4381,7 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings) 
     const blocks = buildBlocks(detections, w, h, rgba, settings);
     // No text: nothing to translate or cache (writePageCache refuses
     // empty blocks), and nothing to count toward the free quota.
-    if (!blocks.length) { diagPush('Pre-translate: no text in ' + imageUrl.slice(0, 80)); return; }
+    if (!blocks.length) { diagPush('Pre-translate: no text in ' + imageUrl.slice(0, 80)); return false; }
     // ---- OCR
     const crops = [];
     for (const [i, b] of blocks.entries()) {
@@ -4167,8 +4499,14 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings) 
           } catch (e) {
             checkCancelled(runId);
             gpuDowngraded = true;
-            diagPush('Pre-translate: Inpaint fell back to WASM (GPU failed: ' + String((e && e.message) || e).slice(0, 80) + ').');
-            markGpuInpaintDead().catch(() => {});
+            if (e && e.gpuSkipped) {
+              // Worker start/import failure or queued-job skip (2026-12-14
+              // audit): not a GPU failure — never mark GPU dead for it.
+              diagPush('Pre-translate: Inpaint skipped GPU (' + String((e && e.message) || e).slice(0, 80) + '), using WASM.');
+            } else {
+              diagPush('Pre-translate: Inpaint fell back to WASM (GPU failed: ' + String((e && e.message) || e).slice(0, 80) + ').');
+              markGpuInpaintDead().catch(() => {});
+            }
             r = await callMlChecked(runId, { type: MSG.ML_INPAINT, runId, patches: wirePatches });
           }
         } else if (!directHandlers() && !gpuDowngraded && gpuInpaintAllowed()) {
@@ -4214,6 +4552,15 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings) 
     // ---- cache write (no render — the next visit renders from this entry).
     const finalDataUrl = await rgbaToDataURL(inpainted, w, h, Math.max(w, h));
     await writePageCache(rgba, w, h, finalDataUrl, blocks, effSettings, settings, sourceTabId, 'replace');
+    // All-empty translations are not a usable translation: writePageCache
+    // kept Tier-1 but stored no Tier-2, so the next visit re-translates.
+    // Charging quota for it took 1 of the free 40 for work that produced
+    // nothing, and marking the page done blocked the retry. Neither.
+    const hasTranslation = blocks.some(b => typeof b.translation === 'string' && b.translation.trim());
+    if (!hasTranslation) {
+      diagPush('Pre-translate: all translations empty, not counting quota: ' + imageUrl.slice(0, 80));
+      return false;
+    }
     diagPush('Pre-translate: done ' + imageUrl.slice(0, 80));
     // Freemium: one newly translated image against the free daily limit.
     // Pro users are not counted. Distinct images only — a re-translation
@@ -4222,13 +4569,14 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings) 
     // on, so a Pro feature is always on here, but the gate keeps the
     // rule in one place (anyProFeatureOn).
     if (!proIsActive(settings) && anyProFeatureOn(settings)) await addProUsageForImages([{ key: imageUrl, w, h }]);
+    return true;
   } finally {
     for (const k of pxKeys.splice(0)) await pixelDrop(k);
   }
 }
 
 // Tier-1 hit, Tier-2 miss: translate the OCR'd blocks only, store Tier-2.
-async function pretranslateTier1Only(job, tier1Entry, tier2Key, settings, imageUrl) {
+async function pretranslateTier1Only(job, tier1Entry, tier1Key, settings, imageUrl) {
   const runId = job.runId;
   checkCancelled(runId);
   const blocks = tier1Entry.blocks.map(b => ({ ...b }));
@@ -4277,22 +4625,36 @@ async function pretranslateTier1Only(job, tier1Entry, tier2Key, settings, imageU
     if (backstopId) clearTimeout(backstopId);
   }
   checkCancelled(runId);
+  // All-empty translations stored nothing usable (the Tier-2 put below
+  // is skipped for exactly that reason) — charging quota for them took
+  // 1 of the free 40 for no translation. Count only a real result,
+  // and report not-done so the page stays retryable.
+  const hasTranslation = Array.isArray(translated) && translated.some(t => typeof t === 'string' && t.trim());
   try {
     // 2.3.6: never store an all-empty tier-2 entry — it would count as
     // a hit (an empty array is truthy) and re-render the original.
-    if (Array.isArray(translated) && translated.some(t => typeof t === 'string' && t.trim())) {
-      await pageCachePut(tier2Key, {
+    if (hasTranslation) {
+      // Key by the backend that REALLY produced the text, like
+      // writePageCache — failover output under the selected backend's
+      // key would be served as its work after recovery (audit M13).
+      const actualBackend = blocks.find(b => b && b.backendUsed)?.backendUsed;
+      await pageCachePut(buildCacheKeyTier2(tier1Key, settings, actualBackend), {
         translations: translated,
         targetLang: settings.targetLang,
-        backend: settings.translationBackend,
+        backend: actualBackend || settings.translationBackend,
       });
     }
   } catch (e) {
     console.warn('[ct] pre-translate tier-2 cache write failed:', String((e && e.message) || e).slice(0, 120));
   }
+  if (!hasTranslation) {
+    diagPush('Pre-translate: all translations empty, not counting quota: ' + imageUrl.slice(0, 80));
+    return false;
+  }
   // Freemium: one newly translated image against the free daily limit
   // (SC-7) — same as the full pre-translate path. Distinct images only.
   if (!proIsActive(settings) && anyProFeatureOn(settings)) await addProUsageForImages([{ key: imageUrl, w: tier1Entry.width, h: tier1Entry.height }]);
+  return true;
 }
 
 async function runPipeline(tabId, opts = {}) {
@@ -4301,7 +4663,15 @@ async function runPipeline(tabId, opts = {}) {
   // AbortController for in-flight translation fetches — aborted on cancel so
   // a 50-block translate doesn't keep burning quota after the user cancelled.
   const abortController = new AbortController();
-  runs.set(runId, { cancelled: false, tabId, abortController, startedAt: Date.now(), lastProgressAt: Date.now() });
+  // Live page address the run started on, when the trigger knew it
+  // (auto trigger URL, orphan-resume original page). Sent with
+  // RUN_STARTED and every render so the page can refuse to paint this
+  // run's translation after an SPA navigation. Absent on manual paths
+  // whose only URL is the possibly-stale tab object — there the page
+  // stamps its own location when RUN_STARTED arrives, which is truth;
+  // a stale worker-side URL would refuse honest renders.
+  const runPageUrl = (typeof opts.pageUrl === 'string' && opts.pageUrl) ? opts.pageUrl : '';
+  runs.set(runId, { cancelled: false, tabId, abortController, startedAt: Date.now(), lastProgressAt: Date.now(), pageUrl: runPageUrl });
   // A foreground run just started — gray out the right-click send item
   // (it is global, so it grays out on every tab until the run ends).
   refreshContextMenuEnabled();
@@ -4312,6 +4682,11 @@ async function runPipeline(tabId, opts = {}) {
   // header; doneImgs counts the pictures translated in this run.
   let runTotal = 0, runAlreadyDone = 0;
   const doneImgs = [];
+  // Finished pictures that count toward the free daily quota (auto runs
+  // only — see countFinishedQuota below). Function scope, like doneImgs,
+  // so the catch can count a partial run's finished pictures too: a run
+  // that finished 5 pictures and then threw used to count 0.
+  const doneCountEntries = [];
   let noTextImgs = 0; // pictures that finished with no detectable text (SW-B-4)
   // 2.1.20: show the persisted bench trace at the top of this run's log,
   // so one paste shows the full bench history (trigger, start, saves)
@@ -4336,6 +4711,8 @@ async function runPipeline(tabId, opts = {}) {
   persistRunRecord(runId, tabId, 'capture', {
     resumes: opts.resume ? (opts.resumeCount || 0) + 1 : 0,
     url: runTabUrl,
+    auto: !!opts.auto,
+    pageUrl: runPageUrl,
   }); // FIX1: see helpers above.
   const timings = {};
   const pipelineT0 = performance.now(); // overall wall-clock for this run
@@ -4345,6 +4722,31 @@ async function runPipeline(tabId, opts = {}) {
   // catch below can read it: a const inside try is block-scoped to try
   // and referencing it in catch throws 'settings is not defined'.
   let settings = null;
+  // Freemium counting, one place for the success and partial-failure
+  // paths. ONLY auto-translate finished pictures count: manual
+  // translate (popup, pill, menu, grant re-run) is free and unlimited,
+  // always — that is the promise in the support modal ("Manual
+  // translate is still FREE"). The old gate counted any run while a
+  // Pro feature was on, so 40 manual pictures silently exhausted the
+  // auto quota. Pre-translate counts at its own sites. Entries are
+  // spliced out so the two paths can never double-count, and cache
+  // serves never enter the list (see the per-image loop).
+  const countFinishedQuota = async () => {
+    if (!opts.auto || !settings || !doneCountEntries.length) return;
+    if (proIsActive(settings) || !anyProFeatureOn(settings)) return;
+    // Splice only AFTER the write lands: splicing first meant a storage
+    // throw lost the count silently (the catch-path retry saw an empty
+    // list) and turned a successful run into a reported failure. On a
+    // throw the entries stay for the catch-path call to retry, the
+    // failure is logged, and the run result is untouched.
+    const entries = doneCountEntries.slice();
+    try {
+      await addProUsageForImages(entries);
+      doneCountEntries.splice(0, entries.length);
+    } catch (e) {
+      diagPush('Quota count write failed (' + entries.length + ' picture(s) not counted yet): ' + String((e && e.message) || e).slice(0, 120));
+    }
+  };
   try {
     // 2.2.12: getSettings() lives inside the try now. It used to run before
     // the try, so a throw leaked the run record (persisted above) and the
@@ -4390,7 +4792,7 @@ async function runPipeline(tabId, opts = {}) {
     // download) and the run's error were dropped, so a failing run showed
     // nothing at all. This send is best-effort: it fails silently when the
     // script is not injected yet, and the ping below still checks that.
-    try { const p = chrome.tabs.sendMessage(tabId, { type: MSG.RUN_STARTED, runId }); if (p && p.catch) p.catch(() => {}); } catch {}
+    try { const p = chrome.tabs.sendMessage(tabId, { type: MSG.RUN_STARTED, runId, ...(runPageUrl ? { pageUrl: runPageUrl } : {}) }); if (p && p.catch) p.catch(() => {}); } catch {}
     // Auto-download (2.2.2): if the models are not here yet (install
     // download still going, or it never ran), fetch them now and wait,
     // showing progress in the pill, instead of failing the run.
@@ -4512,7 +4914,7 @@ async function runPipeline(tabId, opts = {}) {
     // page this run is the current one.
     let contentScriptReady = false;
     try {
-      await withTimeout(chrome.tabs.sendMessage(tabId, { type: MSG.RUN_STARTED, runId }), MSG_TIMEOUT_MS, 'content script ping');
+      await withTimeout(chrome.tabs.sendMessage(tabId, { type: MSG.RUN_STARTED, runId, ...(runPageUrl ? { pageUrl: runPageUrl } : {}) }), MSG_TIMEOUT_MS, 'content script ping');
       contentScriptReady = true;
       // 2.4.30 (B3): the script is listening now — re-send the run's
       // current progress once, so the pill appears at once instead of
@@ -4539,7 +4941,7 @@ async function runPipeline(tabId, opts = {}) {
       // (2.1.60: the run-start marker clear now keeps markers on pictures
       // still showing a data URL, so no resume flag is needed here.)
       try {
-        await withTimeout(chrome.tabs.sendMessage(tabId, { type: MSG.RUN_STARTED, runId }), MSG_TIMEOUT_MS, 'content script ping');
+        await withTimeout(chrome.tabs.sendMessage(tabId, { type: MSG.RUN_STARTED, runId, ...(runPageUrl ? { pageUrl: runPageUrl } : {}) }), MSG_TIMEOUT_MS, 'content script ping');
         // 2.4.30 (B3): same re-send as the ping path above — the script
         // was just injected, so it missed the run's early progress.
         if (currentRun && currentRun.runId === runId) {
@@ -4912,9 +5314,12 @@ async function runPipeline(tabId, opts = {}) {
     // counts distinct images only, so a re-translation of the same URL
     // is free (see addProUsageForImages).
     const doneSrcs = [];
-    // Same finished images with their size, for the quota count — one
-    // image counts as one, whatever its height (long strips are 1:1).
-    const doneCountEntries = [];
+    // doneCountEntries (function scope, above): finished images with
+    // their size, for the quota count — one image counts as one,
+    // whatever its height (long strips are 1:1). Cache serves are
+    // excluded there: revisiting a cached page does no translation
+    // work, so it must not count again (the distinct-URL dedupe is
+    // per-day only, so a next-day revisit used to recount).
     // Per-picture failure detail for the run-end missed accounting (size,
     // host, reason) — failedImgs only carries the message string.
     const missedDetail = [];
@@ -5023,7 +5428,7 @@ async function runPipeline(tabId, opts = {}) {
         if (cacheHit.tier1Only) {
           // Translate-only path: Tier-1 gave us inpainted base + OCR blocks.
           // Translate to the new targetLang, store Tier-2, render.
-          const tier1Res = await renderFromTier1(tabId, runId, cacheHit.entry, cacheHit.tier2Key,
+          const tier1Res = await renderFromTier1(tabId, runId, cacheHit.entry, cacheHit.tier1Key,
             settings, imgTimings, manualSrc || img.src, rgba, w, h, mode, tier, img.uid, imgSetProgress);
           if (tier1Res && tier1Res.ok && Number.isFinite(imgTimings.translate)) {
             diagPush(`  Translated by ${tier1Res.doneExtra?.backendLabel || settings.translationBackend} in ${imgTimings.translate} ms.`);
@@ -5403,9 +5808,17 @@ async function runPipeline(tabId, opts = {}) {
             } catch (e) {
               checkCancelled(runId);
               gpuDowngradedThisRun = true;
-              inpaintPath = 'gpu-failed-wasm';
-              diagPush('  Inpaint fell back to WASM (GPU failed: ' + String((e && e.message) || e).slice(0, 80) + ').');
-              markGpuInpaintDead().catch(() => {});
+              if (e && e.gpuSkipped) {
+                // Worker start/import failure or queued-job skip
+                // (2026-12-14 audit): not a GPU failure — never mark
+                // GPU dead for it (Chrome branch already checks this).
+                inpaintPath = 'gpu-skipped-wasm';
+                diagPush('  Inpaint skipped GPU (' + String((e && e.message) || e).slice(0, 80) + '), using WASM.');
+              } else {
+                inpaintPath = 'gpu-failed-wasm';
+                diagPush('  Inpaint fell back to WASM (GPU failed: ' + String((e && e.message) || e).slice(0, 80) + ').');
+                markGpuInpaintDead().catch(() => {});
+              }
               // 2.4.32 (T1-2): heartbeat — a single-tile WASM inpaint
               // has no per-tile tick, so one call can stay silent 240s
               // (120s + one 120s retry) with ticks only at completion.
@@ -5785,7 +6198,10 @@ async function runPipeline(tabId, opts = {}) {
         // not a failure either — it just has no text.
         if (!r || !r.noText) {
           doneImgs.push(imgIdx + 1);
-          if (img.src) { doneSrcs.push(img.src); doneCountEntries.push({ key: img.src, w: img.w, h: img.h }); }
+          if (img.src) {
+            doneSrcs.push(img.src);
+            if (!r || !r.cached) doneCountEntries.push({ key: img.src, w: img.w, h: img.h });
+          }
         } else noTextImgs++;
         if (r && r.doneExtra) lastDoneExtra = r.doneExtra;
         // Benchmark log: one entry per finished full run (imgTimings.total
@@ -5843,7 +6259,10 @@ async function runPipeline(tabId, opts = {}) {
             // No text: same as above — not translated, not counted.
             if (!r2 || !r2.noText) {
               doneImgs.push(imgIdx + 1);
-              if (img.src) { doneSrcs.push(img.src); doneCountEntries.push({ key: img.src, w: img.w, h: img.h }); }
+              if (img.src) {
+                doneSrcs.push(img.src);
+                if (!r2 || !r2.cached) doneCountEntries.push({ key: img.src, w: img.w, h: img.h });
+              }
             } else noTextImgs++;
             if (r2 && r2.doneExtra) lastDoneExtra = r2.doneExtra;
             recovered = true;
@@ -5949,13 +6368,10 @@ async function runPipeline(tabId, opts = {}) {
     try { pretranslateNextPage(tabId, tabUrl, settings); } catch {}
     if (settings.debugMode) await sendDiagLog(tabId, runId);
     result = { runId, ok: true, images: doneImgs.length, imageSrcs: doneSrcs, failed: failedImgs, ...(opts.resume ? { resumed: true, alreadyDone } : {}) };
-    // Freemium: a finished translation counts toward the free daily quota
-    // when any Pro feature is on (auto-translate or pre-translate).
-    // It is free only when both are off. Pro users are not counted.
-    // A run cancelled in the middle throws above, so it counts nothing.
-    // This covers auto and manual runs alike — the auto handler no longer
-    // counts separately.
-    if (!proIsActive(settings) && anyProFeatureOn(settings)) await addProUsageForImages(doneCountEntries);
+    // Freemium: auto-translate finished pictures count toward the free
+    // daily quota; manual translate never counts (see
+    // countFinishedQuota). A partial run counts in the catch below.
+    await countFinishedQuota();
   } catch (e) {
     let msg;
     // A user-cancelled run stays 'cancelled' even if the in-flight work
@@ -6026,6 +6442,10 @@ async function runPipeline(tabId, opts = {}) {
     // when debug mode is on — otherwise the panel pops up even though the
     // user turned it off.
     if (!quietCancel && settings && settings.debugMode) await sendDiagLog(tabId, runId);
+    // Partial run: pictures that finished before the throw/cancel are
+    // real auto-translate work and count (manual still never counts).
+    // Best-effort — a quota write failure must not mask the run error.
+    try { await countFinishedQuota(); } catch {}
     result = { runId, ok: false, error: msg, cancelled: !!quietCancel,
       ...(e && e.fallbackUrl ? { fallbackUrl: e.fallbackUrl } : {}) };
   } finally {
@@ -6217,7 +6637,7 @@ async function detectSliced(rgba, w, h, threshold, runId, pxKeys, onSlice) {
 // Fires the pipeline automatically when an allowed page finishes loading —
 // no button click needed. One run per page load; only for the active tab.
 const autoFired = new Map(); // tabId -> {url, at}
-chrome.tabs.onRemoved.addListener(tabId => { autoFired.delete(tabId); lastTabUrl.delete(tabId); predictedNext.delete(tabId); lastLongPressSrc.delete(tabId); saveLastTabUrl(); });
+chrome.tabs.onRemoved.addListener(tabId => { autoFired.delete(tabId); lastTabUrl.delete(tabId); predictedNext.delete(tabId); lastLongPressSrc.delete(tabId); pageNavLoops.delete(tabId); pageNavLastWant.delete(tabId); saveLastTabUrl(); });
 
 // Auto-download on install (2.2.2): start fetching missing models in the
 // background right after install, so the first run usually finds them
@@ -6304,20 +6724,58 @@ async function askLiveUrl(tabId) {
 // the previous page — then fire the same maybeAutoStart. Bounded:
 // if the live URL never matches, tab-activated and the alarm watch
 // still cover the page, and the give-up names itself in the log.
+// Per-tab coalescing: an SPA/hash reader fires url-change on every
+// page flip, and each one used to spawn its own 5s ask loop (asking
+// every 300ms, injecting when unanswered, logging a line each) — many
+// concurrent loops racing for the same tab. One loop per tab now: a
+// newer navigation replaces the target (latest URL wins) and the
+// superseded loop exits at its next check. pageNavLastWant remembers
+// the last target a loop completed for, so a hash-only change to the
+// page already showing spawns no loop at all; a real reload clears it
+// (tabs.onUpdated 'loading'), so refresh still triggers.
+const pageNavLoops = new Map(); // tabId -> { want } (the live loop's target)
+const pageNavLastWant = new Map(); // tabId -> last completed want (hash-only guard)
 async function firePageNav(tabId, navUrl) {
   const want = String(navUrl || '').split('#')[0];
   if (!want) return;
-  const deadline = Date.now() + 5000;
-  while (Date.now() < deadline) {
-    const live = await askLiveUrl(tabId);
-    if (live && live.split('#')[0] === want) {
-      const tab = await chrome.tabs.get(tabId).catch(() => null);
-      if (tab && tab.active) maybeAutoStart(tabId, { ...tab, url: live }, 'page-nav', true);
+  // NOTE on the typeof guards: nav-trigger-test.mjs extracts this
+  // function into a sandbox without the module maps. In the real
+  // worker they are module-level and always defined; the guards only
+  // keep the extracted copy runnable (coalescing skipped there).
+  const loops = (typeof pageNavLoops !== 'undefined') ? pageNavLoops : null;
+  const lastWant = (typeof pageNavLastWant !== 'undefined') ? pageNavLastWant : null;
+  if (loops) {
+    const existing = loops.get(tabId);
+    if (existing) {
+      if (existing.want === want) return; // same navigation already being chased
+      existing.want = want; // latest URL wins; the running loop picks it up
+      existing.deadline = Date.now() + 5000; // the new target gets its own full window
+      diagPush('Auto-translate: navigation seen (url-change): ' + want.slice(0, 120));
       return;
     }
-    await new Promise(r => setTimeout(r, 300));
+    if (lastWant && lastWant.get(tabId) === want) return; // hash-only change on the page already showing
+    loops.set(tabId, { want, deadline: Date.now() + 5000 });
   }
-  diagPush('Auto-translate: navigation trigger gave up — page never showed the new URL: ' + want.slice(0, 120));
+  diagPush('Auto-translate: navigation seen (url-change): ' + want.slice(0, 120));
+  try {
+    const ownDeadline = Date.now() + 5000;
+    while (Date.now() < (loops ? ((loops.get(tabId) || {}).deadline || 0) : ownDeadline)) {
+      const target = loops ? (loops.get(tabId) || {}).want : want;
+      if (!target) return;
+      const live = await askLiveUrl(tabId);
+      if (live && live.split('#')[0] === target) {
+        if (lastWant) lastWant.set(tabId, target);
+        const tab = await chrome.tabs.get(tabId).catch(() => null);
+        if (tab && tab.active) maybeAutoStart(tabId, { ...tab, url: live }, 'page-nav', true);
+        return;
+      }
+      await new Promise(r => setTimeout(r, 300));
+    }
+    const target = loops ? (loops.get(tabId) || {}).want : want;
+    diagPush('Auto-translate: navigation trigger gave up — page never showed the new URL: ' + String(target || want).slice(0, 120));
+  } finally {
+    if (loops) loops.delete(tabId);
+  }
 }
 
 // 2.4.48: alarm watch backstop, Vivaldi only. Every event-driven
@@ -6387,7 +6845,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   // even though the translation is already in the cache. A duplicate
   // 'complete' from a slow iframe never triggers a new 'loading', so the
   // dedupe still blocks double-fires for the same load.
-  if (changeInfo && changeInfo.status === 'loading') autoFired.delete(tabId);
+  if (changeInfo && changeInfo.status === 'loading') { autoFired.delete(tabId); pageNavLastWant.delete(tabId); }
   // Learned next-page rules: watch URL changes (URL-only learning). Runs
   // on the 'loading' event, which carries changeInfo.url — the 'complete'
   // event below usually does not.
@@ -6415,7 +6873,9 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
       getSettings().then((settings) => {
         const host = hostOf(navUrl);
         if (!host || (!settings.allowAllSites && !isSiteAllowed(host, settings.siteWhitelist || []))) return;
-        diagPush('Auto-translate: navigation seen (url-change): ' + navUrl.slice(0, 120));
+        // firePageNav logs the navigation when it actually starts (or
+        // retargets) a loop — logging here too put a line in the diag
+        // log for every hash flip the coalescing then discarded.
         firePageNav(tabId, navUrl);
       }).catch(() => {});
     }
@@ -6528,6 +6988,15 @@ chrome.tabs.onActivated.addListener((activeInfo) => {
 // once set); the claim is keyed by tab+url, so a navigation to a different
 // URL on the same tab is never blocked by it.
 const autoStartPending = new Map(); // tabId -> {url, at}
+// Hosts whose "site not allowed" skip already logged this worker
+// lifetime. The line exists to name a silent bail (2.4.48), but every
+// tab switch to a disallowed site logged it again — normal browsing
+// filled the 2000-line diag log and pushed out the run evidence the
+// log exists to preserve. Once per host per lifetime names the bail
+// without the flood. Bounded: the set clears when it grows past a
+// few hundred hosts (a memory bound, not a tuned value — the worst
+// case is one repeated line per host after the clear).
+const hostGateSkipLogged = new Set(); // host
 // 2.4.37 (L6-LOW-2): the live-run scan for one tab lived in three places
 // (pre-gate guard, post-gate re-check, post-cancel re-check) with the
 // same predicate — one helper, so a later change cannot drift one site.
@@ -6586,7 +7055,20 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
         // the 2.4.47 failure: tab switches fell back to a stale tab
         // URL, died here, and the log showed nothing. chrome:// and
         // extension pages stay silent (they would flood the log).
-        if (/^https?:\/\//.test(tab.url || '')) diagPush('Auto-translate skipped — site not allowed: ' + (tab.url || '').slice(0, 120) + srcTag);
+        // Once per host per worker lifetime: every tab switch to a
+        // disallowed site used to log it again and flood the diag log.
+        // (typeof guard: one-tab-only-test extracts this function
+        // without the module set; there the line logs every time.)
+        if (/^https?:\/\//.test(tab.url || '')) {
+          const logged = (typeof hostGateSkipLogged !== 'undefined') ? hostGateSkipLogged : null;
+          if (!logged || !logged.has(host)) {
+            if (logged) {
+              if (logged.size > 500) logged.clear();
+              logged.add(host);
+            }
+            diagPush('Auto-translate skipped — site not allowed: ' + (tab.url || '').slice(0, 120) + srcTag);
+          }
+        }
         return { skipped: 'host' };
       }
       // Inject the content script on page load for allowed sites, even
@@ -6773,10 +7255,11 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
       // ack the content script with the outcome instead of acking blind
       // on receipt. The failure handling below is unchanged, just moved
       // into the run's own continuation. No caller awaits the run.
-      runPipeline(tabId, { auto: true }).then((r) => {
-        // Freemium counting now lives inside runPipeline (it counts a finished
-        // translation when any Pro feature is on), so nothing to add here.
-        // A run cancelled in the middle throws above and counts nothing.
+      runPipeline(tabId, { auto: true, pageUrl: url }).then((r) => {
+        // Freemium counting lives inside runPipeline (auto finished
+        // pictures count, manual never does, cache serves do not
+        // recount, a partial run counts what finished), so nothing to
+        // add here.
         if (!r.ok && !r.cancelled) {
           console.warn('[ct] auto-translate failed:', String(r.error).slice(0, 160));
           // 2.3.5: a failed auto run must not consume the dedupe window.
@@ -6829,7 +7312,11 @@ function menuPatternsFor(settings) {
   if (settings.allowAllSites) return null;
   const hosts = settings.siteWhitelist || [];
   if (!hosts.length) return [];
-  return hosts.flatMap(h => [`*://${h}/*`, `*://*.${h}/*`]);
+  // Same validated patterns as registration (hostMatchPatterns): one
+  // invalid documentUrlPattern rejects the whole contextMenus.create,
+  // so an IP-literal or public-suffix entry used to kill the menu
+  // item on every site, not just its own.
+  return [...new Set(hosts.flatMap(h => hostMatchPatterns(h)))];
 }
 async function refreshContextMenu() {
   if (!chrome.contextMenus || !chrome.contextMenus.create) return;
@@ -6876,6 +7363,36 @@ async function refreshContextMenuEnabled() {
     await chrome.contextMenus.update(CTX_MENU_ID, { enabled: !anyForeground });
   } catch { /* menu not created yet: stay silent */ }
 }
+// Explain a manual tap that starts nothing, on the page, instead of
+// silently doing nothing. The pill tap already replied {ok:true}
+// ("landed") and the content script hid its pill, so every bail after
+// that reply must surface here or the tap vanishes with nothing on
+// screen. Send first (the pill tap's content script is already there);
+// inject + resend only when nobody answers (menu tap, script absent).
+// Best-effort — the diag line at the call site still names the bail.
+async function showTapPill(tabId, text) {
+  // Never sticky: the content pill-notice path (showPill) has no
+  // dismiss link — only showPillError adds one — so a sticky bail
+  // pill sat top-right over the page until a later run or navigation
+  // replaced it. Auto-hide like the extension-off pill instead; the
+  // diag line at the call site is the lasting record.
+  const notice = { type: MSG.PILL_NOTICE, text, sticky: false };
+  try {
+    await withTimeout(chrome.tabs.sendMessage(tabId, notice), MSG_TIMEOUT_MS, 'pill notice');
+  } catch {
+    try {
+      await withTimeout(chrome.scripting.executeScript({ target: { tabId }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection');
+      await withTimeout(chrome.tabs.sendMessage(tabId, notice), MSG_TIMEOUT_MS, 'pill notice');
+    } catch { /* no page access: diag line is the record */ }
+  }
+}
+// Master switch off + a manual tap. The tap paths check the switch
+// BEFORE cancelling other tabs' runs — the old order killed tab A's
+// run for a tap on tab B, then started nothing and showed nothing.
+async function showExtensionOffPill(tabId) {
+  await showTapPill(tabId, chrome.i18n.getMessage('extension_off') || 'Extension off');
+}
+
 // Manual send: the right-clicked image goes through the pipeline like a page
 // run — same gate, same stages, same page cache, in-place replace.
 async function handleTranslateImage(tabId, srcUrl, uid, tabUrl) {
@@ -6902,24 +7419,34 @@ async function handleTranslateImage(tabId, srcUrl, uid, tabUrl) {
         url = (tab2 && tab2.url) || '';
       }
     }
-    if (/^chrome:\/\//.test(url || '')) return;
+    if (/^chrome:\/\//.test(url || '')) {
+      // No pill can show on a chrome:// page (no content script runs
+      // there, and the pill tap cannot originate there) — the diag
+      // line is the record, never a silent return.
+      diagPush('Manual send skipped — chrome:// page: ' + url.slice(0, 120));
+      return;
+    }
     const settings = await getSettings();
     const host = hostOf(url);
     if (!host) {
       diagPush('Manual send failed — tab URL not available, giving up: tab ' + tabId);
+      await showTapPill(tabId, 'Comic Translate could not tell which site this tab is on — reload the page and tap again.');
       return;
     }
     if (!settings.allowAllSites && !isSiteAllowed(host, settings.siteWhitelist || [])) {
-      // Unreachable in practice (the menu patterns mirror this gate);
-      // best-effort: surface it on the page's pill when a content script
-      // can be injected (the menu click is a user gesture).
-      try {
-        await withTimeout(chrome.scripting.executeScript({ target: { tabId }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection');
-        await withTimeout(chrome.tabs.sendMessage(tabId, {
-          type: MSG.RUN_PROGRESS, direct: true, stage: 'error',
-          error: `"${host}" is not in your site access list — allow it from the popup or Settings, or turn on "Allow all sites"`,
-        }), MSG_TIMEOUT_MS, 'run progress notice');
-      } catch { /* no page access: stay silent */ }
+      // Unreachable in practice (the menu patterns mirror this gate),
+      // but the tap already replied {ok:true} — surface it on the
+      // pill instead of vanishing.
+      diagPush('Manual send skipped — site not allowed: ' + host);
+      await showTapPill(tabId, `"${host}" is not in your site access list — allow it from the popup or Settings, or turn on "Allow all sites"`);
+      return;
+    }
+    // Master switch: check BEFORE cancelling anything. Off means this
+    // tap starts nothing — it must not kill another tab's run on its
+    // way to doing nothing, and the page gets a pill saying why.
+    if (settings.extensionEnabled === false) {
+      diagPush('Manual send skipped — extension off.');
+      await showExtensionOffPill(tabId);
       return;
     }
     // One tab at a time (2.3.89, James): safety net — if a right-click send
@@ -6944,12 +7471,18 @@ async function handleTranslateImage(tabId, srcUrl, uid, tabUrl) {
         await runPipeline(tabId, { srcUrl, uid, preCaptured });
       } catch (e) {
         // Fallback failed — the 403 error pill from the first attempt is
-        // already showing; leave it.
+        // already showing; leave it, but log why the rescue died.
         console.warn('[ct] fallback capture failed:', String((e && e.message) || e).slice(0, 160));
+        diagPush('Manual send: background-tab fallback failed: ' + String((e && e.message) || e).slice(0, 120));
       }
     }
   } catch (e) {
+    // Any throw before a pill showed (settings read, cancel helpers,
+    // ...) used to vanish into console.warn — the tap had already
+    // replied {ok:true}, so the screen showed nothing at all.
     console.warn('[ct] manual image send failed:', String((e && e.message) || e).slice(0, 160));
+    diagPush('Manual send failed: ' + String((e && e.message) || e).slice(0, 120));
+    await showTapPill(tabId, 'Comic Translate could not start: ' + String((e && e.message) || e).slice(0, 120));
   }
 }
 
@@ -7258,29 +7791,58 @@ if (chrome.contextMenus && chrome.contextMenus.onClicked) {
     diagPush('Menu send: click received (item ' + String(info && info.menuItemId) + ', srcUrl ' + (info && info.srcUrl ? 'yes' : 'no') + ', tab ' + (tab && tab.id != null ? tab.id : 'none') + ')');
     if (!info || info.menuItemId !== CTX_MENU_ID) { diagPush('Menu send: ignored — not our menu item'); return; }
     if (!tab || tab.id == null || !info.srcUrl) { diagPush('Menu send: ignored — no tab or no image URL in the click'); return; }
-    // Prefer the long-press real URL when it is recent: the browser's
-    // info.srcUrl is the placeholder on lazy-loaded pages, so sending
-    // that would translate nothing. A long-press within the last 60s on
-    // this tab means the user long-pressed this image and then tapped
-    // the menu item; otherwise fall back to info.srcUrl.
+    // Prefer the long-press real URL when it is recent AND it is the
+    // same image the menu was opened on: the browser's info.srcUrl is
+    // the placeholder on lazy-loaded pages, so sending that would
+    // translate nothing — but a long-press of picture A followed by a
+    // right-click on picture B within 60s used to translate A. The
+    // page settles identity: find-image-by-src on info.srcUrl matches
+    // the placeholder (currentSrc) or the real URL and reports the
+    // element's uid + real src; the long-press override applies only
+    // when that is the pressed element/picture. Otherwise the menu's
+    // own target wins. Unverifiable (no content script answer) also
+    // uses the menu target — a placeholder failure is recoverable, a
+    // wrong-picture render is not.
     // 2.4.46: take the long-press uid too — it names the exact picture
     // pressed, so the render lands on the picture on screen instead of
     // the first element sharing the URL (see ct/longpress-src).
-    let srcUrl = info.srcUrl;
-    let lpUid;
-    try {
-      const lp = lastLongPressSrc.get(tab.id);
-      if (lp && lp.srcUrl && Date.now() - lp.at < 60000) { srcUrl = lp.srcUrl; lpUid = lp.uid; }
-    } catch {}
-    // 2.4.47: name the fallback in the log. No fresh long-press (never
-    // pressed, or pressed over 60s ago) means the menu send has no uid
-    // and matches by URL — a pasted log must show that, not leave it
-    // to be guessed from a screen that never changed.
-    if (!lpUid) diagPush('Menu send: no fresh long-press on this tab, matching by URL (no uid)');
-    // Return the promise so the worker stays alive for the run.
-    // 2.4.31: pass the tab URL the menu event already carries —
-    // handleTranslateImage must not depend on tabs.get for it.
-    return handleTranslateImage(tab.id, srcUrl, lpUid, tab.url);
+    return (async () => {
+      let srcUrl = info.srcUrl;
+      let lpUid;
+      let lp = null;
+      try { lp = lastLongPressSrc.get(tab.id) || null; } catch {}
+      if (lp && lp.srcUrl && Date.now() - lp.at < 60000) {
+        if (lp.srcUrl === info.srcUrl) {
+          srcUrl = lp.srcUrl;
+          lpUid = lp.uid;
+        } else {
+          let found = null;
+          try {
+            found = (await withTimeout(chrome.tabs.sendMessage(tab.id, { type: 'ct/find-image-by-src', srcUrl: info.srcUrl }), MSG_TIMEOUT_MS, 'find-image-by-src'))?.image || null;
+          } catch { found = null; }
+          if (found && ((lp.uid && found.uid === lp.uid) || found.src === lp.srcUrl)) {
+            // Same picture: the menu URL was its placeholder. Use the
+            // real URL and the visible element's uid.
+            srcUrl = lp.srcUrl;
+            lpUid = found.uid || lp.uid;
+          } else if (found && found.src) {
+            diagPush('Menu send: fresh long-press was a different picture — using the menu picture, not the long-pressed one');
+            srcUrl = found.src;
+            lpUid = found.uid || undefined;
+          } else {
+            diagPush('Menu send: could not verify the long-pressed picture is the menu picture — using the menu URL');
+          }
+        }
+      }
+      // 2.4.47: name the fallback in the log. No fresh long-press (never
+      // pressed, or pressed over 60s ago) means the menu send has no uid
+      // and matches by URL — a pasted log must show that, not leave it
+      // to be guessed from a screen that never changed.
+      if (!lpUid) diagPush('Menu send: no fresh long-press on this tab, matching by URL (no uid)');
+      // 2.4.31: pass the tab URL the menu event already carries —
+      // handleTranslateImage must not depend on tabs.get for it.
+      return handleTranslateImage(tab.id, srcUrl, lpUid, tab.url);
+    })();
   });
 }
 chrome.storage.onChanged.addListener((changes, area) => {
@@ -7297,6 +7859,9 @@ chrome.storage.onChanged.addListener((changes, area) => {
       if (nv.ocrDistilTest && !ov.ocrDistilTest) {
         downloadAllMissingModels('distil-enabled').catch(() => {});
       }
+      // Backend/language fix clears the pre-translate soft-failure
+      // backoff so the next trigger retries the next page at once.
+      maybeClearPretranslateBackoff(nv, ov);
     } catch {}
   }
 });
@@ -7375,15 +7940,25 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     try {
       const tab = sender && sender.tab;
       if (tab && tab.id !== undefined && tab.id !== null && msg.srcUrl) {
-        // Return the promise so the worker stays alive for the run.
+        // Reply {ok:true} at once: the tap landed. The old handler
+        // returned the run promise and never replied, so the port
+        // closed with lastError and the content script misread a
+        // successful tap as "never reached the background" — it
+        // re-showed the pill, and a second tap cancelled the run the
+        // first tap started. The run reports through the status pill.
         // 2.4.30 (A1): the pill also sends the image uid — element
         // identity survives a src change, so the lookup tries it first.
         // 2.4.31: pass the tab URL the message already carries
         // (sender.tab) — handleTranslateImage must not depend on
         // tabs.get for it.
-        return handleTranslateImage(tab.id, msg.srcUrl, msg.uid, tab.url);
+        handleTranslateImage(tab.id, msg.srcUrl, msg.uid, tab.url).catch(() => {});
+        try { sendResponse({ ok: true }); } catch {}
+        return false;
       }
-    } catch {}
+      try { sendResponse({ ok: false }); } catch {}
+    } catch {
+      try { sendResponse({ ok: false }); } catch {}
+    }
     return false;
   }
   // Long-press real URL (content -> SW one-way, no reply). The content
@@ -7552,11 +8127,28 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({ ok: false, error: String((e && e.message) || e).slice(0, 120) });
       return false;
     }
-    Promise.resolve(req).then(granted => {
+    Promise.resolve(req).then(async granted => {
       if (granted && sender.tab && sender.tab.id != null) {
-        // Access granted — re-run the pipeline so the user doesn't have to
-        // click Translate again. Failures surface through the normal pill.
-        runPipeline(sender.tab.id).catch(() => {});
+        const tabId = sender.tab.id;
+        // Master switch first: a grant re-run while off starts nothing
+        // and must not cancel another tab's run on its way there.
+        const settings = await getSettings().catch(() => null);
+        if (settings && settings.extensionEnabled === false) {
+          diagPush('Grant re-run skipped — extension off.');
+          // Not awaited: the reply below must not wait ~15s on a pill
+          // injection into a dead content script.
+          showExtensionOffPill(tabId).catch(() => {});
+        } else {
+          // Access granted — re-run the pipeline so the user doesn't
+          // have to click Translate again. Same one-tab rule as every
+          // other foreground run: cancel the other tab's run and this
+          // tab's in-flight run first, or two foreground runs share
+          // the ML worker and interleave on the same tab. Failures
+          // surface through the normal pill.
+          if (foregroundRunState(tabId).other) await cancelRunsForOtherTabs(tabId);
+          await cancelRunsForTab(tabId);
+          runPipeline(tabId).catch(() => {});
+        }
       }
       sendResponse({ ok: !!granted });
     }, () => sendResponse({ ok: false }));
@@ -7589,30 +8181,43 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           if (!settings.allowAllSites && !isSiteAllowed(host, settings.siteWhitelist || [])) {
             throw new Error(`"${host}" is not in your site access list — allow it from the popup or Settings, or turn on "Allow all sites"`);
           }
-          // 2.4.30 (D2): fire-and-forget, like the AUTO_START ack pattern.
-          // The old code awaited the whole pipeline before replying, so
-          // the popup's sendMessage only resolved when the run finished
-          // (minutes) — and awaiting does NOT keep the worker alive.
-          // Chrome may kill it idle (~30s) or at the 5-minute per-event
-          // cap mid-run, and the popup's pending send then rejects with
-          // a port-closed error that is lost silently once the popup
-          // closed. Now the handler replies {ok:true} at once and the
-          // run continues in the background; progress and errors flow
-          // through the ct/run-progress broadcasts the pill and the
-          // popup already listen to.
-          // One tab at a time (2.3.89, James): safety net — if a translate
-          // action somehow still gets through (stale popup, menu not yet
-          // updated), cancel the other tab's job first, then start the new
-          // one. The new translate wins. The popup button gray-out is the
-          // first line; this is the last resort behind it. Pre-translate
-          // is never touched (cancelRunsForOtherTabs skips tabId null).
-          if (foregroundRunState(tab.id).other) {
-            await cancelRunsForOtherTabs(tab.id);
+          // Master switch: check BEFORE cancelling anything. Off means
+          // this tap starts nothing — it must not kill another tab's
+          // run on its way to doing nothing, and the page gets a pill
+          // saying why (the popup reply names it too).
+          if (settings.extensionEnabled === false) {
+            diagPush('Manual translate skipped — extension off.');
+            // Reply FIRST: the pill send+inject+send can take ~15s on a
+            // dead content script, and the popup is likely closed by
+            // then — its reply must not wait on the pill.
+            sendResponse({ ok: false, error: chrome.i18n.getMessage('extension_off') || 'Extension off' });
+            showExtensionOffPill(tab.id).catch(() => {});
+          } else {
+            // 2.4.30 (D2): fire-and-forget, like the AUTO_START ack pattern.
+            // The old code awaited the whole pipeline before replying, so
+            // the popup's sendMessage only resolved when the run finished
+            // (minutes) — and awaiting does NOT keep the worker alive.
+            // Chrome may kill it idle (~30s) or at the 5-minute per-event
+            // cap mid-run, and the popup's pending send then rejects with
+            // a port-closed error that is lost silently once the popup
+            // closed. Now the handler replies {ok:true} at once and the
+            // run continues in the background; progress and errors flow
+            // through the ct/run-progress broadcasts the pill and the
+            // popup already listen to.
+            // One tab at a time (2.3.89, James): safety net — if a translate
+            // action somehow still gets through (stale popup, menu not yet
+            // updated), cancel the other tab's job first, then start the new
+            // one. The new translate wins. The popup button gray-out is the
+            // first line; this is the last resort behind it. Pre-translate
+            // is never touched (cancelRunsForOtherTabs skips tabId null).
+            if (foregroundRunState(tab.id).other) {
+              await cancelRunsForOtherTabs(tab.id);
+            }
+            // Any in-flight run for this tab is dropped first — the new request wins.
+            await cancelRunsForTab(tab.id);
+            runPipeline(tab.id).catch(() => {});
+            sendResponse({ ok: true });
           }
-          // Any in-flight run for this tab is dropped first — the new request wins.
-          await cancelRunsForTab(tab.id);
-          runPipeline(tab.id).catch(() => {});
-          sendResponse({ ok: true });
           break;
         }
         case MSG.CHECK_LMSTUDIO: {
@@ -7817,8 +8422,12 @@ async function failOrphanedRun(orphanRunId, rec, msg) {
   if (!tab) return false;
   try { await withTimeout(chrome.scripting.executeScript({ target: { tabId: rec.tabId }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection'); } catch {}
   // RUN_STARTED first: it sets the tab's current run to this runId, so the
-  // error + panel log below are not rejected as stale.
-  try { await withTimeout(chrome.tabs.sendMessage(rec.tabId, { type: MSG.RUN_STARTED, runId: orphanRunId }), MSG_TIMEOUT_MS, 'content script ping'); } catch {}
+  // error + panel log below are not rejected as stale. pageUrl carries
+  // the dead run's ORIGINAL page — without it the page re-stamps its
+  // current location as the run's page, defeating the render guard for
+  // exactly the orphaned run it should guard.
+  const orphanPageUrl = rec.pageUrl || rec.url || '';
+  try { await withTimeout(chrome.tabs.sendMessage(rec.tabId, { type: MSG.RUN_STARTED, runId: orphanRunId, ...(orphanPageUrl ? { pageUrl: orphanPageUrl } : {}) }), MSG_TIMEOUT_MS, 'content script ping'); } catch {}
   // 2.4.22 (SW-B-11): return whether the error actually reached the tab
   // — callers treated unconditional true as "error sent" even when the
   // tab was already gone and nothing was delivered.
@@ -8010,7 +8619,15 @@ async function recoverOrphanedRuns() {
                   }
                   superseded = true;
                 } else {
-                  runPipeline(rec.tabId, { resume: true, resumeCount: resumes, auto: true }).catch(() => {});
+                  // Resume with the dead run's own auto/manual flag and
+                  // original page: a resumed manual run must never count
+                  // quota (manual is free), a resumed auto run still
+                  // does; pageUrl is the ORIGINAL page, not wherever
+                  // the tab sits now, so the render guard is not
+                  // re-stamped away. Records written before the flag
+                  // existed have no auto field — those resume as auto,
+                  // the pre-flag behaviour.
+                  runPipeline(rec.tabId, { resume: true, resumeCount: resumes, auto: rec.auto !== false, pageUrl: rec.pageUrl || rec.url }).catch(() => {});
                   resumed = true;
                 }
               }
