@@ -256,6 +256,9 @@
   "whitelist_empty": {
     "message": "為空 — 在您允許某個網站之前，翻譯功能將被停用"
   },
+  "whitelist_invalid_host": {
+    "message": "這不是網站主機名稱——請輸入完整網站，例如 example.com"
+  },
   "remove": {
     "message": "移除"
   },

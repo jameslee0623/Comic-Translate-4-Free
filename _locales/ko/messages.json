@@ -256,6 +256,9 @@
   "whitelist_empty": {
     "message": "비어 있음 — 사이트를 허용하기 전까지 번역이 비활성화됩니다"
   },
+  "whitelist_invalid_host": {
+    "message": "사이트 호스트 이름이 아닙니다. example.com처럼 전체 사이트를 입력하세요"
+  },
   "remove": {
     "message": "제거"
   },

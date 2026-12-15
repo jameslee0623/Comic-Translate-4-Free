@@ -256,6 +256,9 @@
   "whitelist_empty": {
     "message": "gol — traducerea este dezactivată peste tot până permiți un site"
   },
+  "whitelist_invalid_host": {
+    "message": "Acesta nu este un nume de gazdă al unui site — scrieți site-ul complet, de ex. example.com"
+  },
   "remove": {
     "message": "Elimină"
   },

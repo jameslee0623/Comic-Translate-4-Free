@@ -58,6 +58,11 @@ export function initPageCache() {
       // is Tier-1-first, so they can never render).
       try {
         const d = await db();
+        // One-time meta backfill (2026-12-14 audit H2): entries
+        // written before meta records existed get one now, so every
+        // later scan reads meta only. This is the one scan that still
+        // materializes payloads, and only for legacy entries.
+        await backfillMeta(d);
         const metas = await scanMeta(d);
         const ids = new Set(metas.map(m => m.id));
         const dead = [];
@@ -70,13 +75,17 @@ export function initPageCache() {
           const seg = id.split('~');
           const t2 = seg.indexOf('t2');
           // Tier-1 is the first 8 segments (v2t3~hash~WxH~src~thr~models~distil~bypass).
-          if (t2 >= 0 && !ids.has(seg.slice(0, 8).join('~'))) dead.push(m.id);
+          // Tier-2 is Tier-1 + t2 + target + backend + model +
+          // failover + backend-identity = 14 segments (2026-12-14
+          // audit M13); shorter Tier-2 keys predate the identity
+          // components and can never be looked up again.
+          if (t2 >= 0 && (seg.length !== 14 || !ids.has(seg.slice(0, 8).join('~')))) dead.push(m.id);
         }
         if (dead.length) {
           await new Promise((resolve, reject) => {
             const t = d.transaction(PAGE_CACHE_STORE, 'readwrite');
             const st = t.objectStore(PAGE_CACHE_STORE);
-            for (const id of dead) st.delete(id);
+            for (const id of dead) { st.delete(id); st.delete(metaKey(id)); }
             t.oncomplete = () => resolve();
             t.onerror = () => reject(t.error);
             t.onabort = () => reject(t.error);
@@ -191,7 +200,31 @@ export async function buildCacheKey(rgba, w, h, settings) {
     String(!!settings.ocrDistilTest),
     String(!!settings.bypassInpaint),
     settings.lmStudioModelId || '',
+    // 2026-12-14 audit M13: drop-untranslated + backend identity
+    // change the output, so they are key components (appended at the
+    // end; baseImageKey's fixed-index mapping is unchanged, and old
+    // shorter keys simply miss).
+    String(settings.backendFailover !== false),
+    backendIdentity(settings, settings.translationBackend),
   ].join('~');
+}
+
+// Gemini model identity for cache keys. MUST match GEMINI_MODEL in
+// background/translators.js — if the model changes there without
+// changing this, old Gemini translations keep serving from cache.
+export const GEMINI_MODEL_ID = 'gemini-3.5-flash-lite';
+
+// What, beyond the backend NAME, changes a backend's output
+// (2026-12-14 audit M13): the Gemini model, and for LM Studio the
+// server + API flavour (pointing at a different server serving the
+// same model id used to serve the first server's translations).
+// Google has no identity beyond its name.
+function backendIdentity(settings, backend) {
+  if (backend === 'gemini') return GEMINI_MODEL_ID;
+  if (backend === 'lmstudio') {
+    return String(settings.lmStudioUrl || '') + '|' + String(settings.lmStudioApi || '');
+  }
+  return '';
 }
 
 // Two-tier cache (P2): Tier 1 is target-independent (inpainted base + OCR'd
@@ -221,15 +254,27 @@ export async function buildCacheKeyTier1(rgba, w, h, settings) {
   ].join('~');
 }
 
-export function buildCacheKeyTier2(tier1Key, settings) {
+// actualBackend (optional): the backend that REALLY produced the
+// translations, when it differs from the selected one because of
+// failover (2026-12-14 audit M13). A caller that knows the run
+// failed over to Google passes 'google' here, so the fallback output
+// is cached under Google — never served later as the selected
+// backend's work after it recovers. Callers that omit it keep the
+// old behaviour (keyed by the selected backend).
+export function buildCacheKeyTier2(tier1Key, settings, actualBackend) {
+  const backend = actualBackend || settings.translationBackend;
   // lmStudioModelId matters: swapping LM Studio models must not serve stale
   // translations from the other model. Only relevant for lmstudio backend,
   // but harmless to always include (empty string otherwise).
+  // backendFailover (drop-untranslated) and backend identity also
+  // change the output (M13); old shorter Tier-2 keys simply miss.
   return [
     tier1Key,
     't2',
-    settings.targetLang, settings.translationBackend,
+    settings.targetLang, backend,
     settings.lmStudioModelId || '',
+    String(settings.backendFailover !== false),
+    backendIdentity(settings, backend),
   ].join('~');
 }
 
@@ -242,20 +287,67 @@ function db() {
   return dbPromise;
 }
 
+// Metadata records (2026-12-14 audit H2): every cache entry has a
+// tiny sibling record 'meta~<id>' = {id, bytes, createdAt, lastUsed}
+// in the SAME store, written in the same transaction as the entry.
+// Scans (eviction, stats, startup prune) read meta records only —
+// the old openCursor()+c.value scan deserialized every multi-MB
+// payload just to read its byte count, on every put, despite the
+// comment claiming payloads stayed on disk. Same store, not a new
+// one: a DB version bump for a meta store would block on every other
+// context's open connection (offscreen holds one for its lifetime),
+// while meta records need no schema change and preserve the cache.
+const META_PREFIX = 'meta~';
+function metaKey(id) { return META_PREFIX + id; }
+function metaRecord(id, bytes, createdAt, lastUsed) {
+  return { id: metaKey(id), bytes: bytes || 0, createdAt: createdAt || 0, lastUsed: lastUsed || 0 };
+}
+function metaRange() {
+  return IDBKeyRange.bound(META_PREFIX, META_PREFIX + '\uffff');
+}
+
 function scanMeta(d) {
-  // [{id, bytes, createdAt, lastUsed}] — via cursor so the big payloads stay on disk.
+  // [{id, bytes, createdAt, lastUsed}] — meta records only; payloads
+  // are never materialized.
   return new Promise((resolve, reject) => {
-    const out = [];
     const rq = d.transaction(PAGE_CACHE_STORE, 'readonly')
-      .objectStore(PAGE_CACHE_STORE).openCursor();
+      .objectStore(PAGE_CACHE_STORE).getAll(metaRange());
+    rq.onsuccess = () => resolve((rq.result || []).map(m => ({
+      id: String(m.id).slice(META_PREFIX.length),
+      bytes: m.bytes || 0, createdAt: m.createdAt || 0, lastUsed: m.lastUsed || 0,
+    })));
+    rq.onerror = () => reject(rq.error);
+  });
+}
+
+// One-time migration for entries written before meta records existed:
+// list keys with a KEY cursor (no payloads), and for each entry
+// without a meta sibling, read it once and write its meta. After
+// this, counts match and later inits do only the key listing.
+function backfillMeta(d) {
+  return new Promise((resolve, reject) => {
+    const t = d.transaction(PAGE_CACHE_STORE, 'readwrite');
+    const st = t.objectStore(PAGE_CACHE_STORE);
+    const keys = [];
+    const rq = st.openKeyCursor();
     rq.onsuccess = () => {
       const c = rq.result;
-      if (c) {
-        out.push({ id: c.key, bytes: c.value.bytes || 0, createdAt: c.value.createdAt || 0, lastUsed: c.value.lastUsed || 0 });
-        c.continue();
-      } else resolve(out);
+      if (c) { keys.push(String(c.key)); c.continue(); return; }
+      const haveMeta = new Set(keys.filter(k => k.startsWith(META_PREFIX))
+        .map(k => k.slice(META_PREFIX.length)));
+      for (const k of keys) {
+        if (k.startsWith(META_PREFIX) || haveMeta.has(k)) continue;
+        const get = st.get(k);
+        get.onsuccess = () => {
+          const v = get.result;
+          if (v) st.put(metaRecord(k, v.bytes, v.createdAt, v.lastUsed));
+        };
+      }
     };
     rq.onerror = () => reject(rq.error);
+    t.oncomplete = () => resolve();
+    t.onerror = () => reject(t.error);
+    t.onabort = () => reject(t.error);
   });
 }
 
@@ -274,7 +366,13 @@ export async function pageCacheGet(key) {
     rq.onsuccess = () => {
       const v = rq.result || null;
       if (v) {
-        try { v.lastUsed = Date.now(); st.put(v); } catch { /* touch is best-effort */ }
+        try {
+          v.lastUsed = Date.now();
+          st.put(v);
+          // Keep the meta sibling's lastUsed in step (H2), or LRU
+          // eviction would judge by the stale meta value.
+          st.put(metaRecord(key, v.bytes, v.createdAt, v.lastUsed));
+        } catch { /* touch is best-effort */ }
       }
       resolve(v);
     };
@@ -301,17 +399,16 @@ export async function pageCachePut(key, entry) {
   return new Promise((resolve, reject) => {
     const t = d.transaction(PAGE_CACHE_STORE, 'readwrite');
     const st = t.objectStore(PAGE_CACHE_STORE);
-    const metas = [];
-    const cursorRq = st.openCursor();
-    cursorRq.onsuccess = () => {
-      const c = cursorRq.result;
-      if (c) {
-        metas.push({ id: c.key, bytes: c.value.bytes || 0, createdAt: c.value.createdAt || 0, lastUsed: c.value.lastUsed || 0 });
-        c.continue();
-        return;
-      }
-      // Cursor exhausted: decide evictions from this transaction's own
-      // snapshot, then evict + put without ever leaving the transaction.
+    // Meta records only (H2): eviction decides from byte counts and
+    // timestamps without materializing a single payload.
+    const metaRq = st.getAll(metaRange());
+    metaRq.onsuccess = () => {
+      const metas = (metaRq.result || []).map(m => ({
+        id: String(m.id).slice(META_PREFIX.length),
+        bytes: m.bytes || 0, createdAt: m.createdAt || 0, lastUsed: m.lastUsed || 0,
+      }));
+      // Decide evictions from this transaction's own snapshot, then
+      // evict + put without ever leaving the transaction.
       const existing = metas.find(m => m.id === key);
       let total = metas.reduce((a, m) => a + (m.bytes || 0), 0) - (existing ? existing.bytes || 0 : 0);
       let count = metas.length - (existing ? 1 : 0);
@@ -322,12 +419,14 @@ export async function pageCachePut(key, entry) {
         if (m.id === key) continue;
         if (count < PAGE_CACHE_MAX_ENTRIES && total + bytes <= PAGE_CACHE_MAX_BYTES) break;
         st.delete(m.id);
+        st.delete(metaKey(m.id));
         total -= m.bytes || 0;
         count--;
       }
       st.put({ ...entry, id: key, bytes, createdAt: now, lastUsed: now });
+      st.put(metaRecord(key, bytes, now, now));
     };
-    cursorRq.onerror = () => reject(cursorRq.error);
+    metaRq.onerror = () => reject(metaRq.error);
     t.oncomplete = () => resolve();
     t.onerror = () => reject(t.error);
     t.onabort = () => reject(t.error || new DOMException('page-cache write aborted (storage full?)', 'AbortError'));

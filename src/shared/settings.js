@@ -30,10 +30,10 @@ export const DEFAULT_SETTINGS = {
   pretranslateNextPage: true, // after a run finishes, translate the next page's single picture in the background into the page cache
   extensionEnabled: true, // master switch (popup, right of the title): when off, nothing translates — no auto, no manual, no pre-translate
   playDing: true, // play a chime when a translation finishes (toggle in Settings)
-  // Pro (freemium, Dodo Payments license keys): free is 40 images/day
-  // while any Pro feature is on (auto-translate, pre-translate); Pro is
-  // unlimited. A translation is free only when both Pro features are off.
-  // Engine failover is free, not a Pro feature.
+  // Pro (freemium, Dodo Payments license keys): free is 40 auto/pre-
+  // translate images/day; manual translate is always free and unlimited
+  // (2026-12-14 audit H1). Pro is unlimited. Engine failover is free,
+  // not a Pro feature.
   proLicenseKey: '', // Dodo license key, entered by the user in Settings
   proInstanceId: '', // Dodo license instance id, from activation
   proActive: false, // last validation said valid (re-checked at most once a day)
@@ -216,11 +216,53 @@ export function browserTargetLang() {
   return targetLangForLocale(locale);
 }
 
-// Raw settings read: merged with defaults, no migrations or validation.
-// Use for UI reads; getSettings() below is the validated pipeline read.
+// Type normalization for a merged settings object (2026-12-14 audit
+// M8): storage is extension-owned, but one corrupt write or version
+// skew (siteWhitelist as a string/object, a non-string API key) used
+// to throw inside isSiteAllowed() on every check and brick the
+// Settings page with no recovery UI. Every field is coerced back to
+// its default's type; a string siteWhitelist is read as the one site
+// it plainly meant. Pure, so the harness can test it.
+const STRING_SETTING_KEYS = [
+  'sourceLang', 'targetLang', 'translationBackend', 'geminiApiKey',
+  'lmStudioUrl', 'lmStudioKey', 'lmStudioApi', 'lmStudioModelId',
+  'localLlmModel', 'proLicenseKey', 'proInstanceId',
+];
+const BOOLEAN_SETTING_KEYS = [
+  'ocrDistilTest', 'bypassInpaint', 'backendFailover',
+  'geminiSetupDismissed', 'debugMode', '_debugModeReset',
+  'allowAllSites', 'autoTranslateOnLoad', 'pretranslateNextPage',
+  'extensionEnabled', 'playDing', 'proActive',
+];
+export function normalizeSettings(s) {
+  const out = { ...(s && typeof s === 'object' ? s : {}) };
+  for (const k of STRING_SETTING_KEYS) {
+    if (typeof out[k] !== 'string') out[k] = DEFAULT_SETTINGS[k];
+  }
+  for (const k of BOOLEAN_SETTING_KEYS) {
+    if (typeof out[k] !== 'boolean') out[k] = DEFAULT_SETTINGS[k];
+  }
+  if (typeof out.siteWhitelist === 'string') {
+    out.siteWhitelist = out.siteWhitelist ? [out.siteWhitelist] : [];
+  } else if (!Array.isArray(out.siteWhitelist)) {
+    out.siteWhitelist = [];
+  } else {
+    out.siteWhitelist = out.siteWhitelist.filter(e => typeof e === 'string' && e);
+  }
+  for (const k of ['detectionThreshold', 'minImageSize', 'proLastCheck']) {
+    if (!Number.isFinite(out[k])) out[k] = DEFAULT_SETTINGS[k];
+  }
+  if (out.proLastErrorAt !== undefined && !Number.isFinite(out.proLastErrorAt)) out.proLastErrorAt = 0;
+  if (out._prunedModelIds !== undefined && !Array.isArray(out._prunedModelIds)) out._prunedModelIds = [];
+  return out;
+}
+
+// Raw settings read: merged with defaults, type-normalized, no
+// migrations. Use for UI reads; getSettings() below is the validated
+// pipeline read.
 export async function readSettingsRaw() {
   const stored = await chrome.storage.local.get('settings');
-  const s = { ...DEFAULT_SETTINGS, ...(stored.settings || {}) };
+  const s = normalizeSettings({ ...DEFAULT_SETTINGS, ...(stored.settings || {}) });
   // No stored target language (fresh install): default to the browser
   // language. A stored value — the user's own choice — always wins.
   if (!stored.settings || !stored.settings.targetLang) s.targetLang = browserTargetLang();
@@ -271,6 +313,24 @@ export function updateSettingsField(key, value) {
   return w;
 }
 
+// Conditional settings write (2026-12-14 audit M4): read fresh, check
+// the predicate against the FRESH object, and write the patch only if
+// it still holds — all inside one write-chain step. Pro validate /
+// deactivate use it so a result for license A can never overwrite a
+// newer activation B that landed while the Dodo call was in flight.
+// Resolves true when written, false when the predicate rejected the
+// write (nothing stored). Rejects only on storage failure.
+export function updateSettingsIf(predicate, patch) {
+  const w = settingsWriteChain.then(async () => {
+    const s = await readSettingsRaw();
+    if (!predicate(s)) return false;
+    await chrome.storage.local.set({ settings: { ...s, ...patch } });
+    return true;
+  });
+  settingsWriteChain = w.catch(() => {});
+  return w;
+}
+
 // Best-effort migration write-back inside getSettings(): a failed persist
 // must not reject getSettings() (every pipeline read goes through it) and
 // must not loop — the stored value is unchanged, so the migration simply
@@ -284,7 +344,7 @@ function bestEffortField(key, value) {
 
 export async function getSettings() {
   const stored = await chrome.storage.local.get('settings');
-  const s = { ...DEFAULT_SETTINGS, ...(stored.settings || {}) };
+  const s = normalizeSettings({ ...DEFAULT_SETTINGS, ...(stored.settings || {}) });
   // No stored target language (fresh install): default to the browser
   // language, same as readSettingsRaw. Not persisted — a stored value,
   // once the user picks one, always wins.

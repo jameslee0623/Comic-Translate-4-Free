@@ -256,6 +256,9 @@
   "whitelist_empty": {
     "message": "vide — la traduction est désactivée partout jusqu'à ce que vous autorisiez un site"
   },
+  "whitelist_invalid_host": {
+    "message": "Ce n'est pas un nom d'hôte de site — saisissez le site complet, par ex. example.com"
+  },
   "remove": {
     "message": "Retirer"
   },

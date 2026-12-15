@@ -76,6 +76,10 @@ const MULTI_LEVEL_PUBLIC_SUFFIXES = new Set([
   'amazonaws.com', 's3.amazonaws.com',
   // Registry second-levels sold as domains in their own right.
   'co.com',
+  // User-content platforms found missing by the 2026-12-14 audit (M9):
+  // each subdomain is a different user's site, so a grant/whitelist
+  // entry for the bare suffix would cover the whole platform.
+  'deno.dev', 'replit.dev', 'glitch.me', 'surge.sh', 'sch.uk',
 ]);
 
 /**
@@ -276,13 +280,41 @@ export function hostOf(url) {
 }
 
 /**
+ * True when a whitelist entry may parent-match subdomains. An entry
+ * that IS a public suffix ('co.uk', 'github.io') or a single label
+ * ('com', 'uk') must never cover everything under it — a stored entry
+ * like that (typed before this guard existed, or written by a corrupt
+ * settings object) would whitelist a whole TLD/platform. Such entries
+ * still exact-match a page served from the bare host itself.
+ * IP literals exact-match only too (they have no subdomains).
+ * Residual: a user-content suffix missing from the curated set above
+ * (no full PSL dependency) can still parent-match its platform; the
+ * set only ever narrows, and entries are added as platforms appear.
+ */
+export function whitelistEntryCanParentMatch(entry) {
+  const w = normalizeHost(entry);
+  if (!w) return false;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(w) || isIPv6Literal(w)) return false;
+  if (!w.includes('.')) return false; // single label: TLD or intranet name
+  return !isPublicSuffix(w);
+}
+
+/**
  * Exact hostname or parent-domain match against the site-access list:
- * 'example.com' covers 'img.example.com'.
+ * 'example.com' covers 'img.example.com'. Public-suffix / single-label
+ * entries exact-match only (see whitelistEntryCanParentMatch), so a
+ * stored 'co.uk' or 'com' can never whitelist every site under it.
+ * A corrupt list (string/object instead of an array, non-string
+ * entries) matches nothing instead of throwing on every check.
  */
 export function isSiteAllowed(host, list) {
   const h = normalizeHost(host);
-  return (list || []).some(e => {
+  if (!h || !Array.isArray(list)) return false;
+  return list.some(e => {
+    if (typeof e !== 'string') return false;
     const w = normalizeHost(e);
-    return w && (h === w || h.endsWith('.' + w));
+    if (!w) return false;
+    if (h === w) return true;
+    return whitelistEntryCanParentMatch(w) && h.endsWith('.' + w);
   });
 }

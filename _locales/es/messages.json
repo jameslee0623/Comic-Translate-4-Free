@@ -446,6 +446,9 @@
   "whitelist_empty": {
     "message": "vacío — la traducción está desactivada en todas partes hasta que permitas un sitio"
   },
+  "whitelist_invalid_host": {
+    "message": "Eso no es un nombre de host de un sitio: escribe el sitio completo, p. ej. example.com"
+  },
   "whitelist_remove": {
     "message": "No permitir este sitio"
   },

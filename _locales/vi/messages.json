@@ -256,6 +256,9 @@
   "whitelist_empty": {
     "message": "trống — tính năng dịch bị tắt ở mọi nơi cho đến khi bạn cho phép một trang"
   },
+  "whitelist_invalid_host": {
+    "message": "Đó không phải tên máy chủ của một trang web — hãy nhập toàn bộ trang, ví dụ example.com"
+  },
   "remove": {
     "message": "Gỡ bỏ"
   },

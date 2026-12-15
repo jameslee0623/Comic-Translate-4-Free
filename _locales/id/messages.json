@@ -256,6 +256,9 @@
   "whitelist_empty": {
     "message": "kosong — penerjemahan dinonaktifkan di semua situs sampai Anda mengizinkan sebuah situs"
   },
+  "whitelist_invalid_host": {
+    "message": "Itu bukan nama host situs — ketik situs lengkapnya, mis. example.com"
+  },
   "remove": {
     "message": "Hapus"
   },

@@ -446,6 +446,9 @@
   "whitelist_empty": {
     "message": "пусто — перевод отключён везде, пока вы не разрешите сайт"
   },
+  "whitelist_invalid_host": {
+    "message": "Это не имя хоста сайта — введите полный сайт, например example.com"
+  },
   "whitelist_remove": {
     "message": "Запретить этот сайт"
   },

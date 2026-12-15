@@ -256,6 +256,9 @@
   "whitelist_empty": {
     "message": "leer — die Übersetzung ist überall deaktiviert, bis Sie eine Website zulassen"
   },
+  "whitelist_invalid_host": {
+    "message": "Das ist kein Site-Hostname — geben Sie die vollständige Site ein, z. B. example.com"
+  },
   "remove": {
     "message": "Entfernen"
   },

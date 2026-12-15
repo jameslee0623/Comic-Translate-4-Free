@@ -256,6 +256,9 @@
   "whitelist_empty": {
     "message": "为空 — 在您允许某个网站之前，翻译功能将被禁用"
   },
+  "whitelist_invalid_host": {
+    "message": "这不是网站主机名——请输入完整网站，例如 example.com"
+  },
   "remove": {
     "message": "移除"
   },

@@ -256,6 +256,9 @@
   "whitelist_empty": {
     "message": "empty — translation is disabled everywhere until you allow a site"
   },
+  "whitelist_invalid_host": {
+    "message": "That is not a site hostname — type the full site, e.g. example.com"
+  },
   "remove": {
     "message": "Remove"
   },

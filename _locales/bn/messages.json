@@ -256,6 +256,9 @@
   "whitelist_empty": {
     "message": "খালি — কোনো সাইটকে অনুমতি না দেওয়া পর্যন্ত অনুবাদ সর্বত্র নিষ্ক্রিয়"
   },
+  "whitelist_invalid_host": {
+    "message": "এটি কোনো সাইটের হোস্টনাম নয় — পুরো সাইটটি লিখুন, যেমন example.com"
+  },
   "remove": {
     "message": "সরান"
   },

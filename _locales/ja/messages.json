@@ -256,6 +256,9 @@
   "whitelist_empty": {
     "message": "空 — サイトを許可するまで、翻訳はどこでも無効です"
   },
+  "whitelist_invalid_host": {
+    "message": "サイトのホスト名ではありません。example.com のようにサイト全体を入力してください"
+  },
   "remove": {
     "message": "削除"
   },

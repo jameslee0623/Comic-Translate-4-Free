@@ -1,7 +1,7 @@
 // Settings page: read/write settings + model management + connection checks.
 import { BUILD } from '../shared/version.js';
 import { storeUrlForFirefox } from '../shared/contracts.js';
-import { DEFAULT_SETTINGS, NATIVE_LANGS as LANGS, TARGET_LANGS, getSettings, updateSettings } from '../shared/settings.js';
+import { DEFAULT_SETTINGS, NATIVE_LANGS as LANGS, TARGET_LANGS, getSettings, updateSettings, readSettingsRaw, normalizeSettings } from '../shared/settings.js';
 import { isPublicSuffix } from '../shared/site-access.js';
 import { PRO_FREE_DAILY_LIMIT, DODO_CHECKOUT_URL, DODO_PORTAL_URL, getProUsageCount, proIsActive, proCheckDue, canAutoOrPre, activateProLicense, validateProLicense, deactivateProLicense } from '../shared/pro.js';
 import { readBenchLog, clearBenchLog, formatBenchTable } from '../shared/bench.js';
@@ -113,6 +113,19 @@ $('wlAddBtn').onclick = () => {
   // match "www.tumblr.com".
   h = h.replace(/^https?:\/\//, '').split('/')[0].replace(/^\*\./, '');
   if (!h || allowedSites.includes(h)) { $('wlAdd').value = ''; renderSiteList(); return; }
+  // Reject a public suffix / bare TLD (2026-12-14 audit H1): storing
+  // 'co.uk', 'github.io', or 'com' would whitelist every site under
+  // it. isSiteAllowed() also refuses to parent-match such entries,
+  // but the entry must not be stored at all — say why instead of
+  // silently clearing the input. Single-label intranet names other
+  // than localhost are rejected the same way (indistinguishable from
+  // a TLD); IP literals are fine (exact host only).
+  const isIp = /^\d{1,3}(\.\d{1,3}){3}$/.test(h) || h.startsWith('[');
+  if (isPublicSuffix(h) || (!isIp && h !== 'localhost' && !h.includes('.'))) {
+    const el = $('error');
+    if (el) el.textContent = ctMsg('whitelist_invalid_host') || 'That is not a site hostname — type the full site, e.g. example.com';
+    return; // keep the typed text so the user can fix it
+  }
   // permissions.request() must run synchronously in the click turn: the
   // awaits the old code did first (tabs.query, content-script round trip)
   // burn Firefox's transient activation, so the prompt silently never fires
@@ -125,7 +138,10 @@ $('wlAddBtn').onclick = () => {
   // `*://*.co.uk/*` would grant every site under it; the exact host
   // alone is all a page served from the suffix itself can need.
   const origins = [`*://${h}/*`];
-  if (!isPublicSuffix(h)) origins.push(`*://*.${h}/*`);
+  // No subdomain wildcard for IP literals / localhost either:
+  // '*://*.192.168.1.1/*' is not a valid pattern and can reject the
+  // whole permissions.request.
+  if (!isPublicSuffix(h) && !isIp && h !== 'localhost') origins.push(`*://*.${h}/*`);
   let req;
   try { req = chrome.permissions.request({ origins }); }
   catch { req = Promise.resolve(false); }
@@ -197,7 +213,9 @@ function applyToForm(s) {
   setChecked('pretranslateNext', s.pretranslateNextPage !== false);
   setChecked('playDing', s.playDing !== false);
   setChecked('allowAllSites', s.allowAllSites);
-  allowedSites = [...(s.siteWhitelist || [])];
+  // Corrupt stored types must not brick the form (2026-12-14 audit
+  // M8): settings reads are normalized, but stay defensive here too.
+  allowedSites = Array.isArray(s.siteWhitelist) ? s.siteWhitelist.filter(x => typeof x === 'string') : [];
   renderSiteList();
   showEngineFields();
   // The Debug section shows only while debug mode is on (the switch is
@@ -225,11 +243,12 @@ async function load() {
     if (!!s.allowAllSites !== has) {
       const fresh = await getSettings();
       const next = { ...(fresh || {}), allowAllSites: has };
-      lastSettings = next;
       // A failed reconcile write is surfaced, not swallowed by the
       // permissions catch below — the switch would otherwise show a value
-      // storage does not hold.
-      await persistSettings(next).catch(showSaveError);
+      // storage does not hold. Base is the pre-reconcile snapshot, so
+      // the allowAllSites change is seen as this page's own edit (H3).
+      await persistSettings(next, fresh).catch(showSaveError);
+      lastSettings = next;
     }
   } catch { /* permissions API unavailable — leave storage alone */ }
   refreshModels();
@@ -257,8 +276,9 @@ async function load() {
   // so a later save cannot resurrect the flag from lastSettings.
   const resetGeminiBtn = $('resetGeminiSetup');
   if (resetGeminiBtn) resetGeminiBtn.onclick = async () => {
+    const base = lastSettings;
     const s = collect();
-    if (s) { s.geminiSetupDismissed = false; lastSettings = s; await persistSettings(s).catch(showSaveError); }
+    if (s) { s.geminiSetupDismissed = false; await persistSettings(s, base).catch(showSaveError); lastSettings = s; }
     const old = resetGeminiBtn.textContent;
     resetGeminiBtn.textContent = 'Reset ✓';
     setTimeout(() => { resetGeminiBtn.textContent = old; }, 1500);
@@ -294,24 +314,41 @@ async function load() {
 }
 
 // All settings writes go through here.
-// (2.4.35 Tier 1) Two fixes over the old raw `chrome.storage.local.set`:
-//  1. Serialized through updateSettings()'s write chain, so a save can no
-//     longer race — and lose to — a concurrent field write (e.g. a Pro
-//     activation) from this same page context.
-//  2. Pro-managed fields are NEVER written from a form snapshot: collect()
-//     spreads lastSettings, which predates any activation that happened
-//     since the form loaded, so a debounced autoSave firing after an
-//     activation used to revert proActive to false from the stale
-//     snapshot — after the UI already showed "Pro activated". Those
-//     fields are written only by pro.js; a save here preserves whatever
-//     storage currently holds for them (updateSettings merges the patch
-//     over a fresh read).
+// (2.4.35 Tier 1) Serialized through updateSettings()'s write chain,
+// so a save can no longer race — and lose to — a concurrent field
+// write (e.g. a Pro activation) from this same page context.
+// (2026-12-14 audit H3) A save writes ONLY the fields this page
+// owns, and among those only the ones the user actually changed
+// here: collect() spreads lastSettings, so the old whole-object
+// patch carried stale copies of everything — a debounced save
+// landing after a popup master-switch flip / language change /
+// whitelist removal silently reverted it (the Pro fields were
+// stripped, nothing else was). Now: fields Options does not own
+// (extensionEnabled, lmStudioModelId, pro*, migration flags) are
+// never written from here, and an owned field whose form value
+// still equals the snapshot it was collected from (base) is dropped
+// when fresh storage holds a different value — someone else changed
+// it since, and their newer value wins.
 // The returned promise rejects on a write failure — callers must surface
 // it (showSaveError), never swallow it.
-const PRO_MANAGED_KEYS = ['proLicenseKey', 'proInstanceId', 'proActive', 'proLastCheck', 'proLastErrorAt'];
-function persistSettings(s) {
-  const patch = { ...s };
-  for (const k of PRO_MANAGED_KEYS) delete patch[k];
+const OPTIONS_OWNED_KEYS = [
+  'sourceLang', 'targetLang', 'translationBackend', 'geminiApiKey',
+  'lmStudioUrl', 'lmStudioApi', 'lmStudioKey', 'minImageSize',
+  'debugMode', 'ocrDistilTest', 'bypassInpaint', 'backendFailover',
+  'siteWhitelist', 'autoTranslateOnLoad', 'pretranslateNextPage',
+  'playDing', 'allowAllSites', 'geminiSetupDismissed',
+];
+const sameSettingValue = (a, b) => a === b || JSON.stringify(a) === JSON.stringify(b);
+async function persistSettings(s, base = lastSettings) {
+  const fresh = await readSettingsRaw();
+  const patch = {};
+  for (const k of OPTIONS_OWNED_KEYS) {
+    if (!(k in s)) continue;
+    // Unchanged in this page but changed in storage since the
+    // snapshot: a newer write from popup/worker wins.
+    if (base && sameSettingValue(s[k], base[k]) && !sameSettingValue(fresh[k], s[k])) continue;
+    patch[k] = s[k];
+  }
   return updateSettings(patch);
 }
 
@@ -437,7 +474,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
   // hits the daily limit, the Pro toggles gray out live on this page.
   if (changes['ct-pro-usage'] && formLoaded && !changes.settings) { refreshPro(); return; }
   if (!changes.settings) return;
-  const s = { ...DEFAULTS, ...((changes.settings && changes.settings.newValue) || {}) };
+  const s = normalizeSettings({ ...DEFAULTS, ...((changes.settings && changes.settings.newValue) || {}) });
   lastSettings = s;
   if (formLoaded) applyToForm(s);
   if (formLoaded) refreshPro();
@@ -517,7 +554,7 @@ function checkingText() { return ctMsg('checking') || 'checking…'; }
 function geminiKeySet() {
   const field = ($('geminiKey') && $('geminiKey').value) || '';
   if (field.trim()) return true;
-  return !!((lastSettings && lastSettings.geminiApiKey) || '').trim();
+  return !!String((lastSettings && lastSettings.geminiApiKey) || '').trim();
 }
 function showGeminiSetupModal() {
   if (lastSettings && lastSettings.geminiSetupDismissed) return;
@@ -531,8 +568,9 @@ function hideGeminiSetupModal() {
 $('geminiSetupClose').onclick = hideGeminiSetupModal;
 $('geminiSetupModal').onclick = e => { if (e.target === $('geminiSetupModal')) hideGeminiSetupModal(); };
 $('geminiSetupDismiss').onclick = async () => {
+  const base = lastSettings;
   const s = collect();
-  if (s) { s.geminiSetupDismissed = true; lastSettings = s; await persistSettings(s).catch(showSaveError); }
+  if (s) { s.geminiSetupDismissed = true; await persistSettings(s, base).catch(showSaveError); lastSettings = s; }
   hideGeminiSetupModal();
 };
 // Picking Gemini with no key shows the setup steps (programmatic .value

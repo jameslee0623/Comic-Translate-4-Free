@@ -73,7 +73,44 @@ export function dateStr(d = new Date()) {
   return `${y}-${m}-${day}`;
 }
 
+// Counting identity for one image (2026-12-14 audit M2). Callers pass
+// raw img.src, which can be a multi-MB data: URL (one such key made
+// every later count write fail storage quota, silently, forever) or a
+// signed URL whose query changes per visit (same picture counted
+// again). Normalize: http(s) URLs count by origin+path (query/fragment
+// dropped — signed-URL tokens live there; the tradeoff is that a site
+// distinguishing images only by query counts them once, in the user's
+// favour), and anything still long (data:/blob:/huge path) counts by
+// a short content hash. Stored keys are therefore always bounded.
+export function proUsageKey(raw) {
+  const s = String(raw || '');
+  if (!s) return '';
+  let key = s;
+  if (/^https?:\/\//i.test(s)) {
+    try {
+      const u = new URL(s);
+      key = u.origin + u.pathname;
+    } catch { /* unparsable: fall through to the length bound */ }
+  }
+  if (key.length <= 512) return key;
+  // cyrb53: counting identity only — a collision makes one image free,
+  // it can never overcount or break storage.
+  let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+  for (let i = 0; i < key.length; i++) {
+    const ch = key.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return 'h:' + (h2 >>> 0).toString(36) + (h1 >>> 0).toString(36) + ':' + key.length;
+}
+
 // Today's free usage count (0 when the stored date is not today).
+// A storage READ failure fails CLOSED (2026-12-14 audit M2): the old
+// catch returned 0, so broken storage meant unlimited free auto/pre
+// with no trace. Returning the limit blocks the gate until storage
+// works again, and the failure is logged, never silent.
 export async function getProUsageCount() {
   try {
     const stored = await chrome.storage.local.get(USAGE_KEY);
@@ -83,12 +120,16 @@ export async function getProUsageCount() {
     // 1.7.52 write cap can already be over 50 (54/50), and the display
     // must never show an impossible number.
     return Number.isFinite(rec.count) ? Math.min(Math.max(0, rec.count), PRO_FREE_DAILY_LIMIT) : 0;
-  } catch { return 0; }
+  } catch (e) {
+    try { console.warn('[ct] pro usage read failed, failing closed:', String((e && e.message) || e).slice(0, 120)); } catch {}
+    return PRO_FREE_DAILY_LIMIT;
+  }
 }
 
 // True when any Pro feature is enabled: auto-translate or pre-translate.
-// A finished translation counts toward the free daily quota when a Pro
-// feature is on; manual translation (both off) is free and unlimited.
+// Only finished auto/pre-translate pictures count toward the free daily
+// quota; manual translation is always free and unlimited (2026-12-14
+// audit H1 — the old gate counted manual runs while a feature was on).
 // Engine failover is free, not a Pro feature, so it never counts here.
 export function anyProFeatureOn(settings) {
   if (!settings) return false;
@@ -113,9 +154,12 @@ export function addProUsageForImages(entries) {
   // Distinct images only: a re-translation of the same URL is free.
   const list = (Array.isArray(entries) ? entries : [entries])
     .map(e => {
-      if (typeof e === 'string') return { key: e, pages: 1 };
+      if (typeof e === 'string') {
+        const key = proUsageKey(e);
+        return key ? { key, pages: 1 } : null;
+      }
       if (e && typeof e === 'object') {
-        const key = String(e.key || e.url || e.src || '');
+        const key = proUsageKey(e.key || e.url || e.src || '');
         if (!key) return null;
         return { key, pages: pagesForImage(e.w, e.h) };
       }
@@ -132,7 +176,12 @@ export function addProUsageForImages(entries) {
     let keySet = new Set();
     if (rec && rec.date === today) {
       count = Number.isFinite(rec.count) ? Math.max(0, rec.count) : 0;
-      keySet = new Set(Array.isArray(rec.keys) ? rec.keys : []);
+      // Self-heal a poisoned record (2026-12-14 audit M2): keys stored
+      // before proUsageKey existed can be multi-MB data: URLs that make
+      // every write fail. Re-normalize stored keys on read so the next
+      // write is bounded and succeeds again.
+      keySet = new Set((Array.isArray(rec.keys) ? rec.keys : [])
+        .map(k => proUsageKey(k)).filter(Boolean));
     }
     let added = 0;
     for (const { key, pages } of list) {
@@ -148,7 +197,13 @@ export function addProUsageForImages(entries) {
     const keysArr = [...keySet].slice(-200);
     await chrome.storage.local.set({ [USAGE_KEY]: { date: today, count: Math.min(count + added, PRO_FREE_DAILY_LIMIT), keys: keysArr } });
     return added;
-  } catch { return 0; }
+  } catch (e) {
+    // Never silent (2026-12-14 audit M2): a failed count write means
+    // the gate keeps passing on a stale count — log it so the failure
+    // is visible instead of quota quietly not applying.
+    try { console.warn('[ct] pro usage write failed:', String((e && e.message) || e).slice(0, 120)); } catch {}
+    return 0;
+  }
   });
   proUsageChain = w.then(() => {}, () => {});
   return w;
@@ -179,6 +234,18 @@ export async function canAutoOrPre(settings) {
   return { ok: false, pro: false, used, limit: PRO_FREE_DAILY_LIMIT };
 }
 
+// Remaining free images today (2026-12-14 audit M1). canAutoOrPre is
+// only a start gate: at 39/40 a 200-image chapter passes and finishes
+// entirely, because counting happens after the run. A per-picture
+// stop needs the pipeline (background) to consult this between
+// pictures and count as it goes; this helper is the shared-module
+// half of that fix.
+export async function getProQuotaState(settings) {
+  if (proIsActive(settings)) return { pro: true, used: 0, limit: PRO_FREE_DAILY_LIMIT, remaining: Infinity };
+  const used = await getProUsageCount();
+  return { pro: false, used, limit: PRO_FREE_DAILY_LIMIT, remaining: Math.max(0, PRO_FREE_DAILY_LIMIT - used) };
+}
+
 // --- Dodo helpers (audit 3d) ---
 
 function dodoSleep(ms) {
@@ -189,18 +256,40 @@ function dodoLog(line) {
   try { console.warn('[ct] dodo ' + line); } catch {}
 }
 
-// One Dodo POST with a 15 s timeout. Throws on network failure or abort;
-// the caller tells them apart via e.name === 'AbortError'.
+// One Dodo POST with a 15 s timeout covering headers AND body
+// (2026-12-14 audit M6): the old code cleared the timer when fetch()
+// resolved, so a body that stalled after headers hung activation /
+// validation forever past the documented timeout. The body text is
+// read here, inside the timeout, and returned on a small
+// Response-shaped object ({status, ok, url, headers, text()}) —
+// every caller only ever used those fields. Throws on network
+// failure or abort; callers tell them apart via e.name ===
+// 'AbortError'. An abort mid-body is ambiguous for activation
+// exactly like a lost response, and lands in the same path.
 async function dodoFetch(url, body) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), DODO_FETCH_TIMEOUT_MS);
   try {
-    return await fetch(url, {
+    const res = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
       signal: ctrl.signal,
     });
+    let text = '';
+    try { text = await res.text(); } catch (e) {
+      // An abort (timeout) must propagate; any other body-read failure
+      // is reported downstream as an unreadable body, like before.
+      if (e && e.name === 'AbortError') throw e;
+      text = '';
+    }
+    return {
+      status: res.status,
+      ok: res.ok,
+      url: res.url,
+      headers: res.headers,
+      text: async () => text,
+    };
   } finally { clearTimeout(timer); }
 }
 
@@ -288,9 +377,9 @@ export async function activateProLicense(key) {
   const licenseKey = String(key || '').trim();
   if (!licenseKey) return { ok: false, error: 'empty key' };
   // Up to two attempts: the second only after a 429 (honouring
-  // Retry-After) or a 5xx (after ~2 s). Every other outcome is final on
-  // the first attempt — retrying a 4xx or a success-body problem can only
-  // burn another activation seat.
+  // Retry-After — a rate-limited request was not processed). Every
+  // other outcome is final on the first attempt — retrying a 4xx, a
+  // 5xx, or a success-body problem can only burn another seat.
   for (let attempt = 0; attempt < 2; attempt++) {
     let res;
     try {
@@ -323,17 +412,20 @@ export async function activateProLicense(key) {
       }
       return { ok: false, error: 'Dodo is busy — try again in a minute' };
     }
-    // 500/502/503: retry once after ~2 s. Docs say message is usually
-    // null for 500, so do not rely on it.
+    // 500/502/503 on ACTIVATE: ambiguous, never auto-retried
+    // (2026-12-14 audit M3). Dodo may have created the instance and
+    // then failed to answer — the old blind retry created a SECOND
+    // instance and burned another of the 2 seats. Same handling as a
+    // lost response above. (Deactivate keeps its 5xx retry: freeing
+    // a seat twice burns nothing. 429 keeps its retry: a rate-limited
+    // request was not processed.)
     if (res.status === 500 || res.status === 502 || res.status === 503) {
-      if (attempt === 0) {
-        dodoLog('activate HTTP ' + res.status + ', retrying once after 2s');
-        await dodoSleep(2000);
-        continue;
-      }
       const err = await dodoReadError(res);
-      dodoLog('activate HTTP ' + res.status + ' code ' + (err.code || '(none)'));
-      return { ok: false, error: 'Dodo had a problem — try again later' };
+      dodoLog('activate HTTP ' + res.status + ' code ' + (err.code || '(none)') + ' — ambiguous, not retrying');
+      return {
+        ok: false, ambiguous: true,
+        error: 'Dodo had a problem — activation may have succeeded, check in Settings / deactivate before retrying',
+      };
     }
     // Success: Dodo's API intro says 200 or 201; the activate docs say
     // 201. Accept both, same body handling.
@@ -398,10 +490,20 @@ export async function activateProLicense(key) {
           throw new Error('activation write did not persist');
         }
       } catch (e) {
-        // Activation already happened server-side, so the seat is in
-        // use — but the key was not saved locally, so Pro stays off here.
+        // Activation already happened server-side but the key was not
+        // saved locally, so Pro stays off here. Release the seat we
+        // just created (2026-12-14 audit M3): the instance id is
+        // known, and leaving it held meant "try again" burned a
+        // second seat — two such events exhaust the 2-device limit
+        // with no usable local license.
         dodoLog('activate could not save license: ' + String((e && e.message) || e).slice(0, 80));
-        return { ok: false, error: 'could not save license — try again. Activation already happened on Dodo, so the seat is in use.' };
+        const released = await dodoReleaseSeat(licenseKey, String(instanceId));
+        return {
+          ok: false,
+          error: released
+            ? 'could not save license on this device — the activation was released, so no seat was used. Try again.'
+            : 'could not save license — try again. Activation already happened on Dodo and the seat could not be released automatically, so it is still in use.',
+        };
       }
       return { ok: true };
     }
@@ -467,11 +569,18 @@ export async function validateProLicense(settings) {
   if (lastErr && Date.now() - lastErr < PRO_VALIDATE_ERROR_BACKOFF_MS) {
     return { ok: false, transient: true, backedOff: true, error: 'validate backed off (recent error)' };
   }
-  const { updateSettings, updateSettingsField } = await import('./settings.js');
+  const { updateSettingsIf } = await import('./settings.js');
+  // Every write below is conditional on the stored key+instance
+  // still being the ones this validation ran for (2026-12-14 audit
+  // M4): a validation for key A landing after the user deactivated A
+  // and activated B must not turn B off (or resurrect Pro after
+  // deactivation). updateSettingsIf re-reads fresh inside the write
+  // chain and writes only if the license still matches.
+  const stillCurrent = s => s.proLicenseKey === key && s.proInstanceId === instanceId;
   // Record a transient failure time so later calls back off. Best-effort:
   // if the write itself fails, the check just retries sooner.
   const recordError = async () => {
-    try { await updateSettingsField('proLastErrorAt', Date.now()); } catch {}
+    try { await updateSettingsIf(stillCurrent, { proLastErrorAt: Date.now() }); } catch {}
   };
   const transient = async (error) => {
     await recordError();
@@ -505,7 +614,14 @@ export async function validateProLicense(settings) {
         // Atomic (2.4.35 Tier 1): revocation is one write, never a
         // half-saved proActive=false with a stale proLastCheck. The
         // back-off clear (proLastErrorAt: 0) rides in the same write.
-        await updateSettings({ proActive: false, proLastCheck: Date.now(), proLastErrorAt: 0 });
+        // Conditional (M4): skipped entirely if a newer license
+        // replaced this one while the call was in flight.
+        const written = await updateSettingsIf(stillCurrent,
+          { proActive: false, proLastCheck: Date.now(), proLastErrorAt: 0 });
+        if (!written) {
+          dodoLog('validate result dropped: license changed during validation');
+          return { ok: false, transient: true, stale: true, error: 'license changed during validation' };
+        }
       } catch (e) {
         dodoLog('validate could not save revocation: ' + String((e && e.message) || e).slice(0, 80));
         return transient('could not save validation result');
@@ -533,8 +649,14 @@ export async function validateProLicense(settings) {
   const valid = data.valid;
   try {
     // Atomic (2.4.35 Tier 1): proActive + proLastCheck + the back-off
-    // clear (proLastErrorAt: 0) in one write.
-    await updateSettings({ proActive: valid, proLastCheck: Date.now(), proLastErrorAt: 0 });
+    // clear (proLastErrorAt: 0) in one write. Conditional (M4):
+    // dropped if the stored license changed during the call.
+    const written = await updateSettingsIf(stillCurrent,
+      { proActive: valid, proLastCheck: Date.now(), proLastErrorAt: 0 });
+    if (!written) {
+      dodoLog('validate result dropped: license changed during validation');
+      return { ok: false, transient: true, stale: true, error: 'license changed during validation' };
+    }
   } catch (e) {
     dodoLog('validate could not save result: ' + String((e && e.message) || e).slice(0, 80));
     return transient('could not save validation result');
@@ -604,11 +726,21 @@ export async function deactivateProLicense(settings) {
       break;
     }
   }
-  const { updateSettings } = await import('./settings.js');
+  const { updateSettingsIf } = await import('./settings.js');
   try {
     // Atomic (2.4.35 Tier 1): the whole local clear is one write, so a
     // failure cannot leave a half-cleared license behind.
-    await updateSettings({ proLicenseKey: '', proInstanceId: '', proActive: false, proLastCheck: 0 });
+    // Conditional (2026-12-14 audit M4): clear only if storage still
+    // holds the license this call deactivated — a newer activation
+    // that landed during the Dodo call must not be wiped by freeing
+    // the old seat.
+    const written = await updateSettingsIf(
+      s => (s.proLicenseKey || '') === (key || '') && (s.proInstanceId || '') === (instanceId || ''),
+      { proLicenseKey: '', proInstanceId: '', proActive: false, proLastCheck: 0 });
+    if (!written) {
+      dodoLog('deactivate: stored license changed during deactivation — newer activation kept');
+      return { ok: true, warned: 'The previous license was deactivated, but a newer activation on this device was kept.' };
+    }
   } catch (e) {
     dodoLog('deactivate could not clear local state: ' + String((e && e.message) || e).slice(0, 80));
     // Do NOT report success: the license is still stored locally, so Pro

@@ -446,6 +446,9 @@
   "whitelist_empty": {
     "message": "خالی — جب تک آپ کسی سائٹ کو اجازت نہیں دیتے، ترجمہ ہر جگہ بند رہے گا"
   },
+  "whitelist_invalid_host": {
+    "message": "یہ کسی سائٹ کا ہوسٹ نام نہیں ہے — مکمل سائٹ لکھیں، مثلاً example.com"
+  },
   "whitelist_remove": {
     "message": "اس سائٹ کی اجازت ختم کریں"
   },

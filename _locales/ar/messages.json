@@ -446,6 +446,9 @@
   "whitelist_empty": {
     "message": "فارغ — الترجمة معطلة في كل مكان حتى تسمح لموقع"
   },
+  "whitelist_invalid_host": {
+    "message": "هذا ليس اسم مضيف لموقع — اكتب الموقع كاملاً، مثل example.com"
+  },
   "whitelist_remove": {
     "message": "منع هذا الموقع"
   },
