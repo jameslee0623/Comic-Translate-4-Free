@@ -1,0 +1,659 @@
+{
+  "add": {
+    "message": "افزودن"
+  },
+  "appDesc": {
+    "message": "مانگا و کمیک را در مرورگر خود ترجمه کنید. ژاپنی، انگلیسی و چینی ساده‌شده/سنتی را می‌خواند؛ به ۱۱۴ زبان ترجمه می‌کند."
+  },
+  "appName": {
+    "message": "Comic Translate 4 Free"
+  },
+  "auto_hint": {
+    "message": "وقتی روشن باشد، صفحات مجاز به‌محض پایان بارگذاری به‌طور خودکار شروع به ترجمه می‌کنند"
+  },
+  "auto_translate": {
+    "message": "ترجمه خودکار هنگام بارگذاری صفحه"
+  },
+  "play_ding": {
+    "message": "هنگام پایان، صدا پخش شود"
+  },
+  "automation": {
+    "message": "خودکارسازی"
+  },
+  "backend": {
+    "message": "موتور ترجمه"
+  },
+  "backend_failover": {
+    "message": "حذف متن ترجمه‌نشده",
+    "description": "Checkbox: drop text the engine returns untranslated (guard + retry, then Google failover)"
+  },
+  "backend_failover_hint": {
+    "message": "وقتی روشن باشد، متنی که Gemini ترجمه‌نشده برمی‌گرداند حذف و با Google دوباره تلاش می‌شود. وقتی خاموش باشد، نگه داشته می‌شود و OCR ثبت می‌شود.",
+    "description": "Hint under the drop-untranslated checkbox"
+  },
+  "backend_google_note": {
+    "message": "Google به کلید و راه‌اندازی نیاز ندارد.",
+    "description": "Note shown only when Google is the selected engine"
+  },
+  "backend_google_opt": {
+    "message": "Google Translator (بدون کلید)"
+  },
+  "backend_hint": {
+    "message": "LM Studio باید با سرور سازگار با OpenAI فعال در حال اجرا باشد (پیش‌فرض http://127.0.0.1:1234)."
+  },
+  "backend_lmstudio_opt": {
+    "message": "LM Studio (سرور محلی)"
+  },
+  "cancel": {
+    "message": "لغو"
+  },
+  "cancel_other_tab": {
+    "message": "لغو زبانه دیگر"
+  },
+  "check_lmstudio": {
+    "message": "بررسی اتصال LM Studio"
+  },
+  "copy_discount_code_5stars": {
+    "message": "کپی کد تخفیف: 5STARS"
+  },
+  "ctx_send_image": {
+    "message": "ارسال به Comic Translate 4 Free",
+    "description": "Context menu item on images: send this image to the translation pipeline"
+  },
+  "err_bypass_tip": {
+    "message": "نکته: روی تصویر راست‌کلیک کنید و «$1» را انتخاب کنید تا این مسدودسازی دور زده شود.",
+    "description": "Tip shown before a 403 download error: right-click the image to bypass the block. $1 = localized \"Send to Comic Translate 4 Free\" menu label.",
+    "placeholders": {
+      "menu_label": {
+        "content": "$1",
+        "example": "Send to Comic Translate 4 Free"
+      }
+    }
+  },
+  "debug": {
+    "message": "اشکال‌زدایی"
+  },
+  "debug_hint": {
+    "message": "خروجی هر مرحله از فرایند را در یک پنل کناری نشان می‌دهد تا هر مرحله بررسی شود."
+  },
+  "debug_mode": {
+    "message": "حالت اشکال‌زدایی (بازرس مراحل)"
+  },
+  "delete": {
+    "message": "حذف"
+  },
+  "det_threshold": {
+    "message": "آستانه اطمینان تشخیص"
+  },
+  "detection_hint": {
+    "message": "صفحات کوچک‌تر از حداقل اندازه تصویر رد می‌شوند. اندازه قلم نمایش به‌طور خودکار از متن اصلی صفحه تخمین زده می‌شود."
+  },
+  "detection_rendering": {
+    "message": "تشخیص و نمایش"
+  },
+  "discount_code_5stars": {
+    "message": "کد تخفیف: 5STARS"
+  },
+  "do_not_show_again": {
+    "message": "دیگر نشان نده"
+  },
+  "download": {
+    "message": "دانلود"
+  },
+  "download_all": {
+    "message": "دانلود همه مدل‌ها"
+  },
+  "downloaded": {
+    "message": "✓ دانلود شد ($SIZE$)",
+    "placeholders": {
+      "size": {
+        "content": "$1"
+      }
+    }
+  },
+  "grant_access": {
+    "message": "اعطای دسترسی"
+  },
+  "grant_access_to": {
+    "message": "اعطای دسترسی به $HOST$",
+    "placeholders": {
+      "host": {
+        "content": "$1"
+      }
+    }
+  },
+  "grant_warning": {
+    "message": "مجاز است، اما افزونه به این سایت دسترسی ندارد — ترجمه نمی‌تواند شروع شود."
+  },
+  "languages": {
+    "message": "زبان‌ها"
+  },
+  "jump_to": {
+    "message": "پرش به…",
+    "description": "Placeholder of the section jump dropdown on small screens"
+  },
+  "lmstudio_api": {
+    "message": "API ‏LM Studio"
+  },
+  "lmstudio_api_openai": {
+    "message": "سازگار با OpenAI ‏(/v1/chat/completions)"
+  },
+  "lmstudio_api_v1": {
+    "message": "REST API نسخه ۱ ‏LM Studio ‏(/api/v1/chat)"
+  },
+  "lmstudio_key": {
+    "message": "کلید API ‏LM Studio (اختیاری)"
+  },
+  "lmstudio_url": {
+    "message": "نشانی سرور LM Studio"
+  },
+  "max_font_size": {
+    "message": "حداکثر اندازه قلم (پیکسل)"
+  },
+  "min_font_size": {
+    "message": "حداقل اندازه قلم (پیکسل)"
+  },
+  "min_image_size": {
+    "message": "حداقل اندازه تصویر (پیکسل)"
+  },
+  "min_image_hint": {
+    "message": "تصاویر کوچک‌تر از این رد می‌شوند.",
+    "description": "Hint under the minimum image size field"
+  },
+  "model_baberu": {
+    "message": "OCR (آموزش‌دیده برای مانگا)"
+  },
+  "model_detector": {
+    "message": "تشخیص‌دهنده متن"
+  },
+  "model_inpaint": {
+    "message": "ترمیم‌کننده مانگا"
+  },
+  "models": {
+    "message": "مدل‌ها"
+  },
+  "models_hint": {
+    "message": "مدل‌ها یک بار از Hugging Face دانلود و در مرورگر ذخیره می‌شوند (IndexedDB)."
+  },
+  "models_downloading_auto": {
+    "message": "مدل‌ها به‌طور خودکار در حال دانلود هستند",
+    "description": "Popup status while the required models are still downloading"
+  },
+  "no_site": {
+    "message": "سایتی شناسایی نشد"
+  },
+  "not_whitelisted": {
+    "message": "مجاز نیست"
+  },
+  "options_settings": {
+    "message": "⚙️ تنظیمات"
+  },
+  "options_title": {
+    "message": "تنظیمات"
+  },
+  "redownload": {
+    "message": "دانلود دوباره"
+  },
+  "required_badge": {
+    "message": "الزامی"
+  },
+  "reset_gemini_setup": {
+    "message": "بازنشانی راه‌اندازی Gemini"
+  },
+  "reset_rate_popup": {
+    "message": "بازنشانی پنجره امتیازدهی"
+  },
+  "saved": {
+    "message": "ذخیره شد ✓"
+  },
+  "site_this": {
+    "message": "این سایت: $HOST$ — $STATUS$",
+    "placeholders": {
+      "host": {
+        "content": "$1"
+      },
+      "status": {
+        "content": "$2"
+      }
+    }
+  },
+  "site_whitelist": {
+    "message": "دسترسی به سایت"
+  },
+  "source_lang": {
+    "message": "زبان مبدأ"
+  },
+  "source_auto": {
+    "message": "تشخیص خودکار"
+  },
+  "target_lang": {
+    "message": "زبان مقصد"
+  },
+  "translate_page": {
+    "message": "ترجمه این صفحه"
+  },
+  "translate_this_image": {
+    "message": "ترجمه این تصویر"
+  },
+  "translation_backend": {
+    "message": "موتور ترجمه"
+  },
+  "whitelist_add": {
+    "message": "اجازه به این سایت"
+  },
+  "whitelist_desc": {
+    "message": "ترجمه فقط روی سایت‌هایی که اجازه می‌دهید اجرا می‌شود. سایتی را از پنجره بازشو اضافه کنید یا نام میزبان آن را اینجا بنویسید."
+  },
+  "whitelist_remove": {
+    "message": "لغو اجازه این سایت"
+  },
+  "whitelisted": {
+    "message": "مجاز ✓"
+  },
+  "wl_placeholder": {
+    "message": "مثلاً example.com"
+  },
+  "whitelist_empty": {
+    "message": "خالی — تا وقتی به سایتی اجازه ندهید، ترجمه در همه‌جا غیرفعال است"
+  },
+  "whitelist_invalid_host": {
+    "message": "این نام میزبان سایت نیست — سایت کامل را بنویسید، مثلاً example.com"
+  },
+  "remove": {
+    "message": "حذف"
+  },
+  "checking": {
+    "message": "در حال بررسی…"
+  },
+  "download_failed": {
+    "message": "✗ دانلود ناموفق بود: $ERR$",
+    "placeholders": {
+      "err": {
+        "content": "$1"
+      }
+    }
+  },
+  "downloading": {
+    "message": "در حال دانلود… $PCT$٪",
+    "placeholders": {
+      "pct": {
+        "content": "$1"
+      }
+    }
+  },
+  "bg_unreachable": {
+    "message": "اتصال به سرویس پس‌زمینه ممکن نشد"
+  },
+  "bg_unreachable_hint": {
+    "message": "افزونه را در about:debugging دوباره بارگذاری کنید، سپس این صفحه را دوباره باز کنید."
+  },
+  "bypass_inpaint": {
+    "message": "رد کردن ترمیم (آزمایشی)",
+    "description": "Checkbox: skip the LaMa inpainter (test)"
+  },
+  "bypass_inpaint_hint": {
+    "message": "وقتی روشن باشد، LaMa هرگز بارگذاری نمی‌شود و متن ترجمه‌شده روی تصویر اصلی نمایش داده می‌شود.",
+    "description": "Hint under the skip-inpaint checkbox"
+  },
+  "stage_idle": {
+    "message": "بیکار"
+  },
+  "stage_capture": {
+    "message": "در حال گرفتن صفحه…"
+  },
+  "stage_detect": {
+    "message": "در حال تشخیص حباب‌ها و متن…"
+  },
+  "stage_downloading": {
+    "message": "در حال دانلود مدل‌ها…"
+  },
+  "stage_blocks": {
+    "message": "در حال چیدن بلوک‌های متن…"
+  },
+  "stage_ocr": {
+    "message": "در حال خواندن متن (OCR)…"
+  },
+  "stage_mask": {
+    "message": "در حال ساخت ماسک‌ها…"
+  },
+  "stage_inpaint": {
+    "message": "در حال ترمیم…"
+  },
+  "stage_translate": {
+    "message": "در حال ترجمه…"
+  },
+  "starting": {
+    "message": "در حال شروع…"
+  },
+  "stage_render": {
+    "message": "در حال نمایش…"
+  },
+  "stage_done": {
+    "message": "انجام شد"
+  },
+  "stage_cancelled": {
+    "message": "لغو شد"
+  },
+  "stage_error": {
+    "message": "خطا"
+  },
+  "downloading_generic": {
+    "message": "در حال دانلود…"
+  },
+  "download_all_n": {
+    "message": "دانلود همه مدل‌ها ($N$ باقی مانده)",
+    "placeholders": {
+      "n": {
+        "content": "$1"
+      }
+    }
+  },
+  "all_downloaded": {
+    "message": "همه مدل‌ها دانلود شدند ✓"
+  },
+  "wrong_file": {
+    "message": "⚠ فایل اشتباه ذخیره شده است ($FILES$) — برای دریافت فایل درست، دکمه دانلود در پایین را بزنید",
+    "placeholders": {
+      "files": {
+        "content": "$1"
+      }
+    }
+  },
+  "downloaded_short": {
+    "message": "✓ دانلود شد"
+  },
+  "not_downloaded": {
+    "message": "دانلود نشده"
+  },
+  "support_project": {
+    "message": "❤️ حمایت از این پروژه"
+  },
+  "support_title": {
+    "message": "درباره این پروژه"
+  },
+  "feedback_email": {
+    "message": "✉️ ارسال بازخورد با ایمیل"
+  },
+  "pretranslate_next": {
+    "message": "پیش‌ترجمه صفحه بعدی"
+  },
+  "pretranslate_next_hint": {
+    "message": "در حالی که این صفحه را می‌خوانید، صفحه بعدی در پس‌زمینه ترجمه می‌شود تا وقتی آن را باز می‌کنید آماده باشد."
+  },
+  "rate_store": {
+    "message": "⭐ در فروشگاه امتیاز دهید"
+  },
+  "redeem_free_trial": {
+    "message": "🎁 فعال‌سازی دوره آزمایشی رایگان"
+  },
+  "support_modal_title": {
+    "message": "به حد ترجمه خودکار رایگان رسیدید"
+  },
+  "support_modal_text": {
+    "message": "امروز از ۴۰ تصویر رایگان استفاده کرده‌اید. برای ترجمه خودکار و پیش‌ترجمه نامحدود، Pro بگیرید. \nترجمه دستی همچنان رایگان است."
+  },
+  "support_hint": {
+    "message": "مانگا و کمیک را در مرورگر خود ترجمه کنید."
+  },
+  "pagecache_title": {
+    "message": "حافظه موقت صفحات ترجمه‌شده"
+  },
+  "pagecache_desc": {
+    "message": "صفحاتی که در این نشست مرورگر دوباره باز می‌کنید، فوراً از یک حافظه موقت بارگذاری می‌شوند. این حافظه هنگام بسته شدن مرورگر به‌طور خودکار پاک می‌شود."
+  },
+  "pagecache_stats": {
+    "message": "$COUNT$ تصویر · $SIZE$",
+    "placeholders": {
+      "count": {
+        "content": "$1"
+      },
+      "size": {
+        "content": "$2"
+      }
+    }
+  },
+  "pagecache_clear": {
+    "message": "پاک کردن حافظه موقت"
+  },
+  "pagecache_clearing": {
+    "message": "در حال پاک کردن…"
+  },
+  "pagecache_cleared": {
+    "message": "حافظه موقت پاک شد ($COUNT$ تصویر، $SIZE$ آزاد شد)",
+    "placeholders": {
+      "count": {
+        "content": "$1"
+      },
+      "size": {
+        "content": "$2"
+      }
+    }
+  },
+  "allow_all_sites": {
+    "message": "ترجمه هر سایت",
+    "description": "site access"
+  },
+  "allow_all_desc": {
+    "message": "بدون اجازه دادن به هر سایت به‌صورت جداگانه، در هر وب‌سایتی ترجمه کنید. این کار به افزونه دسترسی به همه وب‌سایت‌ها را می‌دهد.",
+    "description": "site access"
+  },
+  "all_sites_on": {
+    "message": "همه سایت‌ها مجاز هستند ✓",
+    "description": "site access"
+  },
+  "pill_dismiss": {
+    "message": "بستن",
+    "description": "Dismiss link on the error pill"
+  },
+  "pill_allow_host": {
+    "message": "اجازه به $HOST$",
+    "description": "Pill button: grant image-host access",
+    "placeholders": {
+      "host": {
+        "content": "$1"
+      }
+    }
+  },
+  "pill_grant_denied": {
+    "message": "دسترسی رد شد — از پنجره بازشو اجازه دهید",
+    "description": "Pill: image-host grant was denied"
+  },
+  "pill_err_page_changed": {
+    "message": "تصویر صفحه پیش از پایان ترجمه تغییر کرد — برای تلاش دوباره صفحه را دوباره بارگذاری کنید",
+    "description": "Pill error: pill_err_page_changed"
+  },
+  "pill_err_render_mode": {
+    "message": "حالت نمایش غیرمنتظره — برای تلاش دوباره صفحه را دوباره بارگذاری کنید",
+    "description": "Pill error: pill_err_render_mode"
+  },
+  "grant_host": {
+    "message": "اعطای دسترسی میزبان",
+    "description": "Button to grant host permission for LM Studio server URL"
+  },
+  "backend_gemini_opt": {
+    "message": "Gemini (کلید لازم است، توصیه‌شده)"
+  },
+  "bench_clear": {
+    "message": "پاک کردن",
+    "description": "Clear the benchmark log."
+  },
+  "bench_copy_table": {
+    "message": "کپی جدول بنچمارک",
+    "description": "Copy the recorded benchmark runs as a table."
+  },
+  "gemini_key": {
+    "message": "کلید API ‏Gemini"
+  },
+  "check_gemini": {
+    "message": "بررسی اتصال Gemini"
+  },
+  "pro_title": {
+    "message": "Pro"
+  },
+  "pro_desc": {
+    "message": "وقتی هر یک از قابلیت‌های Pro روشن باشد، ترجمه‌ها در حد رایگان ۴۰ تصویر در روز حساب می‌شوند. وقتی همه قابلیت‌های Pro خاموش باشند، ترجمه رایگان است. Pro استفاده نامحدود را باز می‌کند."
+  },
+  "pro_status": {
+    "message": "وضعیت"
+  },
+  "pro_usage": {
+    "message": "امروز"
+  },
+  "pro_free_usage": {
+    "message": "رایگان: $1 / $2 تصویر خودکار امروز"
+  },
+  "pro_unlimited": {
+    "message": "Pro — ترجمه خودکار و پیش‌ترجمه نامحدود"
+  },
+  "pro_key": {
+    "message": "کلید مجوز"
+  },
+  "pro_key_ph": {
+    "message": "کلید مجوز Pro خود را بچسبانید"
+  },
+  "pro_activate": {
+    "message": "فعال‌سازی Pro"
+  },
+  "pro_activated": {
+    "message": "Pro فعال شد — از حمایت شما سپاسگزاریم!"
+  },
+  "pro_activating": {
+    "message": "در حال فعال‌سازی…"
+  },
+  "pro_activation_failed": {
+    "message": "فعال‌سازی ناموفق بود"
+  },
+  "pro_deactivate": {
+    "message": "غیرفعال‌سازی"
+  },
+  "pro_deactivated": {
+    "message": "Pro غیرفعال شد"
+  },
+  "pro_get_short": {
+    "message": "دریافت Pro"
+  },
+  "gemini_setup_title": {
+    "message": "راه‌اندازی Gemini"
+  },
+  "gemini_setup_body": {
+    "message": "Gemini برای ترجمه به کلید API نیاز دارد."
+  },
+  "model_distil": {
+    "message": "OCR (آزمایشی)"
+  },
+  "ocr_distil_test": {
+    "message": "OCR (آزمایشی)"
+  },
+  "ocr_distil_test_hint": {
+    "message": "OCR کوچک و سریع فقط برای صفحات ژاپنی. به مدل OCR دانلودشده در پایین نیاز دارد. انگلیسی و چینی روی OCR معمولی می‌مانند."
+  },
+  "promo_body": {
+    "message": "ترجمه خودکار و پیش‌ترجمه نامحدود. هنگام پرداخت از کد $1 استفاده کنید."
+  },
+  "promo_button": {
+    "message": "دریافت Pro — $1٪ تخفیف"
+  },
+  "pro_change_plan": {
+    "message": "تغییر طرح"
+  },
+  "promo_title_holiday_season_2026": {
+    "message": "فصل تعطیلات — $1٪ تخفیف Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_lunar_new_year_2027": {
+    "message": "سال نو قمری — $1٪ تخفیف Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_valentines_day_2027": {
+    "message": "روز ولنتاین — $1٪ تخفیف Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_easter_2027": {
+    "message": "عید پاک — $1٪ تخفیف Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_golden_week_2027": {
+    "message": "هفته طلایی — $1٪ تخفیف Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_summer_sales_2027": {
+    "message": "فروش تابستانه — $1٪ تخفیف Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_mid_autumn_2027": {
+    "message": "جشن نیمه پاییز — $1٪ تخفیف Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_diwali_2027": {
+    "message": "دیوالی — $1٪ تخفیف Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_halloween_2027": {
+    "message": "هالووین — $1٪ تخفیف Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_singles_day_2027": {
+    "message": "روز مجردها — $1٪ تخفیف Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_black_friday_2027": {
+    "message": "جمعه سیاه — $1٪ تخفیف Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "promo_title_holiday_season_2027": {
+    "message": "فصل تعطیلات — $1٪ تخفیف Pro",
+    "description": "Promo banner title for one sale; $1 = discount percent."
+  },
+  "gemini_setup_step1": {
+    "message": "Google AI Studio را باز کنید و یک کلید API بسازید."
+  },
+  "gemini_setup_step2": {
+    "message": "کلید را کپی کنید."
+  },
+  "gemini_setup_step3": {
+    "message": "آن را در فیلد کلید API ‏Gemini در تنظیمات بچسبانید، سپس روی بررسی اتصال Gemini کلیک کنید."
+  },
+  "gemini_setup_step4": {
+    "message": "Gemini را به‌عنوان موتور ترجمه انتخاب کنید."
+  },
+  "gemini_setup_get_key": {
+    "message": "دریافت کلید Gemini"
+  },
+  "gemini_setup_dismiss": {
+    "message": "دیگر نشان نده"
+  },
+  "gemini_setup_close": {
+    "message": "بستن"
+  },
+  "extension_toggle_title": {
+    "message": "روشن/خاموش کردن افزونه",
+    "description": "Tooltip for the master on/off switch in the popup header"
+  },
+  "extension_off": {
+    "message": "افزونه خاموش است",
+    "description": "Popup status line while the master switch is off"
+  },
+  "allow_all_remove_failed": {
+    "message": "خاموش کردن «ترجمه هر سایت» ممکن نشد — مرورگر همچنان به همه سایت‌ها دسترسی می‌دهد."
+  },
+  "promo_copy_failed": {
+    "message": "کپی ناموفق بود — کد: $CODE$. برای باز کردن صفحه پرداخت دوباره کلیک کنید.",
+    "placeholders": {
+      "code": {
+        "content": "$1"
+      }
+    }
+  },
+  "pagecache_stats_unavailable": {
+    "message": "اندازه حافظه موقت در دسترس نیست"
+  },
+  "whitelist_grant_denied": {
+    "message": "مجوز رد شد — سایت اضافه نشد."
+  },
+  "whitelist_already_added": {
+    "message": "این سایت از قبل مجاز است."
+  },
+  "site_revoke_failed": {
+    "message": "سایت حذف شد، اما لغو دسترسی مرورگر آن ناموفق بود."
+  }
+}

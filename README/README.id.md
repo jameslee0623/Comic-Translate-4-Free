@@ -54,7 +54,7 @@ Comic Translate 4 Free menerjemahkan halaman manga dan komik secara otomatis saa
 - 114 bahasa target melalui Google Translator, Gemini, atau server LM Studio lokal Anda sendiri.
 - Deteksi otomatis bahasa sumber — bahasa Jepang, Inggris, Tionghoa Sederhana/Tradisional dikenali secara otomatis dari teks hasil OCR.
 - Dukungan strip panjang / webtoon — halaman tinggi diproses dalam segmen yang tumpang tindih sehingga teks tetap tajam.
-- 17 bahasa UI — antarmuka ekstensi mengikuti pengaturan bahasa browser Anda.
+- 22 bahasa UI — antarmuka ekstensi mengikuti pengaturan bahasa browser Anda.
 - Bahasa target secara default adalah bahasa browser Anda — ubah kapan saja di Pengaturan.
 - Sakelar utama — satu sakelar di popup menonaktifkan atau mengaktifkan ekstensi sepenuhnya.
 

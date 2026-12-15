@@ -54,7 +54,7 @@ Comic Translate 4 Free traduit automatiquement les pages de manga et de BD penda
 - 114 langues cibles via Google Translator, Gemini ou votre propre serveur local LM Studio.
 - Détection automatique de la langue source — le japonais, l'anglais, le chinois simplifié/traditionnel sont identifiés automatiquement à partir du texte lu par OCR.
 - Prise en charge des longues bandes / webtoons — les pages hautes sont traitées en segments qui se chevauchent pour que le texte reste net.
-- 17 langues d'interface — l'interface de l'extension suit le réglage de langue de votre navigateur.
+- 22 langues d'interface — l'interface de l'extension suit le réglage de langue de votre navigateur.
 - La langue cible est par défaut celle de votre navigateur — changez-la à tout moment dans Paramètres.
 - Interrupteur principal — un seul interrupteur dans la fenêtre popup active ou désactive complètement l'extension.
 

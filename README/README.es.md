@@ -54,7 +54,7 @@ Comic Translate 4 Free traduce páginas de manga y cómics automáticamente mien
 - 114 idiomas de destino con Google Translator, Gemini o tu propio servidor local de LM Studio.
 - Detección automática del idioma de origen — japonés, inglés, chino simplificado/tradicional se identifican automáticamente a partir del texto leído por OCR.
 - Soporte para tiras largas / webtoon — las páginas altas se procesan en segmentos superpuestos para que el texto se mantenga nítido.
-- 17 idiomas de interfaz — la interfaz de la extensión sigue el ajuste de idioma de tu navegador.
+- 22 idiomas de interfaz — la interfaz de la extensión sigue el ajuste de idioma de tu navegador.
 - El idioma de destino es por defecto el idioma de tu navegador — puedes cambiarlo cuando quieras en Ajustes.
 - Interruptor principal — un interruptor en la ventana emergente apaga o enciende la extensión por completo.
 

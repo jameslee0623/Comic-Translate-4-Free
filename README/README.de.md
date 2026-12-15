@@ -54,7 +54,7 @@ Comic Translate 4 Free übersetzt Manga- und Comicseiten automatisch beim Surfen
 - 114 Zielsprachen über Google Translator, Gemini oder deinen eigenen lokalen LM-Studio-Server.
 - Automatische Quellspracherkennung — Japanisch, Englisch, Vereinfachtes/Traditionelles Chinesisch werden automatisch aus dem per OCR gelesenen Text erkannt.
 - Unterstützung für lange Strips / Webtoons — hohe Seiten werden in überlappenden Abschnitten verarbeitet, damit der Text scharf bleibt.
-- 17 UI-Sprachen — die Oberfläche der Erweiterung folgt der Spracheinstellung deines Browsers.
+- 22 UI-Sprachen — die Oberfläche der Erweiterung folgt der Spracheinstellung deines Browsers.
 - Die Zielsprache ist standardmäßig die Sprache deines Browsers — du kannst sie jederzeit in den Einstellungen ändern.
 - Hauptschalter — ein Schalter im Popup schaltet die Erweiterung vollständig aus oder ein.
 

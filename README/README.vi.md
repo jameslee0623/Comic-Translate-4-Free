@@ -54,7 +54,7 @@ Comic Translate 4 Free tự động dịch các trang manga và truyện tranh k
 - 114 ngôn ngữ đích qua Google Translator, Gemini, hoặc máy chủ LM Studio cục bộ của riêng bạn.
 - Tự động phát hiện ngôn ngữ nguồn — tiếng Nhật, tiếng Anh, tiếng Trung giản thể/phồn thể được xác định tự động từ văn bản đã OCR.
 - Hỗ trợ truyện dài / webtoon — các trang cao được xử lý thành các đoạn chồng lên nhau để chữ vẫn sắc nét.
-- 17 ngôn ngữ giao diện — giao diện của tiện ích mở rộng tuân theo cài đặt ngôn ngữ của trình duyệt của bạn.
+- 22 ngôn ngữ giao diện — giao diện của tiện ích mở rộng tuân theo cài đặt ngôn ngữ của trình duyệt của bạn.
 - Ngôn ngữ đích mặc định là ngôn ngữ trình duyệt của bạn — thay đổi bất cứ lúc nào trong Cài đặt.
 - Công tắc chính — một công tắc trong cửa sổ bật lên tắt hoặc bật hoàn toàn tiện ích mở rộng.
 

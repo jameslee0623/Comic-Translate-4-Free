@@ -24,7 +24,7 @@ LOCAL_DIR="$HOME/workspace/your_files"
 rm -rf "$DIST"
 mkdir -p "$DIST"
 
-# Locale parity (source tree, once): all 17 _locales must have identical key sets. Fail on drift.
+# Locale parity (source tree, once): all 22 _locales must have identical key sets. Fail on drift.
 python3 - <<'EOF'
 import json, glob, sys
 locales = sorted(glob.glob('_locales/*/messages.json'))

@@ -54,7 +54,7 @@ Comic Translate 4 Free traduce automat manga și benzi desenate în timp ce navi
 - 114 limbi țintă prin Google Translator, Gemini sau propriul tău server local LM Studio.
 - Detectare automată a limbii sursă — japoneza, engleza, chineza simplificată/tradițională sunt identificate automat din textul recunoscut prin OCR.
 - Suport pentru benzi lungi / webtoon — paginile înalte sunt procesate în segmente care se suprapun, astfel încât textul rămâne clar.
-- 17 limbi pentru interfață — interfața extensiei urmează setarea de limbă a browserului tău.
+- 22 limbi pentru interfață — interfața extensiei urmează setarea de limbă a browserului tău.
 - Limba țintă urmează implicit limba browserului tău — o poți schimba oricând din Setări.
 - Comutator principal — un comutator din popup oprește sau pornește complet extensia.
 
