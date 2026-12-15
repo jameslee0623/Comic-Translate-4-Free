@@ -8,7 +8,12 @@
 //   when the worker itself cannot start.
 import { MSG } from '../shared/contracts.js';
 
+let bgLoadErrorSurfaced = false;
 export function directHandlers() {
+  if (typeof globalThis !== 'undefined' && globalThis.__ctBgLoadError && !bgLoadErrorSurfaced) {
+    bgLoadErrorSurfaced = true;
+    console.error('[ct] Firefox background load error (from background-ff):', globalThis.__ctBgLoadError);
+  }
   return (typeof globalThis !== 'undefined' && globalThis.__ctMlHandlers) || null;
 }
 
@@ -104,6 +109,24 @@ export async function ensureMlHost(runId) {
   // Two concurrent callMl()s can both see !alive and both call createDocument;
   // the second throws "Only a single offscreen document may be created".
   // Serialize creation so the loser waits for (or reaps the benefit of) the winner's document.
+  if (creatingPromise) {
+    // Joiner, not creator: if the in-flight creation fails, this caller
+    // must not inherit that failure blindly — by the time it resumes,
+    // the doc may be ready (a later probe succeeded) or the failure may
+    // already have done the recovery (blocked/slow-start kill, marked
+    // mlTimeout), in which case a fresh ensure recreates the doc. Only
+    // those two cases retry (once, as creator); a plain 'still starting'
+    // / 'busy' failure propagates, so a joiner never burns a second
+    // full poll budget inside the same call.
+    try {
+      await creatingPromise;
+    } catch (e) {
+      if (await mlHostAlive()) return;
+      if (e && e.mlTimeout) return ensureMlHost(runId);
+      throw e;
+    }
+    return;
+  }
   if (!creatingPromise) {
     creatingPromise = (async () => {
       try {
@@ -217,7 +240,7 @@ export async function ensureMlHost(runId) {
         throw Object.assign(new Error('ML host is still starting'),
           closedSlowDoc ? { mlTimeout: true } : {});
       }
-      throw new Error('ML host is busy');
+      throw new Error('ML host is busy (another run is using it)');
     })().finally(() => { creatingPromise = null; });
   }
   await creatingPromise;
@@ -248,7 +271,7 @@ function mlHostError(type, raw) {
     // Both browsers run ML off the main thread now (Chrome offscreen
     // document, Firefox worker), and a failure here restarts that thread —
     // so the next run starts clean. No browser restart is needed.
-    return new Error(`Out of memory while running the ${group} — the ML thread was restarted automatically. Try again.`);
+    return new Error(`Out of memory while running the ${group} — the ML thread will be restarted automatically. Try again.`);
   }
   return new Error('ML host error: ' + m.slice(0, 160));
 }
@@ -287,8 +310,11 @@ const ML_TIMEOUT_DEFAULT_MS = 90 * 1000;
 // payload (notably inpaint's `:out` result keys). The attempt number rides
 // along in msg.attempt; handlers namespace their output keys when > 1.
 const mlAttempts = new Map(); // `${runId}::${type}::${key}` -> count
+function mlAttemptKey(msg) {
+  return `${msg.runId || ''}::${msg.type}::${msg.key || ''}`;
+}
 function nextAttempt(msg) {
-  const k = `${msg.runId || ''}::${msg.type}::${msg.key || ''}`;
+  const k = mlAttemptKey(msg);
   const n = (mlAttempts.get(k) || 0) + 1;
   mlAttempts.set(k, n);
   // Bound the map: runs are short-lived; drop the oldest entry first
@@ -360,6 +386,12 @@ function mlWorkerDiag(line) {
 let mlCallSeq = 0;
 let mlAlarmSeq = 0; // alarm-name uniqueness (see callMl)
 const mlPending = new Map(); // callId -> {resolve, reject, runId}
+// msg object -> its worker callId, so a timeout can fail exactly this
+// call's pending entry even when the call carries no runId (ML_ENSURE
+// preload, ML_RESET): cancelMlRun used to early-return without a
+// runId, leaking the entry until a later call's escalation kill.
+// WeakMap: no wire change, no leak (entry dies with the msg object).
+const mlCallIdByMsg = new WeakMap();
 const ML_WORKER_FALLBACK = 'ML worker unavailable — falling back to in-process';
 
 function mlWorkerFallbackError() {
@@ -538,9 +570,22 @@ export function ensureMlWorker() {
             // DIAGNOSTIC (temporary): log the worker error as plain text
             // (the event object itself cannot be expanded usefully).
             console.error('[ct] ML worker error:', String((ev && ev.message) || ev || ''));
-            // Mid-run crash: fall back to in-process handlers — re-running
-            // from the still-staged originals is safe.
-            failMlPending(mlWorkerFallbackError);
+            // Mid-run crash is terminal for the pending calls, NOT an
+            // in-process fallback (same rule as a worker OOM reply,
+            // MB-4): the fallback would re-run the whole op on the
+            // main thread that owns callMl's already-running timer,
+            // so the timeout could never fire and the page itself
+            // would likely OOM under the memory pressure that killed
+            // the worker. mlTimeout-marked, so callMlChecked retries
+            // once on a fresh worker; the diag line names the crash
+            // (previously indistinguishable from a startup fallback).
+            mlWorkerDiag('ML worker crashed mid-call: ' + String((ev && ev.message) || ev || 'unknown').slice(0, 160) + ' — pending calls fail for retry on a fresh worker');
+            failMlPending((p) => {
+              const err = new Error('ML worker crashed — the ML worker will be restarted automatically. Try again.');
+              err.mlTimeout = true;
+              if (p && p.type) err.mlType = p.type;
+              return err;
+            });
             killMlWorker();
           };
           resolve(w);
@@ -622,6 +667,7 @@ async function runMlViaWorker(msg) {
   // and strands the call until the callMl timeout. Refuse a stale worker.
   if (w !== mlWorker) throw mlWorkerFallbackError();
   const callId = ++mlCallSeq;
+  mlCallIdByMsg.set(msg, callId);
   return await new Promise((resolve, reject) => {
     // T1-20: record the type so the escalation failure can carry it.
     mlPending.set(callId, { resolve, reject, runId: msg.runId, type: msg.type });
@@ -834,8 +880,14 @@ function requestMlHostRestart(runId) {
 // 2.4.35 (T1-11): the Chrome restart is requested, not forced —
 // requestMlHostRestart restarts at once only when this run is the sole
 // caller, and defers until other runs' in-flight calls settle.
-function cancelMlRun(runId) {
-  if (!runId) return;
+function cancelMlRun(runId, timedOutCallId) {
+  // A runId-less timed-out call (ML_ENSURE preload, ML_RESET) still
+  // has a pending entry to fail and a queued job to skip: it is
+  // identified by its worker callId (mlCallIdByMsg). Without either
+  // identifier there is nothing to cancel.
+  if (!runId && timedOutCallId == null) return;
+  const isTimedOut = (callId, p) =>
+    (runId && p.runId === runId) || (timedOutCallId != null && callId === timedOutCallId);
   // MB-1: always tell the worker to cancel this run, even when the
   // worker is shared — before the only-caller kill decision below. The
   // old code never posted ML_CANCEL in the shared case, so the worker's
@@ -846,14 +898,16 @@ function cancelMlRun(runId) {
   // job behind them. (A job already running is unaffected by the skip;
   // the ML_CANCEL flag above stops it at its next stage boundary.)
   if (mlWorker) {
-    try { mlWorker.postMessage({ type: MSG.ML_CANCEL, runId, callId: ++mlCallSeq }); } catch {}
+    if (runId) {
+      try { mlWorker.postMessage({ type: MSG.ML_CANCEL, runId, callId: ++mlCallSeq }); } catch {}
+    }
     for (const [callId, p] of [...mlPending.entries()]) {
-      if (p.runId === runId) {
+      if (isTimedOut(callId, p)) {
         try { mlWorker.postMessage({ type: 'ml/cancel-call', callId }); } catch {}
       }
     }
   }
-  if (mlWorker && [...mlPending.values()].some(p => p.runId === runId)) {
+  if (mlWorker && [...mlPending.entries()].some(([callId, p]) => isTimedOut(callId, p))) {
     // 2.2.12: fail ONLY this run's pending calls, and terminate the worker
     // ONLY when this run is its only pending caller (same rule as
     // cancelMlForRun). The old code killed the shared worker and failed
@@ -861,9 +915,14 @@ function cancelMlRun(runId) {
     // runs in other tabs with "ML worker stopped". A stuck worker that is
     // shared is left alive — the other runs' calls either complete or hit
     // their own timeouts.
-    const onlyCaller = [...mlPending.values()].every(p => p.runId === runId);
+    const onlyCaller = [...mlPending.entries()].every(([callId, p]) => isTimedOut(callId, p));
     if (onlyCaller) killMlWorker();
-    failMlPendingForRun(runId, () => new Error('ML worker stopped'));
+    for (const [callId, p] of [...mlPending.entries()]) {
+      if (isTimedOut(callId, p)) {
+        mlPending.delete(callId);
+        try { p.reject(new Error('ML worker stopped')); } catch {}
+      }
+    }
     // T1-20: shared worker left alive — escalate. A hung WASM op
     // cannot process the cancel/skip messages just sent, so if the
     // worker still has not answered for the calls pending now after a
@@ -873,6 +932,7 @@ function cancelMlRun(runId) {
   // T1-11: restart only when this run is the sole caller; otherwise the
   // restart is deferred until other runs' in-flight calls settle.
   requestMlHostRestart(runId);
+  if (!runId) return;
   try {
     const direct = directHandlers();
     if (direct && direct[MSG.ML_CANCEL]) {
@@ -1117,15 +1177,12 @@ async function callMlDispatch(msg, opts = {}) {
   const timeoutMs = ML_TIMEOUT_MS[msg.type] || ML_TIMEOUT_DEFAULT_MS;
   const attempt = nextAttempt(msg);
   const effMsg = attempt > 1 ? { ...msg, attempt } : msg;
-  // FIX1: the note below is outdated. This backup now also serves Firefox
-  // (a 6-minute inpaint freeze proved the background page can die or stall
-  // with its timers), wherever chrome.alarms exists. It is inert on Firefox
-  // until the "alarms" permission is added to manifest.firefox.json — that
-  // permission is the blocker, not the code. The onAlarm listener below
-  // calls the pipeline recovery hook when one is registered.
-  // Alarm backup (Chrome only: chrome.alarms exists only with the "alarms"
-  // permission, which only the Chrome manifest declares — Firefox's
-  // persistent background page never loses its timers, so it needs none).
+  // Alarm backup, wherever chrome.alarms exists — both manifests now
+  // declare the "alarms" permission (manifest.json and
+  // manifest.firefox.json), so this also serves Firefox (a 6-minute
+  // inpaint freeze proved the background page can die or stall with
+  // its timers). The onAlarm listener below calls the pipeline
+  // recovery hook when one is registered.
   // The setTimeout below dies with the service worker, so a worker killed
   // mid-call (idle ~30s, or the 5-minute per-event cap) would otherwise
   // hang forever with no error. The alarm survives the worker's death and
@@ -1144,11 +1201,17 @@ async function callMlDispatch(msg, opts = {}) {
   if (alarmName) {
     const deadline = Date.now() + Math.max(timeoutMs, 60000);
     try {
+      // Alarm first, entry second (and the reverse on settle below):
+      // death between the two steps then leaves an alarm with no
+      // entry, which the onAlarm listener no-ops — never an entry
+      // whose alarm fires recovery for a call that already settled.
+      // The alarm cannot fire before its deadline (>= 60s out), so
+      // the entry is in place long before it could be read.
+      await chrome.alarms.create(alarmName, { when: deadline });
       await chrome.storage.local.set({ [storageKey]: {
         runId: msg.runId, tabId: opts.tabId != null ? opts.tabId : null,
         type: msg.type, timeoutMs, deadline,
       } });
-      await chrome.alarms.create(alarmName, { when: deadline });
     } catch { /* best-effort: the setTimeout still covers the awake case */ }
   }
   let timer = null;
@@ -1163,9 +1226,9 @@ async function callMlDispatch(msg, opts = {}) {
       // DIAGNOSTIC (temporary): proves whether the timeout ever fired —
       // a silent stall with no timeout line means the timeout died too.
       console.error('[ct-diag] ML timeout fired type ' + msg.type + ' run ' + msg.runId + ' after ' + (timeoutMs / 1000) + 's');
-      cancelMlRun(msg.runId);
+      cancelMlRun(msg.runId, mlCallIdByMsg.get(effMsg));
       const group = ML_GROUP_FOR_TYPE[msg.type] || 'ML';
-      const err = new Error(`ML host timed out during ${group} after ${timeoutMs / 1000}s — the ML thread was restarted automatically. Try again.`);
+      const err = new Error(`ML host timed out during ${group} after ${timeoutMs / 1000}s — the ML thread will be restarted automatically. Try again.`);
       err.mlTimeout = true;
       err.mlType = msg.type;
       reject(err);
@@ -1180,7 +1243,17 @@ async function callMlDispatch(msg, opts = {}) {
   // doc mid-download (restartMlHost defers while this is non-zero).
   if (msg.type === MSG.ML_DOWNLOAD) mlDownloadsInFlight++;
   try {
-    return await Promise.race([callMlInner(effMsg), timeoutP]);
+    const res = await Promise.race([callMlInner(effMsg), timeoutP]);
+    // Settled successfully: no retry of this op follows, so its
+    // attempt entry has done its job — drop it. Entries used to live
+    // until the 512 bound evicted them, so eviction (and the attempt
+    // reset it can cause) was routine in long sessions, and distinct
+    // later calls of the same run/type accumulated #a2/#a3 output
+    // keys. A failed/timed-out call keeps its entry: the retry must
+    // still get the next attempt number. The equality guard keeps a
+    // concurrent same-key call's newer entry from being dropped.
+    if (mlAttempts.get(mlAttemptKey(msg)) === attempt) mlAttempts.delete(mlAttemptKey(msg));
+    return res;
   } catch (e) {
     // Out-of-memory poisons the host's memory pool: restart it so the
     // next run starts clean (timeouts restart via cancelMlRun above).
@@ -1207,8 +1280,12 @@ async function callMlDispatch(msg, opts = {}) {
   } finally {
     clearTimeout(timer);
     if (alarmName) {
-      try { await chrome.alarms.clear(alarmName); } catch {}
+      // Entry first, alarm second (mirror of creation above): death
+      // between the two leaves an alarm with no entry (no-op on
+      // fire), not a live alarm + entry pair that would run
+      // recovery for this already-settled call.
       try { await chrome.storage.local.remove(storageKey); } catch {}
+      try { await chrome.alarms.clear(alarmName); } catch {}
     }
     // T1-11: un-track last, so a restart deferred by this run's timeout
     // (or another run's) fires only once this call has fully settled.
@@ -1238,7 +1315,7 @@ if (typeof chrome !== 'undefined' && chrome.alarms && chrome.alarms.onAlarm) {
     if (!entry) return;
     try { await chrome.storage.local.remove(key); } catch {}
     const group = ML_GROUP_FOR_TYPE[entry.type] || 'ML';
-    const msg = `ML host timed out during ${group} after ${entry.timeoutMs / 1000}s — the ML thread was restarted automatically. Try again.`;
+    const msg = `ML host timed out during ${group} after ${entry.timeoutMs / 1000}s — the ML thread will be restarted automatically. Try again.`;
     // FIX1: pipeline-owned recovery first. When set, the pipeline fails
     // the run cleanly (pill + panel log + run-record cleanup) and the
     // legacy pill/restart below is skipped.
@@ -1355,9 +1432,18 @@ async function callMlInner(msg) {
   try {
     res = await chrome.runtime.sendMessage(msg);
   } catch (e) {
-    throw new Error('ML host unreachable: ' + String(e).slice(0, 120));
+    // Host gone between ensure and dispatch (e.g. a concurrent
+    // restart closed the doc this call just verified): retryable,
+    // like a timeout — callMlChecked's one retry re-ensures and
+    // recreates the doc instead of failing the run for a host that
+    // is already being replaced. Bounded by that single retry.
+    throw Object.assign(new Error('ML host unreachable: ' + String(e).slice(0, 120)),
+      { mlTimeout: true, mlType: msg.type });
   }
-  if (!res) throw new Error('ML host did not respond');
+  if (!res) {
+    throw Object.assign(new Error('ML host did not respond'),
+      { mlTimeout: true, mlType: msg.type });
+  }
   if (res.ok === false) throw mlHostError(msg.type, res.error);
   return res;
 }
@@ -1459,10 +1545,24 @@ function gpuSkippedError(message) {
 }
 
 const activeGpuJobs = new Map();
+// Cross-run serialization (Firefox GPU): one GPU worker/session at a
+// time across ALL runs, like Chrome's shared worker queue. Without
+// it, pre-translate + a manual send each spawned their own worker
+// and ~206MB LaMa WebGPU session concurrently — memory pressure /
+// OOM on a phone, and a failure in either marked GPU dead for the
+// version. ffGpuRunIds holds queued + running runIds (MB-11 check);
+// ffGpuWaiters lets cancel reach a job still waiting its turn.
+let ffGpuTail = Promise.resolve();
+const ffGpuRunIds = new Set();
+const ffGpuWaiters = new Map(); // runId -> wake()
 export function cancelGpuInpaint(runId) {
   const job = activeGpuJobs.get(runId);
-  if (!job) return;
-  try { job.close(gpuCancelledError()); } catch {}
+  if (job) {
+    try { job.close(gpuCancelledError()); } catch {}
+    return;
+  }
+  const wake = ffGpuWaiters.get(runId);
+  if (wake) wake();
 }
 
 function createGpuSlot(createWorker) {
@@ -1585,7 +1685,7 @@ function terminateGpuSlot(slot, err) {
 // terminated on every path (success, failure, cancel, hang): results
 // are pixel keys in IDB, not worker memory, so terminating after a
 // reply loses nothing, and termination is the GPU-buffer reclaim.
-export async function runGpuInpaint(opts) {
+async function runGpuInpaintOnce(opts) {
   const {
     runId, patches,
     onProgress = () => {},
@@ -1598,13 +1698,10 @@ export async function runGpuInpaint(opts) {
   } = opts || {};
   if (!patches || !patches.length) return { results: [], ms: 0, totalTiles: 0 };
   if (isCancelled()) throw gpuCancelledError();
-  // MB-11: activeGpuJobs is keyed by runId only — a second concurrent
-  // GPU call for the same run would overwrite the first's job (making
-  // it un-cancellable) and route its progress to the second call.
-  // Reject the second call instead; the caller downgrades to WASM.
-  // gpuSkipped: this call never ran on the GPU, so it must not mark
-  // GPU dead for the version — WASM for this call only.
-  if (activeGpuJobs.has(runId)) throw gpuSkippedError('GPU_SKIPPED: GPU inpaint already running for run ' + runId + ', using WASM path');
+  // MB-11 (same-run overlap would overwrite activeGpuJobs[runId],
+  // making the first job un-cancellable and misrouting progress) is
+  // enforced by the serializing wrapper's ffGpuRunIds check, which
+  // covers queued + running and rejects gpuSkipped before queueing.
   const slot = createGpuSlot(createWorker);
   let watchdogTimer = null;
   let watchdogFired = false;
@@ -1680,6 +1777,45 @@ export async function runGpuInpaint(opts) {
   }
 }
 
+// Serializing wrapper: queue behind any other run's GPU inpaint
+// (see ffGpuTail above). The watchdog arms inside runGpuInpaintOnce
+// at send, so queueing time is never counted as GPU silence. A
+// queued job cancelled via cancelGpuInpaint rejects at once instead
+// of waiting out the job ahead; its gate still resolves in order,
+// so the queue behind it is unaffected.
+export async function runGpuInpaint(opts) {
+  const { runId, patches, diag = () => {}, isCancelled = () => false } = opts || {};
+  if (!patches || !patches.length) return { results: [], ms: 0, totalTiles: 0 };
+  if (isCancelled()) throw gpuCancelledError();
+  // MB-11 across queued + running: a second concurrent GPU call for
+  // the same run never runs on the GPU — gpuSkipped, no dead mark.
+  if (ffGpuRunIds.has(runId)) throw gpuSkippedError('GPU_SKIPPED: GPU inpaint already running for run ' + runId + ', using WASM path');
+  ffGpuRunIds.add(runId);
+  let releaseGate;
+  const gate = new Promise(r => { releaseGate = r; });
+  const prev = ffGpuTail;
+  ffGpuTail = prev.then(() => gate);
+  let cancelledWhileQueued = false;
+  try {
+    if (ffGpuRunIds.size > 1) {
+      try { diag('Inpaint GPU queued behind another run.'); } catch {}
+      await Promise.race([
+        prev,
+        new Promise(r => ffGpuWaiters.set(runId, () => { cancelledWhileQueued = true; r(); })),
+      ]);
+      ffGpuWaiters.delete(runId);
+      if (cancelledWhileQueued || isCancelled()) throw gpuCancelledError();
+    } else {
+      await prev;
+    }
+    return await runGpuInpaintOnce(opts);
+  } finally {
+    ffGpuWaiters.delete(runId);
+    ffGpuRunIds.delete(runId);
+    releaseGate();
+  }
+}
+
 // ---------------------------------------------------------------- Chrome GPU inpaint (GPU1-Chrome, LaMa only)
 // Same rules as Firefox GPU1, different forwarding: the Chrome service
 // worker cannot spawn workers, so the GPU worker is spawned by the
@@ -1743,6 +1879,12 @@ export function notifyChromeGpuProgress(runId, frac) {
   try { chromeGpuProgressHooks.get(runId)?.(frac); } catch {}
 }
 const activeChromeGpuJobs = new Map();
+// Per-call GPU job identity. Queue-expiry rescue cancels ONE job, not
+// the run: the run continues on WASM with the same runId and may send
+// another GPU job for the next image, so a run-scoped ML_CANCEL would
+// poison both (doc cancelledRuns + worker skip set). The jobId rides
+// ML_GPU_INPAINT and the jobOnly ML_CANCEL; doc/worker skip only it.
+let chromeGpuJobSeq = 0;
 export function cancelChromeGpuInpaint(runId) {
   const job = activeChromeGpuJobs.get(runId);
   if (!job) return;
@@ -1790,8 +1932,10 @@ export async function runChromeGpuInpaint(opts) {
     // therefore means the job ahead hung AND its watchdog is gone
     // (owner cancelled — job.close clears it — or the SW restarted
     // and this job queued behind the wedge). Expiring fails THIS
-    // job GPU_SKIPPED (WASM fallback, no dead mark) and ML_CANCELs
-    // only its own runId: it never ML_GPU_CANCELs, so a started
+    // job GPU_SKIPPED (WASM fallback, no dead mark) and jobOnly-
+    // ML_CANCELs only its own jobId (never the run — the WASM
+    // fallback and the next image reuse the runId): it never
+    // ML_GPU_CANCELs, so a started
     // job is never killed by a queued one. Progress from any job
     // resets the silence clock, so queueing behind a long
     // legitimately-progressing inpaint never expires it.
@@ -1806,6 +1950,7 @@ export async function runChromeGpuInpaint(opts) {
   // hook). Reject the second call instead; the caller downgrades to WASM.
   // gpuSkipped, same as the Firefox twin: never ran, no dead mark.
   if (activeChromeGpuJobs.has(runId)) throw gpuSkippedError('GPU_SKIPPED: GPU inpaint already running for run ' + runId + ', using WASM path');
+  const gpuJobId = runId + '#' + (++chromeGpuJobSeq);
   let watchdogTimer = null;
   let watchdogFired = false;
   let seenProgress = false;
@@ -1858,10 +2003,13 @@ export async function runChromeGpuInpaint(opts) {
     if (Date.now() - Math.max(queueSentAt, lastChromeGpuActivityAt) < queueWaitMs) { armQueueTimer(); return; }
     settled = true; // a late started/reply must not arm the hang watchdog or resolve
     try { diag('Inpaint GPU queued job never started (no GPU activity for ' + (queueWaitMs / 1000) + 's) — using WASM for this run.'); } catch {}
-    // ML_CANCEL for THIS run only: removes its doc-side pending
+    // Job-scoped ML_CANCEL: removes THIS job's doc-side pending
     // entry (freeing the queue slot) without touching the started
-    // job. Never ML_GPU_CANCEL — that terminates the shared worker.
-    try { cancelGpuMessage({ type: MSG.ML_CANCEL, runId }); } catch {}
+    // job — and without marking the run cancelled, so the WASM
+    // fallback (same runId) proceeds and the next image's GPU job
+    // is unaffected. Never ML_GPU_CANCEL — that terminates the
+    // shared worker.
+    try { cancelGpuMessage({ type: MSG.ML_CANCEL, runId, jobOnly: true, jobId: gpuJobId }); } catch {}
     try { cancelReject?.(gpuSkippedError('GPU_SKIPPED: queued GPU job never started (GPU worker wedged behind another run), using WASM path')); } catch {}
   };
   const armQueueTimer = () => {
@@ -1926,7 +2074,7 @@ export async function runChromeGpuInpaint(opts) {
       armQueueTimer();
       let reply;
       try {
-        reply = sendGpuMessage({ type: MSG.ML_GPU_INPAINT, runId, patches: patches.map(({ id, key, maskKey, width, height }) => ({ id, key, maskKey, width, height })) });
+        reply = sendGpuMessage({ type: MSG.ML_GPU_INPAINT, runId, jobId: gpuJobId, patches: patches.map(({ id, key, maskKey, width, height }) => ({ id, key, maskKey, width, height })) });
       } catch (e) {
         settled = true;
         clearWatchdog();

@@ -106,10 +106,14 @@ async function benchOne(threads, steps, warmup) {
   const { openDb, idbGet, idbPut } = await import('../shared/contracts.js');
   const { readChunked, verifyBufferHash, ALL_FILES } = await import('../shared/model-specs.js');
   const db = await openDb();
-  const vis = await loadModel(db, idbGet, idbPut, readChunked, verifyBufferHash, ALL_FILES, VISION_MODEL_ID);
-  const pre = await loadModel(db, idbGet, idbPut, readChunked, verifyBufferHash, ALL_FILES, PREFILL_MODEL_ID);
-  const stp = await loadModel(db, idbGet, idbPut, readChunked, verifyBufferHash, ALL_FILES, STEP_MODEL_ID);
+  // Loads inside the try, sessions nullable: if prefill/step load
+  // throws, the sessions already created are still released by the
+  // finally below instead of leaking until host termination.
+  let vis = null, pre = null, stp = null;
   try {
+    vis = await loadModel(db, idbGet, idbPut, readChunked, verifyBufferHash, ALL_FILES, VISION_MODEL_ID);
+    pre = await loadModel(db, idbGet, idbPut, readChunked, verifyBufferHash, ALL_FILES, PREFILL_MODEL_ID);
+    stp = await loadModel(db, idbGet, idbPut, readChunked, verifyBufferHash, ALL_FILES, STEP_MODEL_ID);
     // --- vision: dummy pixels [1,3,224,224] ---
     const runVision = async () => {
       const tPixel = new ort.Tensor('float32', new Float32Array(3 * IMG * IMG), [1, 3, IMG, IMG]);
@@ -214,9 +218,9 @@ async function benchOne(threads, steps, warmup) {
     const totalMs = visionMs + prefillMs + steps * stepMs;
     return { visionMs, prefillMs, stepMs, totalMs };
   } finally {
-    try { await vis.release(); } catch {}
-    try { await pre.release(); } catch {}
-    try { await stp.release(); } catch {}
+    if (vis) { try { await vis.release(); } catch {} }
+    if (pre) { try { await pre.release(); } catch {} }
+    if (stp) { try { await stp.release(); } catch {} }
   }
 }
 
@@ -225,16 +229,26 @@ async function benchOne(threads, steps, warmup) {
 // and run a second set of sessions concurrently in the same realm,
 // invalidating both runs' timings.
 let benchRunning = false;
+function benchReply(payload) {
+  try { self.postMessage(payload); } catch (err) {
+    try { console.error('[ct-bench-worker] reply post failed:', String((err && err.message) || err)); } catch {}
+  }
+}
 self.onmessage = (e) => {
   const d = e && e.data;
   if (!d || d.type !== 'bench') return;
-  if (benchRunning) return;
   const threads = d.threads | 0;
+  if (benchRunning) {
+    // Answer instead of silently dropping: a host that reuses this
+    // worker would otherwise hang to its timeout with no reply.
+    benchReply({ type: 'bench-result', ok: false, threads, error: 'bench already running' });
+    return;
+  }
   const steps = Math.max(1, d.steps | 0 || 20);
   const warmup = Math.max(0, d.warmup | 0 || 2);
   benchRunning = true;
   benchOne(threads, steps, warmup).then(
-    (r) => self.postMessage({ type: 'bench-result', ok: true, threads, visionMs: r.visionMs, prefillMs: r.prefillMs, stepMs: r.stepMs, totalMs: r.totalMs, n: steps }),
-    (err) => self.postMessage({ type: 'bench-result', ok: false, threads, error: String((err && err.message) || err).slice(0, 200) }),
+    (r) => benchReply({ type: 'bench-result', ok: true, threads, visionMs: r.visionMs, prefillMs: r.prefillMs, stepMs: r.stepMs, totalMs: r.totalMs, n: steps }),
+    (err) => benchReply({ type: 'bench-result', ok: false, threads, error: String((err && err.message) || err).slice(0, 200) }),
   ).finally(() => { benchRunning = false; });
 };

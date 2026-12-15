@@ -146,6 +146,7 @@ export class DistilOCR {
   async reset() {
     try { await this.sess?.release?.(); } catch {}
     this.sess = null;
+    this.chars = null; // vocab belongs to the load; never decode with a stale one
   }
 
   async load(onnxBytes, executionProviders = ['wasm']) {

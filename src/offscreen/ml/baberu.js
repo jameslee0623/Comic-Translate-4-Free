@@ -39,8 +39,10 @@ const REPETITION_PENALTY = 1.2;
 const MAX_CONTENT_RUN = 12;
 // Upstream onnx_infer.py: stop a run of one symbol (ー/～/・) at 16 — now that
 // a read can go past 64, an over-stretched ー could otherwise run to the 256
-// cap. Vocab ids: ・=1472, ー=1473, ～=14239.
-const SYMBOL_RUN_IDS = new Set([1472, 1473, 14239]);
+// cap. The ids are derived from the vocab in setVocab (audit L8): hardcoding
+// them (・=1472, ー=1473, ～=14239 in the current vocab) would silently cap
+// the wrong tokens after a vocab update.
+const SYMBOL_RUN_CHARS = new Set(['・', 'ー', '～']);
 const MAX_SYMBOL_RUN = 16;
 const NUM_LAYERS = 6;
 // v1.1 ceiling: emitted text is truncated at ~this many chars. CEILING_TOKENS
@@ -85,7 +87,12 @@ const MEAN = [0.485, 0.456, 0.406];
 const STD = [0.229, 0.224, 0.225];
 
 // Bicubic (Catmull-Rom) resize of RGBA, like PIL BICUBIC which the reference
-// preprocessing uses.
+// preprocessing uses. Output is clamped to 0..255 (audit L6): PIL stores the
+// resized image as uint8, so the kernel's negative-lobe overshoot at sharp
+// edges (measured -19..274 on a black/white step) never reaches the model
+// in the reference; unclamped, our input distribution differed at exactly
+// those edges. distil.js already rounded+clamped this output, so it is
+// unaffected.
 export function resizeBicubicRGBA(src, sw, sh, dw, dh) {
   const out = new Float32Array(dw * dh * 4);
   const xr = sw / dw, yr = sh / dh;
@@ -111,15 +118,50 @@ export function resizeBicubicRGBA(src, sw, sh, dw, dh) {
             acc += src[(yy * sw + xx) * 4 + c] * wy * kernel(gx - (x0 + i));
           }
         }
-        out[(y * dw + x) * 4 + c] = acc;
+        out[(y * dw + x) * 4 + c] = acc < 0 ? 0 : acc > 255 ? 255 : acc;
       }
     }
   }
   return out;
 }
 
+// Transparent-background crops (audit L6): a cutout SFX/title PNG captured
+// through canvas arrives with alpha 0 (RGB 0) where the page background was,
+// so dropping alpha OCRs the glyphs against a black box the model never saw
+// in training — dark glyphs vanish into it. When fully-transparent pixels
+// are the MAJORITY of the crop, the background is absent (not merely
+// translucent: a uniform-alpha image has no alpha-0 pixels and is left
+// untouched, as is a mostly-opaque crop with a transparent patch), and the
+// opaque minority is the ink. The ink must have contrasted with the page it
+// sat on, so composite over the opposite extreme: dark ink on white, light
+// ink on black (the ink mean decides; 128 is the same polarity midpoint
+// inkProfiles uses). Partial-alpha edge pixels blend by their alpha, as
+// rendering over that background would. Opaque crops return the input
+// unchanged. Exported for the harness.
+export function compositeAlpha(rgba, w, h) {
+  const n = w * h;
+  let transparent = 0, inkSum = 0, inkCount = 0;
+  for (let i = 0; i < n; i++) {
+    const a = rgba[i * 4 + 3];
+    if (a === 0) transparent++;
+    else if (a >= 128) {
+      inkSum += (rgba[i * 4] + rgba[i * 4 + 1] + rgba[i * 4 + 2]) / 3;
+      inkCount++;
+    }
+  }
+  if (transparent * 2 <= n) return rgba;
+  const bg = inkCount && inkSum / inkCount >= 128 ? 0 : 255;
+  const out = new Uint8ClampedArray(rgba.length);
+  for (let i = 0; i < n; i++) {
+    const a = rgba[i * 4 + 3] / 255;
+    for (let c = 0; c < 3; c++) out[i * 4 + c] = rgba[i * 4 + c] * a + bg * (1 - a);
+    out[i * 4 + 3] = 255;
+  }
+  return out;
+}
+
 function preprocessCrop(rgba, w, h) {
-  const small = resizeBicubicRGBA(rgba, w, h, BABERU_IMG, BABERU_IMG);
+  const small = resizeBicubicRGBA(compositeAlpha(rgba, w, h), w, h, BABERU_IMG, BABERU_IMG);
   const chw = new Float32Array(3 * BABERU_IMG * BABERU_IMG);
   const plane = BABERU_IMG * BABERU_IMG;
   for (let i = 0; i < plane; i++) {
@@ -1249,6 +1291,7 @@ function measureCrop(rgba, w, h) {
 // 42px merged band stays above the 90th percentile). Returns { h, w,
 // direction } with nulls when unmeasurable (no ink bands — blank crop, or
 // text too faint even for the adaptive re-measure in measureCrop).
+// Exported for the harness tests (no src/ caller; audit L7).
 export function estimateGlyphPx(rgba, w, h) {
   const m = measureCrop(rgba, w, h);
   return { h: m.h, w: m.w, direction: m.direction };
@@ -1417,10 +1460,25 @@ function countFuzzyOccurrences(needle, haystack) {
   }
   return count;
 }
+// Shortest seam agreement that counts as evidence the halves re-read the
+// same text, rather than a chance match of common short words. This is the
+// approxSeamDup floor below; the exact-splice path still splices shorter
+// overlaps (3+ chars, stitchHalves), but a short exact match must not by
+// itself flip the join order (audit M4) or arm the ceiling-path rescue
+// (audit M3) — both now require this floor, the same evidence bar the
+// approximate path has always used.
+const SEAM_AGREE_MIN = 8;
 function approxSeamDup(a, b) {
-  const A = overlapNorm(a.slice(-40)), B = overlapNorm(b.slice(0, 40));
+  // Window cuts must not split a surrogate pair (audit L10): the vocab has
+  // 2 astral chars, and a window starting/ending mid-pair compares lone
+  // surrogates as if they were chars. Drop the split half; the window is
+  // then 39 units, which the k loop below already tolerates.
+  let aWin = a.slice(-40), bWin = b.slice(0, 40);
+  if (aWin.length && aWin.charCodeAt(0) >= 0xdc00 && aWin.charCodeAt(0) <= 0xdfff) aWin = aWin.slice(1);
+  if (bWin.length && bWin.charCodeAt(bWin.length - 1) >= 0xd800 && bWin.charCodeAt(bWin.length - 1) <= 0xdbff) bWin = bWin.slice(0, -1);
+  const A = overlapNorm(aWin), B = overlapNorm(bWin);
   const maxK = Math.min(A.length, B.length, 40);
-  for (let k = maxK; k >= 8; k--) {
+  for (let k = maxK; k >= SEAM_AGREE_MIN; k--) {
     if (editDistance(A.slice(-k), B.slice(0, k)) <= Math.max(1, Math.floor(k / 10))) return k;
   }
   // A true overlap longer than the 40-char window misaligns the
@@ -1485,6 +1543,12 @@ function normEndMap(s) {
 // strings and the cut is at B's raw end for the matched run.
 export function stitchHalves(first, second) {
   const A = first.replace(/\s+$/, ''), B = second.replace(/^\s+/, '');
+  // An empty half joins as the other half alone (audit L4): the old
+  // unconditional space-join returned ' ' for two blank halves and a
+  // leading/trailing space for one. seamDup 1 (no agreement) is kept, not
+  // 0: an empty half is no evidence the halves re-read the same seam, so
+  // it must not arm the agreement guards.
+  if (!A || !B) return { text: A || B, seamDup: 1 };
   const AN = overlapNorm(A), BN = overlapNorm(B);
   const endsB = normEndMap(B);
   // No 40-char cap on the exact loop (L1-F1): the windows it
@@ -1495,6 +1559,13 @@ export function stitchHalves(first, second) {
   // overlap costs O(N^2) char comparisons (~33k for N=256), fine.
   const max = Math.min(AN.length, BN.length);
   for (let n = max; n >= 3; n--) {
+    // Never splice at a cut that splits a surrogate pair in B (audit L10):
+    // B's remainder would start with a lone low surrogate. Well-formed
+    // halves cannot match at such a cut (A's slice ends with the pair's
+    // low half, B's with its high half), so this only guards ill-formed
+    // input and changes nothing for real reads.
+    const cut = BN.charCodeAt(n - 1);
+    if (cut >= 0xd800 && cut <= 0xdbff) continue;
     if (AN.slice(-n) === BN.slice(0, n)) {
       return { text: A + B.slice(endsB[n]), seamDup: 0 };
     }
@@ -1511,11 +1582,14 @@ export function stitchHalves(first, second) {
 // spurious coincidence in the detected order (L1-F1).
 function seamOverlapOf(first, second, stitched) {
   if (stitched.seamDup === 0) {
-    const A = first.replace(/\s+$/, ''), B = second.replace(/^\s+/, '');
-    return A.length + B.length - stitched.text.length;
+    // Normalised lengths: raw lengths count dropped whitespace runs
+    // as agreement chars and inflate a short splice past the floors.
+    const A = overlapNorm(first.replace(/\s+$/, '')), B = overlapNorm(second.replace(/^\s+/, ''));
+    return A.length + B.length - overlapNorm(stitched.text).length;
   }
   return stitched.seamDup - 1;
 }
+// Exported for the harness tests (no src/ caller; audit L7).
 export function seamOverlap(first, second) {
   return seamOverlapOf(first, second, stitchHalves(first, second));
 }
@@ -1550,7 +1624,8 @@ export function seamOverlap(first, second) {
 const MIXED_KIND_MAX_EXACT = 5;
 const MIXED_KIND_MIN_APPROX = 8;
 const MIXED_KIND_MIN_MARGIN = 6;
-function chooseJoinOrder(first, second) {
+// Exported for the harness tests.
+export function chooseJoinOrder(first, second) {
   const fwd = stitchHalves(first, second);
   const rev = stitchHalves(second, first);
   const fwdOv = seamOverlapOf(first, second, fwd);
@@ -1562,7 +1637,16 @@ function chooseJoinOrder(first, second) {
   // `flipped` tells the caller which order won: the length guard's
   // needle is the run at the end of the CHOSEN first half, which is
   // the second half when the order flipped.
-  if ((bothExact && revOv > fwdOv) || (fwdOv === 0 && revOv > 0) || approxBeatsExact) return { ...rev, flipped: true };
+  // The reversed agreement must clear SEAM_AGREE_MIN (audit M4): below
+  // that floor an exact match is within chance (a 3-char sentence-ender
+  // like です。 at the outer ends), and chance must not overturn the
+  // detected order — the old rule flipped on rev exact 4 vs fwd exact 3.
+  // An approximate rev agreement already clears the floor by construction
+  // (approxSeamDup), so this only gates short exact coincidences. A flip
+  // where BOTH orders agree strongly (fwd >= floor, rev longer) is still
+  // possible and still ambiguous — that needs seam-overlap statistics
+  // from real splits, not a threshold guess.
+  if ((((bothExact && revOv > fwdOv) || (fwdOv === 0 && revOv > 0)) && revOv >= SEAM_AGREE_MIN) || approxBeatsExact) return { ...rev, flipped: true };
   return { ...fwd, flipped: false };
 }
 
@@ -1662,13 +1746,26 @@ function splitHalves(rgba, w, h, ax) {
   ];
 }
 
+// Abort error with the marker the caller checks (audit L14): offscreen.js
+// passes e.cancelled errors through untagged; a bare Error('cancelled')
+// was wrapped as an OCR error instead.
+function cancelledError() {
+  const e = new Error('cancelled');
+  e.cancelled = true;
+  return e;
+}
+
 export class BaberuOCR {
   constructor() {
     this.vis = null; this.pre = null; this.stp = null;
-    this.id2ch = null; this.contentIds = null;
+    this.id2ch = null; this.contentIds = null; this.symbolRunIds = new Set();
   }
 
-  get loaded() { return !!this.vis; }
+  // All three graphs AND the vocab (audit L7): reporting loaded on the
+  // vision graph alone hid a half-loaded set whose _decode then crashed
+  // on this.pre. The caller's load gate (!loaded) now re-runs the
+  // per-graph loads, which no-op for the graphs already built.
+  get loaded() { return !!(this.vis && this.pre && this.stp && this.id2ch); }
 
   // Release frees the sessions' blocks for reuse (dispose does not exist
   // on sessions — the old dispose calls were no-ops). The WASM heap
@@ -1703,15 +1800,19 @@ export class BaberuOCR {
     const charset = JSON.parse(vocabJson);
     this.id2ch = new Map();
     this.contentIds = new Set();
+    this.symbolRunIds = new Set();
     for (let i = 0; i < charset.length; i++) {
       this.id2ch.set(i + 4, charset[i]);
       if (isContentChar(charset[i])) this.contentIds.add(i + 4);
+      if (SYMBOL_RUN_CHARS.has(charset[i])) this.symbolRunIds.add(i + 4);
     }
   }
 
   // Legacy combined entry point (bytes go straight to ORT — no Blob URLs).
+  // No early return on this.vis (audit L7): each per-graph load already
+  // no-ops when its graph exists, so a retry after a partial load (vision
+  // built, prefill failed) completes the set instead of trapping it.
   async load(visBytes, preBytes, stepBytes, vocabJson, executionProviders = ['wasm']) {
-    if (this.vis) return;
     await this.loadVis(visBytes, executionProviders);
     await this.loadPre(preBytes, executionProviders);
     await this.loadStep(stepBytes, executionProviders);
@@ -1725,6 +1826,16 @@ export class BaberuOCR {
       if (n in obj) feed[n] = obj[n];
     }
     return feed;
+  }
+
+  // Every graph input must be fed (audit L12): _feed silently omits names
+  // it does not know, so a graph input rename surfaced as ORT's generic
+  // "missing input" at run time. Name the missing inputs instead. Called
+  // on the assembled feed (the step feed gains its past tensors after
+  // _feed), before run().
+  _checkFeed(session, feed, graph) {
+    const missing = session.inputNames.filter(n => !(n in feed));
+    if (missing.length) throw new Error(`baberu ${graph} graph input(s) not fed: ${missing.join(', ')}`);
   }
 
   _pastNames() {
@@ -1760,6 +1871,7 @@ export class BaberuOCR {
     // try/finally: a throwing run() must not leak the inputs.
     let visEmbeds;
     try {
+      this._checkFeed(this.vis, visIn, 'vision');
       const visOut = await this.vis.run(visIn);
       try {
         visEmbeds = visOut[this.vis.outputNames[0]];
@@ -1783,6 +1895,7 @@ export class BaberuOCR {
     // because ORT keeps dims metadata after dispose().
     const seqLen = visEmbeds.dims[1];
     try {
+      this._checkFeed(this.pre, preIn, 'prefill');
       preOut = await this.pre.run(preIn);
     } finally {
       tBos.dispose();
@@ -1810,7 +1923,7 @@ export class BaberuOCR {
       // Bail every few steps when the run was cancelled — the 256-step loop
       // is seconds of WASM per crop that would otherwise burn after a page
       // change.
-      if (shouldAbort && (step & 7) === 0 && shouldAbort()) throw new Error('cancelled');
+      if (shouldAbort && (step & 7) === 0 && shouldAbort()) throw cancelledError();
       // repetition_penalty 1.2 over previously emitted ids (incl. BOS).
       const seen = new Set(seq);
       for (const tid of seen) {
@@ -1830,12 +1943,21 @@ export class BaberuOCR {
       // v1.1: stop a run of one symbol (ー/～/・) at 16 (matches onnx_infer.py).
       // Now that reads can go past 64, an over-stretched ー could otherwise
       // run all the way to the 256 cap.
-      if (toks.length && SYMBOL_RUN_IDS.has(toks[toks.length - 1])) {
+      if (toks.length && this.symbolRunIds.has(toks[toks.length - 1])) {
         const last = toks[toks.length - 1];
         let run = 0;
         for (let i = toks.length - 1; i >= 0 && toks[i] === last; i--) run++;
         if (run >= MAX_SYMBOL_RUN && last < vocabSize) logits[last] = -Infinity;
       }
+      // Mask the non-emittable specials (audit L3): PAD(0)/BOS(1)/UNK(3)
+      // never occur in a training label after BOS, produce no character,
+      // and feeding one back puts the decoder in a state it never saw —
+      // while inflating nTok toward the ceiling trigger. EOS(2) stays
+      // emittable; it is the stop. The decode space is then exactly the
+      // label space: EOS plus charset ids.
+      logits[0] = -Infinity;
+      if (logits.length > 1) logits[1] = -Infinity;
+      if (logits.length > 3) logits[3] = -Infinity;
       let nxt = 0;
       for (let i = 1; i < vocabSize && i < logits.length; i++) {
         if (logits[i] > logits[nxt]) nxt = i;
@@ -1855,6 +1977,7 @@ export class BaberuOCR {
       const prevPresent = present;
       let out;
       try {
+        this._checkFeed(this.stp, feed, 'step');
         out = await this.stp.run(feed);
       } catch (e) {
         // run() threw: prevPresent was never consumed — free it to avoid leak.
@@ -1911,6 +2034,10 @@ export class BaberuOCR {
   // returns its clipped text, as before.
   async ocrChunked(rgba, w, h, opts = {}) {
     const { lang = 'ja', axis = null, shouldAbort = null, depth = 0, axisProfile = null } = opts;
+    // Composite a transparent background once at the root (audit L6, see
+    // compositeAlpha) so the ink measurement and every child slice see the
+    // same pixels the decoder does; children inherit composited slices.
+    if (depth === 0) rgba = compositeAlpha(rgba, w, h);
     // (Item 21) The oversized check runs BEFORE any decode: the crop
     // dimensions and ink are known beforehand, so a crop whose glyphs are
     // too small for one 224x224 pass splits first instead of wasting a
@@ -1931,11 +2058,11 @@ export class BaberuOCR {
         // Each child's axis profile is the slice of this node's profile
         // over the child's range — exact, no re-scan at the child (item 7).
         const [profA, profB] = childAxisProfiles(plan.profile, ax === 'x' ? w : h);
-        if (shouldAbort && shouldAbort()) throw new Error('cancelled');
+        if (shouldAbort && shouldAbort()) throw cancelledError();
         const ra = await this.ocrChunked(a.rgba, a.w, a.h, { lang, axis: ax, shouldAbort, depth: depth + 1, axisProfile: profA });
         // (Item 21) Check again between halves: a run cancelled while
         // the first half was decoding must not pay for the second half.
-        if (shouldAbort && shouldAbort()) throw new Error('cancelled');
+        if (shouldAbort && shouldAbort()) throw cancelledError();
         const rb = await this.ocrChunked(b.rgba, b.w, b.h, { lang, axis: ax, shouldAbort, depth: depth + 1, axisProfile: profB });
         // (Item 22) Join order comes from the halves' own text, which the
         // split made readable — never from a failed single pass's filler.
@@ -1967,7 +2094,7 @@ export class BaberuOCR {
         // hallucination whose seam happens to continue plausibly still
         // passes: no seam signal distinguishes it from genuine text, so
         // that part is not fixable here.
-        const { text, seamDup } = chooseJoinOrder(firstHalf, secondHalf);
+        const { text, seamDup, flipped } = chooseJoinOrder(firstHalf, secondHalf);
         // (Item 8, pre-split guard) The pre-split path is where the
         // decoder is most likely to hallucinate (glyphs too small to
         // read), so it gets the same quality checks as the ceiling
@@ -2017,11 +2144,29 @@ export class BaberuOCR {
           }
           return false;
         })();
-        const noSeamAgreement = seamDup === 1 && firstHalf.length >= 8 && secondHalf.length >= 8 && !clippedHalf && seamBandHasInk;
+        const noSeamAgreement = seamDup === 1 && firstHalf.length >= SEAM_AGREE_MIN && secondHalf.length >= SEAM_AGREE_MIN && !clippedHalf && seamBandHasInk;
         // 'limit' means some piece ran into the MAX_NEW_TOKENS safety cap
         // without EOS — a degenerate (looping) output, worth flagging.
         const stopped = (ra.stopped === 'limit' || rb.stopped === 'limit') ? 'limit' : 'eos';
         if (hasRepeatLoop(text) || noSeamAgreement) {
+          // (Audit M2) A repeat loop alone must not delete a genuine block:
+          // chanting/lyrics and periodic SFX repeat a 12-char phrase 3+
+          // times, and the old path returned '' even when both halves and
+          // the single pass read the text correctly. The single-pass
+          // fallback below still runs first at the root — a clean single
+          // read beats the joined halves — and its acceptance no longer
+          // rejects a repeat loop, because containment agreement with
+          // the halves is what proves the repeat is content, not a
+          // degenerate decode. If the single pass fails and the halves
+          // agreed at the seam (or were exempt from the seam check), the
+          // joined text is a corroborated read and is returned instead
+          // of '': read text cannot be worse than empty. When the seam
+          // ALSO disagreed, the halves are uncorroborated and '' stands.
+          // Children (depth > 0) still return '' on a repeat loop:
+          // returning loop text to the parent could poison a good
+          // sibling's join (see the rejected-child note above), and the
+          // sibling survives, so the loss there is partial, not the
+          // whole block.
           // (2.4.42) The guard above rejects a genuine split when the cut
           // falls between text lines: the halves re-read the same lines in
           // the overlap, but the shared text sits mid-half, not at the
@@ -2031,8 +2176,8 @@ export class BaberuOCR {
           // known-useless filler — but the probe shows it reads such a
           // crop fine (12px glyphs at 8.7 model px). Run it now as the
           // fallback, and accept it only when it agrees with the halves'
-          // own reads: non-empty, EOS before the ceiling, no repeat
-          // loop, and at least PRESERVE_MIN of its 5-char runs appear in
+          // own reads: non-empty, EOS before the ceiling, and at least
+          // PRESERVE_MIN of its 5-char runs appear in
           // the halves' combined text (measured 0.75 for the genuine
           // Asura block against 0.03 for an unrelated hallucination —
           // the same 0.5 bar a genuine re-read already has to clear). A
@@ -2054,17 +2199,47 @@ export class BaberuOCR {
           if (depth === 0) {
             // (Re-audit LOW 2) Bail before the extra decode if the run was
             // cancelled while the second half decoded.
-            if (shouldAbort && shouldAbort()) throw new Error('cancelled');
+            if (shouldAbort && shouldAbort()) throw cancelledError();
             const single = await this._decode(rgba, w, h, shouldAbort);
             // (Re-audit LOW 1) A whitespace-only single must not be
             // accepted: overlapNorm never trims, so a ' ' single scores
             // containment 1 against the ' '-joined halves and would
             // replace the halves' text with a space.
+            // A looping single pass is accepted only when the halves
+            // loop too: containment alone lets a degenerate single
+            // looping one genuine phrase from the halves score ~1
+            // and win over the fuller joined text (tail lost, repeat
+            // never corroborated). Genuine chant loops in both reads.
             const singleOk = single.text.trim().length > 0 && single.stopped === 'eos'
-              && single.nTok < CEILING_TOKENS && !hasRepeatLoop(single.text)
+              && single.nTok < CEILING_TOKENS
+              && (!hasRepeatLoop(single.text) || hasRepeatLoop(text))
               && shingleContainment(single.text, firstHalf + ' ' + secondHalf) >= PRESERVE_MIN;
             if (singleOk) {
-              return { text: single.text, chunks: ra.chunks + rb.chunks + 1, hitCeiling: ra.hitCeiling || rb.hitCeiling, firstPass: single.text, stopped: single.stopped };
+              // hitCeiling is the RETURNED text's flag (audit L9): the
+              // accepted single pass ended on EOS below the ceiling by
+              // construction, so the halves' clipped flag must not
+              // report this block as ceiling-clipped.
+              return { text: single.text, chunks: ra.chunks + rb.chunks + 1, hitCeiling: false, firstPass: single.text, stopped: single.stopped };
+            }
+            // (Audit M2) Seam-corroborated halves whose only fault is a
+            // repeat loop: return the read text, not ''. Corroboration
+            // must be positive seam agreement — the seam-check
+            // exemptions (clipped half, empty seam band, short/empty
+            // half) prove nothing about the loop, and a degenerate
+            // loop from one half rode them back in. Exact splice
+            // beyond the minimal-exact floor (MIXED_KIND_MAX_EXACT)
+            // or approximate agreement at SEAM_AGREE_MIN counts;
+            // a 3-5 char exact coincidence does not.
+            const seamOverlapChars = seamOverlapOf(
+              flipped ? secondHalf : firstHalf,
+              flipped ? firstHalf : secondHalf,
+              { text, seamDup });
+            const seamCorroborated = !clippedHalf && seamBandHasInk
+              && firstHalf.length >= SEAM_AGREE_MIN && secondHalf.length >= SEAM_AGREE_MIN
+              && (seamDup === 0 ? seamOverlapChars > MIXED_KIND_MAX_EXACT
+                : seamOverlapChars >= SEAM_AGREE_MIN);
+            if (hasRepeatLoop(text) && seamCorroborated) {
+              return { text, chunks: ra.chunks + rb.chunks + 1, hitCeiling: ra.hitCeiling || rb.hitCeiling, firstPass: '', stopped };
             }
             return { text: '', chunks: ra.chunks + rb.chunks + 1, hitCeiling: ra.hitCeiling || rb.hitCeiling, firstPass: '', stopped };
           }
@@ -2106,11 +2281,11 @@ export class BaberuOCR {
     if (len < MIN_CHUNK_PX * 2) return plain; // too small to split usefully
     const [a, b] = splitHalves(rgba, w, h, ax);
     const [profA, profB] = childAxisProfiles(ax === 'x' ? profiles.colFrac : profiles.rowFrac, len);
-    if (shouldAbort && shouldAbort()) throw new Error('cancelled');
+    if (shouldAbort && shouldAbort()) throw cancelledError();
     let ra = await this.ocrChunked(a.rgba, a.w, a.h, { lang: effLang, axis: ax, shouldAbort, depth: depth + 1, axisProfile: profA });
     // (Item 21) Check again between halves: a run cancelled while the
     // first half was decoding must not pay for the second half.
-    if (shouldAbort && shouldAbort()) throw new Error('cancelled');
+    if (shouldAbort && shouldAbort()) throw cancelledError();
     let rb = await this.ocrChunked(b.rgba, b.w, b.h, { lang: effLang, axis: ax, shouldAbort, depth: depth + 1, axisProfile: profB });
     // (L1-F2) The JOIN ORDER for 'auto' comes from the halves' own text,
     // not the clipped first pass: detectBlockLang(first.text) misdetects
@@ -2197,7 +2372,17 @@ export class BaberuOCR {
       // split that agrees at the seam but hallucinates after it is the
       // L2-M1 case, and the rescue must not reopen it. Length and loop
       // failures are never rescued.
-      const halvesAgree = seamDup !== 1;
+      // The agreement must clear SEAM_AGREE_MIN (audit M3): an exact
+      // splice of 3-7 chars is within chance in CJK (です。 is a word),
+      // and seamDup 0 used to arm this rescue on that coincidence. The
+      // splice itself is unchanged — only its value as agreement
+      // evidence is gated, at the same floor approxSeamDup uses (an
+      // approximate agreement, seamDup > 1, already clears it). A
+      // rejected rescue keeps the clipped first pass, never ''.
+      const joinFirst = flipped ? secondHalf : firstHalf;
+      const joinSecond = flipped ? firstHalf : secondHalf;
+      const halvesAgree = seamDup > 1
+        || (seamDup === 0 && seamOverlapOf(joinFirst, joinSecond, { text, seamDup }) >= SEAM_AGREE_MIN);
       // The rescue branch: the first pass garbled early, so the split
       // is trusted on seam agreement + tail despite the failed prefix.
       const rescued = !preservesFirst && halvesAgree && preservesTail;
@@ -2223,11 +2408,11 @@ export class BaberuOCR {
       if (seamDup === 0) lengthSeamDup = 0;
       else if (approxLen === 0) lengthSeamDup = 1;
       else {
-        // The run is the end of the CHOSEN first half — firstHalf is
-        // the detected order's, which is the second half when the order
-        // flipped (the F3 case: the detected first half is A3, the
-        // chosen first half is B3, and the run sits at B3's end).
-        const joinFirst = flipped ? secondHalf : firstHalf;
+        // The run is the end of the CHOSEN first half (joinFirst above)
+        // — firstHalf is the detected order's, which is the second half
+        // when the order flipped (the F3 case: the detected first half
+        // is A3, the chosen first half is B3, and the run sits at B3's
+        // end).
         const needle = overlapNorm(joinFirst.replace(/\s+$/, '')).slice(-approxLen);
         const occursTwice = needle.length === approxLen
           && countFuzzyOccurrences(needle, overlapNorm(first.text)) >= 2;
@@ -2345,9 +2530,9 @@ export class BaberuOCR {
       if (lenNew >= MIN_CHUNK_PX * 2) {
         const [a2, b2] = splitHalves(rgba, w, h, axForOrder);
         const [profA2, profB2] = childAxisProfiles(axForOrder === 'x' ? profiles.colFrac : profiles.rowFrac, lenNew);
-        if (shouldAbort && shouldAbort()) throw new Error('cancelled');
+        if (shouldAbort && shouldAbort()) throw cancelledError();
         const ra2 = await this.ocrChunked(a2.rgba, a2.w, a2.h, { lang: orderLang, axis: axForOrder, shouldAbort, depth: depth + 1, axisProfile: profA2 });
-        if (shouldAbort && shouldAbort()) throw new Error('cancelled');
+        if (shouldAbort && shouldAbort()) throw cancelledError();
         const rb2 = await this.ocrChunked(b2.rgba, b2.w, b2.h, { lang: orderLang, axis: axForOrder, shouldAbort, depth: depth + 1, axisProfile: profB2 });
         chosen = betterJoin(chosen, evaluateJoin(axForOrder, ra2, rb2));
       }
@@ -2360,10 +2545,6 @@ export class BaberuOCR {
     const stopped = (ra.stopped === 'limit' || rb.stopped === 'limit') ? 'limit' : 'eos';
     return { text, chunks: ra.chunks + rb.chunks, hitCeiling, firstPass: first.text, stopped };
   }
-
-  async ocrCrops(crops) {
-    const out = [];
-    for (const c of crops) out.push(await this.ocrSingle(c.rgba, c.w, c.h));
-    return out;
-  }
+  // No ocrCrops batch helper (audit L7): it had no caller and no abort
+  // path; callers loop ocrChunked per crop with their own cancellation.
 }

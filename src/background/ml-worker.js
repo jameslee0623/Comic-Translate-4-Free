@@ -75,9 +75,23 @@ Promise.all([
       const fn = mlHandlers[msg.type];
       if (!fn) throw new Error('ML worker has no handler for ' + msg.type);
       const res = await fn(msg);
-      self.postMessage({ callId: msg.callId, runId: msg.runId, ok: true, res });
+      try {
+        self.postMessage({ callId: msg.callId, runId: msg.runId, ok: true, res });
+      } catch (postErr) {
+        // Non-cloneable result: the bridge is still waiting on this
+        // callId — answer with an error reply instead of letting it
+        // hang to its full timeout.
+        throw new Error('ML worker result could not be sent: ' + String((postErr && postErr.message) || postErr));
+      }
     } catch (err) {
-      self.postMessage({ callId: msg.callId, runId: msg.runId, ok: false, error: String((err && err.message) || err) });
+      try {
+        self.postMessage({ callId: msg.callId, runId: msg.runId, ok: false, error: String((err && err.message) || err) });
+      } catch (postErr) {
+        // Even the error reply could not be posted: nothing else can
+        // reach the bridge for this callId (its timeout is the last
+        // resort) — at least name it in the worker console.
+        try { console.error('[ct-worker] reply post failed:', String((postErr && postErr.message) || postErr)); } catch {}
+      }
     }
   };
   self.onmessage = (e) => {

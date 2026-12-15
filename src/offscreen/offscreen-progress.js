@@ -12,9 +12,13 @@
 import { MSG } from '../shared/contracts.js';
 
 let lastSent = 0;
+let lastRunId = null;
 globalThis.__ctInpaintProgress = (runId, frac) => {
   try {
     const now = Date.now();
+    // Throttle is per run: a new run's first report must not be
+    // suppressed because the previous run reported <500ms ago.
+    if (runId !== lastRunId) { lastRunId = runId; lastSent = 0; }
     if (frac < 1 && now - lastSent < 500) return;
     lastSent = now;
     chrome.runtime.sendMessage({ type: MSG.ML_INPAINT_PROGRESS, runId, frac }).catch(() => {});

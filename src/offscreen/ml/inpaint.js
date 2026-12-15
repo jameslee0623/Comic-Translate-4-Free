@@ -92,16 +92,17 @@ export class Inpainter {
     // the leak accumulates per tile until the browser crashes (see detector.js).
     // try/finally: a throwing run() must not leak the inputs.
     let d;
+    let out = null;
     try {
-      const out = await this.session.run({ image: tImg, mask: tMask });
-      try {
-        d = out.inpainted.data.slice();
-      } finally {
-        out.inpainted.dispose();
-      }
+      out = await this.session.run({ image: tImg, mask: tMask });
+      d = out.inpainted.data.slice();
     } finally {
-      tImg.dispose();
-      tMask.dispose();
+      // Each dispose wrapped (same shape as detector.js): a throwing
+      // dispose must not leak the remaining tensors or replace the
+      // real result/error. All outputs disposed, not just inpainted.
+      try { tImg.dispose(); } catch {}
+      try { tMask.dispose(); } catch {}
+      if (out) for (const t of Object.values(out)) { try { t.dispose(); } catch {} }
     }
     const res = new Uint8ClampedArray(w * h * 4);
     for (let y = 0; y < h; y++) {

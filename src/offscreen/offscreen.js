@@ -17,10 +17,19 @@ import { pixelPut, pixelPeek } from '../shared/pixel-bus.js';
 // may not have chrome.runtime. Fall back to a path relative to this script:
 // both offscreen.html and background/ml-worker.js sit one level under
 // src/, so ../offscreen/vendor/ resolves to the same dir in both.
-try {
-  ort.env.wasm.wasmPaths = chrome.runtime.getURL('src/offscreen/vendor/');
-} catch {
-  ort.env.wasm.wasmPaths = new URL('../offscreen/vendor/', self.location.href).href;
+if (typeof ort !== 'undefined') {
+  try {
+    ort.env.wasm.wasmPaths = chrome.runtime.getURL('src/offscreen/vendor/');
+  } catch {
+    try { ort.env.wasm.wasmPaths = new URL('../offscreen/vendor/', self.location.href).href; } catch {}
+  }
+} else {
+  // ort script failed to load. Do NOT throw at import: on Firefox that
+  // kills background-ff's Promise.all, __ctMlHandlers is never set, and
+  // every ML call fails with nothing in the diagnostic log. Importing
+  // cleanly lets ML_PING answer and each compute handler fail with its
+  // own named error.
+  try { console.error('[ct] ort global missing — ML sessions cannot load'); } catch {}
 }
 // WASM threads ON, all detected cores, no cap (Chrome 2.0.3).
 // Correction to the 1.2.10 note: 1.2.8 (threads on, full-res inpaint)
@@ -32,7 +41,7 @@ try {
 // machine uses 4. Firefox is unaffected in practice:
 // SharedArrayBuffer is off there, so ORT still runs single-threaded
 // (thread-info numThreads 1) regardless of core count.
-ort.env.wasm.numThreads = Math.max(1, (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4);
+if (typeof ort !== 'undefined') ort.env.wasm.numThreads = Math.max(1, (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4);
 
 // Chrome 2.0.13: measured thread count (ML_BENCH_THREADS). The benchmark
 // runs once, in the background, after a successful run, and saves the
@@ -71,7 +80,11 @@ async function readMeasuredThreads() {
     const sync = (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.sync) ? chrome.storage.sync : null;
     if (sync) {
       const saved = await sync.get('measuredThreads');
-      if (saved && saved.measuredThreads) {
+      // A partial record is one machine's in-progress timings; resuming
+      // from another machine's timings (same core count, different CPU)
+      // picks the winner from foreign measurements. Only a complete
+      // result may cross devices via sync.
+      if (saved && saved.measuredThreads && !saved.measuredThreads.partial) {
         // Restore the local copy so later reads are fast and the result
         // survives even if sync is unavailable later.
         try { await chrome.storage.local.set({ measuredThreads: saved.measuredThreads }); } catch {}
@@ -82,9 +95,15 @@ async function readMeasuredThreads() {
   return null;
 }
 async function saveMeasuredThreads(value) {
-  saveBenchViaSw('measuredThreads', value);
+  // Partial records stay local (below): the SW save writes sync too,
+  // so sending a partial would overwrite a complete synced record.
+  if (!value.partial) saveBenchViaSw('measuredThreads', value);
   try { await chrome.storage.local.set({ measuredThreads: value }); } catch {}
-  try { await chrome.storage.sync.set({ measuredThreads: value }); } catch {}
+  // Partial timings stay on this machine (see readMeasuredThreads):
+  // syncing them lets a second device resume from foreign timings.
+  if (!value.partial) {
+    try { await chrome.storage.sync.set({ measuredThreads: value }); } catch {}
+  }
 }
 let threadsApplied = Math.max(1, (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4);
 let threadsApplying = null;
@@ -268,6 +287,10 @@ function benchKeepAliveStop() {
 // count already exists.
 let benchRunning = false;
 let benchStartedAt = 0;
+let benchAndroidSkipLogged = false;
+function isAndroidDevice() {
+  try { return /Android/i.test((typeof navigator !== 'undefined' && navigator.userAgent) || ''); } catch { return false; }
+}
 // 2.1.17: a bench that never finishes wedges benchRunning forever, so
 // every later trigger is a no-op and the status stays 'none'. A bench
 // measures at most [3,4,5] then early-stops (~30-90s on the M4), so a
@@ -302,6 +325,7 @@ async function maybeBenchSelfStart() {
     // lines. Now: silence on skip (the bench's own lines already show
     // it running; the persisted trace already shows "bench done best N").
     if (benchRunning) { return; }
+    if (isAndroidDevice()) { return; } // bench is desktop-only (see runThreadBenchmark)
     // 2.1.22: ask the SW for the saved value — the doc's own storage
     // reads fail like its writes, so a local read always says nothing
     // is saved and the bench would re-run after every run. The SW's
@@ -336,6 +360,14 @@ async function runThreadBenchmark() {
     }
   }
   if (typeof document === 'undefined') return; // offscreen-document realm only
+  // Android Chrome: the bench loads ~122MB of models per thread count
+  // in fresh workers. On a phone that is battery/heat for a count the
+  // raw-core default already approximates, and the result would sync
+  // to desktops. Desktop-only; the phone keeps the core count.
+  if (isAndroidDevice()) {
+    if (!benchAndroidSkipLogged) { benchAndroidSkipLogged = true; benchLog('threads bench skipped: Android (desktop-only)'); }
+    return;
+  }
   if (typeof SharedArrayBuffer === 'undefined') { benchLog('threads bench skipped: no SharedArrayBuffer'); return; }
   benchRunning = true;
   benchStartedAt = Date.now();
@@ -520,23 +552,47 @@ const inpainter = new Inpainter();
 // and kill its inference (2.2.12).
 const staleGroups = new Set();
 
+// M5 (Firefox realm split): ML_DOWNLOAD runs in the background-page
+// realm, compute in the ml-worker realm — staleGroups above only marks
+// the realm that downloaded, so the worker kept inferring with old
+// model bytes after a download-over-existing until it restarted. The
+// realms share IndexedDB, so the download also stamps a marker record
+// there and ensureModel (any realm) resets a session loaded before the
+// marker. Same deferred semantics as staleGroups: the reset happens at
+// the next ensureModel, never mid-inference. This also covers the
+// Chrome GPU worker's LaMa session after a re-download. Marker ids
+// cannot collide with model file ids (none contains ':'); model
+// listing/deletion enumerate known file ids only, so the extra record
+// is invisible to them.
+const staleMarkerId = (group) => 'ct-stale:' + group;
+const sessionLoadedAt = {}; // kind -> Date.now() when its session loaded in THIS realm
+async function readStaleMarker(group) {
+  try {
+    const rec = await idbGet(await getDb(), staleMarkerId(group));
+    return (rec && typeof rec.at === 'number') ? rec.at : 0;
+  } catch { return 0; } // best effort: staleGroups still covers same-realm
+}
+
 // Drop loaded ORT sessions so the next inference re-reads model files from
 // IndexedDB. group: 'detector' | 'ocr-baberu' | 'ocr-distil' | 'inpaint' | '*'.
 async function resetGroup(group) {
-  if (group === 'detector' || group === '*') await detector.reset();
-  if (group === 'ocr-baberu' || group === '*') await baberu.reset();
-  if (group === 'ocr-distil' || group === '*') await distil.reset();
-  if (group === 'inpaint' || group === '*') await inpainter.reset();
+  if (group === 'detector' || group === '*') { await detector.reset(); delete sessionLoadedAt.detector; }
+  if (group === 'ocr-baberu' || group === '*') { await baberu.reset(); delete sessionLoadedAt['ocr-baberu']; }
+  if (group === 'ocr-distil' || group === '*') { await distil.reset(); delete sessionLoadedAt['ocr-distil']; }
+  if (group === 'inpaint' || group === '*') { await inpainter.reset(); delete sessionLoadedAt.inpaint; }
 }
 
 // WASM OOM signatures from ORT/Emscripten. Matches ml-bridge.js's OOM_RE.
 const OOM_RE = /out of memory|no available backend|aborted\s*\(/i;
 const isOom = e => OOM_RE.test(String((e && e.message) || e || ''));
 
-let db = null;
 async function getDb() {
-  if (!db) db = await openDb();
-  return db;
+  // Never cache the handle in this module: if the connection dies
+  // (version change from another context, browser reclaim), a cached
+  // handle throws on every modelBuffer call for the life of the
+  // document. openDb() owns the connection lifecycle and hands back a
+  // live one (reopening after close/versionchange).
+  return openDb();
 }
 
 async function modelBuffer(id) {
@@ -544,7 +600,10 @@ async function modelBuffer(id) {
   const rec = await idbGet(db, id);
   if (!rec) throw new Error(`model "${id}" not in local cache — download it from the popup first`);
   const spec = ALL_FILES.find(f => f.id === id);
-  if (spec && spec.bytes && rec.bytes !== spec.bytes) {
+  // A legacy record may lack the bytes field entirely while its data
+  // is intact — only a present-but-wrong count is corruption here;
+  // the actual buffer length is checked below either way.
+  if (spec && spec.bytes && rec.bytes != null && rec.bytes !== spec.bytes) {
     throw new Error(
       `cached model "${id}" is ${rec.bytes} bytes but should be ${spec.bytes} — ` +
       `it is the wrong file or a truncated download. Delete it in the popup and download it again.`);
@@ -559,6 +618,11 @@ async function modelBuffer(id) {
   }
   const buf = rec.data ? rec.data : (rec.chunks ? await readChunked(db, id, rec) : null);
   if (!buf) throw new Error(`cached model "${id}" is corrupt — delete it in the popup and download it again`);
+  if (spec && spec.bytes && buf.byteLength !== spec.bytes) {
+    throw new Error(
+      `cached model "${id}" is ${buf.byteLength} bytes but should be ${spec.bytes} — ` +
+      `it is the wrong file or a truncated download. Delete it in the popup and download it again.`);
+  }
   // 2.4.36 (M2): first-load integrity — a right-size wrong-content file
   // already in the cache reports "done", so it is never re-downloaded
   // and the download path's hash check never fires for it. Verify once
@@ -612,9 +676,8 @@ async function assetText(path) {
 // must never share a realm with WASM sessions.
 const WEBGPU_KINDS = (typeof globalThis !== 'undefined' && globalThis.__ctGpuInpaintWorker) ? new Set(['inpaint']) : new Set([]);
 const HAS_WEBGPU = typeof navigator !== 'undefined' && !!navigator.gpu;
-const webgpuDowngraded = new Set(); // kinds that fell back to WASM
 function providersFor(kind) {
-  if (!WEBGPU_KINDS.has(kind) || !HAS_WEBGPU || webgpuDowngraded.has(kind)) return ['wasm'];
+  if (!WEBGPU_KINDS.has(kind) || !HAS_WEBGPU) return ['wasm'];
   return ['webgpu'];
 }
 const loading = {};
@@ -664,10 +727,24 @@ function isLowMemoryDevice() {
   return false;
 }
 
+const MODEL_KINDS = new Set(['detector', 'ocr-baberu', 'ocr-distil', 'inpaint']);
 async function ensureModel(kind) {
+  // Unknown kind used to resolve silently ({ok:true} from ML_ENSURE)
+  // and surface later as 'session not loaded' far from the typo.
+  if (!MODEL_KINDS.has(kind)) throw new Error('unknown model kind ' + kind);
   // Await any in-flight load so inference never runs on a null session.
-  if (loading[kind]) { await loading[kind]; return; }
+  // If that load failed, retry our own instead of inheriting its
+  // rejection (GPU-worker warmup vs inpaint ensure is the live case:
+  // the warmup's failure must not fail the real inpaint's ensure).
+  while (loading[kind]) {
+    try { await loading[kind]; return; } catch { /* fall through and load ourselves */ }
+  }
   const p = (async () => {
+    // Stamp load START: a cross-realm re-download completing during
+    // this load stamps its marker after loadStart, so the next
+    // ensureModel sees marker > sessionLoadedAt and reloads.
+    // Stamping completion instead hid that re-download forever.
+    const loadStartAt = Date.now();
     // 2.2.12: if the model file was re-downloaded while a run was using
     // it, the group is marked stale — dispose the old session here so the
     // load below re-reads the fresh bytes. Deferring the reset to the
@@ -675,6 +752,10 @@ async function ensureModel(kind) {
     // what keeps a live run's in-flight inference from being killed.
     if (staleGroups.has(kind)) {
       staleGroups.delete(kind);
+      await resetGroup(kind);
+    } else if (sessionLoadedAt[kind] && (await readStaleMarker(kind)) > sessionLoadedAt[kind]) {
+      // Re-downloaded in another realm (Firefox page vs worker, Chrome
+      // doc vs GPU worker) after this realm loaded its session.
       await resetGroup(kind);
     }
     // 2.0.13: apply a measured thread count before creating any session.
@@ -688,6 +769,7 @@ async function ensureModel(kind) {
     }
     if (kind === 'detector' && !detector.loaded) {
       await detector.load(await modelBuffer('detector'), ['wasm']);
+      sessionLoadedAt[kind] = loadStartAt;
     } else if (kind === 'ocr-baberu' && !baberu.loaded) {
       const vocabJson = await assetText(BABERU_VOCAB_ASSET);
       try {
@@ -699,16 +781,19 @@ async function ensureModel(kind) {
         // Resetting drops .loaded, so the next ensure retries clean.
         baberu.setVocab(vocabJson);
       } catch (e) { await baberu.reset(); throw e; }
+      sessionLoadedAt[kind] = loadStartAt;
     } else if (kind === 'ocr-distil' && !distil.loaded) {
       const vocabJson = await assetText(DISTIL_VOCAB_ASSET);
       try {
         await loadWithWebgpuFallback(kind, loadDistil);
         distil.setVocab(vocabJson); // inside the catch — same reason as Baberu above
       } catch (e) { await distil.reset(); throw e; }
+      sessionLoadedAt[kind] = loadStartAt;
     } else if (kind === 'inpaint' && !inpainter.loaded) {
       await loadWithWebgpuFallback(kind, async (providers) => {
         await inpainter.load(await modelBuffer('inpaint'), providers);
       });
+      sessionLoadedAt[kind] = loadStartAt;
     }
   })();
   loading[kind] = p;
@@ -718,16 +803,19 @@ async function ensureModel(kind) {
 // (pixel payloads now travel via the IDB pixel bus — see pixel-bus.js)
 
 // Run ids whose ML work must stop ASAP (see ML_CANCEL). Checked between
-// units of work. An entry is dropped when a handler finishes for a run that
-// was NOT cancelled; a cancelled run keeps its flag so the NEXT ML stage of
-// the same run aborts immediately instead of silently running to completion.
+// units of work. A cancelled run KEEPS its flag after a handler finishes
+// so the NEXT ML stage of the same run aborts immediately instead of
+// silently running to completion; entries leave only via the 64-entry
+// eviction in ML_CANCEL. That is safe because runIds are never reused
+// (service-worker.js: 'run-' + timestamp + sequence + random, and
+// 'pre-' + timestamp + random), so a stale flag can never cancel a
+// later run. releaseRun therefore deliberately does nothing — it marks
+// the handler-exit points where the flag's lifetime was considered.
 const cancelledRuns = new Set();
 function throwIfCancelled(runId) {
   if (runId && cancelledRuns.has(runId)) throw new Error('cancelled');
 }
-function releaseRun(runId) {
-  if (runId && !cancelledRuns.has(runId)) cancelledRuns.delete(runId);
-}
+function releaseRun(_runId) { /* see above: flags persist by design */ }
 
 // Chrome GPU1 (2.0.6): ONE shared dedicated GPU worker per offscreen
 // document, kept alive across runs so the LaMa WebGPU session (206MB
@@ -798,17 +886,38 @@ function terminateChromeGpuWorker(err) {
 // its pending replies and tell the worker to stop its inpaint loop
 // (the worker's ML_CANCEL handler marks the run; the loop throws
 // between tiles). The loaded LaMa session stays for the next run.
-function cancelChromeGpuJob(runId, err) {
+// Job ids the bridge queue-expiry rescue cancelled before their
+// ML_GPU_INPAINT reached the worker (handler still awaiting worker
+// creation). Checked in ML_GPU_INPAINT before posting; bounded like
+// cancelledRuns. Job-scoped, never run-scoped: the rescued run
+// continues on WASM under the same runId.
+const skippedGpuJobIds = new Set();
+function cancelChromeGpuJob(runId, err, jobId) {
   let hadPending = false;
+  const cancelledCallIds = [];
   for (const [callId, p] of chromeGpuPending) {
-    if (p.runId === runId) {
+    if (p.runId === runId && (jobId == null || p.jobId === jobId)) {
       chromeGpuPending.delete(callId);
       hadPending = true;
+      cancelledCallIds.push(callId);
       try { p.reject(err || Object.assign(new Error('cancelled'), { cancelled: true })); } catch {}
     }
   }
   if (chromeGpuWorker) {
-    try { chromeGpuWorker.postMessage({ type: MSG.ML_CANCEL, runId }); } catch {}
+    if (jobId == null) {
+      try { chromeGpuWorker.postMessage({ type: MSG.ML_CANCEL, runId }); } catch {}
+    } else {
+      // Forward per cancelled callId so the worker skips exactly
+      // those queued jobs; no pending entry means the job has not
+      // been posted yet and skippedGpuJobIds stops it in the doc.
+      for (const callId of cancelledCallIds) {
+        try { chromeGpuWorker.postMessage({ type: MSG.ML_CANCEL, runId, jobOnly: true, callId }); } catch {}
+      }
+    }
+    // The session stays loaded for the next run — arm the idle timer
+    // so a cancel with no following inpaint cannot hold the 206MB
+    // GPU session forever (it was armed only after a success).
+    armChromeGpuIdleTimer();
   }
   return hadPending;
 }
@@ -896,10 +1005,18 @@ async function getChromeGpuWorker() {
           chromeGpuPending.delete(m.callId);
           if (m.ok) p.resolve(m.res);
           else {
-            // An error reply means the GPU session may be broken —
-            // drop the worker so the next run starts fresh (and pays
-            // the load again). The SW downgrades this run to WASM.
             const err = new Error(m.error || 'GPU worker failed');
+            // GPU_SKIPPED (never ran / queue rescue) and cancelled
+            // replies say nothing about session health: reject this
+            // job only, keep the worker and other runs' queue.
+            if (String(m.error || '').startsWith('GPU_SKIPPED:') || m.error === 'cancelled') {
+              try { p.reject(err); } catch {}
+              return;
+            }
+            // Any other error reply means the GPU session may be
+            // broken — drop the worker so the next run starts fresh
+            // (and pays the load again). The SW downgrades this run
+            // to WASM.
             terminateChromeGpuWorker(err);
             try { p.reject(err); } catch {}
           }
@@ -974,7 +1091,7 @@ function uniformBackgroundFill(rgba, mask, w, h) {
 
 const handlers = {
   [MSG.ML_PING]() {
-    return { ok: true, loaded: { detector: detector.loaded, baberu: baberu.loaded, inpaint: inpainter.loaded } };
+    return { ok: true, loaded: { detector: detector.loaded, baberu: baberu.loaded, distil: distil.loaded, inpaint: inpainter.loaded } };
   },
 
   async [MSG.ML_ENSURE]({ model }) {
@@ -1042,6 +1159,13 @@ const handlers = {
       // from the fresh bytes (see ensureModel) — the in-flight call
       // finishes on the old session undisturbed.
       staleGroups.add(spec.group);
+      // Cross-realm half (M5): on Firefox this handler runs in the
+      // background page while compute runs in the ml-worker realm,
+      // whose staleGroups is a different Set. Stamp IDB so the compute
+      // realm's next ensureModel resets its old session (see
+      // readStaleMarker). Best effort — same-realm staleGroups above
+      // already covers Chrome's document.
+      try { await idbPut(await getDb(), { id: staleMarkerId(spec.group), at: Date.now() }); } catch {}
       announce({ done: true });
       return { ok: true, bytes: total };
     } catch (e) {
@@ -1066,7 +1190,20 @@ const handlers = {
   // detect/ocr/inpaint handlers check this flag between units of work and
   // throw, so a cancelled run stops burning CPU instead of finishing a page
   // the user already left.
-  [MSG.ML_CANCEL]({ runId }) {
+  [MSG.ML_CANCEL]({ runId, jobOnly, jobId }) {
+    if (jobOnly) {
+      // Queue-expiry rescue for ONE GPU job (see ml-bridge
+      // fireQueueTimer): drop that job only. The run is NOT
+      // cancelled — its WASM fallback and next image reuse runId,
+      // so cancelledRuns must not learn it. Pending reject is
+      // GPU_SKIPPED so even an unsettled bridge marks nothing dead.
+      if (jobId != null) {
+        skippedGpuJobIds.add(jobId);
+        while (skippedGpuJobIds.size > 64) skippedGpuJobIds.delete(skippedGpuJobIds.values().next().value);
+      }
+      cancelChromeGpuJob(runId, new Error('GPU_SKIPPED: queued GPU job cancelled by queue bound, using WASM path'), jobId);
+      return { ok: true };
+    }
     if (runId) {
       cancelledRuns.add(runId);
       // Bound the set: a run cancelled between ML stages keeps its flag (so
@@ -1106,6 +1243,10 @@ const handlers = {
     try {
       const { worker } = await getChromeGpuWorker();
       try { worker.postMessage({ type: MSG.ML_ENSURE, model: 'inpaint', runId, callId: ++chromeGpuSeq }); } catch {}
+      // Warmup-then-cancel / warmup with no following inpaint used to
+      // leave the shared worker + 206MB session alive indefinitely:
+      // the idle timer was armed only after a successful inpaint.
+      armChromeGpuIdleTimer();
     } catch {}
     return { ok: true };
   },
@@ -1155,7 +1296,7 @@ const handlers = {
   // "skipped", not "failed", and falls back to the single WASM path
   // either way. Any other error is a GPU run failure and the SW
   // downgrades (once) to WASM.
-  async [MSG.ML_GPU_INPAINT]({ patches, runId }) {
+  async [MSG.ML_GPU_INPAINT]({ patches, runId, jobId }) {
     // DIAG (2.1.9): doc-side time for the inpaint timing diagnostic —
     // the SW's call time minus hostMs, docMs, worker ms and loadMs is
     // the SW<->doc message transit both ways.
@@ -1166,9 +1307,18 @@ const handlers = {
     throwIfCancelled(runId);
     const { worker, readyMs } = await getChromeGpuWorker();
     throwIfCancelled(runId);
+    // Queue-expiry rescue landed while the worker was being created:
+    // this job must not post (its bridge call already fell back to
+    // WASM). Job-scoped — the run's next GPU job has a new jobId.
+    if (jobId != null && skippedGpuJobIds.has(jobId)) {
+      skippedGpuJobIds.delete(jobId);
+      throw new Error('GPU_SKIPPED: queued GPU job cancelled by queue bound, using WASM path');
+    }
     const callId = ++chromeGpuSeq;
-    const res = await new Promise((resolve, reject) => {
-      chromeGpuPending.set(callId, { resolve, reject, runId, started: false });
+    let res;
+    try {
+      res = await new Promise((resolve, reject) => {
+      chromeGpuPending.set(callId, { resolve, reject, runId, jobId, started: false });
       try {
         worker.postMessage({ type: MSG.ML_INPAINT, runId, callId, patches });
       } catch (e) {
@@ -1181,8 +1331,13 @@ const handlers = {
         // jobs for this call's send error.
         reject(new Error('GPU_SKIPPED: GPU job could not be sent to the worker: ' + String((e && e.message) || e) + ', using WASM path'));
       }
-    });
-    armChromeGpuIdleTimer();
+      });
+    } finally {
+      // Success, failure, or cancel: if the worker survives, its idle
+      // clock runs from here (a terminated worker makes this a no-op
+      // timer that finds no pending jobs and nothing to kill).
+      armChromeGpuIdleTimer();
+    }
     return { ok: true, results: (res && res.results) || [], ms: (res && res.ms) || 0, totalTiles: (res && res.totalTiles) || 0, readyMs, loadMs: (res && res.loadMs) || 0, patchStats: (res && res.patchStats) || [], tileMax: (res && res.tileMax) || 0, docMs: Math.round(performance.now() - docT0) };
   },
 
@@ -1269,8 +1424,13 @@ const handlers = {
         // Skip the model on blank crops: ~1ms variance check vs ~1s of
         // vision+prefill+autoregressive steps. Empty text flows downstream
         // exactly as if OCR had returned ''.
-        if (cropStddev(u8) < 3.0) {
-          results.push({ id: c.id, text: '', chars: 0, chunks: 0, hitCeiling: false, stopped: 'eos', skipped: true, ms: Math.round(performance.now() - cT0) });
+        const stddev = cropStddev(u8);
+        if (stddev < 3.0) {
+          // stddev rides along so a faint-text miss is measurable from
+          // the result instead of indistinguishable from a detector
+          // false positive (threshold itself unchanged — no faint-end
+          // measurement exists yet to move it).
+          results.push({ id: c.id, text: '', chars: 0, chunks: 0, hitCeiling: false, stopped: 'eos', skipped: true, stddev: +stddev.toFixed(2), ms: Math.round(performance.now() - cT0) });
           continue;
         }
         // Distil reads one box in a single forward pass (max 65 chars).
@@ -1379,6 +1539,12 @@ const handlers = {
     // The SW reads resKey from the response, so this is transparent to it.
     const outSuffix = attempt > 1 ? `#a${attempt}` : '';
     throwIfCancelled(runId);
+    // No patches: return before ensureModel — loading the 206MB LaMa
+    // model for an empty job is pure waste (ML_GPU_INPAINT already
+    // early-returns this way).
+    if (!patches || !patches.length) {
+      return { ok: true, results: [], ms: 0, totalTiles: 0, loadMs: 0, patchStats: [], tileMax: providersFor('inpaint')[0] === 'webgpu' ? 1024 : TILE_MAX };
+    }
     // DIAG (2.0.5): time the model load separately — it runs before t0
     // and is invisible in r.ms, so the SW split can tell load from run.
     const loadT0 = performance.now();
@@ -1462,37 +1628,27 @@ const handlers = {
               (done, total) => reportInpaint(pi, done / total),
               tileMax);
           } catch (e) {
-            // WebGPU run failure recovery: if LaMa is on WebGPU, ANY
-            // run failure downgrades it to WASM, reloads, and retries
-            // once — not just OOM. WebGPU can fail other ways too
-            // (e.g. buffer_manager.cc WGPUBuffer errors, shader or
-            // device errors), and those must also fall back instead
-            // of failing the page. The downgrade sticks for this
-            // session. Cancelled runs are never retried. If LaMa is
-            // already on WASM, only an OOM gets the drop-others +
-            // retry (as before). _oomRetried guards the single retry.
-            if (p._oomRetried) throw e;
-            const msg = String((e && e.message) || e || '');
-            if (/cancel/i.test(msg)) throw e;
+            // Retry policy: only a WASM OOM gets the drop-others +
+            // retry once (_oomRetried guards the single retry).
+            // Cancelled runs are never retried.
             // GPU1: in the dedicated GPU worker realm, do NOT retry
             // inside the worker on a GPU run failure. The background
             // terminates this worker (reclaiming GPU buffers) and
             // retries once on the preloaded shared WASM worker, which
             // is faster than loading WASM here and avoids a second
             // retry (handler retry + background retry would be two).
-            // WASM OOM logic below is untouched: it only runs when
-            // the provider is already WASM (shared worker, offscreen
-            // document, or a GPU worker without navigator.gpu).
+            // (The old in-handler WebGPU->WASM downgrade branch was
+            // unreachable — the only realm with a webgpu provider is
+            // the GPU worker, which throws just above; every other
+            // realm is wasm — so it was removed rather than left
+            // reading as a live fallback.)
+            if (p._oomRetried) throw e;
+            const msg = String((e && e.message) || e || '');
+            if (/cancel/i.test(msg)) throw e;
             if (providersFor('inpaint')[0] === 'webgpu' && globalThis.__ctGpuInpaintWorker) throw e;
-            const onWebgpu = providersFor('inpaint')[0] === 'webgpu';
-            if (!onWebgpu && !isOom(e)) throw e;
+            if (!isOom(e)) throw e;
             await resetGroup('detector');
             await resetGroup('ocr-baberu');
-            if (onWebgpu) {
-              webgpuDowngraded.add('inpaint');
-              await inpainter.reset();
-              await ensureModel('inpaint');
-            }
             p._oomRetried = true;
             out = await inpainter.inpaintPatch(
               rgba, mask, p.width, p.height,
@@ -1570,11 +1726,16 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!isPretranslate && msg.type !== MSG.ML_BENCH_THREADS && msg.type !== MSG.ML_BENCH_KEEPALIVE) benchCancel();
   if (!isPretranslate && msg.type !== MSG.ML_BENCH_KEEPALIVE) scheduleBenchSelfStart();
   const runFn = async () => {
+    // Guard sendResponse itself: if the channel already closed it
+    // throws, and the catch calling it again threw out of runFn —
+    // an unhandled rejection on the non-compute path (the compute
+    // path's queue catch swallowed it).
+    const safeSend = (payload) => { try { sendResponse(payload); } catch {} };
     try {
-      sendResponse(await fn(msg));
+      safeSend(await fn(msg));
     } catch (e) {
       console.error('[offscreen]', e);
-      sendResponse({ ok: false, error: String((e && e.message) || e) });
+      safeSend({ ok: false, error: String((e && e.message) || e) });
     }
   };
   if (ML_COMPUTE_TYPES.has(msg.type)) {

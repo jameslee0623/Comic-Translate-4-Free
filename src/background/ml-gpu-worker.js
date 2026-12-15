@@ -64,15 +64,46 @@ Promise.all([
   // concurrent runs doing GPU inpaint can overlap in it. ML_CANCEL
   // bypasses the queue: it must run at once to stop the in-flight work,
   // not wait behind it.
-  const ML_COMPUTE = new Set([MSG.ML_INPAINT]);
+  // ML_ENSURE queues too: a warmup ensure must not run concurrent
+  // with an inpaint on the same session (ensureModel's loading
+  // dedupe covered session creation, but a stale-group reset inside
+  // ensure could race live inference). Queueing costs nothing: if
+  // an inpaint is running the session is already loaded, and an
+  // ensure posted first still loads before the inpaint behind it.
+  const ML_COMPUTE = new Set([MSG.ML_INPAINT, MSG.ML_ENSURE]);
   let mlQueue = Promise.resolve();
+  // Runs cancelled while their job sat in the queue: skip the job at
+  // dequeue instead of entering the handler (which would throw at
+  // its first cancel check anyway, after posting 'inpaint-started'
+  // and arming the bridge watchdog for a dead run). ML_CANCEL
+  // carries runId, not callId, so this is keyed by run — parity
+  // with the handler realm's own cancelledRuns set, same bound.
+  const cancelledRunIds = new Set();
+  // Job-scoped skips (bridge queue-expiry rescue, forwarded by the
+  // doc with the pending entry's callId): skip exactly that queued
+  // job. Keyed by callId, not run — the rescued run's next image
+  // sends a new job under the same runId and must run.
+  const skippedCallIds = new Set();
   const runGpu = async (msg) => {
+    if (msg.type === MSG.ML_INPAINT && msg.callId != null && skippedCallIds.has(msg.callId)) {
+      skippedCallIds.delete(msg.callId);
+      try { self.postMessage({ callId: msg.callId, runId: msg.runId, ok: false, error: 'GPU_SKIPPED: queued GPU job cancelled by queue bound, using WASM path' }); } catch {}
+      return;
+    }
+    if (msg.type === MSG.ML_INPAINT && msg.runId && cancelledRunIds.has(msg.runId)) {
+      // Reply so any pending entry settles; the doc already dropped
+      // its entry on ML_CANCEL, so this is dropped there — and no
+      // 'inpaint-started' is posted for a job that never ran.
+      try { self.postMessage({ callId: msg.callId, runId: msg.runId, ok: false, error: 'cancelled' }); } catch {}
+      return;
+    }
     // Started signal: posted when the job leaves the queue and begins
     // running, not when it was enqueued. The bridge arms its hang
     // watchdog on this (via the doc's progress forward), so a job
     // queued behind another run's inpaint is never mistaken for a
-    // hung GPU. ML_ENSURE warmups bypass the queue and post no
-    // started signal — only ML_INPAINT jobs are watchdogged.
+    // hung GPU. ML_ENSURE warmups queue like inpaint (ML_COMPUTE
+    // above) but post no started signal — only ML_INPAINT jobs are
+    // watchdogged.
     if (msg.type === MSG.ML_INPAINT) {
       try { self.postMessage({ type: 'inpaint-started', runId: msg.runId, callId: msg.callId }); } catch {}
     }
@@ -80,14 +111,39 @@ Promise.all([
       const fn = mlHandlers[msg.type];
       if (!fn) throw new Error('ML worker has no handler for ' + msg.type);
       const res = await fn(msg);
-      self.postMessage({ callId: msg.callId, runId: msg.runId, ok: true, res });
+      try {
+        self.postMessage({ callId: msg.callId, runId: msg.runId, ok: true, res });
+      } catch (postErr) {
+        // Non-cloneable result: answer with an error reply instead
+        // of leaving the caller hanging to its watchdog/timeout.
+        throw new Error('GPU worker result could not be sent: ' + String((postErr && postErr.message) || postErr));
+      }
     } catch (err) {
-      self.postMessage({ callId: msg.callId, runId: msg.runId, ok: false, error: String((err && err.message) || err) });
+      try {
+        self.postMessage({ callId: msg.callId, runId: msg.runId, ok: false, error: String((err && err.message) || err) });
+      } catch (postErr) {
+        try { console.error('[ct-gpu-worker] reply post failed:', String((postErr && postErr.message) || postErr)); } catch {}
+      }
     }
   };
   self.onmessage = (e) => {
     const msg = e.data;
     if (!msg || !msg.type) return;
+    if (msg.type === MSG.ML_CANCEL && msg.jobOnly) {
+      // Job-scoped rescue: record the callId skip and stop here.
+      // Falling through to runGpu would run the handler realm's
+      // ML_CANCEL, marking the whole run cancelled there and
+      // poisoning its WASM fallback / next image.
+      if (msg.callId != null) {
+        skippedCallIds.add(msg.callId);
+        while (skippedCallIds.size > 64) skippedCallIds.delete(skippedCallIds.values().next().value);
+      }
+      return;
+    }
+    if (msg.type === MSG.ML_CANCEL && msg.runId) {
+      cancelledRunIds.add(msg.runId);
+      while (cancelledRunIds.size > 64) cancelledRunIds.delete(cancelledRunIds.values().next().value);
+    }
     if (ML_COMPUTE.has(msg.type)) {
       mlQueue = mlQueue.then(() => runGpu(msg)).catch(() => {});
     } else {

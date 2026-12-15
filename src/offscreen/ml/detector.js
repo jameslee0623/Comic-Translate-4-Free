@@ -125,8 +125,18 @@ export class Detector {
       const kept = [];
       for (let i = 0; i < scores.length; i++) {
         if (scores[i] >= threshold) {
+          // Clamp to image bounds: the model can emit boxes extending
+          // past the edge, and every downstream crop/mask then has to
+          // re-derive the intersection. A box with no overlap at all
+          // has no pixels to OCR — drop it here instead of letting a
+          // degenerate box travel downstream.
+          const x1 = Math.max(0, Math.min(w, boxes[i * 4]));
+          const y1 = Math.max(0, Math.min(h, boxes[i * 4 + 1]));
+          const x2 = Math.max(0, Math.min(w, boxes[i * 4 + 2]));
+          const y2 = Math.max(0, Math.min(h, boxes[i * 4 + 3]));
+          if (x2 <= x1 || y2 <= y1) continue;
           kept.push({
-            xyxy: [boxes[i * 4], boxes[i * 4 + 1], boxes[i * 4 + 2], boxes[i * 4 + 3]],
+            xyxy: [x1, y1, x2, y2],
             label: Number(labels[i]), // int64 -> BigInt without this; breaks === 0 checks
             score: scores[i],
           });
