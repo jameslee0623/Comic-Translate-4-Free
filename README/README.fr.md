@@ -116,7 +116,6 @@ Gemini offre les meilleures traductions de manga. Pour l'utiliser comme moteur d
 
 La traduction automatique et la prétraduction sont des fonctionnalités Pro — gratuites pour 40 images par jour, illimitées avec un abonnement Pro. Seules les images traduites automatiquement et prétraduites terminées comptent, une par image quelle que soit sa hauteur. La traduction manuelle est toujours gratuite et illimitée, et ne compte jamais.
 
-- 3 $/mois ou 30 $/an
 - Achetez une clé de licence, collez-la dans le champ « Clé de licence » dans les Paramètres de l'extension, et cliquez sur Activer Pro. La clé fonctionne sur 2 navigateurs.
 - Quand vous atteignez la limite gratuite de 40 images, une fenêtre contextuelle vous le rappelle une fois par jour. Après avoir noté l'extension, le bouton Obtenir Pro vous propose un code de réduction — touchez-le pour copier le code et ouvrir la page de paiement.
 

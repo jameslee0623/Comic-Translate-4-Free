@@ -116,7 +116,6 @@ Gemini memberikan terjemahan manga terbaik. Untuk menggunakannya sebagai mesin t
 
 Terjemahan otomatis dan pra-terjemahan adalah fitur Pro — gratis untuk 40 gambar per hari, tanpa batas dengan langganan Pro. Hanya gambar terjemahan otomatis dan pra-terjemahan yang selesai yang dihitung, satu per gambar berapa pun tingginya. Terjemahan manual selalu gratis dan tanpa batas, dan tidak pernah dihitung.
 
-- $3/bulan atau $30/tahun
 - Beli kunci lisensi, tempelkan ke kolom 'Kunci lisensi' di Pengaturan ekstensi, lalu klik Aktifkan Pro. Kunci ini berfungsi di 2 browser.
 - Saat Anda mencapai batas gratis 40 gambar, sebuah popup mengingatkan Anda sekali sehari. Setelah Anda memberi rating pada ekstensi, Dapatkan Pro menawarkan kode diskon — ketuk untuk menyalin kode dan membuka checkout.
 
