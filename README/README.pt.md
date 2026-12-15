@@ -43,23 +43,25 @@ Comic Translate 4 Free traduz mangá e quadrinhos automaticamente enquanto você
 
 ## ✨ Recursos
 
-- Tradução automática (Pro) — abra uma página de mangá em um site permitido e a versão traduzida aparece no lugar, sem precisar clicar em nenhum botão. Grátis para 50 imagens por dia; ilimitado com o Pro.
+- Tradução automática (Pro) — abra uma página de mangá em um site permitido e a versão traduzida aparece no lugar, sem precisar clicar em nenhum botão. Grátis para 40 imagens por dia; ilimitado com o Pro.
+- A tradução manual é sempre gratuita — clique em Traduzir, clique com o botão direito em uma imagem ou pressione-a longamente no celular. A tradução manual nunca conta para o limite diário, com ou sem o Pro.
 - Cada imagem na página — a tradução automática cuida de todas as imagens da página (até 50 por execução), não apenas a imagem principal.
-- Pré-traduzir a próxima página (Pro) — enquanto você lê a página atual, a imagem da próxima página é traduzida em segundo plano, então já está pronta quando você a abre (apenas uma imagem; ativado por padrão, pode ser desativado nas Configurações). Grátis para 50 imagens por dia; ilimitado com o Pro.
-- Failover de mecanismo — se o mecanismo de tradução selecionado falhar ou devolver texto no idioma errado, a extensão tenta automaticamente outro. Grátis, sempre ativado.
+- Pré-traduzir a próxima página (Pro) — enquanto você lê a página atual, a imagem da próxima página é traduzida em segundo plano, então já está pronta quando você a abre (apenas uma imagem; ativado por padrão, pode ser desativado nas Configurações). Grátis para 40 imagens por dia; ilimitado com o Pro.
+- Failover de mecanismo — se o mecanismo de tradução selecionado falhar ou devolver texto no idioma errado, a extensão volta automaticamente para o Google Translator, mantendo os balões que já foram traduzidos corretamente. Grátis, sempre ativado.
 - OCR (testing) — um mecanismo de OCR de teste rápido para páginas em japonês. Ative-o em Configurações, em Depuração. Bem mais rápido em celulares.
 - Uma aba por vez — enquanto uma aba está traduzindo, o botão Traduzir da outra aba fica esmaecido. O botão Cancelar mostra "Cancel other tab".
-- Clique com o botão direito em qualquer imagem — escolha "Enviar para Comic Translate 4 Free" para traduzir uma imagem específica, mesmo que seja menor que o tamanho mínimo.
-- 114 idiomas de destino via Google Translator, Gemini, Azure Translator ou o seu próprio servidor local LM Studio.
+- Clique com o botão direito em qualquer imagem — escolha "Enviar para Comic Translate 4 Free" para traduzir uma imagem específica, mesmo que seja menor que o tamanho mínimo. No celular, pressione a imagem longamente e toque na pílula que aparece.
+- 114 idiomas de destino via Google Translator, Gemini ou o seu próprio servidor local LM Studio.
 - Detecção automática do idioma de origem — japonês, inglês, chinês simplificado/tradicional identificados automaticamente a partir do texto lido por OCR.
 - Suporte a tiras longas / webtoon — páginas altas são processadas em segmentos sobrepostos para que o texto fique nítido.
 - 17 idiomas de interface — a interface da extensão segue a configuração de idioma do seu navegador.
 - O idioma de destino usa por padrão o idioma do seu navegador — altere-o a qualquer momento em Configurações.
+- Interruptor principal — um interruptor no popup desliga ou liga a extensão por completo.
 
 ### 🔒 Privacidade
 
 - A IA roda na sua máquina. A detecção de balões, o OCR e o inpainting rodam todos localmente no seu navegador. A detecção e o OCR rodam via WebAssembly. O inpainting roda na GPU no Chrome (com fallback para WebAssembly) e via WebAssembly no Firefox. Suas páginas nunca saem do seu dispositivo.
-- Apenas o texto traduzido é enviado — apenas as strings extraídas vão para o serviço de tradução que você escolher (Google / Gemini / Azure / seu LM Studio local).
+- Apenas o texto traduzido é enviado — apenas as strings extraídas vão para o serviço de tradução que você escolher (Google / Gemini / seu LM Studio local).
 - Sem conta, sem rastreamento, sem telemetria. Todas as configurações e modelos em cache ficam no armazenamento local do seu navegador.
 
 ---
@@ -74,7 +76,7 @@ Firefox:
 
 [Instalar do Firefox Add-ons](https://addons.mozilla.org/en-US/firefox/addon/comic-translate-4-free/) — um clique, atualizações automáticas.
 
-Após instalar, os modelos são baixados automaticamente em segundo plano (~350 MB: detector, OCR, inpainter). Eles ficam em cache no navegador e são verificados pelo tamanho em bytes. Se uma tradução começar antes de os modelos terminarem de baixar, ela espera por eles.
+Após instalar, os modelos são baixados automaticamente em segundo plano (~350 MB: detector, OCR, inpainter). Eles ficam em cache no navegador e são verificados por checksum SHA-256. Se uma tradução começar antes de os modelos terminarem de baixar, ela espera por eles.
 
 
 ---
@@ -94,7 +96,7 @@ Dicas:
   ![Clique com o botão direito para enviar uma imagem](../docs/images/right-click.png)
 
 - Se um site bloquear downloads (HTTP 403), a extensão tenta novamente automaticamente por meio de uma aba em segundo plano.
-- Escolha seu mecanismo de tradução em Configurações: Google Translator (sem chave), Gemini (chave necessária, recomendado — melhor tradução de mangá), Azure Translator (sendo descontinuado) ou LM Studio (servidor local).
+- Escolha seu mecanismo de tradução em Configurações: Google Translator (sem chave), Gemini (chave necessária, recomendado — melhor tradução de mangá) ou LM Studio (servidor local).
 
 ---
 
@@ -112,11 +114,11 @@ O Gemini oferece as melhores traduções de mangá. Para usá-lo como mecanismo 
 
 ## 💎 Pro
 
-As traduções contam para o limite gratuito de 50 imagens por dia enquanto qualquer recurso Pro estiver ativado. Uma imagem conta como uma, seja qual for a sua altura. Desative os dois recursos Pro e a tradução fica gratuita e ilimitada. A tradução automática e a pré-tradução são recursos Pro — grátis para 50 imagens por dia, ilimitados com uma assinatura Pro.
+A tradução automática e a pré-tradução são recursos Pro — grátis para 40 imagens por dia, ilimitadas com uma assinatura Pro. Apenas as imagens de tradução automática e pré-tradução concluídas contam, uma por imagem, seja qual for a sua altura. A tradução manual é sempre gratuita e ilimitada, e nunca conta.
 
 - $3/mês ou $30/ano
 - Compre uma chave de licença, cole-a no campo Chave de licença nas Configurações da extensão e clique em Activate Pro. A chave funciona em 2 navegadores.
-- Quando você atingir o limite gratuito de 50 imagens, um popup lembrará você uma vez por dia. Depois de avaliar a extensão, o botão Get Pro passa a mostrar "Copy Discount Code: 5STARS" — toque nele para copiar o código e abrir o checkout.
+- Quando você atingir o limite gratuito de 40 imagens, um popup lembrará você uma vez por dia. Depois de avaliar a extensão, o botão Get Pro oferece um código de desconto — toque nele para copiar o código e abrir o checkout.
 
 ---
 

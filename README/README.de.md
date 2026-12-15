@@ -43,23 +43,25 @@ Comic Translate 4 Free übersetzt Manga- und Comicseiten automatisch beim Surfen
 
 ## ✨ Funktionen
 
-- Automatische Übersetzung (Pro) — öffne eine Mangaseite auf einer erlaubten Website, und die übersetzte Version erscheint an Ort und Stelle, ganz ohne Klick. Kostenlos für 50 Bilder pro Tag; unbegrenzt mit Pro.
+- Automatische Übersetzung (Pro) — öffne eine Mangaseite auf einer erlaubten Website, und die übersetzte Version erscheint an Ort und Stelle, ganz ohne Klick. Kostenlos für 40 Bilder pro Tag; unbegrenzt mit Pro.
+- Manuelle Übersetzung ist immer kostenlos — klicke auf Translate, mache einen Rechtsklick auf ein Bild oder halte es auf dem Handy lange gedrückt. Manuelle Übersetzung zählt nie zum Tageslimit, mit oder ohne Pro.
 - Jedes Bild auf der Seite — die automatische Übersetzung verarbeitet alle Bilder einer Seite (bis zu 50 pro Durchlauf), nicht nur das Hauptbild.
-- Nächste Seite vorab übersetzen (Pro) — während du die aktuelle Seite liest, wird das Bild der nächsten Seite im Hintergrund übersetzt und ist bereit, sobald du sie öffnest (nur ein Bild; standardmäßig an, in den Einstellungen abschaltbar). Kostenlos für 50 Bilder pro Tag; unbegrenzt mit Pro.
-- Engine-Failover — wenn die gewählte Übersetzungs-Engine fehlschlägt oder Text in der falschen Sprache liefert, versucht die Erweiterung automatisch eine andere. Kostenlos, immer an.
+- Nächste Seite vorab übersetzen (Pro) — während du die aktuelle Seite liest, wird das Bild der nächsten Seite im Hintergrund übersetzt und ist bereit, sobald du sie öffnest (nur ein Bild; standardmäßig an, in den Einstellungen abschaltbar). Kostenlos für 40 Bilder pro Tag; unbegrenzt mit Pro.
+- Engine-Failover — wenn die gewählte Übersetzungs-Engine fehlschlägt oder Text in der falschen Sprache liefert, wechselt die Erweiterung automatisch zu Google Translator, wobei die bereits korrekt übersetzten Sprechblasen erhalten bleiben. Kostenlos, immer an.
 - OCR (testing) — eine schnelle Test-OCR-Engine für japanische Seiten. Schalte sie in den Einstellungen unter Debug ein. Auf Handys deutlich schneller.
 - Ein Tab nach dem anderen — während ein Tab übersetzt, ist „Translate" im anderen Tab ausgegraut. Der Abbrechen-Button heißt „Cancel other tab".
-- Rechtsklick auf ein beliebiges Bild — wähle „An Comic Translate 4 Free senden“, um ein bestimmtes Bild zu übersetzen, auch wenn es kleiner als die Mindestgröße ist.
-- 114 Zielsprachen über Google Translator, Gemini, Azure Translator oder deinen eigenen lokalen LM-Studio-Server.
+- Rechtsklick auf ein beliebiges Bild — wähle „An Comic Translate 4 Free senden“, um ein bestimmtes Bild zu übersetzen, auch wenn es kleiner als die Mindestgröße ist. Auf dem Handy hältst du das Bild lange gedrückt und tippst auf die Pille, die erscheint.
+- 114 Zielsprachen über Google Translator, Gemini oder deinen eigenen lokalen LM-Studio-Server.
 - Automatische Quellspracherkennung — Japanisch, Englisch, Vereinfachtes/Traditionelles Chinesisch werden automatisch aus dem per OCR gelesenen Text erkannt.
 - Unterstützung für lange Strips / Webtoons — hohe Seiten werden in überlappenden Abschnitten verarbeitet, damit der Text scharf bleibt.
 - 17 UI-Sprachen — die Oberfläche der Erweiterung folgt der Spracheinstellung deines Browsers.
 - Die Zielsprache ist standardmäßig die Sprache deines Browsers — du kannst sie jederzeit in den Einstellungen ändern.
+- Hauptschalter — ein Schalter im Popup schaltet die Erweiterung vollständig aus oder ein.
 
 ### 🔒 Datenschutz
 
 - Die KI läuft auf deinem Rechner. Blasenerkennung, OCR und Inpainting laufen alle lokal in deinem Browser. Erkennung und OCR laufen über WebAssembly. Inpainting läuft in Chrome auf der GPU (mit WebAssembly-Fallback) und in Firefox über WebAssembly. Deine Seiten verlassen dein Gerät nie.
-- Nur übersetzter Text wird nach außen gesendet — nur die extrahierten Zeichenketten gehen an den Übersetzungsdienst deiner Wahl (Google / Gemini / Azure / dein lokales LM Studio).
+- Nur übersetzter Text wird nach außen gesendet — nur die extrahierten Zeichenketten gehen an den Übersetzungsdienst deiner Wahl (Google / Gemini / dein lokales LM Studio).
 - Kein Konto, kein Tracking, keine Telemetrie. Alle Einstellungen und zwischengespeicherten Modelle bleiben im lokalen Speicher deines Browsers.
 
 ---
@@ -74,7 +76,7 @@ Firefox:
 
 [Aus Firefox Add-ons installieren](https://addons.mozilla.org/en-US/firefox/addon/comic-translate-4-free/) — ein Klick, automatische Updates.
 
-Nach der Installation laden die Modelle automatisch im Hintergrund herunter (~350 MB: Detektor, OCR, Inpainter). Sie werden im Browser zwischengespeichert und anhand der Byte-Größe geprüft. Beginnt eine Übersetzung, bevor sie fertig sind, wartet sie, bis sie da sind.
+Nach der Installation laden die Modelle automatisch im Hintergrund herunter (~350 MB: Detektor, OCR, Inpainter). Sie werden im Browser zwischengespeichert und anhand der SHA-256-Prüfsumme geprüft. Beginnt eine Übersetzung, bevor sie fertig sind, wartet sie, bis sie da sind.
 
 
 ---
@@ -94,7 +96,7 @@ Tipps:
   ![Rechtsklick, um ein Bild zu senden](../docs/images/right-click.png)
 
 - Wenn eine Website Downloads blockiert (HTTP 403), versucht es die Erweiterung automatisch über einen Hintergrund-Tab erneut.
-- Wähle deine Übersetzungs-Engine in den Einstellungen: Google Translator (kostenlos, kein Schlüssel), Gemini (Schlüssel erforderlich, empfohlen — bessere Manga-Übersetzung), Azure Translator (wird eingestellt) oder LM Studio (lokaler Server).
+- Wähle deine Übersetzungs-Engine in den Einstellungen: Google Translator (kostenlos, kein Schlüssel), Gemini (Schlüssel erforderlich, empfohlen — bessere Manga-Übersetzung) oder LM Studio (lokaler Server).
 
 ---
 
@@ -112,11 +114,11 @@ Gemini liefert die besten Manga-Übersetzungen. Um es als Übersetzungs-Engine z
 
 ## 💎 Pro
 
-Übersetzungen zählen zum kostenlosen Limit von 50 Bildern pro Tag, solange eine Pro-Funktion an ist. Ein Bild zählt als eins, egal wie hoch es ist. Schalte beide Pro-Funktionen aus, und das Übersetzen ist kostenlos und unbegrenzt. Automatisches Übersetzen und Vorab-Übersetzen sind Pro-Funktionen — kostenlos für 50 Bilder pro Tag, unbegrenzt mit einem Pro-Abo.
+Automatisches Übersetzen und Vorab-Übersetzen sind Pro-Funktionen — kostenlos für 40 Bilder pro Tag, unbegrenzt mit einem Pro-Abo. Nur fertig automatisch und vorab übersetzte Bilder zählen, eines pro Bild, egal wie hoch es ist. Manuelle Übersetzung ist immer kostenlos und unbegrenzt und zählt nie.
 
 - $3/Monat oder $30/Jahr
 - Kaufe einen Lizenzschlüssel, füge ihn in das Feld „License key" in den Einstellungen der Erweiterung ein und klicke auf „Activate Pro". Der Schlüssel funktioniert in 2 Browsern.
-- Wenn du das kostenlose Limit von 50 Bildern erreichst, erinnert dich ein Popup einmal am Tag daran. Nachdem du die Erweiterung bewertet hast, wird aus Get Pro „Copy Discount Code: 5STARS" — tippe darauf, um den Code zu kopieren und den Checkout zu öffnen.
+- Wenn du das kostenlose Limit von 40 Bildern erreichst, erinnert dich ein Popup einmal am Tag daran. Nachdem du die Erweiterung bewertet hast, bietet dir Get Pro einen Rabattcode an — tippe darauf, um den Code zu kopieren und den Checkout zu öffnen.
 
 ---
 

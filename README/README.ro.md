@@ -43,23 +43,25 @@ Comic Translate 4 Free traduce automat manga și benzi desenate în timp ce navi
 
 ## ✨ Funcții
 
-- Traducere automată (Pro) — deschide o pagină de manga pe un site permis, iar versiunea tradusă apare chiar acolo, fără să fie nevoie să apeși vreun buton. Gratuit pentru 50 de imagini pe zi; nelimitat cu Pro.
+- Traducere automată (Pro) — deschide o pagină de manga pe un site permis, iar versiunea tradusă apare chiar acolo, fără să fie nevoie să apeși vreun buton. Gratuit pentru 40 de imagini pe zi; nelimitat cu Pro.
+- Traducerea manuală este întotdeauna gratuită — apasă Traducere, fă clic dreapta pe o imagine sau apasă lung pe ea pe telefon. Traducerea manuală nu se scade niciodată din limita zilnică, cu sau fără Pro.
 - Fiecare imagine de pe pagină — traducerea automată gestionează toate imaginile de pe o pagină (până la 50 pe rulare), nu doar imaginea principală.
-- Pretradu pagina următoare (Pro) — în timp ce citești pagina curentă, imaginea paginii următoare este tradusă în fundal, așa că e gata în momentul în care o deschizi (o singură imagine; activat implicit, se poate opri din Setări). Gratuit pentru 50 de imagini pe zi; nelimitat cu Pro.
-- Failover pentru motor — dacă motorul de traducere selectat eșuează sau returnează text în limba greșită, extensia încearcă automat altul. Gratuit, mereu activat.
+- Pretradu pagina următoare (Pro) — în timp ce citești pagina curentă, imaginea paginii următoare este tradusă în fundal, așa că e gata în momentul în care o deschizi (o singură imagine; activat implicit, se poate opri din Setări). Gratuit pentru 40 de imagini pe zi; nelimitat cu Pro.
+- Failover pentru motor — dacă motorul de traducere selectat eșuează sau returnează text în limba greșită, extensia revine automat la Google Translator, păstrând bulele deja traduse corect. Gratuit, mereu activat.
 - OCR (testing) — un motor de OCR de test rapid pentru paginile în japoneză. Pornește-l din Setări, sub Depanare. Mult mai rapid pe telefoane.
 - Câte o filă o dată — în timp ce o filă traduce, butonul Traducere al celeilalte file este estompat. Butonul Anulare arată "Cancel other tab".
-- Clic dreapta pe orice imagine — alege „Trimite la Comic Translate 4 Free” pentru a traduce o anumită imagine, chiar și una mai mică decât dimensiunea minimă.
-- 114 limbi țintă prin Google Translator, Gemini, Azure Translator sau propriul tău server local LM Studio.
+- Clic dreapta pe orice imagine — alege „Trimite la Comic Translate 4 Free” pentru a traduce o anumită imagine, chiar și una mai mică decât dimensiunea minimă. Pe telefon, apasă lung pe imagine și apasă pe bulina care apare.
+- 114 limbi țintă prin Google Translator, Gemini sau propriul tău server local LM Studio.
 - Detectare automată a limbii sursă — japoneza, engleza, chineza simplificată/tradițională sunt identificate automat din textul recunoscut prin OCR.
 - Suport pentru benzi lungi / webtoon — paginile înalte sunt procesate în segmente care se suprapun, astfel încât textul rămâne clar.
 - 17 limbi pentru interfață — interfața extensiei urmează setarea de limbă a browserului tău.
 - Limba țintă urmează implicit limba browserului tău — o poți schimba oricând din Setări.
+- Comutator principal — un comutator din popup oprește sau pornește complet extensia.
 
 ### 🔒 Confidențialitate
 
 - AI-ul rulează pe calculatorul tău. Detectarea bulelor, OCR-ul și inpainting-ul rulează toate local, în browserul tău. Detectarea și OCR-ul rulează prin WebAssembly. Inpainting-ul rulează pe GPU în Chrome (cu revenire la WebAssembly), iar în Firefox prin WebAssembly. Paginile tale nu părăsesc niciodată dispozitivul tău.
-- Doar textul tradus este trimis mai departe — doar șirurile de text extrase ajung la serviciul de traducere pe care îl alegi (Google / Gemini / Azure / LM Studio local).
+- Doar textul tradus este trimis mai departe — doar șirurile de text extrase ajung la serviciul de traducere pe care îl alegi (Google / Gemini / LM Studio local).
 - Fără cont, fără urmărire, fără telemetrie. Toate setările și modelele stocate în cache rămân în stocarea locală a browserului tău.
 
 ---
@@ -74,7 +76,7 @@ Firefox:
 
 [Instalează din Firefox Add-ons](https://addons.mozilla.org/en-US/firefox/addon/comic-translate-4-free/) — un clic, actualizări automate.
 
-După instalare, modelele se descarcă automat în fundal (~350 MB: detector, OCR, inpainter). Sunt stocate în cache în browser și verificate după dimensiunea în octeți. Dacă o traducere începe înainte ca modelele să termine descărcarea, ea așteaptă.
+După instalare, modelele se descarcă automat în fundal (~350 MB: detector, OCR, inpainter). Sunt stocate în cache în browser și verificate cu suma de control SHA-256. Dacă o traducere începe înainte ca modelele să termine descărcarea, ea așteaptă.
 
 
 ---
@@ -94,7 +96,7 @@ Sfaturi:
   ![Right-click to send an image](../docs/images/right-click.png)
 
 - Dacă un site blochează descărcările (HTTP 403), extensia încearcă din nou automat printr-o filă de fundal.
-- Alege motorul de traducere în Setări: Google Translator (fără cheie), Gemini (cheie necesară, recomandat — traducere manga mai bună), Azure Translator (în curs de retragere) sau LM Studio (server local).
+- Alege motorul de traducere în Setări: Google Translator (fără cheie), Gemini (cheie necesară, recomandat — traducere manga mai bună) sau LM Studio (server local).
 
 ---
 
@@ -112,11 +114,11 @@ Gemini oferă cele mai bune traduceri de manga. Pentru a-l folosi ca motor de tr
 
 ## 💎 Pro
 
-Traducerile se scad din cele 50 de imagini gratuite pe zi cât timp este activată oricare funcție Pro. O imagine contează ca una singură, indiferent de înălțimea ei. Dacă oprești ambele funcții Pro, traducerea este gratuită și nelimitată. Traducerea automată și pretraducerea sunt funcții Pro — gratuite pentru 50 de imagini pe zi, nelimitate cu un abonament Pro.
+Traducerea automată și pretraducerea sunt funcții Pro — gratuite pentru 40 de imagini pe zi, nelimitate cu un abonament Pro. Contează doar imaginile traduse automat și pretraduse finalizate, câte una per imagine, indiferent de înălțimea ei. Traducerea manuală este întotdeauna gratuită și nelimitată și nu contează niciodată.
 
 - $3/lună sau $30/an
 - Cumpără o cheie de licență, lipește-o în câmpul Cheie de licență din Setările extensiei și apasă Activate Pro. Cheia funcționează pe 2 browsere.
-- Când atingi limita gratuită de 50 de imagini, un popup îți amintește o dată pe zi. După ce evaluezi extensia, Get Pro devine "Copy Discount Code: 5STARS" — apasă-l pentru a copia codul și a deschide pagina de plată.
+- Când atingi limita gratuită de 40 de imagini, un popup îți amintește o dată pe zi. După ce evaluezi extensia, Get Pro îți oferă un cod de reducere — apasă-l pentru a copia codul și a deschide pagina de plată.
 
 ---
 

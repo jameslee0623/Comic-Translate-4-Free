@@ -44,22 +44,24 @@ Comic Translate 4 Free translates manga and comic pages automatically as you bro
 ## ✨ Features
 
 - Automatic translation (Pro) — open a manga page on an allowed site and the translated version appears in place, no button click needed. Free for 40 images a day; unlimited with Pro.
+- Manual translation is always free — click Translate, right-click an image, or long-press it on a phone. Manual translation never counts toward the daily limit, with or without Pro.
 - Every picture on the page — auto-translate handles all pictures on a page (up to 50 per run), not just the main image.
 - Pre-translate the next page (Pro) — while you read the current page, the next page's picture is translated in the background, so it is ready the moment you open it (one picture only; on by default, turn it off in Settings). Free for 40 images a day; unlimited with Pro.
-- Engine failover — if the selected translation engine fails, or returns text in the wrong language, the extension automatically tries another one. Free, always on.
+- Engine failover — if the selected translation engine fails, or returns text in the wrong language, the extension automatically falls back to Google Translator, keeping the bubbles that already translated correctly. Free, always on.
 - OCR (testing) — a fast test OCR engine for Japanese pages. Turn it on in Settings, under Debug. Much faster on phones.
 - One tab at a time — while one tab is translating, the other tab's Translate is grayed out. Cancel reads "Cancel other tab".
-- Right-click any image — choose "Send to Comic Translate 4 Free" to translate a specific picture, even one smaller than the minimum size.
-- 114 target languages via Google Translator, Gemini, Azure Translator, or your own local LM Studio server.
+- Right-click any image — choose "Send to Comic Translate 4 Free" to translate a specific picture, even one smaller than the minimum size. On a phone, long-press the image and tap the pill that appears.
+- 114 target languages via Google Translator, Gemini, or your own local LM Studio server.
 - Source language auto-detect — Japanese, English, Simplified/Traditional Chinese identified automatically from the OCR'd text.
 - Long-strip / webtoon support — tall pages are processed in overlapping segments so text stays sharp.
 - 17 UI languages — the extension interface follows your browser's language setting.
 - Target language defaults to your browser's language — change it anytime in Settings.
+- Master switch — one switch in the popup turns the extension fully off or on.
 
 ### 🔒 Privacy
 
 - The AI runs on your machine. Bubble detection, OCR, and inpainting all run locally in your browser. Detection and OCR run via WebAssembly. Inpainting runs on GPU on Chrome (with WebAssembly fallback), and via WebAssembly on Firefox. Your pages never leave your device.
-- Only translated text is sent out — just the extracted strings go to the translation service you choose (Google / Gemini / Azure / your local LM Studio).
+- Only translated text is sent out — just the extracted strings go to the translation service you choose (Google / Gemini / your local LM Studio).
 - No account, no tracking, no telemetry. All settings and cached models stay in your browser's local storage.
 
 ---
@@ -74,7 +76,7 @@ Firefox:
 
 [Install from Firefox Add-ons](https://addons.mozilla.org/en-US/firefox/addon/comic-translate-4-free/) — one click, automatic updates.
 
-After installing, the models download automatically in the background (~350 MB: detector, OCR, inpainter). They're cached in the browser and verified by byte size. If a translation starts before they finish, it waits for them.
+After installing, the models download automatically in the background (~350 MB: detector, OCR, inpainter). They're cached in the browser and verified by SHA-256 checksum. If a translation starts before they finish, it waits for them.
 
 
 ---
@@ -94,7 +96,7 @@ Tips:
   ![Right-click to send an image](docs/images/right-click.png)
 
 - If a site blocks downloads (HTTP 403), the extension automatically retries via a background tab.
-- Pick your translation engine in Settings: Google Translator (no key), Gemini (key required, recommended — better manga translation), Azure Translator (being retired), or LM Studio (local server).
+- Pick your translation engine in Settings: Google Translator (no key), Gemini (key required, recommended — better manga translation), or LM Studio (local server).
 
 ---
 
@@ -112,11 +114,11 @@ Gemini gives the best manga translations. To use it as the translation engine:
 
 ## 💎 Pro
 
-Translations count toward the free 40 images a day while any Pro feature is on. One image counts as one, whatever its height. Turn both Pro features off and translating is free and unlimited. Auto-translate and pre-translate are Pro features — free for 40 images a day, unlimited with a Pro subscription.
+Auto-translate and pre-translate are Pro features — free for 40 images a day, unlimited with a Pro subscription. Only finished auto-translated and pre-translated images count, one per image whatever its height. Manual translation is always free and unlimited, and never counts.
 
 - $3/month or $30/year
 - Buy a license key, paste it into the License key field in the extension's Settings, and click Activate Pro. The key works on 2 browsers.
-- When you hit the 50-image free limit, a popup reminds you once a day. After you rate the extension, Get Pro offers you a discount code — tap it to copy the code and open checkout.
+- When you hit the 40-image free limit, a popup reminds you once a day. After you rate the extension, Get Pro offers you a discount code — tap it to copy the code and open checkout.
 
 ---
 

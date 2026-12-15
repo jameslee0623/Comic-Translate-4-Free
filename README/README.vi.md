@@ -43,23 +43,25 @@ Comic Translate 4 Free tự động dịch các trang manga và truyện tranh k
 
 ## ✨ Tính năng
 
-- Dịch tự động (Pro) — mở một trang manga trên một trang web được phép và bản dịch sẽ xuất hiện ngay tại chỗ, không cần bấm nút. Miễn phí 50 hình ảnh mỗi ngày; không giới hạn với Pro.
+- Dịch tự động (Pro) — mở một trang manga trên một trang web được phép và bản dịch sẽ xuất hiện ngay tại chỗ, không cần bấm nút. Miễn phí 40 hình ảnh mỗi ngày; không giới hạn với Pro.
+- Dịch thủ công luôn miễn phí — nhấp vào Translate, nhấp chuột phải vào một hình ảnh, hoặc nhấn giữ hình ảnh trên điện thoại. Dịch thủ công không bao giờ tính vào giới hạn hằng ngày, dù có Pro hay không.
 - Mỗi hình ảnh trên trang — dịch tự động xử lý tất cả hình ảnh trên một trang (tối đa 50 hình mỗi lần chạy), không chỉ hình ảnh chính.
-- Dịch trước trang tiếp theo (Pro) — trong khi bạn đọc trang hiện tại, hình ảnh của trang tiếp theo được dịch trong nền nên đã sẵn sàng ngay khi bạn mở nó (chỉ một hình; bật theo mặc định, tắt được trong Cài đặt). Miễn phí 50 hình ảnh mỗi ngày; không giới hạn với Pro.
-- Chuyển đổi dự phòng công cụ dịch — nếu công cụ dịch đã chọn gặp lỗi, hoặc trả về văn bản sai ngôn ngữ, tiện ích mở rộng sẽ tự động thử một công cụ khác. Miễn phí, luôn bật.
+- Dịch trước trang tiếp theo (Pro) — trong khi bạn đọc trang hiện tại, hình ảnh của trang tiếp theo được dịch trong nền nên đã sẵn sàng ngay khi bạn mở nó (chỉ một hình; bật theo mặc định, tắt được trong Cài đặt). Miễn phí 40 hình ảnh mỗi ngày; không giới hạn với Pro.
+- Chuyển đổi dự phòng công cụ dịch — nếu công cụ dịch đã chọn gặp lỗi, hoặc trả về văn bản sai ngôn ngữ, tiện ích mở rộng sẽ tự động chuyển sang Google Translator, giữ nguyên các bong bóng đã dịch đúng. Miễn phí, luôn bật.
 - OCR (thử nghiệm) — một công cụ OCR thử nghiệm nhanh cho các trang tiếng Nhật. Bật nó trong Cài đặt, mục Debug. Nhanh hơn nhiều trên điện thoại.
 - Một tab tại một thời điểm — trong khi một tab đang dịch, nút Translate của tab còn lại bị mờ đi. Nút Cancel hiển thị "Cancel other tab".
-- Nhấp chuột phải vào bất kỳ hình ảnh nào — chọn "Gửi đến Comic Translate 4 Free" để dịch một hình ảnh cụ thể, ngay cả khi nó nhỏ hơn kích thước tối thiểu.
-- 114 ngôn ngữ đích qua Google Translator, Gemini, Azure Translator, hoặc máy chủ LM Studio cục bộ của riêng bạn.
+- Nhấp chuột phải vào bất kỳ hình ảnh nào — chọn "Gửi đến Comic Translate 4 Free" để dịch một hình ảnh cụ thể, ngay cả khi nó nhỏ hơn kích thước tối thiểu. Trên điện thoại, nhấn giữ hình ảnh và chạm vào viên thuốc hiện ra.
+- 114 ngôn ngữ đích qua Google Translator, Gemini, hoặc máy chủ LM Studio cục bộ của riêng bạn.
 - Tự động phát hiện ngôn ngữ nguồn — tiếng Nhật, tiếng Anh, tiếng Trung giản thể/phồn thể được xác định tự động từ văn bản đã OCR.
 - Hỗ trợ truyện dài / webtoon — các trang cao được xử lý thành các đoạn chồng lên nhau để chữ vẫn sắc nét.
 - 17 ngôn ngữ giao diện — giao diện của tiện ích mở rộng tuân theo cài đặt ngôn ngữ của trình duyệt của bạn.
 - Ngôn ngữ đích mặc định là ngôn ngữ trình duyệt của bạn — thay đổi bất cứ lúc nào trong Cài đặt.
+- Công tắc chính — một công tắc trong cửa sổ bật lên tắt hoặc bật hoàn toàn tiện ích mở rộng.
 
 ### 🔒 Quyền riêng tư
 
 - AI chạy trên máy của bạn. Phát hiện bong bóng, OCR và inpainting đều chạy cục bộ trong trình duyệt của bạn. Phát hiện và OCR chạy qua WebAssembly. Inpainting chạy trên GPU trên Chrome (với WebAssembly dự phòng), và qua WebAssembly trên Firefox. Trang của bạn không bao giờ rời khỏi thiết bị của bạn.
-- Chỉ văn bản đã dịch được gửi ra ngoài — chỉ các chuỗi đã trích xuất mới đến dịch vụ dịch thuật bạn chọn (Google / Gemini / Azure / LM Studio cục bộ của bạn).
+- Chỉ văn bản đã dịch được gửi ra ngoài — chỉ các chuỗi đã trích xuất mới đến dịch vụ dịch thuật bạn chọn (Google / Gemini / LM Studio cục bộ của bạn).
 - Không tài khoản, không theo dõi, không đo từ xa. Mọi cài đặt và mô hình đã lưu trong bộ nhớ đệm đều ở trong bộ nhớ cục bộ của trình duyệt của bạn.
 
 ---
@@ -74,7 +76,7 @@ Firefox:
 
 [Cài đặt từ Firefox Add-ons](https://addons.mozilla.org/en-US/firefox/addon/comic-translate-4-free/) — một cú nhấp chuột, cập nhật tự động.
 
-Sau khi cài đặt, các mô hình sẽ tự động tải xuống ở chế độ nền (~350 MB: trình phát hiện, OCR, inpainter). Chúng được lưu trong bộ nhớ đệm của trình duyệt và được xác minh theo kích thước byte. Nếu bản dịch bắt đầu trước khi các mô hình tải xong, bản dịch sẽ đợi chúng.
+Sau khi cài đặt, các mô hình sẽ tự động tải xuống ở chế độ nền (~350 MB: trình phát hiện, OCR, inpainter). Chúng được lưu trong bộ nhớ đệm của trình duyệt và được xác minh bằng tổng kiểm tra SHA-256. Nếu bản dịch bắt đầu trước khi các mô hình tải xong, bản dịch sẽ đợi chúng.
 
 
 ---
@@ -94,7 +96,7 @@ Mẹo:
   ![Nhấp chuột phải để gửi một ảnh](../docs/images/right-click.png)
 
 - Nếu một trang web chặn tải xuống (HTTP 403), tiện ích mở rộng sẽ tự động thử lại qua một tab nền.
-- Chọn công cụ dịch của bạn trong Cài đặt: Google Translator (không cần khóa), Gemini (cần khóa, được khuyến nghị — dịch manga tốt hơn), Azure Translator (sắp ngừng hoạt động), hoặc LM Studio (máy chủ cục bộ).
+- Chọn công cụ dịch của bạn trong Cài đặt: Google Translator (không cần khóa), Gemini (cần khóa, được khuyến nghị — dịch manga tốt hơn), hoặc LM Studio (máy chủ cục bộ).
 
 ---
 
@@ -112,11 +114,11 @@ Gemini cung cấp những bản dịch manga tốt nhất. Để sử dụng nó
 
 ## 💎 Pro
 
-Bản dịch được tính vào 50 hình ảnh miễn phí mỗi ngày khi bất kỳ tính năng Pro nào đang bật. Một hình ảnh được tính là một, dù cao bao nhiêu. Tắt cả hai tính năng Pro thì dịch miễn phí và không giới hạn. Dịch tự động và dịch trước là các tính năng Pro — miễn phí 50 hình ảnh mỗi ngày, không giới hạn với gói đăng ký Pro.
+Dịch tự động và dịch trước là các tính năng Pro — miễn phí 40 hình ảnh mỗi ngày, không giới hạn với gói đăng ký Pro. Chỉ những hình ảnh dịch tự động và dịch trước đã hoàn thành mới được tính, mỗi hình tính là một dù cao bao nhiêu. Dịch thủ công luôn miễn phí và không giới hạn, và không bao giờ được tính.
 
 - $3/tháng hoặc $30/năm
 - Mua khóa bản quyền, dán nó vào trường License key trong Cài đặt của tiện ích mở rộng, rồi nhấp vào Activate Pro. Khóa dùng được trên 2 trình duyệt.
-- Khi bạn chạm mức giới hạn miễn phí 50 hình ảnh, một cửa sổ bật lên sẽ nhắc bạn một lần mỗi ngày. Sau khi bạn đánh giá tiện ích mở rộng, Get Pro sẽ thành "Copy Discount Code: 5STARS" — chạm vào đó để sao chép mã và mở trang thanh toán.
+- Khi bạn chạm mức giới hạn miễn phí 40 hình ảnh, một cửa sổ bật lên sẽ nhắc bạn một lần mỗi ngày. Sau khi bạn đánh giá tiện ích mở rộng, Get Pro sẽ cung cấp cho bạn một mã giảm giá — chạm vào đó để sao chép mã và mở trang thanh toán.
 
 ---
 
