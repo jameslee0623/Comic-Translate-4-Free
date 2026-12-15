@@ -68,9 +68,20 @@ export class Detector {
     }
     const vertical = h > w;
     const shortSide = Math.min(w, h), longSide = Math.max(w, h);
-    const segLen = Math.round(shortSide * SEG_RATIO);
-    const step = segLen - SEG_OVERLAP;
-    const count = Math.max(1, Math.ceil((longSide - SEG_OVERLAP) / step));
+    // Segment length floor: 2x the overlap. The plain 2x-short-side
+    // length breaks on narrow strips — shortSide 64 gives segLen 128
+    // and step 0 (count = Infinity, detect loop never ends), below 64
+    // step goes negative and count collapses to 1 (only the first
+    // segment is ever detected, the rest silently ignored), and just
+    // above 64 step is a few px (hundreds of segments). Flooring
+    // segLen at 2*SEG_OVERLAP keeps step >= SEG_OVERLAP, so segments
+    // always advance and always cover the whole long side; the
+    // segment aspect only grows past 2:1 on strips too narrow for
+    // the overlap to fit. Short sides >= 128 are unchanged.
+    const segLen = Math.min(longSide, Math.max(Math.round(shortSide * SEG_RATIO), SEG_OVERLAP * 2));
+    const overlap = Math.min(SEG_OVERLAP, Math.floor(segLen / 2));
+    const step = segLen - overlap;
+    const count = Math.max(1, Math.ceil((longSide - overlap) / step));
     const all = [];
     for (let i = 0; i < count; i++) {
       // A long strip is many seconds of WASM; bail between segments when
@@ -102,24 +113,34 @@ export class Detector {
     const nchw = toNCHW(resized, SIZE, SIZE);
     const tImages = new ort.Tensor('float32', nchw, [1, 3, SIZE, SIZE]);
     const tSizes = new ort.Tensor('int64', BigInt64Array.from([BigInt(w), BigInt(h)]), [1, 2]);
-    const out = await this.session.run({ images: tImages, orig_target_sizes: tSizes });
     // Tensors hold WASM-heap buffers — undisposed, every run leaks until the
     // page's memory blows up (this was the 10~40-image browser crash).
-    tImages.dispose();
-    tSizes.dispose();
-    const labels = out.labels.data, boxes = out.boxes.data, scores = out.scores.data;
-    const kept = [];
-    for (let i = 0; i < scores.length; i++) {
-      if (scores[i] >= threshold) {
-        kept.push({
-          xyxy: [boxes[i * 4], boxes[i * 4 + 1], boxes[i * 4 + 2], boxes[i * 4 + 3]],
-          label: Number(labels[i]), // int64 -> BigInt without this; breaks === 0 checks
-          score: scores[i],
-        });
+    // try/finally (same shape as inpaint.js): a throwing run() — OOM
+    // abort, session error — or a throw reading the outputs must not
+    // leak the inputs or outputs either.
+    let out = null;
+    try {
+      out = await this.session.run({ images: tImages, orig_target_sizes: tSizes });
+      const labels = out.labels.data, boxes = out.boxes.data, scores = out.scores.data;
+      const kept = [];
+      for (let i = 0; i < scores.length; i++) {
+        if (scores[i] >= threshold) {
+          kept.push({
+            xyxy: [boxes[i * 4], boxes[i * 4 + 1], boxes[i * 4 + 2], boxes[i * 4 + 3]],
+            label: Number(labels[i]), // int64 -> BigInt without this; breaks === 0 checks
+            score: scores[i],
+          });
+        }
       }
+      kept.sort((a, b) => b.score - a.score);
+      return kept;
+    } finally {
+      // Each dispose wrapped like the outputs: a throwing dispose
+      // must not leak the remaining tensors or replace the real
+      // result/error with a disposal error.
+      try { tImages.dispose(); } catch {}
+      try { tSizes.dispose(); } catch {}
+      if (out) for (const t of Object.values(out)) { try { t.dispose(); } catch {} }
     }
-    kept.sort((a, b) => b.score - a.score);
-    for (const t of Object.values(out)) t.dispose();
-    return kept;
   }
 }

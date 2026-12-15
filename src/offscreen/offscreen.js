@@ -93,9 +93,22 @@ async function threadsReady() {
   threadsApplying = (async () => {
     try {
       const m = await readMeasuredThreads();
-      if (m && Number.isInteger(m.threads) && m.threads >= 1 && m.threads !== threadsApplied) {
-        threadsApplied = m.threads;
-        ort.env.wasm.numThreads = m.threads;
+      // The saved value syncs across machines (storage.sync), so it may
+      // describe a different machine: 10 threads measured on a 10-core
+      // Mac must not oversubscribe a 4-core laptop forever, and a small
+      // count from a weak machine must not cap a big one. A record
+      // whose hardwareConcurrency differs from this machine is foreign
+      // — ignore it and keep the raw core count (the bench skip path
+      // already compares this way). A record with no core count
+      // (legacy/corrupt) is clamped to this machine's cores, which is
+      // also the sane upper bound for any value.
+      const cores = Math.max(1, (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4);
+      const foreign = m && Number.isInteger(m.hardwareConcurrency) && m.hardwareConcurrency !== cores;
+      const wanted = (!foreign && m && Number.isInteger(m.threads) && m.threads >= 1)
+        ? Math.min(m.threads, cores) : null;
+      if (wanted !== null && wanted !== threadsApplied) {
+        threadsApplied = wanted;
+        ort.env.wasm.numThreads = wanted;
         // The old pool is fixed at first session creation — drop the
         // cached sessions so they are recreated with the new count.
         await resetGroup('*');
@@ -679,14 +692,19 @@ async function ensureModel(kind) {
       const vocabJson = await assetText(BABERU_VOCAB_ASSET);
       try {
         await loadWithWebgpuFallback(kind, loadBaberu);
+        // setVocab inside the reset catch: a throw here (corrupt
+        // vocab asset) used to leave sessions loaded with no vocab,
+        // and every later ensureModel saw .loaded true and skipped
+        // both reload and setVocab — OCR broken until host restart.
+        // Resetting drops .loaded, so the next ensure retries clean.
+        baberu.setVocab(vocabJson);
       } catch (e) { await baberu.reset(); throw e; }
-      baberu.setVocab(vocabJson);
     } else if (kind === 'ocr-distil' && !distil.loaded) {
       const vocabJson = await assetText(DISTIL_VOCAB_ASSET);
       try {
         await loadWithWebgpuFallback(kind, loadDistil);
+        distil.setVocab(vocabJson); // inside the catch — same reason as Baberu above
       } catch (e) { await distil.reset(); throw e; }
-      distil.setVocab(vocabJson);
     } else if (kind === 'inpaint' && !inpainter.loaded) {
       await loadWithWebgpuFallback(kind, async (providers) => {
         await inpainter.load(await modelBuffer('inpaint'), providers);
@@ -727,6 +745,15 @@ function releaseRun(runId) {
 let chromeGpuWorker = null;
 let chromeGpuWorkerReady = null; // promise resolved at ml-ready
 let chromeGpuSeq = 0;
+// Session stick for a GPU worker import failure: the import is
+// deterministic (same files, same realm), so recreating the worker
+// every run just pays the same failure again. Latched for this
+// document's lifetime only — the doc restarts on extension update,
+// which re-probes (a transient mid-update file swap heals then).
+// Same shape as mlWorkerImportFailed in ml-bridge.js. The latch
+// logs once (console); every later run still gets the GPU_SKIPPED
+// error, which the SW logs as skipped with the reason.
+let chromeGpuImportFailed = false;
 const chromeGpuPending = new Map(); // callId -> {resolve, reject, runId}
 let chromeGpuIdleTimer = null;
 const CHROME_GPU_IDLE_MS = 10 * 60 * 1000;
@@ -753,7 +780,16 @@ function terminateChromeGpuWorker(err) {
   try { if (chromeGpuIdleTimer) { clearTimeout(chromeGpuIdleTimer); chromeGpuIdleTimer = null; } } catch {}
   if (worker) { try { worker.terminate(); } catch {} }
   if (err) {
-    for (const [, p] of chromeGpuPending) { try { p.reject(err); } catch {} }
+    for (const [, p] of chromeGpuPending) {
+      // A job still queued behind the one that hung/failed never ran
+      // on the GPU — its failure is not a GPU fault, so it must not
+      // be reported as one (the SW marks GPU dead for the version on
+      // a plain GPU error). GPU_SKIPPED sends that run to WASM
+      // without the mark. The started job keeps the real error.
+      const e = p.started ? err
+        : new Error('GPU_SKIPPED: GPU worker was terminated before this job started (queued behind another run), using WASM path');
+      try { p.reject(e); } catch {}
+    }
     chromeGpuPending.clear();
   }
 }
@@ -781,6 +817,9 @@ function cancelChromeGpuJob(runId, err) {
 // the first run only. Concurrent callers during creation share the
 // one creation promise instead of spawning a second worker.
 async function getChromeGpuWorker() {
+  if (chromeGpuImportFailed) {
+    throw new Error('GPU_SKIPPED: GPU worker import failed earlier this session, using WASM path');
+  }
   if (chromeGpuWorkerReady) {
     await chromeGpuWorkerReady;
     if (!chromeGpuWorker) throw new Error('GPU_SKIPPED: GPU worker failed to start');
@@ -808,6 +847,22 @@ async function getChromeGpuWorker() {
     worker.onmessage = (e) => {
       const d = e && e.data;
       if (!d) return;
+      if (d.type === 'ml-import-failed') {
+        // The worker's handler import failed — it will never become
+        // ready. Reject now as GPU_SKIPPED (GPU unavailable, not a
+        // GPU run failure, so the SW does not mark GPU dead) instead
+        // of waiting out the 15s ready timeout on every run. Latch
+        // the session stick so later runs skip straight to WASM
+        // instead of recreating a known-broken worker each time.
+        clearTimeout(to);
+        if (!chromeGpuImportFailed) {
+          chromeGpuImportFailed = true;
+          try { console.error('[ct-gpu] GPU worker import failed, GPU skipped for this session:', String(d.error || 'unknown').slice(0, 120)); } catch {}
+        }
+        if (chromeGpuWorker === worker) { chromeGpuWorker = null; chromeGpuWorkerReady = null; try { worker.terminate(); } catch {} }
+        reject(new Error('GPU_SKIPPED: GPU worker import failed: ' + String(d.error || 'unknown').slice(0, 120)));
+        return;
+      }
       if (d.type === 'ml-ready') {
         clearTimeout(to);
         worker.onmessage = (ev) => {
@@ -815,6 +870,24 @@ async function getChromeGpuWorker() {
           if (!m) return;
           if (m.type === 'inpaint-progress') {
             try { if (globalThis.__ctInpaintProgress) globalThis.__ctInpaintProgress(m.runId, m.frac); } catch {}
+            return;
+          }
+          if (m.type === 'inpaint-started') {
+            // The job left the worker queue and is running. Mark the
+            // pending entry started (terminateChromeGpuWorker uses it
+            // to tell a real GPU failure from a queued bystander) and
+            // forward frac 0 as progress: the SW routes it to the
+            // bridge, which arms the hang watchdog only now — a job
+            // queued behind another run must not count queueing time
+            // as GPU silence. Sent directly, not via the throttled
+            // __ctInpaintProgress hook, so it cannot be swallowed by
+            // another run's progress inside the throttle window.
+            const p = chromeGpuPending.get(m.callId);
+            if (p) p.started = true;
+            try {
+              const pr = chrome.runtime.sendMessage({ type: MSG.ML_INPAINT_PROGRESS, runId: m.runId, frac: 0 });
+              if (pr && pr.catch) pr.catch(() => {});
+            } catch {}
             return;
           }
           if (m.callId == null) return;
@@ -840,7 +913,12 @@ async function getChromeGpuWorker() {
     worker.onerror = (ev) => {
       clearTimeout(to);
       if (chromeGpuWorker === worker) { chromeGpuWorker = null; chromeGpuWorkerReady = null; }
-      reject(new Error('GPU worker failed to start: ' + String((ev && ev.message) || ev || '')));
+      // Pre-ready error = start failure, not a GPU run failure:
+      // GPU_SKIPPED so the bridge/SW fall back to WASM without
+      // marking GPU dead for the version (same as creation, import
+      // and ready-timeout above; Firefox twin in ml-bridge.js
+      // createGpuSlot).
+      reject(new Error('GPU_SKIPPED: GPU worker failed to start: ' + String((ev && ev.message) || ev || '') + ', using WASM path'));
     };
   });
   await chromeGpuWorkerReady;
@@ -852,20 +930,27 @@ async function getChromeGpuWorker() {
 // running LaMa. Returns Uint8ClampedArray RGBA, or null if background is not
 // uniform (caller falls back to LaMa).
 function uniformBackgroundFill(rgba, mask, w, h) {
+  // Exact masked count first (one pass over the mask — cheap next to
+  // LaMa). The sampled count below cannot prove the mask empty: on a
+  // large patch the stride is wide and sparse SFX strokes can fall
+  // entirely between sample rows/cols, and returning the original
+  // patch then reports success with the text still on screen. Only a
+  // provably empty mask skips LaMa here.
+  let maskedTotal = 0;
+  for (let i = 0; i < w * h; i++) if (mask[i]) maskedTotal++;
+  if (maskedTotal === 0) return rgba; // nothing to inpaint — skip LaMa entirely
   // Sample unmasked pixels (stride to keep it fast)
   const rs = [], gs = [], bs = [];
   const stride = Math.max(1, Math.floor(Math.sqrt((w * h) / 2000)));
-  let maskedCount = 0;
   for (let y = 0; y < h; y += stride) {
     for (let x = 0; x < w; x += stride) {
       const i = y * w + x;
-      if (mask[i]) { maskedCount++; continue; }
+      if (mask[i]) continue;
       const o = i * 4;
       rs.push(rgba[o]); gs.push(rgba[o + 1]); bs.push(rgba[o + 2]);
     }
   }
   if (rs.length < 10) return null;
-  if (maskedCount === 0) return rgba; // nothing to inpaint — skip LaMa entirely
   // Median (robust to outliers)
   const med = a => { const s = [...a].sort((x, y) => x - y); return s[s.length >> 1]; };
   const mr = med(rs), mg = med(gs), mb = med(bs);
@@ -997,11 +1082,14 @@ const handlers = {
   },
 
   // ML_GPU_CANCEL {runId} — Chrome GPU1: the SW watchdog sends this on
-  // a hang (no progress or reply). A hung GPU session is untrustworthy,
-  // so the shared worker dies with all its pending jobs. The SW
-  // downgrades this run to WASM; the next run creates a fresh worker
-  // and pays the model load again. User cancel does NOT use this path
-  // (it sends ML_CANCEL, which keeps the worker alive).
+  // a hang (job started, then no progress or reply). A hung GPU
+  // session is untrustworthy, so the shared worker dies. The started
+  // job fails as a GPU failure; jobs still queued behind it never ran
+  // and fail as GPU_SKIPPED instead, so queueing behind a hung run
+  // does not mark GPU dead. The SW downgrades to WASM; the next run
+  // creates a fresh worker and pays the model load again. User cancel
+  // does NOT use this path (it sends ML_CANCEL, which keeps the
+  // worker alive).
   [MSG.ML_GPU_CANCEL]({ runId }) {
     if (runId) terminateChromeGpuWorker(Object.assign(new Error('cancelled'), { cancelled: true }));
     return { ok: true };
@@ -1080,12 +1168,18 @@ const handlers = {
     throwIfCancelled(runId);
     const callId = ++chromeGpuSeq;
     const res = await new Promise((resolve, reject) => {
-      chromeGpuPending.set(callId, { resolve, reject, runId });
+      chromeGpuPending.set(callId, { resolve, reject, runId, started: false });
       try {
         worker.postMessage({ type: MSG.ML_INPAINT, runId, callId, patches });
       } catch (e) {
         chromeGpuPending.delete(callId);
-        reject(e);
+        // Job never reached the worker: GPU_SKIPPED (never ran, no
+        // dead mark), not the plain throw the SW reads as a GPU
+        // run failure. Worker left in place — if it is actually
+        // dead, the bridge queue bound rescues the next job the
+        // same way; terminating here would fail other runs' queued
+        // jobs for this call's send error.
+        reject(new Error('GPU_SKIPPED: GPU job could not be sent to the worker: ' + String((e && e.message) || e) + ', using WASM path'));
       }
     });
     armChromeGpuIdleTimer();

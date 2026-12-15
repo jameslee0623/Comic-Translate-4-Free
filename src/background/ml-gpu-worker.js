@@ -67,6 +67,15 @@ Promise.all([
   const ML_COMPUTE = new Set([MSG.ML_INPAINT]);
   let mlQueue = Promise.resolve();
   const runGpu = async (msg) => {
+    // Started signal: posted when the job leaves the queue and begins
+    // running, not when it was enqueued. The bridge arms its hang
+    // watchdog on this (via the doc's progress forward), so a job
+    // queued behind another run's inpaint is never mistaken for a
+    // hung GPU. ML_ENSURE warmups bypass the queue and post no
+    // started signal — only ML_INPAINT jobs are watchdogged.
+    if (msg.type === MSG.ML_INPAINT) {
+      try { self.postMessage({ type: 'inpaint-started', runId: msg.runId, callId: msg.callId }); } catch {}
+    }
     try {
       const fn = mlHandlers[msg.type];
       if (!fn) throw new Error('ML worker has no handler for ' + msg.type);
@@ -96,8 +105,13 @@ Promise.all([
     try { console.error('[ct-worker] unhandled rejection:', String(((ev && ev.reason && ev.reason.message) || (ev && ev.reason) || ev || ''))); } catch {}
   });
   self.postMessage({ type: 'ml-ready' });
-}).catch(() => {
-  // Import failed (e.g. dynamic import unsupported): the page side falls
-  // back to in-process compute on the ready timeout. Nothing else to do —
-  // without the handlers this worker cannot run jobs.
+}).catch((err) => {
+  // Import failed (e.g. dynamic import unsupported): say so at once.
+  // The old silent catch left the page side waiting out the full
+  // ready/hang timeout on every run, with nothing in any log naming
+  // the cause. The page side treats this as GPU unavailable
+  // (GPU_SKIPPED / fallback), not as a GPU run failure.
+  const message = String((err && err.message) || err || 'unknown import error');
+  try { console.error('[ct-gpu-worker] import failed:', message); } catch {}
+  try { self.postMessage({ type: 'ml-import-failed', error: message }); } catch {}
 });

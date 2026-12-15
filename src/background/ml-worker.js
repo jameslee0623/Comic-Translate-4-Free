@@ -110,8 +110,14 @@ Promise.all([
     try { console.error('[ct-worker] unhandled rejection:', String(((ev && ev.reason && ev.reason.message) || (ev && ev.reason) || ev || ''))); } catch {}
   });
   self.postMessage({ type: 'ml-ready' });
-}).catch(() => {
-  // Import failed (e.g. dynamic import unsupported): the page side falls
-  // back to in-process compute on the ready timeout. Nothing else to do —
-  // without the handlers this worker cannot run jobs.
+}).catch((err) => {
+  // Import failed (e.g. dynamic import unsupported): say so at once.
+  // The old silent catch left the bridge waiting out its ready/hung
+  // guards (~30s) on every run before falling back to in-process
+  // compute, with nothing in any log naming the cause. The bridge
+  // logs this to the diagnostic log, falls back immediately, and
+  // does not recreate the worker again this session.
+  const message = String((err && err.message) || err || 'unknown import error');
+  try { console.error('[ct-worker] import failed:', message); } catch {}
+  try { self.postMessage({ type: 'ml-import-failed', error: message }); } catch {}
 });

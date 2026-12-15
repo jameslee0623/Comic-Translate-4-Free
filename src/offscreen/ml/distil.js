@@ -177,6 +177,9 @@ export class DistilOCR {
     if (!this.sess) throw new Error('distil OCR session not loaded');
     if (!this.chars) throw new Error('distil vocab not set');
     const { P, R, C, H, W, n } = preprocess(rgba, w, h);
+    // Abort check before the feed tensors exist, so a cancelled crop
+    // has nothing to dispose.
+    if (opts.shouldAbort && opts.shouldAbort()) throw new Error('cancelled');
     const feeds = {
       P: new ort.Tensor('float32', P, [n, DISTIL_FEAT]),
       R: new ort.Tensor('int32', R, [n]),
@@ -184,9 +187,20 @@ export class DistilOCR {
       H: new ort.Tensor('int32', H, [1]),
       W: new ort.Tensor('int32', W, [1]),
     };
-    if (opts.shouldAbort && opts.shouldAbort()) throw new Error('cancelled');
-    const out = await this.sess.run(feeds);
-    const ids = out.ids ? out.ids.data : out[Object.keys(out)[0]].data;
-    return this.decode(ids);
+    // Tensors hold WASM-heap buffers — dispose every crop's feeds and
+    // outputs or they accumulate in the shared realm until the browser
+    // crashes (same leak detector/inpaint fixed; this engine leaked
+    // all 5 feeds + the output on every crop). try/finally so a
+    // throwing run() or decode does not leak either. decode copies
+    // the ids into a string, so disposing after it is safe.
+    let out = null;
+    try {
+      out = await this.sess.run(feeds);
+      const ids = out.ids ? out.ids.data : out[Object.keys(out)[0]].data;
+      return this.decode(ids);
+    } finally {
+      for (const t of Object.values(feeds)) { try { t.dispose(); } catch {} }
+      if (out) for (const t of Object.values(out)) { try { t.dispose(); } catch {} }
+    }
   }
 }

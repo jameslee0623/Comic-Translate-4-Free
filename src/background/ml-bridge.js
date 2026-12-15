@@ -176,7 +176,10 @@ export async function ensureMlHost(runId) {
             blockedStreak = 0;
           } else if (++blockedStreak >= ML_HOST_BLOCKED_PINGS_TO_KILL) {
             try { await chrome.offscreen.closeDocument(); } catch {}
-            throw new Error('ML host failed to start');
+            // Recovery is done (wedged doc closed) — mark retryable
+            // so callMlChecked retries once on a fresh doc instead of
+            // failing the run for a host that is already fixed.
+            throw Object.assign(new Error('ML host failed to start'), { mlTimeout: true });
           }
         } else {
           blockedStreak = 0;
@@ -199,13 +202,20 @@ export async function ensureMlHost(runId) {
         // slow-start close fired instead. The guard covers the
         // in-memory count and, after a SW restart, a fresh persisted
         // download mark.
+        let closedSlowDoc = false;
         if (!(await mlDownloadInFlight())) {
           if (++mlHostSlowStartExhaustions >= ML_HOST_SLOW_START_MAX) {
             mlHostSlowStartExhaustions = 0;
             try { await chrome.offscreen.closeDocument(); } catch {}
+            closedSlowDoc = true;
           }
         }
-        throw new Error('ML host is still starting');
+        // Retryable only when recovery actually closed the broken
+        // doc: the retry recreates it. While the doc is merely slow
+        // and left alive, an immediate retry would just burn another
+        // full poll budget inside the same run.
+        throw Object.assign(new Error('ML host is still starting'),
+          closedSlowDoc ? { mlTimeout: true } : {});
       }
       throw new Error('ML host is busy');
     })().finally(() => { creatingPromise = null; });
@@ -328,6 +338,11 @@ let mlWorkerReady = null; // Promise<Worker> once 'ml-ready' arrives
 // not a measured value.
 let mlWorkerStartedAt = 0;
 let mlWorkerReadyResolved = false;
+// Set when the worker reports its handler import failed: recreating
+// the same worker would fail the same way, so later calls fall back
+// to in-process at once instead of paying the startup wait again.
+// Cleared only by a fresh realm (SW/background restart, new version).
+let mlWorkerImportFailed = false;
 const ML_WORKER_WAIT_MS = 5000;
 const ML_WORKER_HUNG_MS = 30 * 1000;
 // Diagnostic hook for the worker's startup lines (ready ms, timeout) —
@@ -467,6 +482,10 @@ function routeMlMessage(e) {
 }
 
 export function ensureMlWorker() {
+  // Import failure is deterministic for this build/realm: fail fast
+  // to the in-process fallback instead of recreating a worker that
+  // will report the same failure after another startup wait.
+  if (mlWorkerImportFailed) return Promise.reject(mlWorkerFallbackError());
   // Hung, not slow: a worker that has been starting for over
   // ML_WORKER_HUNG_MS without posting 'ml-ready' will never become ready
   // (its import hung) — kill it so the next call starts a fresh one.
@@ -499,6 +518,17 @@ export function ensureMlWorker() {
       // + dynamic import of the handlers). No other signal exists for a worker
       // whose import hangs: it posts neither ready nor error.
       w.onmessage = (e) => {
+        if (e.data && e.data.type === 'ml-import-failed') {
+          // The worker's handler import failed: surface it in the
+          // diagnostic log and fall back at once. The old silent
+          // worker catch made every run wait out the ready/hung
+          // guards before the same fallback, with no log line.
+          mlWorkerImportFailed = true;
+          mlWorkerDiag('ML worker import failed: ' + String(e.data.error || 'unknown').slice(0, 160) + ' — using in-process ML');
+          killMlWorker();
+          reject(mlWorkerFallbackError());
+          return;
+        }
         if (e.data && e.data.type === 'ml-ready') {
           mlWorkerReadyResolved = true;
           mlWorkerDiag('ML worker ready in ' + Math.round(performance.now() - startedAt) + 'ms');
@@ -1420,6 +1450,13 @@ function gpuHangError(watchdogMs) {
 function gpuCancelledError() {
   return Object.assign(new Error('cancelled'), { cancelled: true });
 }
+// GPU unavailable (worker never started / job never ran), not a GPU
+// run failure: the SW falls back to WASM WITHOUT marking GPU dead
+// for the version. Shared by the Firefox slot below and the Chrome
+// doc path further down.
+function gpuSkippedError(message) {
+  return Object.assign(new Error(message), { gpuSkipped: true });
+}
 
 const activeGpuJobs = new Map();
 export function cancelGpuInpaint(runId) {
@@ -1429,8 +1466,17 @@ export function cancelGpuInpaint(runId) {
 }
 
 function createGpuSlot(createWorker) {
-  const worker = createWorker();
-  const slot = { worker, pending: new Map(), seq: 0, dead: false, terminated: false, onProgress: null, readyPromise: null, _rejectReady: null };
+  let worker;
+  try {
+    worker = createWorker();
+  } catch (e) {
+    // Synchronous new Worker() throw: start failure, not a GPU run
+    // failure — gpuSkipped so the SW falls back to WASM without
+    // marking GPU dead (Chrome parity: creation failure is
+    // GPU_SKIPPED in offscreen.js getChromeGpuWorker).
+    throw gpuSkippedError('GPU_SKIPPED: GPU worker creation failed: ' + String((e && e.message) || e) + ', using WASM path');
+  }
+  const slot = { worker, pending: new Map(), seq: 0, dead: false, terminated: false, onProgress: null, readyPromise: null, _rejectReady: null, readyError: null };
   // 1.4.0 (m10): no-op-catch guard — a
   // terminateGpuSlot before the readyPromise is awaited must never
   // surface as an unhandled rejection. (The catch branch is added
@@ -1446,11 +1492,25 @@ function createGpuSlot(createWorker) {
     const to = setTimeout(() => {
       slot.dead = true;
       try { worker.terminate(); } catch {}
-      reject(new Error('GPU worker did not become ready'));
+      // Start failure, not a GPU run failure: gpuSkipped so the SW
+      // falls back to WASM without marking GPU dead (Chrome parity:
+      // creation/ready/import failures are GPU_SKIPPED there).
+      slot.readyError = gpuSkippedError('GPU_SKIPPED: GPU worker did not become ready, using WASM path');
+      reject(slot.readyError);
     }, GPU_WORKER_HUNG_MS);
     worker.onmessage = (e) => {
       const d = e && e.data;
       if (!d) return;
+      if (d.type === 'ml-import-failed') {
+        // Handler import failed: this worker will never become ready.
+        // Reject now instead of waiting out the 30s hang guard.
+        clearTimeout(to);
+        slot.dead = true;
+        try { worker.terminate(); } catch {}
+        slot.readyError = gpuSkippedError('GPU_SKIPPED: GPU worker import failed: ' + String(d.error || 'unknown').slice(0, 120) + ', using WASM path');
+        reject(slot.readyError);
+        return;
+      }
       if (d.type === 'ml-ready') {
         clearTimeout(to);
         worker.onmessage = (ev) => routeGpuSlotMessage(slot, ev);
@@ -1464,7 +1524,8 @@ function createGpuSlot(createWorker) {
     worker.onerror = (ev) => {
       clearTimeout(to);
       slot.dead = true;
-      reject(new Error('GPU worker failed to start: ' + String((ev && ev.message) || ev || '')));
+      slot.readyError = gpuSkippedError('GPU_SKIPPED: GPU worker failed to start: ' + String((ev && ev.message) || ev || '') + ', using WASM path');
+      reject(slot.readyError);
     };
   });
   slot.readyPromise.catch(() => {}); // 1.4.0 (m10): never an unhandled rejection (see comment above).
@@ -1486,6 +1547,11 @@ function routeGpuSlotMessage(slot, e) {
     try { slot.onProgress?.(d.frac); } catch {}
     return;
   }
+  // Started signal (job left the worker queue). Firefox GPU jobs get
+  // a dedicated worker, so the watchdog already arms at send; this
+  // only needs to not fall through to callId routing, where the
+  // missing ok flag would read as a failure reply.
+  if (d.type === 'inpaint-started') return;
   if (d.callId == null) return;
   const p = slot.pending.get(d.callId);
   if (!p) return;
@@ -1498,7 +1564,8 @@ function terminateGpuSlot(slot, err) {
   if (slot.terminated) return;
   slot.terminated = true;
   slot.dead = true;
-  try { slot._rejectReady?.(err || new Error('GPU worker terminated')); } catch {}
+  if (!slot.readyError) slot.readyError = err || new Error('GPU worker terminated');
+  try { slot._rejectReady?.(slot.readyError); } catch {}
   rejectGpuSlotPending(slot, err || new Error('GPU worker terminated'));
   slot.onProgress = null;
   try { slot.worker.terminate(); } catch {}
@@ -1535,7 +1602,9 @@ export async function runGpuInpaint(opts) {
   // GPU call for the same run would overwrite the first's job (making
   // it un-cancellable) and route its progress to the second call.
   // Reject the second call instead; the caller downgrades to WASM.
-  if (activeGpuJobs.has(runId)) throw new Error('GPU inpaint already running for run ' + runId);
+  // gpuSkipped: this call never ran on the GPU, so it must not mark
+  // GPU dead for the version — WASM for this call only.
+  if (activeGpuJobs.has(runId)) throw gpuSkippedError('GPU_SKIPPED: GPU inpaint already running for run ' + runId + ', using WASM path');
   const slot = createGpuSlot(createWorker);
   let watchdogTimer = null;
   let watchdogFired = false;
@@ -1571,7 +1640,11 @@ export async function runGpuInpaint(opts) {
         new Promise((_, reject) => setTimeout(() => reject(new Error('GPU worker not ready after ' + readyTimeoutMs + 'ms (worker keeps starting)')), readyTimeoutMs)),
       ]);
     } catch (e) {
-      if (slot.dead || slot.terminated) throw e;
+      // Prefer the slot's own ready error: the 5s race can settle
+      // first with its plain timeout error in the same tick the
+      // worker died, and throwing that would lose the gpuSkipped /
+      // cancelled / hang flag the real error carries.
+      if (slot.dead || slot.terminated) throw slot.readyError || e;
       await slot.readyPromise;
     }
     if (isCancelled()) throw gpuCancelledError();
@@ -1592,7 +1665,10 @@ export async function runGpuInpaint(opts) {
         });
       } catch (e) {
         slot.pending.delete(callId);
-        reject(e);
+        // Job never reached the worker: start failure, not a GPU
+        // run failure — gpuSkipped, no dead mark (Chrome twin:
+        // offscreen.js ML_GPU_INPAINT postMessage throw).
+        reject(gpuSkippedError('GPU_SKIPPED: GPU job could not be sent to the worker: ' + String((e && e.message) || e) + ', using WASM path'));
       }
     });
     clearWatchdog();
@@ -1615,12 +1691,21 @@ export async function runGpuInpaint(opts) {
 // — only the spawned worker realm has ['inpaint'].
 //
 // Watchdog: background-side (this module, SW thread), two-phase like
-// Firefox GPU1 (1.4.0 m3): 30 s load window from send, then 30 s of no
-// progress AND no reply after the first progress event. Progress
-// arrives one-way from the doc via ML_INPAINT_PROGRESS (offscreen-
-// progress.js, throttled 500ms + final 1.0); the SW's progress branch
-// forwards it here via notifyChromeGpuProgress, which re-arms the
-// watchdog. No total cap: a slow-but-progressing GPU run is not killed.
+// Firefox GPU1 (1.4.0 m3): 30 s load window, then 30 s of no
+// progress AND no reply after the first progress event. The load
+// window arms when the job STARTS in the shared GPU worker (the
+// worker posts inpaint-started at dequeue; the doc forwards it as
+// frac 0 progress), not at send — the worker serializes jobs, so
+// queueing behind another run is not GPU silence and must not
+// false-fire. At send only the queue-wait bound arms (load +
+// inactivity of total GPU silence, any job's progress resets it);
+// it rescues a queued job whose predecessor hung with its watchdog
+// gone (owner cancel / SW restart), failing it GPU_SKIPPED without
+// touching the started job. Progress arrives one-way from the doc via
+// ML_INPAINT_PROGRESS (offscreen-progress.js, throttled 500ms +
+// final 1.0); the SW's progress branch forwards it here via
+// notifyChromeGpuProgress, which re-arms the watchdog. No total
+// cap: a slow-but-progressing GPU run is not killed.
 // On watchdog fire, this module sends ML_GPU_CANCEL to the doc (which
 // terminates the GPU worker) and throws a hang error; the service
 // worker downgrades once to WASM, exactly like Firefox. On any GPU
@@ -1648,7 +1733,13 @@ export async function runGpuInpaint(opts) {
 // chrome.runtime.onMessage would also receive the SW's messages and
 // run them a second time in the GPU realm.
 const chromeGpuProgressHooks = new Map();
+// Last started/progress signal from ANY Chrome GPU job. A queued
+// job's queue-wait bound (runChromeGpuInpaint) measures total GPU
+// silence against this: progress from the job ahead proves the
+// queue is alive, however long that job legitimately runs.
+let lastChromeGpuActivityAt = 0;
 export function notifyChromeGpuProgress(runId, frac) {
+  lastChromeGpuActivityAt = Date.now();
   try { chromeGpuProgressHooks.get(runId)?.(frac); } catch {}
 }
 const activeChromeGpuJobs = new Map();
@@ -1657,10 +1748,6 @@ export function cancelChromeGpuInpaint(runId) {
   if (!job) return;
   try { job.close(gpuCancelledError()); } catch {}
 }
-function chromeGpuSkippedError(message) {
-  return Object.assign(new Error(message), { gpuSkipped: true });
-}
-
 // NOTE (wait audit): the opts line below still says watchdogInactivityMs=60000,
 // but the real default is GPU_WATCHDOG_INACTIVITY_MS (30s) — same stale 60s
 // figure as the Firefox GPU doc above.
@@ -1693,6 +1780,22 @@ export async function runChromeGpuInpaint(opts) {
     cancelGpuMessage = (msg) => { try { const p = chrome.runtime.sendMessage(msg); if (p && p.catch) p.catch(() => {}); } catch {} },
     watchdogInactivityMs = GPU_WATCHDOG_INACTIVITY_MS,
     loadWindowMs = GPU_LOAD_WINDOW_MS,
+    // Queue-wait bound, armed at send and replaced by the load
+    // window when the started signal arrives. Derived, not tuned:
+    // while the job ahead is alive, total GPU silence is bounded by
+    // its own watchdog phases — started->first progress <= load
+    // window (30s), progress->progress <= inactivity window (30s),
+    // past either its watchdog fires and the doc fails this queued
+    // job GPU_SKIPPED. Silence longer than load+inactivity (60s)
+    // therefore means the job ahead hung AND its watchdog is gone
+    // (owner cancelled — job.close clears it — or the SW restarted
+    // and this job queued behind the wedge). Expiring fails THIS
+    // job GPU_SKIPPED (WASM fallback, no dead mark) and ML_CANCELs
+    // only its own runId: it never ML_GPU_CANCELs, so a started
+    // job is never killed by a queued one. Progress from any job
+    // resets the silence clock, so queueing behind a long
+    // legitimately-progressing inpaint never expires it.
+    queueWaitMs = loadWindowMs + watchdogInactivityMs,
   } = opts || {};
   if (!patches || !patches.length) return { results: [], ms: 0, totalTiles: 0 };
   if (isCancelled()) throw gpuCancelledError();
@@ -1701,10 +1804,24 @@ export async function runChromeGpuInpaint(opts) {
   // overwrite the first's job and hook (un-cancellable, progress
   // misrouted, and the first call's finally could delete the second's
   // hook). Reject the second call instead; the caller downgrades to WASM.
-  if (activeChromeGpuJobs.has(runId)) throw new Error('GPU inpaint already running for run ' + runId);
+  // gpuSkipped, same as the Firefox twin: never ran, no dead mark.
+  if (activeChromeGpuJobs.has(runId)) throw gpuSkippedError('GPU_SKIPPED: GPU inpaint already running for run ' + runId + ', using WASM path');
   let watchdogTimer = null;
   let watchdogFired = false;
   let seenProgress = false;
+  // The hang watchdog arms when the job STARTS in the shared GPU
+  // worker (frac 0 progress forward from the doc), not at send: the
+  // worker serializes jobs, so a job queued behind another run's
+  // inpaint can legitimately produce no progress for over the load
+  // window, and arming at send false-fired on queueing delay —
+  // terminating the shared worker, killing the other run's job, and
+  // marking GPU dead for the version. While queued, the queue-wait
+  // bound (queueWaitMs above) stands instead: the started job ahead
+  // has its own watchdog, and if that job hangs, the doc fails this
+  // queued job as GPU_SKIPPED (never ran, no dead mark) — the queue
+  // bound only fires when even that rescue is gone (owner cancelled
+  // or SW restarted), so the queue can never deadlock permanently.
+  let started = false;
   let lastWindowMs = loadWindowMs;
   let cancelReject = null;
   // MB-10: settled once the reply has been received (before resolving),
@@ -1726,9 +1843,37 @@ export async function runChromeGpuInpaint(opts) {
     if (!watchdogFired) watchdogTimer = setTimeout(fireWatchdog, w);
   };
   const noteActivity = () => { if (!watchdogFired) { seenProgress = true; armWatchdog(); } };
+  // Queue-wait bound (see queueWaitMs): armed at send, cleared the
+  // moment the started signal arrives (the load window replaces
+  // it). Baseline is the send time, so silence before this job was
+  // even sent never counts against it.
+  let queueTimer = null;
+  let queueSentAt = 0;
+  const clearQueueTimer = () => { if (queueTimer) { clearTimeout(queueTimer); queueTimer = null; } };
+  const fireQueueTimer = () => {
+    queueTimer = null;
+    if (started || settled || watchdogFired) return;
+    // The job ahead made progress since this timer was armed: the
+    // queue is alive. Re-arm for the remaining silence allowance.
+    if (Date.now() - Math.max(queueSentAt, lastChromeGpuActivityAt) < queueWaitMs) { armQueueTimer(); return; }
+    settled = true; // a late started/reply must not arm the hang watchdog or resolve
+    try { diag('Inpaint GPU queued job never started (no GPU activity for ' + (queueWaitMs / 1000) + 's) — using WASM for this run.'); } catch {}
+    // ML_CANCEL for THIS run only: removes its doc-side pending
+    // entry (freeing the queue slot) without touching the started
+    // job. Never ML_GPU_CANCEL — that terminates the shared worker.
+    try { cancelGpuMessage({ type: MSG.ML_CANCEL, runId }); } catch {}
+    try { cancelReject?.(gpuSkippedError('GPU_SKIPPED: queued GPU job never started (GPU worker wedged behind another run), using WASM path')); } catch {}
+  };
+  const armQueueTimer = () => {
+    clearQueueTimer();
+    if (started || settled || watchdogFired) return;
+    const waitMs = queueWaitMs - (Date.now() - Math.max(queueSentAt, lastChromeGpuActivityAt));
+    queueTimer = setTimeout(fireQueueTimer, Math.max(0, waitMs));
+  };
   const job = {
     close(err) {
       clearWatchdog();
+      clearQueueTimer();
       // 2.0.6: user cancel sends ML_CANCEL, not ML_GPU_CANCEL — the doc
       // stops this run's GPU loop but keeps the shared worker (and its
       // loaded session) alive for the next run. ML_GPU_CANCEL is the
@@ -1739,6 +1884,19 @@ export async function runChromeGpuInpaint(opts) {
   };
   activeChromeGpuJobs.set(runId, job);
   chromeGpuProgressHooks.set(runId, (frac) => {
+    if (settled) return; // queue bound expired / reply in: never re-arm
+    if (!started) {
+      // First signal for this job: frac 0 is the started forward;
+      // a positive frac means the started forward was lost and real
+      // progress arrived first. Either way the job is running now,
+      // so arm the load window (model load still ahead of the first
+      // patch) before treating it as activity. The load window
+      // replaces the queue-wait bound from here.
+      started = true;
+      clearQueueTimer();
+      armWatchdog(loadWindowMs);
+      if (!(frac > 0)) return; // started only — no progress to report yet
+    }
     noteActivity();
     try { onProgress(frac); } catch {}
   });
@@ -1747,18 +1905,32 @@ export async function runChromeGpuInpaint(opts) {
     // gap (0ms to ~2s across runs) sits somewhere in ensureHost +
     // messaging, and this splits the host ping out of it.
     const hostT0 = performance.now();
-    await ensureHost();
+    try {
+      await ensureHost();
+    } catch (e) {
+      // Host-start failure is not a GPU failure: report GPU_SKIPPED
+      // so the SW falls back to WASM (whose callMlChecked retries
+      // the host) without marking GPU dead for the version.
+      if (isCancelled()) throw gpuCancelledError();
+      throw gpuSkippedError('GPU_SKIPPED: ML host unavailable (' + String((e && e.message) || e).slice(0, 80) + '), using WASM path');
+    }
     const hostMs = Math.round(performance.now() - hostT0);
     if (isCancelled()) throw gpuCancelledError();
     const res = await new Promise((resolve, reject) => {
       cancelReject = reject;
-      armWatchdog();
+      // No hang-watchdog arm at send: the job may sit in the shared
+      // GPU worker's queue behind another run. The started forward
+      // (progress hook above) arms it when the job begins running.
+      // The queue-wait bound arms here instead (see queueWaitMs).
+      queueSentAt = Date.now();
+      armQueueTimer();
       let reply;
       try {
         reply = sendGpuMessage({ type: MSG.ML_GPU_INPAINT, runId, patches: patches.map(({ id, key, maskKey, width, height }) => ({ id, key, maskKey, width, height })) });
       } catch (e) {
         settled = true;
         clearWatchdog();
+        clearQueueTimer();
         reject(e);
         return;
       }
@@ -1767,20 +1939,23 @@ export async function runChromeGpuInpaint(opts) {
         // so a timer expiring in this gap cannot terminate the worker.
         settled = true;
         clearWatchdog();
+        clearQueueTimer();
         if (!r) { reject(new Error('ML host did not respond')); return; }
         if (r.ok === false) {
           const m = String(r.error || 'GPU worker failed');
-          if (m.startsWith('GPU_SKIPPED:')) reject(chromeGpuSkippedError(m));
+          if (m.startsWith('GPU_SKIPPED:')) reject(gpuSkippedError(m));
           else reject(new Error(m));
           return;
         }
         resolve(r);
-      }, (e) => { settled = true; clearWatchdog(); reject(e); });
+      }, (e) => { settled = true; clearWatchdog(); clearQueueTimer(); reject(e); });
     });
     clearWatchdog();
+    clearQueueTimer();
     return { results: (res && res.results) || [], ms: (res && res.ms) || 0, totalTiles: (res && res.totalTiles) || 0, readyMs: (res && res.readyMs), loadMs: (res && res.loadMs) || 0, patchStats: (res && res.patchStats) || [], tileMax: (res && res.tileMax) || 0, hostMs, docMs: (res && res.docMs) || 0 };
   } finally {
     clearWatchdog();
+    clearQueueTimer();
     if (activeChromeGpuJobs.get(runId) === job) activeChromeGpuJobs.delete(runId);
     if (chromeGpuProgressHooks.get(runId)) chromeGpuProgressHooks.delete(runId);
   }
