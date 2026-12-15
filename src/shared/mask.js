@@ -211,13 +211,37 @@ function buildBubbleClipMask(cropW, cropH, bounds, bubbleXyxy, inset, pageGray, 
     const bubbleMask = new Uint8Array(cw * ch);
     for (let i = 0; i < bubbleMask.length; i++) bubbleMask[i] = seedLabels.has(labels[i]) ? 1 : 0;
 
-    // border touch ratio validation
+    // Segmentation validation. The old check sampled ON the detector box
+    // edge: for a bordered rectangular narration box that edge is the black
+    // border itself, so touch was ~0, validation always failed, and the
+    // ellipse fallback clipped the box corners out of the mask — corner
+    // text was never inpainted (reproduced synthetically 2026-12-15:
+    // corner glyphs 0/256 masked, center 256/256). Sample 3px INSIDE the
+    // box instead, and also accept a rectangle-like component outright:
+    // a filled rectangle covers ~all of its bbox, an ellipse pi/4 = 0.785,
+    // so fill >= 0.88 separates them. A component touching the crop edge
+    // leaked into the page background (crop is bubble + 5px margin) and
+    // is rejected either way.
     const bRY1 = by1r - cyy1, bRY2 = by2r - cyy1, bRX1 = bx1r - cxx1, bRX2 = bx2r - cxx1;
+    let compArea = 0, compX1 = cw, compY1 = ch, compX2 = -1, compY2 = -1;
+    for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) {
+      if (!bubbleMask[y * cw + x]) continue;
+      compArea++;
+      if (x < compX1) compX1 = x; if (x > compX2) compX2 = x;
+      if (y < compY1) compY1 = y; if (y > compY2) compY2 = y;
+    }
+    if (!compArea) return ellipse;
+    const leaked = compX1 <= 0 || compY1 <= 0 || compX2 >= cw - 1 || compY2 >= ch - 1;
+    const compFill = compArea / Math.max(1, (compX2 - compX1 + 1) * (compY2 - compY1 + 1));
+    const rectLike = compFill >= 0.88 &&
+      compX1 >= bRX1 - 6 && compY1 >= bRY1 - 6 && compX2 <= bRX2 + 6 && compY2 <= bRY2 + 6;
     let touch = 0, total = 0;
+    const si = 3;
     const sample = (yy, xx) => { if (yy >= 0 && yy < ch && xx >= 0 && xx < cw) { total++; if (bubbleMask[yy * cw + xx]) touch++; } };
-    for (let x = Math.max(0, bRX1); x < Math.min(cw, bRX2); x++) { sample(bRY1, x); sample(bRY2 - 1, x); }
-    for (let y = Math.max(0, bRY1); y < Math.min(ch, bRY2); y++) { sample(y, bRX1); sample(y, bRX2 - 1); }
-    if (total === 0 || touch / total < 0.5) return ellipse;
+    for (let x = Math.max(0, bRX1 + si); x < Math.min(cw, bRX2 - si); x++) { sample(bRY1 + si, x); sample(bRY2 - 1 - si, x); }
+    for (let y = Math.max(0, bRY1 + si); y < Math.min(ch, bRY2 - si); y++) { sample(y, bRX1 + si); sample(y, bRX2 - 1 - si); }
+    const touchOk = total > 0 && touch / total >= 0.5;
+    if (leaked || (!touchOk && !rectLike)) return ellipse;
 
     let filled = fillHoles(bubbleMask, cw, ch);
     const segInset = Math.min(2, inset);
