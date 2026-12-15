@@ -47,7 +47,7 @@ self.onmessage = async (e) => {
       ? err.message
       : ctrl.signal.aborted
         ? `translate timed out after ${DEADLINE_MS / 1000}s — the translation backend may be stuck`
-        : (err.message || String(err));
+        : ((err && err.message) || String(err));
     self.postMessage({ ok: false, error: msg });
   }
 };

@@ -22,4 +22,7 @@ Promise.all([
   globalThis.__ctBgReady = true;
 }).catch((e) => {
   console.error('[ct] Firefox background failed to load:', e);
+  // 2026-12-14 Tier 2: console-only left the failure invisible in the
+  // diagnostic log. ml-bridge surfaces this once on the first ML call.
+  globalThis.__ctBgLoadError = String((e && e.message) || e);
 });

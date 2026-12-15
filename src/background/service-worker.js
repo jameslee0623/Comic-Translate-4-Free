@@ -2,7 +2,7 @@
 // translation APIs, capture, debug emission. ML inference itself lives in
 // the offscreen document; pure-JS stages (blocks, mask) run here.
 import { MSG, STORE_URLS, FEEDBACK_MAILTO } from '../shared/contracts.js';
-import { MODEL_GROUPS, getModelStatus, getModelDownloadState, deleteModelGroup, computeModelFingerprint } from '../shared/model-specs.js';
+import { MODEL_GROUPS, getModelStatus, getModelDownloadState, deleteModelGroup, computeModelFingerprint, verifyDownloadedModelFiles } from '../shared/model-specs.js';
 import { getSettings, updateSettingsField } from '../shared/settings.js';
 import { canAutoOrPre, addProUsageForImages, anyProFeatureOn, proIsActive, proCheckDue, validateProLicense, DODO_CHECKOUT_URL, dateStr } from '../shared/pro.js';
 import { recordBenchRun } from '../shared/bench.js';
@@ -22,7 +22,7 @@ import {
   pageCacheGet, pageCachePut,
   pageCacheStats, clearPageCache,
 } from '../shared/page-cache.js';
-import { baseDomain, displayHost, hostOf, isSiteAllowed, isPublicSuffix, imageHostOrigins, originAccessPatterns } from '../shared/site-access.js';
+import { baseDomain, displayHost, hostOf, isSiteAllowed, isPublicSuffix, imageHostOrigins, originAccessPatterns, recordGrantOwners } from '../shared/site-access.js';
 import { urlShape, applyPattern, patternNumber, observeRules, observeLinkRules, observePicLinkRules, activeRuleFor, activeLinkTexts, activePicLinkRule, noteLearnResult } from '../shared/next-page-learn.js';
 
 // Skip-inpaint is a Debug setting now (settings.bypassInpaint), not a
@@ -56,6 +56,12 @@ function diagTimestamp() {
 function stripDiagTimestamp(line) {
   return String(line).replace(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} /, '');
 }
+// Lines pushed before the startup replay finishes are held here and
+// appended AFTER the recovered pre-restart lines (2026-12-14 audit
+// SW-A M7): appending them first put this lifetime's lines before the
+// recovered ones, corrupting log order exactly around restarts.
+let diagReplayDone = false;
+const diagEarlyBuf = [];
 function diagPush(line) {
   try {
     // No console writes, no prefix (James, 2026-11-26): the log is never
@@ -63,7 +69,8 @@ function diagPush(line) {
     // phone — so every line goes only to the buffer + the persisted
     // trace, as the plain line.
     const s = diagTimestamp() + ' ' + String(line);
-    diagLogBuf.push(s);
+    if (!diagReplayDone) diagEarlyBuf.push(s);
+    else diagLogBuf.push(s);
     // 2.1.55: persist the line (last 2000) so a background restart does
     // not wipe the log orphan recovery needs. Fire-and-forget, chained.
     try { diagTracePersist(s); } catch {}
@@ -71,7 +78,7 @@ function diagPush(line) {
     // per picture (measured 2026-11-26), so a 50-picture run is ~150-200
     // lines; the cap is headroom plus multi-run accumulation. The
     // run-end missed accounting is written last, so it survives regardless.
-    if (diagLogBuf.length > 2000) diagLogBuf.shift();
+    if (diagLogBuf.length > 2000) diagLogBuf.splice(0, diagLogBuf.length - 2000);
   } catch {}
 }
 
@@ -152,12 +159,22 @@ setTranslateLogger(diagPush);
 // noise James never reads there. It still lands in benchTrace storage,
 // where the benchmark UI reads it.
 let benchTraceChain = Promise.resolve();
+const benchTracePending = [];
+let benchTraceFlushQueued = false;
 function benchTracePush(line) {
+  // Coalesce (SW-A M8): one read-modify-write per batch of lines that
+  // arrived while a flush was queued/running, not one per line.
+  benchTracePending.push({ line: String(line), at: new Date().toISOString() });
+  if (benchTraceFlushQueued) return;
+  benchTraceFlushQueued = true;
   benchTraceChain = benchTraceChain.then(async () => {
+    benchTraceFlushQueued = false;
+    const batch = benchTracePending.splice(0);
+    if (!batch.length) return;
     try {
       const saved = await chrome.storage.local.get('benchTrace');
       const arr = (saved && Array.isArray(saved.benchTrace)) ? saved.benchTrace : [];
-      arr.push({ line: String(line), at: new Date().toISOString() });
+      arr.push(...batch);
       await chrome.storage.local.set({ benchTrace: arr.slice(-100) });
     } catch {}
   }).catch(() => {});
@@ -174,15 +191,86 @@ function benchTracePush(line) {
 // gets a full run (~1700 lines worst case), not just the last 13 pictures.
 const DIAG_TRACE_KEY = 'diagTrace';
 let diagTraceChain = Promise.resolve();
-function diagTracePersist(line) {
+// Coalesced persistence (SW-A M8): the old chain did a full
+// read-modify-write of the 2000-line array for EVERY line — a
+// 1700-line run rewrote ~200KB 1700 times, and the chain (with its
+// retained line strings) grew without bound when storage lagged.
+// Lines now accumulate and flush in batches: a flush is scheduled
+// 250ms after the first unflushed line (stage lines of one picture
+// land together), and lines arriving while a flush runs ride the
+// next one. Worst case a worker kill loses the last <250ms of
+// lines; the in-memory buffer and the run-end accounting (written
+// after, flushing its own batch) are unaffected in normal operation.
+const diagTracePending = [];
+let diagTraceFlushTimer = null;
+let diagTraceFlushQueued = false;
+// Write-failure backoff (re-audit L3): a permanently failing storage
+// write used to re-queue itself every 250ms forever. Consecutive
+// failures now double the retry delay from the 250ms flush interval,
+// capped at 30s (the MV3 alarm-period magnitude — a longer worker
+// timer is not reliable anyway); one success resets it. Pending
+// lines stay capped at 2000, so the held memory is bounded too.
+const diagTraceRetry = { failures: 0, retryAt: 0 };
+// Stripped lines known to be in the persisted trace (seeded by the
+// replay / first diagPushOnce read, updated on every flush), so
+// diagPushOnce does not re-read the whole 2000-line trace per call.
+let diagTraceKnown = null;
+function diagTraceNoteKnown(lines) {
+  if (!diagTraceKnown) diagTraceKnown = new Set();
+  for (const l of lines) diagTraceKnown.add(stripDiagTimestamp(String(l).replace(/^\[ct-diag\] /, '')));
+  // Bound the set to the trace cap's order of magnitude; the oldest
+  // lines age out of the trace anyway.
+  while (diagTraceKnown.size > 4000) diagTraceKnown.delete(diagTraceKnown.values().next().value);
+}
+function diagTraceFlush() {
+  if (diagTraceFlushQueued) return diagTraceChain;
+  diagTraceFlushQueued = true;
   diagTraceChain = diagTraceChain.then(async () => {
+    diagTraceFlushQueued = false;
+    // Held until the startup replay (and its possible version clear)
+    // has run, so a fresh line can neither be wiped by the clear nor
+    // land in the old version's trace.
+    if (!diagReplayDone) return;
+    const batch = diagTracePending.splice(0);
+    if (!batch.length) return;
+    // typeof guard: diag-trace-test.mjs extracts this function
+    // without the module retry state; there the old 250ms retry
+    // behaviour stands. In the real worker it is always defined.
+    const retry = (typeof diagTraceRetry !== 'undefined') ? diagTraceRetry : null;
     try {
       const saved = await chrome.storage.local.get(DIAG_TRACE_KEY);
       const arr = (saved && Array.isArray(saved[DIAG_TRACE_KEY])) ? saved[DIAG_TRACE_KEY] : [];
-      arr.push(String(line));
+      arr.push(...batch);
       await chrome.storage.local.set({ [DIAG_TRACE_KEY]: arr.slice(-2000) });
-    } catch {}
+      diagTraceNoteKnown(batch);
+      if (retry) { retry.failures = 0; retry.retryAt = 0; }
+    } catch {
+      // Write failed: keep the lines for the next flush instead of
+      // dropping them (bounded by the trace cap), and back the
+      // retry off (see diagTraceRetry) instead of churning at
+      // 250ms against a permanently failing store.
+      diagTracePending.unshift(...batch.slice(-2000));
+      if (retry) {
+        retry.failures++;
+        retry.retryAt = Date.now() + Math.min(30000, 250 * (2 ** retry.failures));
+      }
+    }
+    if (diagTracePending.length) diagTracePersist(null);
   }).catch(() => {});
+  return diagTraceChain;
+}
+function diagTracePersist(line) {
+  if (line != null) diagTracePending.push(String(line));
+  if (diagTracePending.length > 2000) diagTracePending.splice(0, diagTracePending.length - 2000);
+  if (diagTraceFlushTimer || diagTraceFlushQueued) return;
+  // A line arriving during failure backoff rides the backed-off
+  // retry, never a fresh 250ms flush that would defeat it.
+  const retry = (typeof diagTraceRetry !== 'undefined') ? diagTraceRetry : null;
+  const delay = retry ? Math.max(250, retry.retryAt - Date.now()) : 250;
+  diagTraceFlushTimer = setTimeout(() => {
+    diagTraceFlushTimer = null;
+    diagTraceFlush();
+  }, delay);
 }
 async function readDiagTrace() {
   try {
@@ -196,16 +284,26 @@ async function readDiagTrace() {
 // (Firefox restarts the background often), filling the log with repeats.
 // This checks the persisted trace first and skips the line if it is
 // already there. Old repeats already in the trace age out (last 2000).
-async function diagPushOnce(line) {
+async function diagPushOnce(line, dedupePrefix) {
   const s = String(line);
+  // Fast path from the known-lines cache / live buffer: no storage
+  // read at all once the trace has been seen this lifetime.
+  const knownHas = (pred) => {
+    if (diagTraceKnown) { for (const l of diagTraceKnown) if (pred(l)) return true; }
+    return [...diagLogBuf, ...diagEarlyBuf].some((l) => pred(stripDiagTimestamp(l.replace(/^\[ct-diag\] /, ''))));
+  };
+  if (knownHas((l) => l === s)) return;
+  if (dedupePrefix && knownHas((l) => l.startsWith(dedupePrefix))) return;
   try {
     const arr = await readDiagTrace();
+    diagTraceNoteKnown(arr);
     // Old stored lines still carry the '[ct-diag] ' prefix until they
     // age out, so strip it when comparing. 2.4.28: also strip the
     // timestamp prefix, so the same message logged at a different
     // time still dedupes (the version stamp must not repeat on
     // every restart).
     if (arr.some((l) => stripDiagTimestamp(l.replace(/^\[ct-diag\] /, '')) === s)) return;
+    if (dedupePrefix && arr.some((l) => stripDiagTimestamp(l.replace(/^\[ct-diag\] /, '')).startsWith(dedupePrefix))) return;
   } catch {}
   diagPush(line);
 }
@@ -220,9 +318,25 @@ async function diagPushOnce(line) {
 // restored, later calls return that count without adding duplicates, so
 // orphan recovery still gets the right count for its message.
 let diagTraceReplayedCount = 0;
+let diagReplayPromise = null;
 async function replayDiagTrace() {
+  // One replay per lifetime, even when the stored trace was empty:
+  // the old count>0 guard let a later call (orphan recovery) re-read
+  // a trace that by then held THIS lifetime's lines and append them
+  // again as recovered duplicates (SW-A M7).
+  if (diagReplayPromise) return diagReplayPromise;
+  diagReplayPromise = replayDiagTraceInner().finally(() => {
+    diagReplayDone = true;
+    // This lifetime's early lines go after the recovered ones.
+    for (const l of diagEarlyBuf.splice(0)) diagLogBuf.push(l);
+    if (diagLogBuf.length > 2000) diagLogBuf.splice(0, diagLogBuf.length - 2000);
+    // Release held persists now that the version clear (if any) ran.
+    if (diagTracePending.length) diagTracePersist(null);
+  });
+  return diagReplayPromise;
+}
+async function replayDiagTraceInner() {
   try {
-    if (diagTraceReplayedCount > 0) return diagTraceReplayedCount;
     // 2.4.18: clean empty log for every version (James). A stored log from
     // an old version is stale — it would mix old-version lines into the
     // new version's log and confuse diagnosis. When the version changes,
@@ -240,14 +354,33 @@ async function replayDiagTrace() {
         // storage" section — a run that died on Nov 27 kept showing
         // up in every pasted log as if it were today. A new version
         // starts with no runs, same as no log lines.
-        await chrome.storage.local.set({ [DIAG_TRACE_KEY]: [], [ACTIVE_RUNS_KEY]: {}, diagLogVersion: cur });
+        // Route the clear through the same chains as the writers it
+        // races (diag persist chain + run-record queue), so it cannot
+        // wipe lines/records written after load but before it lands.
+        // Held diag persists flush only after replay, so they survive.
+        const clearOp = async () => {
+          await chrome.storage.local.set({ [DIAG_TRACE_KEY]: [], [ACTIVE_RUNS_KEY]: {}, diagLogVersion: cur });
+        };
+        diagTraceChain = diagTraceChain.then(clearOp).catch(() => {});
+        await diagTraceChain;
+        if (typeof queueRecordOp === 'function') {
+          try { await queueRecordOp(async () => {
+            const v = await chrome.storage.local.get('diagLogVersion').catch(() => null);
+            if (v && v.diagLogVersion === cur) await chrome.storage.local.set({ [ACTIVE_RUNS_KEY]: {} });
+          }); } catch {}
+        }
+        diagTraceKnown = new Set();
+        diagTraceReplayedCount = 0;
         return 0;
       }
     }
     const recovered = await readDiagTrace();
-    if (!recovered.length) return 0;
+    diagTraceNoteKnown(recovered);
+    if (!recovered.length) { diagTraceReplayedCount = 0; return 0; }
     diagLogBuf.push('--- log from before the restart (recovered) ---');
-    for (const l of recovered) diagLogBuf.push(l);
+    // Keep room for the marker inside the 2000-line buffer cap, or a
+    // full trace splices the marker itself out.
+    for (const l of recovered.slice(-1999)) diagLogBuf.push(l);
     diagTraceReplayedCount = recovered.length;
     return recovered.length;
   } catch { return 0; }
@@ -285,23 +418,38 @@ replayDiagTrace().then(() => {
 // a new onnxruntime gets one retry.
 let gpuInpaintDead = false;
 let gpuInpaintDeadLogged = false;
+let gpuInpaintDeadLoad = null; // in-flight load promise (idempotent)
+let gpuInpaintDeadMarkedAt = 0; // a mark during load must survive it
 function gpuInpaintAllowed() { return !gpuInpaintDead; }
 async function markGpuInpaintDead() {
   if (gpuInpaintDead) return;
   gpuInpaintDead = true;
+  gpuInpaintDeadMarkedAt = Date.now();
   try {
     const v = (() => { try { return chrome.runtime.getManifest().version; } catch { return ''; } })();
     await chrome.storage.local.set({ gpuInpaintDead: { version: v, at: new Date().toISOString() } });
   } catch {}
 }
-async function loadGpuInpaintDead() {
+function loadGpuInpaintDead() {
+  if (!gpuInpaintDeadLoad) gpuInpaintDeadLoad = loadGpuInpaintDeadInner();
+  return gpuInpaintDeadLoad;
+}
+async function loadGpuInpaintDeadInner() {
+  const loadStartedAt = Date.now();
   try {
     const saved = await chrome.storage.local.get('gpuInpaintDead');
     const rec = saved && saved.gpuInpaintDead;
     if (!rec) return;
     const cur = (() => { try { return chrome.runtime.getManifest().version; } catch { return ''; } })();
-    if (rec.version && cur && rec.version !== cur) {
-      // New extension version: give GPU one retry.
+    // A record with no version (getManifest failed when it was
+    // written) used to stay in force across every future version:
+    // the cleanup only ran on a non-empty mismatch. An empty stored
+    // version is not evidence about THIS version — clear it too.
+    if (cur && rec.version !== cur) {
+      // New extension version: give GPU one retry — unless a fresh
+      // failure was marked while this load was in flight; that mark
+      // is about this version and must not be deleted under it.
+      if (gpuInpaintDeadMarkedAt > loadStartedAt) return;
       try { await chrome.storage.local.remove('gpuInpaintDead'); } catch {}
       return;
     }
@@ -383,7 +531,7 @@ async function logDeviceLine() {
       }
     }
     const where = model ? model + (os && os !== model ? ' (' + os + ')' : '') : (os || 'unknown device');
-    diagPushOnce('Device: ' + where + ' - ' + (app || 'unknown browser')).catch(() => {});
+    diagPushOnce('Device: ' + where + ' - ' + (app || 'unknown browser'), 'Device: ').catch(() => {});
   } catch {}
 }
 // Also refresh the auto-start registrations at background load, so a
@@ -431,12 +579,24 @@ const INPAINT_SPREAD_MIN = 1.0;
 const INPAINT_SPREAD_MAX = 2.0;
 const INPAINT_SPREAD_LEARN = 0.1;
 let inpaintSpreadCache = null;
+let inpaintSpreadGen = 0; // bumped on save; a read that started before
+// a save must not overwrite the cache with its stale map afterwards
 async function readInpaintSpread() {
   if (inpaintSpreadCache) return inpaintSpreadCache;
+  const gen = inpaintSpreadGen;
   const d = { gpu: INPAINT_COST_SPREAD, wasm: INPAINT_COST_SPREAD, wasm1: INPAINT_COST_SPREAD };
   try {
-    const got = await chrome.storage.local.get(INPAINT_SPREAD_KEY);
-    const s = got && got[INPAINT_SPREAD_KEY];
+    let got = await chrome.storage.local.get(INPAINT_SPREAD_KEY);
+    let s = got && got[INPAINT_SPREAD_KEY];
+    if (!s || typeof s !== 'object') {
+      // Cross-device seed: the sync mirror was written on every save
+      // but read nowhere, so learning never travelled. Read it when
+      // local has nothing (fresh install on a second device).
+      try {
+        got = await chrome.storage.sync.get(INPAINT_SPREAD_KEY);
+        s = got && got[INPAINT_SPREAD_KEY];
+      } catch {}
+    }
     if (s && typeof s === 'object') {
       for (const k of ['gpu', 'wasm', 'wasm1']) {
         const v = Number(s[k]);
@@ -444,10 +604,11 @@ async function readInpaintSpread() {
       }
     }
   } catch {}
-  inpaintSpreadCache = d;
-  return d;
+  if (gen === inpaintSpreadGen && !inpaintSpreadCache) inpaintSpreadCache = d;
+  return inpaintSpreadCache || d;
 }
 async function saveInpaintSpread(map) {
+  inpaintSpreadGen++;
   inpaintSpreadCache = { ...map };
   try { await chrome.storage.local.set({ [INPAINT_SPREAD_KEY]: { ...map, updatedAt: new Date().toISOString() } }); } catch {}
   try { await chrome.storage.sync.set({ [INPAINT_SPREAD_KEY]: { ...map, updatedAt: new Date().toISOString() } }); } catch {}
@@ -527,10 +688,11 @@ const CAPTURE_TAB_TIMEOUT_MS = CAPTURE_TAB_NORMAL_MS * CAPTURE_TIMEOUT_MULTIPLIE
 // tabs.sendMessage / executeScript have no cancellation and can hang
 // without ever settling; there is no event to wait on instead.
 function withTimeout(promise, ms, label) {
+  let timer = null;
   return Promise.race([
     promise,
-    new Promise((_, rej) => setTimeout(() => rej(new Error(label + ' timed out after ' + (ms / 1000) + 's')), ms)),
-  ]);
+    new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(label + ' timed out after ' + (ms / 1000) + 's')), ms); }),
+  ]).finally(() => { if (timer) clearTimeout(timer); });
 }
 
 // ---------------------------------------------------------------- site access
@@ -543,15 +705,29 @@ function withTimeout(promise, ms, label) {
 // NOTE: this checks the PAGE host. For the image-host grant patterns see
 // originAccessPatterns() in shared/site-access.js — keep the two in sync
 // conceptually (page host = exact, image host = base domain).
-async function hasPageHostAccess(host) {
+async function hasPageHostAccess(host, pageUrl) {
   try {
     // permissions.contains needs a granted SUPERSET of the queried pattern:
     // a manifest-baked `http://127.0.0.1/*` grant does NOT satisfy a
-    // `*://127.0.0.1/*` query, so also accept the scheme-specific grants.
+    // `*://127.0.0.1/*` query, so also accept the scheme-specific grant
+    // — for THIS page's scheme only. Accepting either scheme let an
+    // http-only grant pass the gate for an https page, and the run
+    // then died at injection with the browser's raw permission error
+    // instead of the Grant-access guidance this gate exists to give.
     if (await chrome.permissions.contains({ origins: [`*://${host}/*`] })) return true;
+    let scheme = '';
+    try { scheme = new URL(pageUrl || '').protocol.replace(':', ''); } catch {}
+    if (scheme === 'http' || scheme === 'https') {
+      return await chrome.permissions.contains({ origins: [`${scheme}://${host}/*`] });
+    }
     if (await chrome.permissions.contains({ origins: [`http://${host}/*`] })) return true;
     return await chrome.permissions.contains({ origins: [`https://${host}/*`] });
-  } catch { return true; } // check unavailable: let the injection attempt decide
+  } catch {
+    // A host that cannot form a pattern will fail injection anyway;
+    // a valid pattern throwing means the check is unavailable — only
+    // then fail open and let the injection attempt decide.
+    return hostMatchPatterns(host).length > 0;
+  }
 }
 
 function hostAccessError(host) {
@@ -632,11 +808,15 @@ async function syncAutoStartRegistrationsInner() {
     if (!sc || typeof sc.registerContentScripts !== 'function') return;
     const settings = await getSettings();
     const matches = [];
+    let allowAllGranted = false;
     if (settings.allowAllSites) {
-      let ok = false;
-      try { ok = await chrome.permissions.contains({ origins: ['<all_urls>'] }); } catch {}
-      if (ok) matches.push('<all_urls>');
-    } else {
+      try { allowAllGranted = await chrome.permissions.contains({ origins: ['<all_urls>'] }); } catch {}
+      if (allowAllGranted) matches.push('<all_urls>');
+    }
+    if (!allowAllGranted) {
+      // Allow-all on but its grant revoked outside the extension:
+      // fall back to the individually granted whitelist sites instead
+      // of unregistering everywhere (SW-A M2).
       for (const host of (settings.siteWhitelist || [])) {
         if (!host) continue;
         const patterns = hostMatchPatterns(host);
@@ -655,6 +835,17 @@ async function syncAutoStartRegistrationsInner() {
     // subdomain) carry no meaning and may reject the whole call on
     // some browsers — register each pattern once.
     const uniqueMatches = [...new Set(matches)];
+    // Skip the unregister/register when the live registration already
+    // has exactly these matches: every sync used to open a no-script
+    // window, and a navigation landing in it got no injection.
+    if (typeof sc.getRegisteredContentScripts === 'function') {
+      try {
+        const existing = await sc.getRegisteredContentScripts({ ids: [AUTO_START_SCRIPT_ID] });
+        const cur = existing && existing[0];
+        const curMatches = (cur && Array.isArray(cur.matches)) ? [...cur.matches].sort() : null;
+        if (curMatches && JSON.stringify(curMatches) === JSON.stringify([...uniqueMatches].sort())) return;
+      } catch {}
+    }
     try { await sc.unregisterContentScripts({ ids: [AUTO_START_SCRIPT_ID] }); } catch {}
     if (!uniqueMatches.length) {
       // 2.4.48: sites are configured but no host grant backs them —
@@ -693,8 +884,41 @@ async function syncAutoStartRegistrationsInner() {
 }
 
 // ---------------------------------------------------------------- state
-const runs = new Map();          // runId -> {cancelled, tabId, stage, startedAt, lastProgressAt}
+const runs = new Map();          // runId -> {cancelled, tabId, stage, startedAt, lastProgressAt, seq}
+// Swept wedged runs (re-audit M1): sweepStaleRuns deletes the runs
+// entry so no live-run guard, pill, menu or persisted record can be
+// held by it — but the pipeline itself may still be parked in a
+// non-abortable await and revive later. Deleting the entry alone
+// made every later cancellation read "not cancelled", so the
+// revived run could render over its replacement, count quota, and
+// surface its late failure as a real error. The tombstone keeps
+// exactly the cancellation classification (userCancelled /
+// branchError / pageUrl) until runPipeline's finally settles and
+// deletes it. Bounded: at most 128 tiny entries, oldest evicted —
+// a run reviving after 128 further wedges loses its tombstone,
+// the accepted cost of the bound. A separate map (not a kept runs
+// entry) so setProgress/persistDiagStage/foreground scans keep
+// seeing no entry and cannot resurrect its record or pill.
+const sweptRunTombstones = new Map(); // runId -> {at, userCancelled, branchError, pageUrl}
+function noteSweptRun(runId, r) {
+  sweptRunTombstones.set(runId, {
+    at: Date.now(),
+    userCancelled: true,
+    branchError: (r && r.branchError) || null,
+    pageUrl: (r && r.pageUrl) || '',
+  });
+  while (sweptRunTombstones.size > 128) {
+    sweptRunTombstones.delete(sweptRunTombstones.keys().next().value);
+  }
+}
+// The cancellation-classification record for a run: its live entry,
+// or its swept tombstone once the entry is gone.
+function runCancelState(runId) {
+  return runs.get(runId) ||
+    ((typeof sweptRunTombstones !== 'undefined') ? sweptRunTombstones.get(runId) : undefined);
+}
 let currentRun = null;           // {runId, stage, progress} | null
+let currentRunSeq = 0;           // seq of the run that owns currentRun
 let runSeq = 0;                  // ensures runId uniqueness within the same millisecond
 // 2.4.31: a run whose pipeline never settles (wedged ML call, dead
 // worker) stays in the map forever, and every live-run guard treats it
@@ -707,7 +931,11 @@ let runSeq = 0;                  // ensures runId uniqueness within the same mil
 // run first (cancelRunsForTab), so it cannot finish on top of the new
 // run. Missing timestamp = not stale (fail open).
 
-const isCancelled = runId => runs.get(runId)?.cancelled;
+// A swept run stays cancelled (tombstone above) until its pipeline
+// settles. typeof guard keeps extracted copies of this line
+// runnable in sandboxes with no tombstone map.
+const isCancelled = runId => !!runs.get(runId)?.cancelled ||
+  ((typeof sweptRunTombstones !== 'undefined') && sweptRunTombstones.has(runId));
 // 2.4.31: staleness bound (see the RUN_STALE_MS comment above). A run
 // with no progress update for over 5 minutes is dead and must not
 // block a later run, the menu, or the popup.
@@ -895,7 +1123,32 @@ async function cancelRunsForOtherTabs(tabId) {
 // them, so they are excluded. Finished runs are already deleted by their
 // finally. When tabId is unknown (null), any foreground run counts as this
 // tab's — the old behaviour, fail open.
+// Wedged-run cleanup (SW-A M5): guards ignored a stale run but never
+// removed it — its keep-alive port/alarm, persisted record and pixel
+// payloads were held for the worker's lifetime, and a late settle
+// wrote progress/errors over the run that replaced it. The first
+// guard to declare a foreground run stale now aborts and deletes it;
+// its late ticks then find no entry and cannot own currentRun. The
+// tombstone (noteSweptRun) keeps it cancelled for render, quota
+// and error classification if its pipeline revives (re-audit M1).
+// Pre-translate entries (tabId null) are exempt: they report no
+// progress ticks, so silence is not evidence of a wedge there.
+function sweepStaleRuns() {
+  for (const [id, r] of [...runs]) {
+    if (r.tabId === null || r.tabId === undefined || r.cancelled) continue;
+    if (!isRunStale(r)) continue;
+    diagPush('Cleaning up wedged run ' + id + ' (no progress for ' + Math.round((Date.now() - r.lastProgressAt) / 60000) + ' min).');
+    try { abortRunResources(id, r); } catch {}
+    try { keepAliveStop(id); } catch {}
+    try { clearRunRecord(id); } catch {}
+    // typeof guard: extracted-copy harnesses may lack the helper.
+    if (typeof noteSweptRun === 'function') noteSweptRun(id, r);
+    runs.delete(id);
+    if (currentRun && currentRun.runId === id) { currentRun = null; currentRunSeq = 0; }
+  }
+}
 function foregroundRunState(tabId) {
+  sweepStaleRuns();
   let own = false, other = false;
   for (const [, r] of runs) {
     // 2.4.31: a run with no progress for over 5 minutes is wedged,
@@ -918,6 +1171,12 @@ function foregroundRunState(tabId) {
 // and the re-render is blurry). 6.5MP keeps strips at full res while still
 // bounding huge squares (8000x8000 -> 2560x2560, as before).
 const CAPTURE_MAX_PIXELS = 2560 * 2560;
+// Compressed-byte bound for one capture download: the pipeline only
+// ever keeps CAPTURE_MAX_PIXELS of RGBA (4 bytes/px); a body larger
+// than 16 bytes per kept pixel (4x the raw RGBA size) cannot be
+// needed to produce that output, and reading it unbounded let a
+// hostile/huge body OOM the worker before any pixel cap applied.
+const CAPTURE_MAX_BYTES = CAPTURE_MAX_PIXELS * 16;
 function bitmapToRGBA(bmp, maxPixels = CAPTURE_MAX_PIXELS) {
   const scale = Math.min(1, Math.sqrt(maxPixels / (bmp.width * bmp.height)));
   const w = Math.max(1, Math.round(bmp.width * scale));
@@ -927,15 +1186,147 @@ function bitmapToRGBA(bmp, maxPixels = CAPTURE_MAX_PIXELS) {
   ctx.drawImage(bmp, 0, 0, w, h);
   bmp.close();
   const img = ctx.getImageData(0, 0, w, h);
+  // Alpha (SW-A L12): a transparent-background picture's RGB is lost
+  // to premultiplication (transparent black), so detector/OCR read
+  // dark text as black-on-black. Composite mostly-transparent pixels
+  // toward white — the page background manga sits on. Opaque pixels
+  // (the normal case) are untouched.
+  const data = img.data;
+  let alphaSum = 0, alphaN = 0;
+  for (let i = 3; i < data.length; i += 64) { alphaSum += data[i]; alphaN++; }
+  if (alphaN && alphaSum / alphaN < 250) {
+    for (let i = 0; i < data.length; i += 4) {
+      const a = data[i + 3] / 255;
+      if (a < 1) {
+        data[i] = Math.round(data[i] * a + 255 * (1 - a));
+        data[i + 1] = Math.round(data[i + 1] * a + 255 * (1 - a));
+        data[i + 2] = Math.round(data[i + 2] * a + 255 * (1 - a));
+        data[i + 3] = 255;
+      }
+    }
+  }
   return { rgba: img.data, w, h };
+}
+// Blank-capture test that does not condemn a legitimately near-black
+// night scene (SW-A L12): a failed canvas read is uniformly black,
+// a night scene still has bright pixels (stars, text, highlights).
+// Blank = sampled max luminance at most 4/255.
+function isBlankCapture(rgba) {
+  let max = 0;
+  for (let i = 0; i < rgba.length; i += 64) {
+    const lum = 0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2];
+    if (lum > max) max = lum;
+    if (max > 4) return false;
+  }
+  return true;
+}
+// Read a response body with a hard byte cap (SW-A M10 / SW-B M10):
+// content-length is absent on chunked responses, so the cap must be
+// enforced while streaming, not from the header. Returns a Uint8Array
+// of at most maxBytes; throws when the body exceeds it (reader
+// cancelled, so the rest is never downloaded into memory).
+async function readResponseBytesCapped(res, maxBytes, truncate = false) {
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const buf = new Uint8Array(await res.arrayBuffer());
+    if (buf.length > maxBytes) {
+      if (truncate) return buf.slice(0, maxBytes);
+      throw new Error('response body too big (' + buf.length + ' bytes, cap ' + maxBytes + ')');
+    }
+    return buf;
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > maxBytes) {
+      try { await reader.cancel(); } catch {}
+      if (!truncate) throw new Error('response body too big (over ' + maxBytes + ' bytes)');
+      chunks.push(value.slice(0, value.length - (total - maxBytes)));
+      total = maxBytes;
+      break;
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) { out.set(c, off); off += c.length; }
+  return out;
+}
+// Declared dimensions from the image header (PNG/GIF/JPEG/WebP), so a
+// huge picture can be decode-resized to the capture cap instead of
+// fully decoded first (SW-A M9: createImageBitmap allocated the full
+// 30000x30000 bitmap before bitmapToRGBA's cap applied). Unknown
+// formats return null and decode as before.
+function imageHeaderDims(bytes) {
+  try {
+    const b = bytes;
+    if (b.length >= 24 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) {
+      const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+      return { w: dv.getUint32(16), h: dv.getUint32(20) };
+    }
+    if (b.length >= 10 && b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46) {
+      return { w: b[6] | (b[7] << 8), h: b[8] | (b[9] << 8) };
+    }
+    if (b.length >= 30 && b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 &&
+        b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) {
+      const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+      const fmt = String.fromCharCode(b[12], b[13], b[14], b[15]);
+      if (fmt === 'VP8X') return { w: 1 + (b[24] | (b[25] << 8) | (b[26] << 16)), h: 1 + (b[27] | (b[28] << 8) | (b[29] << 16)) };
+      if (fmt === 'VP8L') {
+        const bits = dv.getUint32(21, true);
+        return { w: 1 + (bits & 0x3fff), h: 1 + ((bits >> 14) & 0x3fff) };
+      }
+      if (fmt === 'VP8 ') return { w: dv.getUint16(26, true) & 0x3fff, h: dv.getUint16(28, true) & 0x3fff };
+      return null;
+    }
+    if (b.length >= 4 && b[0] === 0xff && b[1] === 0xd8) {
+      let i = 2;
+      while (i + 9 < b.length) {
+        if (b[i] !== 0xff) { i++; continue; }
+        const marker = b[i + 1];
+        if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+          return { w: (b[i + 7] << 8) | b[i + 8], h: (b[i + 5] << 8) | b[i + 6] };
+        }
+        const len = (b[i + 2] << 8) | b[i + 3];
+        if (len < 2) return null;
+        i += 2 + len;
+      }
+    }
+  } catch {}
+  return null;
+}
+async function decodeImageBlobBounded(blob, maxPixels = CAPTURE_MAX_PIXELS) {
+  if (blob.size > CAPTURE_MAX_BYTES) {
+    throw new Error('image download too big (' + blob.size + ' bytes, cap ' + CAPTURE_MAX_BYTES + ')');
+  }
+  let dims = null;
+  try { dims = imageHeaderDims(new Uint8Array(await blob.slice(0, 65536).arrayBuffer())); } catch {}
+  if (dims && dims.w > 0 && dims.h > 0 && dims.w * dims.h > maxPixels) {
+    const scale = Math.sqrt(maxPixels / (dims.w * dims.h));
+    const tw = Math.max(1, Math.round(dims.w * scale));
+    const th = Math.max(1, Math.round(dims.h * scale));
+    try {
+      const bmp = await createImageBitmap(blob, { resizeWidth: tw, resizeHeight: th, resizeQuality: 'high' });
+      return bitmapToRGBA(bmp, maxPixels);
+    } catch { /* resize decode unsupported/failed: plain decode below */ }
+  }
+  return bitmapToRGBA(await createImageBitmap(blob), maxPixels);
 }
 
 // Decode a data-URL image into RGBA pixels. The content script transports
 // binary as data URL strings because raw ArrayBuffers are silently emptied
 // by extension messaging (verified in both directions).
 async function dataUrlToRGBA(dataUrl, maxPixels = CAPTURE_MAX_PIXELS) {
+  // Bound the transported string before decoding it (base64 inflates
+  // bytes by 4/3): a hostile/broken content reply must not OOM here.
+  if (typeof dataUrl === 'string' && dataUrl.length > CAPTURE_MAX_BYTES * 4 / 3 + 1024) {
+    throw new Error('image data too big (' + dataUrl.length + ' chars)');
+  }
   const blob = await (await fetch(dataUrl)).blob();
-  return bitmapToRGBA(await createImageBitmap(blob), maxPixels);
+  return decodeImageBlobBounded(blob, maxPixels);
 }
 
 // Parse a Retry-After header value (seconds or HTTP-date) into ms, or
@@ -949,11 +1340,23 @@ function parseRetryAfterMs(headers) {
   if (v == null) return null;
   const s = String(v).trim();
   if (!s) return null;
+  // Cap at a day (the model give-up TTL): a Retry-After date years
+  // out used to park the host in the rate-limit map effectively
+  // permanently for the worker's lifetime (SW-A L4).
+  const cap = 24 * 60 * 60 * 1000;
   const secs = Number(s);
-  if (Number.isFinite(secs) && secs >= 0) return secs * 1000;
+  if (Number.isFinite(secs) && secs >= 0) return Math.min(secs * 1000, cap);
   const t = Date.parse(s);
-  if (Number.isFinite(t)) return Math.max(0, t - Date.now());
+  if (Number.isFinite(t)) return Math.min(Math.max(0, t - Date.now()), cap);
   return null;
+}
+// Bound a host-failure map's size (SW-A L4): entries were checked by
+// timestamp but never deleted, so in the long-lived Firefox
+// background page they grew by one per distinct failing host
+// forever. Insertion-order eviction past a few hundred hosts; the
+// worst case is re-learning one host's failure.
+function pruneHostMap(map, max = 500) {
+  while (map.size > max) map.delete(map.keys().next().value);
 }
 
 // Image hosts that answered 429, in memory only: hostname -> timestamp ms
@@ -986,7 +1389,11 @@ async function imageHttpError(res) {
   const st = res.status;
   let snippet = '';
   try {
-    const text = await res.text();
+    // Bounded prefix only: the full error body used to be loaded to
+    // extract 200 chars — a huge challenge page OOMed the worker
+    // instead of taking the clean HTTP path. 4KB covers the snippet
+    // plus tag overhead.
+    const text = new TextDecoder().decode(await readResponseBytesCapped(res, 4096, true).catch(() => new Uint8Array()));
     if (text) {
       const isHtml = /<!doctype html|<html/i.test(text.slice(0, 200));
       snippet = text.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200);
@@ -995,6 +1402,13 @@ async function imageHttpError(res) {
   } catch { /* body unreadable — status alone is enough */ }
   const cfRay = res.headers.get('cf-ray') || '';
   const ra = res.headers.get('retry-after');
+  // The snippet exists so a pasted log can tell a Cloudflare
+  // challenge from a plain 404 — log it (it was computed and thrown
+  // away, SW-A M10).
+  if (snippet || cfRay) {
+    diagPush('  Image host answered HTTP ' + st + (cfRay ? ' (cf-ray ' + cfRay + ')' : '') +
+      (ra ? ' retry-after ' + ra : '') + (snippet ? ': ' + snippet.slice(0, 160) : ''));
+  }
 
   let msg;
   if (st === 404) msg = 'this image link no longer exists on the server (HTTP 404) — reload the page for a fresh link';
@@ -1014,7 +1428,23 @@ async function imageHttpError(res) {
 // with NO Referer, and some hosts/WAFs 403 anything else; hosts with
 // hotlink protection 403 requests with NO Referer. Trying both covers both
 // kinds; only a 403 falls through to the next attempt.
-async function fetchImagePixels(url, referrer) {
+async function fetchImagePixels(url, referrer, opts = {}) {
+  // Cancellation + overall deadline (SW-A M9): the run's abort signal
+  // and the capture cap deadline ride in opts; Cancel used to wait
+  // out every tier/retry (~50s) because nothing here checked it.
+  const outerSignal = opts.signal || null;
+  const deadline = opts.deadline || 0;
+  // Budget text derived from the caller's cap (re-audit L2): the
+  // deadline here is only the time LEFT in that cap, so a hardcoded
+  // number goes wrong the moment the cap changes. No budgetMs, no
+  // number claimed.
+  const deadlineError = () => new Error(opts.budgetMs
+    ? 'overall ' + Math.round(opts.budgetMs / 1000) + 's capture budget exhausted'
+    : 'overall capture budget exhausted');
+  const throwIfAborted = () => {
+    if (outerSignal && outerSignal.aborted) throw Object.assign(new Error('cancelled'), { cancelled: true });
+    if (deadline && Date.now() >= deadline) throw deadlineError();
+  };
   // Cookie policy: never send the user's cookies to an arbitrary image host
   // (the 403-retry path can hit attacker-controlled URLs). `credentials:
   // 'include'` is only used when the image host is same-site with the page
@@ -1055,12 +1485,29 @@ async function fetchImagePixels(url, referrer) {
   // 5xx/408 retry wait (2 s — inside the audit's 2–5 s range; the exact
   // value is unverified, not measured).
   const TRANSIENT_RETRY_WAIT_MS = 2000;
-  const wait = ms => new Promise(r => setTimeout(r, ms));
+  // Every wait respects the capture deadline as well as Cancel
+  // (re-audit L2): a 429 backoff starting near the cap used to
+  // overrun it by up to 5s. A wait truncated by the deadline
+  // rejects with the deadline error instead of resolving into a
+  // retry that has no budget left.
+  const wait = ms => new Promise((resolve, reject) => {
+    const left = deadline ? deadline - Date.now() : Infinity;
+    if (left <= 0) { reject(deadlineError()); return; }
+    const truncated = ms > left;
+    const t = setTimeout(() => { cleanup(); if (truncated) reject(deadlineError()); else resolve(); }, Math.min(ms, left));
+    const onAbort = () => { cleanup(); reject(Object.assign(new Error('cancelled'), { cancelled: true })); };
+    const cleanup = () => { clearTimeout(t); if (outerSignal) { try { outerSignal.removeEventListener('abort', onAbort); } catch {} } };
+    if (outerSignal) {
+      if (outerSignal.aborted) { onAbort(); return; }
+      outerSignal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
   let lastErr = new Error('image download failed');
   // A host that rate-limited us recently fails fast without another
   // request — retrying into a 429 makes the limit worse.
   const rateHost = hostOf(url) || '';
   const limitedUntil = rateHost ? imageHostRateLimited.get(rateHost) : 0;
+  if (limitedUntil && Date.now() >= limitedUntil) imageHostRateLimited.delete(rateHost); // expired: do not keep forever
   if (limitedUntil && Date.now() < limitedUntil) {
     throw Object.assign(new Error('image host is rate-limiting (HTTP 429), retry later'), { status: 429 });
   }
@@ -1073,8 +1520,17 @@ async function fetchImagePixels(url, referrer) {
     let retried = false;
     let fatal = null;
     while (true) {
+      throwIfAborted();
       const ctrl = new AbortController();
-      const timer = setTimeout(() => { try { ctrl.abort(); } catch {} }, CAPTURE_FETCH_TIMEOUT_MS);
+      // Per-attempt timer is the smaller of the tier timeout and the
+      // time left in the overall capture budget, so a tier starting
+      // at 119s cannot run to ~170s.
+      const attemptMs = deadline
+        ? Math.max(1, Math.min(CAPTURE_FETCH_TIMEOUT_MS, deadline - Date.now()))
+        : CAPTURE_FETCH_TIMEOUT_MS;
+      const timer = setTimeout(() => { try { ctrl.abort(); } catch {} }, attemptMs);
+      const onOuterAbort = () => { try { ctrl.abort(); } catch {} };
+      if (outerSignal) outerSignal.addEventListener('abort', onOuterAbort, { once: true });
       try {
         const res = await fetch(url, { ...init, signal: ctrl.signal });
         // Redirect: log only. Real reader CDNs redirect across
@@ -1088,17 +1544,20 @@ async function fetchImagePixels(url, referrer) {
             const ra = parseRetryAfterMs(res.headers);
             if (ra != null && ra <= RATE_LIMIT_WAIT_CAP_MS && !retried) {
               retried = true;
+              // Mark before waiting: if the deadline truncates the
+              // wait, the host is still recorded rate-limited.
+              if (rateHost) { imageHostRateLimited.set(rateHost, Date.now() + ra); pruneHostMap(imageHostRateLimited); }
               diagPush(`  Download rate-limited (HTTP 429) — waiting ${Math.round(ra / 1000)}s, then retrying once.`);
               await wait(ra);
               continue;
             }
             if (ra != null) {
-              if (rateHost) imageHostRateLimited.set(rateHost, Date.now() + ra);
+              if (rateHost) { imageHostRateLimited.set(rateHost, Date.now() + ra); pruneHostMap(imageHostRateLimited); }
               diagPush(`  Download rate-limited (HTTP 429), wait ${Math.round(ra / 1000)}s is too long — failing fast.`);
             } else {
               diagPush('  Download rate-limited (HTTP 429), no wait time given — one 5s backoff, then failing.');
+              if (rateHost) { imageHostRateLimited.set(rateHost, Date.now() + 5000); pruneHostMap(imageHostRateLimited); }
               await wait(5000);
-              if (rateHost) imageHostRateLimited.set(rateHost, Date.now() + 5000);
             }
             fatal = lastErr;
             break;
@@ -1142,7 +1601,16 @@ async function fetchImagePixels(url, referrer) {
         // "capture-worker-fetch" forever — the old code cleared the timer
         // as soon as headers arrived, so res.blob() had no timeout at all.
         // Aborting the signal rejects the in-flight blob() read.
-        const blob = await res.blob();
+        // Bounded body read: content-length can lie or be absent
+        // (chunked); the cap is enforced while streaming.
+        let blob;
+        try {
+          const bytes = await readResponseBytesCapped(res, CAPTURE_MAX_BYTES);
+          blob = new Blob([bytes], { type: ctype || 'application/octet-stream' });
+        } catch (e) {
+          if (outerSignal && outerSignal.aborted) throw Object.assign(new Error('cancelled'), { cancelled: true });
+          lastErr = e; fatal = e; break;
+        }
         if (!blob.size) {
           // 2.4.22 (SW-A-6): same as above — an empty body on this variant
           // must not forfeit the with-Referer attempt.
@@ -1155,8 +1623,11 @@ async function fetchImagePixels(url, referrer) {
           fatal = Object.assign(new Error(`truncated response body (expected ${expectedLen} got ${blob.size})`), { status: res.status });
           break;
         }
-        return { ...bitmapToRGBA(await createImageBitmap(blob)), bytes: blob.size };
+        return { ...(await decodeImageBlobBounded(blob)), bytes: blob.size };
       } catch (e) {
+        if ((e && e.cancelled) || (outerSignal && outerSignal.aborted)) {
+          throw Object.assign(new Error('cancelled'), { cancelled: true });
+        }
         if (e && e.name === 'AbortError') {
           // Timeout of try 1 must NOT forfeit try 2 (a stalled
           // no-Referer request must not lose the with-Referer attempt):
@@ -1190,6 +1661,7 @@ async function fetchImagePixels(url, referrer) {
         break;
       } finally {
         clearTimeout(timer);
+        if (outerSignal) { try { outerSignal.removeEventListener('abort', onOuterAbort); } catch {} }
       }
     }
     if (fatal) throw fatal;
@@ -1223,13 +1695,18 @@ const MAX_IMAGES_PER_PAGE = 50;
 async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
   const manualSrc = opts.srcUrl || null;
   const manualUid = opts.uid || null;
-  const minSize = settings.minImageSize || 460;
+  const minSize = settings.minImageSize ?? 460; // a deliberate 0 means no minimum, not the default
   if (manualSrc) {
     let info = null;
+    let findFailed = false;
     try { info = (await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/find-image-by-src', srcUrl: manualSrc, uid: manualUid }), MSG_TIMEOUT_MS, 'find-image-by-src'))?.image || null; }
-    catch { info = null; }
+    catch { info = null; findFailed = true; }
     if (!info || !info.src) {
-      throw new Error('could not find that image on the page anymore — it may have been removed or the page reloaded');
+      // A dead/timed-out content script is not "image removed" — name
+      // it, like the inventory path does (SW-A L6).
+      throw new Error(findFailed
+        ? 'could not read the page\'s pictures — the content script did not answer (it may have timed out or the page reloaded)'
+        : 'could not find that image on the page anymore — it may have been removed or the page reloaded');
     }
     // 2.4.47: log how the picture was matched. "by URL" on a menu tap
     // means the pressed picture's uid never reached the page (or its
@@ -1281,7 +1758,18 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
   // collectPageImages returns the on-screen w/h. A big file shown small does
   // not run. This is the only size gate: the capture tiers do not re-check
   // the file size, so a picture that displays big runs even if its file is small.
-  const eligible = list.filter(im => Math.max(im.w || 0, im.h || 0) >= minSize);
+  // Dedupe the inventory itself (same uid, or same src with no uid):
+  // a duplicated listing used to translate/render/count the same
+  // picture twice. Genuinely repeated pictures carry distinct uids
+  // (content inventory), so they still both list.
+  const seenInv = new Set();
+  const dedupedList = list.filter(im => {
+    const key = im.uid ? 'uid:' + im.uid : 'src:' + (im.src || '');
+    if (seenInv.has(key)) return false;
+    seenInv.add(key);
+    return true;
+  });
+  const eligible = dedupedList.filter(im => Math.max(im.w || 0, im.h || 0) >= minSize);
   const skipped = [];
   // Per-picture skip detail (not just the aggregate count): the run-end
   // accounting lists EVERY picture not translated, with its size, host and
@@ -1289,10 +1777,10 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
   // that failed capture. Written at the end of the run, so it can never be
   // pushed out of the log buffer.
   const skippedDetail = [];
-  for (const im of list) {
+  for (const im of dedupedList) {
     if (Math.max(im.w || 0, im.h || 0) < minSize) skippedDetail.push({ w: im.w || 0, h: im.h || 0, src: im.src || '', reason: `below min size ${minSize}px` });
   }
-  if (list.length - eligible.length) skipped.push(`${list.length - eligible.length} below the minimum image size of ${minSize}px (change it in Settings)`);
+  if (dedupedList.length - eligible.length) skipped.push(`${dedupedList.length - eligible.length} below the minimum image size of ${minSize}px (change it in Settings)`);
   const picked = eligible.slice(0, MAX_IMAGES_PER_PAGE);
   for (const im of eligible.slice(MAX_IMAGES_PER_PAGE)) skippedDetail.push({ w: im.w || 0, h: im.h || 0, src: im.src || '', reason: `over ${MAX_IMAGES_PER_PAGE}-image per-run cap` });
   if (eligible.length - picked.length) skipped.push(`${eligible.length - picked.length} over the ${MAX_IMAGES_PER_PAGE}-image per-run cap`);
@@ -1349,6 +1837,7 @@ const pageFetchFailStreak = new Map(); // hostname -> { status, n }
 // skip; a decode/empty-body/wrong-type failure after bytes arrived never
 // marks the host dead. Logs the reason either way.
 function markPageFetchDead(host, errText) {
+  pruneHostMap(pageFetchDead); pruneHostMap(pageFetchDeadShort); pruneHostMap(pageFetchFailStreak);
   const text = String(errText || '');
   const m = /HTTP (\d{3})/.exec(text);
   const status = m ? Number(m[1]) : 0;
@@ -1405,21 +1894,65 @@ function decodedSizeMismatch(w, h, info) {
   const decMax = Math.max(w, h);
   if (expMax < 120 || decMax === 0) return null;
   const areaRatio = (w * h) / (ew * eh);
-  if (decMax <= 2 || (decMax < expMax * 0.1 && areaRatio < 0.001)) {
+  // Aspect (SW-A M12): a same-max-dimension banner (1280x200 for a
+  // 1280x1655 picture) passed the old test and rendered stretched
+  // over the real picture. Downscaling preserves aspect (rounding
+  // aside), so a >25% aspect change is a different picture. Only
+  // with natural dims: displayed w/h can be CSS-cropped, and their
+  // aspect legitimately differs from the decoded file's.
+  let aspectBad = false;
+  if (info && info.nw && info.nh) {
+    const expAspect = ew / eh, decAspect = w / h;
+    const factor = Math.max(expAspect / decAspect, decAspect / expAspect);
+    aspectBad = factor > 1.25;
+  }
+  // Both dimensions far smaller (a 300x250 placeholder for a
+  // 1280x1655 picture): a legit resized variant keeps at least a
+  // quarter of each dimension; below that in BOTH, it is not the
+  // picture the page shows at readable size.
+  const expMin = Math.min(ew, eh), decMin = Math.min(w, h);
+  const tinyBoth = decMax < expMax * 0.25 && decMin < expMin * 0.25;
+  if (decMax <= 2 || (decMax < expMax * 0.1 && areaRatio < 0.001) || aspectBad || tinyBoth) {
     return `server returned a different image than the page shows (decoded ${w}x${h}, page shows ${ew}x${eh})`;
   }
   return null;
 }
 
+// Race a promise against a run's abort signal. The abort listener
+// is removed when the race settles (re-audit L1): capture tiers
+// race per picture, and a listener left behind per tier
+// accumulated ~100 on the run signal over a 50-picture run.
+function raceRunCancel(promise, signal) {
+  if (!signal) return promise;
+  let onAbort = null;
+  const cancelP = new Promise((_, rej) => {
+    onAbort = () => rej(Object.assign(new Error('cancelled'), { cancelled: true }));
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+  });
+  return Promise.race([promise, cancelP]).finally(() => {
+    if (onAbort) { try { signal.removeEventListener('abort', onAbort); } catch {} }
+  });
+}
+
 async function loadPipelineImagePixels(tabId, info, settings, tabUrl, opts = {}) {
   const failures = [];
   const attempts = [];
+  // Cancellation (SW-A M9): check between tiers and stop WAITING on
+  // a tier the moment the run is cancelled (the content message
+  // itself cannot be aborted, but the run must not sit in it).
+  const runSignal = opts.runId ? runs.get(opts.runId)?.abortController?.signal : null;
+  const throwIfRunCancelled = () => {
+    if (opts.runId && isCancelled(opts.runId)) throw Object.assign(new Error('cancelled'), { cancelled: true });
+  };
+  const raceCancel = (promise) => raceRunCancel(promise, runSignal);
+  throwIfRunCancelled();
   const capStart = performance.now();
   const capExceeded = () => (performance.now() - capStart) >= LOAD_IMAGE_OVERALL_CAP_MS;
   // Name the tier that consumed the budget, for the log.
   const capFailure = () => {
     const worst = attempts.reduce((a, b) => ((b.ms || 0) > (a.ms || 0) ? b : a), { tier: 'page-canvas', ms: 0 });
-    return `overall 120s capture budget exhausted (consumed mostly by ${worst.tier}, ${worst.ms}ms)`;
+    return `overall ${Math.round(LOAD_IMAGE_OVERALL_CAP_MS / 1000)}s capture budget exhausted (consumed mostly by ${worst.tier}, ${worst.ms}ms)`;
   };
   if (!info.translated) {
     const a0 = performance.now();
@@ -1432,7 +1965,7 @@ async function loadPipelineImagePixels(tabId, info, settings, tabUrl, opts = {})
       // reply with pixels; sendMessage is the only channel and it can hang
       // without settling, so a race is the only guard — there is no
       // canvas-ready event.
-      const p = await Promise.race([
+      const p = await raceCancel(Promise.race([
         chrome.tabs.sendMessage(tabId,
           // srcUrl rides along with the uid so the page can verify the
           // element still shows THIS picture before reading its pixels:
@@ -1441,7 +1974,7 @@ async function loadPipelineImagePixels(tabId, info, settings, tabUrl, opts = {})
           // capture the wrong picture under this picture's name.
           info.uid ? { type: 'ct/get-image-pixels-by-uid', uid: info.uid, srcUrl: info.src } : { type: 'ct/get-image-pixels', srcUrl: info.src }),
         new Promise((_, rej) => setTimeout(() => rej(new Error('page canvas timed out after ' + CAPTURE_CANVAS_TIMEOUT_MS + 'ms')), CAPTURE_CANVAS_TIMEOUT_MS)),
-      ]);
+      ]));
       if (p && p.ok && typeof p.dataUrl === 'string') {
         // Identity check on the reply: when the page reports which
         // picture it actually read (src / original marker), it must be
@@ -1463,7 +1996,7 @@ async function loadPipelineImagePixels(tabId, info, settings, tabUrl, opts = {})
             diagPush('  ' + mismatch + ' (page canvas).');
           // A blank (all-black) capture fed to the detector yields 2 bogus
           // full-page boxes, so validate the pixels before accepting them.
-          } else if (meanBrightness(rgba) >= 0.004) {
+          } else if (!isBlankCapture(rgba)) {
             attempts.push({ tier: 'page-canvas', ms: Math.round(performance.now() - a0), ok: true });
             return { rgba, w, h, mode: 'replace', tier: 'page-canvas', attempts };
           } else {
@@ -1473,7 +2006,10 @@ async function loadPipelineImagePixels(tabId, info, settings, tabUrl, opts = {})
       } else {
         failures.push('page canvas: ' + String((p && p.error) || 'no pixels').slice(0, 100));
       }
-    } catch (e) { failures.push('page canvas: ' + String((e && e.message) || e).slice(0, 100)); }
+    } catch (e) {
+      if (e && e.cancelled) throw e;
+      failures.push('page canvas: ' + String((e && e.message) || e).slice(0, 100));
+    }
     attempts.push({ tier: 'page-canvas', ms: Math.round(performance.now() - a0), ok: false, error: failures[failures.length - 1] });
   } else {
     failures.push('page canvas skipped (already showing the translated render)');
@@ -1484,8 +2020,11 @@ async function loadPipelineImagePixels(tabId, info, settings, tabUrl, opts = {})
   // after ~800ms. Go straight to worker-fetch instead.
   let fetchHost = '';
   try { fetchHost = new URL(info.src).hostname.toLowerCase(); } catch {}
+  throwIfRunCancelled();
   const deadSince = fetchHost ? pageFetchDead.get(fetchHost) : 0;
   const deadShortSince = fetchHost ? pageFetchDeadShort.get(fetchHost) : 0;
+  if (fetchHost && deadSince && (Date.now() - deadSince) >= PAGE_FETCH_DEAD_MS) pageFetchDead.delete(fetchHost);
+  if (fetchHost && deadShortSince && (Date.now() - deadShortSince) >= PAGE_FETCH_DEAD_SHORT_MS) pageFetchDeadShort.delete(fetchHost);
   const skipPageFetch = !!(deadSince && (Date.now() - deadSince) < PAGE_FETCH_DEAD_MS) ||
     !!(deadShortSince && (Date.now() - deadShortSince) < PAGE_FETCH_DEAD_SHORT_MS);
   if (capExceeded()) {
@@ -1503,10 +2042,10 @@ async function loadPipelineImagePixels(tabId, info, settings, tabUrl, opts = {})
     // data URL; the page fetch is the only way to get the page's real
     // referrer/cookies, and sendMessage can hang without settling, so a
     // race is the only guard.
-    const f = await Promise.race([
+    const f = await raceCancel(Promise.race([
       chrome.tabs.sendMessage(tabId, { type: 'ct/fetch-image-bytes', srcUrl: info.src }),
       new Promise((_, rej) => setTimeout(() => rej(new Error('page download timed out after ' + (CAPTURE_FETCH_TIMEOUT_MS / 1000) + 's')), CAPTURE_FETCH_TIMEOUT_MS)),
-    ]);
+    ]));
     if (f && f.ok && typeof f.dataUrl === 'string' && f.dataUrl.startsWith('data:')) {
       const { rgba, w, h } = await dataUrlToRGBA(f.dataUrl);
       const mismatch = decodedSizeMismatch(w, h, info);
@@ -1523,7 +2062,10 @@ async function loadPipelineImagePixels(tabId, info, settings, tabUrl, opts = {})
     } else {
       failures.push('page download: ' + String((f && f.error) || 'no bytes').slice(0, 100));
     }
-  } catch (e) { failures.push('page download: ' + String((e && e.message) || e).slice(0, 100)); }
+  } catch (e) {
+    if (e && e.cancelled) throw e;
+    failures.push('page download: ' + String((e && e.message) || e).slice(0, 100));
+  }
   attempts.push({ tier: 'page-fetch', ms: Math.round(performance.now() - b0), ok: false, error: failures[failures.length - 1] });
   // Remember the failure so the next capture from this host skips it —
   // but only for the failures that justify a skip (see markPageFetchDead):
@@ -1531,6 +2073,7 @@ async function loadPipelineImagePixels(tabId, info, settings, tabUrl, opts = {})
   // a transient 429/5xx/timeout. Never a decode/empty-body failure.
   if (fetchHost) markPageFetchDead(fetchHost, failures[failures.length - 1]);
   }
+  throwIfRunCancelled();
   const c0 = performance.now();
   if (opts.runId) persistDiagStage(opts.runId, 'capture-worker-fetch');
   if (capExceeded()) {
@@ -1538,7 +2081,7 @@ async function loadPipelineImagePixels(tabId, info, settings, tabUrl, opts = {})
     attempts.push({ tier: 'worker-fetch', ms: 0, ok: false, error: 'download skipped (overall capture budget exhausted)' });
   } else {
   try {
-    const { rgba, w, h, bytes } = await fetchImagePixels(info.src, tabUrl);
+    const { rgba, w, h, bytes } = await fetchImagePixels(info.src, tabUrl, { signal: runSignal, budgetMs: LOAD_IMAGE_OVERALL_CAP_MS, deadline: Date.now() + Math.max(0, LOAD_IMAGE_OVERALL_CAP_MS - (performance.now() - capStart)) });
     const mismatch = decodedSizeMismatch(w, h, info);
     if (mismatch) {
       failures.push('download: ' + mismatch);
@@ -1547,7 +2090,10 @@ async function loadPipelineImagePixels(tabId, info, settings, tabUrl, opts = {})
       attempts.push({ tier: 'worker-fetch', ms: Math.round(performance.now() - c0), ok: true, bytes });
       return { rgba, w, h, mode: 'replace', tier: 'worker-fetch', attempts };
     }
-  } catch (e) { failures.push('download: ' + String((e && e.message) || e).slice(0, 120)); }
+  } catch (e) {
+    if (e && e.cancelled) throw e;
+    failures.push('download: ' + String((e && e.message) || e).slice(0, 120));
+  }
   attempts.push({ tier: 'worker-fetch', ms: Math.round(performance.now() - c0), ok: false, error: failures[failures.length - 1] });
   }
   let imgHost = '';
@@ -1576,12 +2122,20 @@ async function loadPipelineImagePixels(tabId, info, settings, tabUrl, opts = {})
   // (keystamp=...), so on revisit that saved link is dead — the fix is a
   // page reload for a fresh link, not another access grant.
   const staleOriginal = !!info.translated;
-  const grantable = !serverRefused && !notFound && !rateLimited && !permanent4xx && !corsFailure && !offlineFailure && !serverError && !timedOut && !!imgHost && !staleOriginal;
+  // Decode/wrong-type/empty/size failures are not permission
+  // problems either (SW-A L5): the bytes arrived, so a grant errand
+  // for an already-granted host is a dead end.
+  const notPermission = /server returned |empty response body|different image than the page shows|blank pixels|too big|decode|not an image/i.test(failText);
+  const grantable = !serverRefused && !notFound && !rateLimited && !permanent4xx && !corsFailure && !offlineFailure && !serverError && !timedOut && !notPermission && !!imgHost && !staleOriginal;
   // For auto-translate 403s (not manual sends — those trigger the automatic
   // background-tab fallback), lead with the bypass: right-click the picture
   // and use "Send to Comic Translate 4 Free". Localized via i18n (the menu
   // label itself is localized), with a blank line after the tip.
-  const bypassTip = (serverRefused && !opts.srcUrl)
+  // No right-click on phone browsers (Vivaldi/Firefox Android): the
+  // tip names a gesture that does not exist there; the pill is the
+  // path and the explanation below still applies.
+  const isPhoneBrowser = /Android|iPhone|iPad/i.test((typeof navigator !== 'undefined' && navigator.userAgent) || '');
+  const bypassTip = (serverRefused && !opts.srcUrl && !isPhoneBrowser)
     ? (chrome.i18n.getMessage('err_bypass_tip',
         [chrome.i18n.getMessage('ctx_send_image') || 'Send to Comic Translate 4 Free'])
         || 'Tip: right-click the picture and choose "Send to Comic Translate 4 Free" to bypass this block.')
@@ -1629,7 +2183,14 @@ async function loadPipelineImagePixels(tabId, info, settings, tabUrl, opts = {})
 }
 
 // ---------------------------------------------------------------- pixel helpers
+// Pixel helpers clamp to the source/destination bounds derived from
+// the buffer length (SW-A L7): an unclamped box read the next row's
+// pixels as its own (or threw), and an unclamped paste wrapped into
+// the next row / wrote past the end. In-bounds calls are unchanged.
 function cropRGBA(src, sw, x1, y1, x2, y2) {
+  const sh = sw > 0 ? Math.floor(src.length / (sw * 4)) : 0;
+  x1 = Math.max(0, Math.min(sw, x1)); x2 = Math.max(x1, Math.min(sw, x2));
+  y1 = Math.max(0, Math.min(sh, y1)); y2 = Math.max(y1, Math.min(sh, y2));
   const w = x2 - x1, h = y2 - y1;
   const out = new Uint8ClampedArray(w * h * 4);
   for (let y = 0; y < h; y++) {
@@ -1639,6 +2200,9 @@ function cropRGBA(src, sw, x1, y1, x2, y2) {
 }
 
 function cropMask1(src, sw, x1, y1, x2, y2) {
+  const sh = sw > 0 ? Math.floor(src.length / sw) : 0;
+  x1 = Math.max(0, Math.min(sw, x1)); x2 = Math.max(x1, Math.min(sw, x2));
+  y1 = Math.max(0, Math.min(sh, y1)); y2 = Math.max(y1, Math.min(sh, y2));
   const w = x2 - x1, h = y2 - y1;
   const out = new Uint8Array(w * h);
   for (let y = 0; y < h; y++) out.set(src.subarray((y1 + y) * sw + x1, (y1 + y) * sw + x2), y * w);
@@ -1646,9 +2210,14 @@ function cropMask1(src, sw, x1, y1, x2, y2) {
 }
 
 function pasteRGBA(dst, dw, src, x, y) {
-  const w = src.w, h = src.h;
+  const dh = dw > 0 ? Math.floor(dst.length / (dw * 4)) : 0;
+  const sx = Math.max(0, -x), sy = Math.max(0, -y);
+  const w = Math.min(src.w - sx, dw - Math.max(0, x));
+  const h = Math.min(src.h - sy, dh - Math.max(0, y));
+  if (w <= 0 || h <= 0) return;
   for (let r = 0; r < h; r++) {
-    dst.set(src.data.subarray(r * w * 4, (r + 1) * w * 4), ((y + r) * dw + x) * 4);
+    dst.set(src.data.subarray(((sy + r) * src.w + sx) * 4, ((sy + r) * src.w + sx + w) * 4),
+      ((Math.max(0, y) + r) * dw + Math.max(0, x)) * 4);
   }
 }
 
@@ -1656,11 +2225,14 @@ function pasteRGBA(dst, dw, src, x, y) {
 // Used for inpaint compositing to avoid LaMa's slight alterations to
 // unmasked areas (which cause visible blur when the whole patch is pasted).
 function pasteMaskedRGBA(dst, dw, src, mask, x, y) {
+  const dh = dw > 0 ? Math.floor(dst.length / (dw * 4)) : 0;
   const w = src.w, h = src.h;
   for (let r = 0; r < h; r++) {
+    if (y + r < 0 || y + r >= dh) continue;
     const dstRow = (y + r) * dw;
     const srcRow = r * w;
     for (let c = 0; c < w; c++) {
+      if (x + c < 0 || x + c >= dw) continue;
       if (mask.data[srcRow + c]) {
         const di = (dstRow + x + c) * 4, si = (srcRow + c) * 4;
         dst[di] = src.data[si];
@@ -1678,11 +2250,15 @@ function cssColor(r, g, b) {
 
 // Foreground (text) color: mean color of the minority-polarity pixels in the box.
 function extractFgColor(rgba, w, xyxy) {
-  const [x1, y1, x2, y2] = xyxy.map(v => Math.max(0, Math.round(v)));
+  const imgH = w > 0 ? Math.floor(rgba.length / (w * 4)) : 0;
+  const [rx1, ry1, rx2, ry2] = xyxy.map(v => Math.round(v));
+  const x1 = Math.max(0, rx1), y1 = Math.max(0, ry1);
+  const x2 = Math.min(w, rx2), y2 = Math.min(imgH, ry2);
   let dark = 0, light = 0, dr = 0, dg = 0, db = 0, lr = 0, lg = 0, lb = 0;
   for (let y = y1; y < y2; y += 2) {
     for (let x = x1; x < x2; x += 2) {
       const o = (y * w + x) * 4;
+      if (!Number.isFinite(rgba[o])) continue;
       const lum = 0.299 * rgba[o] + 0.587 * rgba[o + 1] + 0.114 * rgba[o + 2];
       if (lum < 128) { dark++; dr += rgba[o]; dg += rgba[o + 1]; db += rgba[o + 2]; }
       else { light++; lr += rgba[o]; lg += rgba[o + 1]; lb += rgba[o + 2]; }
@@ -1761,13 +2337,33 @@ function buildBlocks(detections, w, h, rgba, settings) {
   // no text in a promoted bubble (false-positive outline), the block
   // is skipped downstream by the empty-text guard.
   let promotedCount = 0;
+  const promotedBoxes = [];
+  const boxArea = (b) => Math.max(0, b[2] - b[0]) * Math.max(0, b[3] - b[1]);
+  const overlapArea = (a, b) => {
+    const iw = Math.min(a[2], b[2]) - Math.max(a[0], b[0]);
+    const ih = Math.min(a[3], b[3]) - Math.max(a[1], b[1]);
+    return iw > 0 && ih > 0 ? iw * ih : 0;
+  };
   for (const bb of bubbles) {
+    // Coverage by overlap, not center-in-box (SW-A M13): a text box
+    // covering most of the bubble whose center lands just outside
+    // (tall box over a small bubble) used to promote the bubble too
+    // — the same words OCR'd/translated/rendered twice. A block
+    // covering at least half the bubble's area is its text.
     const covered = blocks.some(b => {
       const [x1, y1, x2, y2] = b.xyxy;
       const cx = (x1 + x2) / 2, cy = (y1 + y2) / 2;
-      return cx >= bb[0] && cx <= bb[2] && cy >= bb[1] && cy <= bb[3];
+      if (cx >= bb[0] && cx <= bb[2] && cy >= bb[1] && cy <= bb[3]) return true;
+      const bubbleArea = boxArea(bb);
+      return bubbleArea > 0 && overlapArea(b.xyxy, bb) >= bubbleArea / 2;
     });
     if (covered) continue;
+    // Duplicate/overlapping bubble detections promote once: same
+    // 0.3 IoU threshold mergeOverlappingBoxes uses for text boxes,
+    // or half of the smaller bubble overlapped.
+    const dup = promotedBoxes.some(pb => boxIoU(bb, pb) > 0.3 ||
+      overlapArea(bb, pb) >= Math.min(boxArea(bb), boxArea(pb)) / 2);
+    if (dup) continue;
     const tight = tightenBubbleToText(rgba, w, h, bb);
     const b = makeTextBlock({ xyxy: clampBox(tight || bb, w, h) });
     b.text_class = 'text_bubble';
@@ -1776,6 +2372,7 @@ function buildBlocks(detections, w, h, rgba, settings) {
     b.source_lang = settings.sourceLang;
     b.target_lang = settings.targetLang;
     blocks.push(b);
+    promotedBoxes.push(bb);
     promotedCount++;
   }
   const out = sortBlocks(blocks, true);
@@ -1827,8 +2424,14 @@ async function rgbaToDataURL(rgba, w, h, maxDim = 420) {
   }
   const src = makeCanvas(gw, gh);
   src.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(grasp), gw, gh), 0, 0);
-  const c = makeCanvas(dw, dh);
-  c.getContext('2d').drawImage(src, 0, 0, dw, dh);
+  // Never upscale back past the capped buffer (SW-A M14): the output
+  // canvas at original dims was exactly the over-limit canvas the
+  // guard exists to avoid (413x15402 strip). Render scales the image
+  // to the element; block coords travel separately in w/h space.
+  const outScale = Math.min(1, gw / dw, gh / dh);
+  const ow = Math.max(1, Math.round(dw * outScale)), oh = Math.max(1, Math.round(dh * outScale));
+  const c = makeCanvas(ow, oh);
+  c.getContext('2d').drawImage(src, 0, 0, ow, oh);
   const blob = await canvasToBlob(c, WEBP_TYPE, WEBP_QUALITY);
   const buf = await blob.arrayBuffer();
   let bin = '';
@@ -1848,22 +2451,31 @@ function maskToRGBA(mask, w, h) {
   return out;
 }
 
+const emitDebugDeadRuns = new Set();
 async function emitDebug(runId, tabId, settings, stage, payload) {
   if (!settings.debugMode) return;
+  // Dead-tab memory (SW-A M15): with a dead/hung content script every
+  // stage of every picture used to pay the full 5s race, silently.
+  // A rejection (no receiver) marks the run dead for debug sends and
+  // logs once; later stages skip instantly. A mere timeout does not
+  // mark dead (the panel may just be slow), but the race is short —
+  // debug display must not stall the pipeline it observes. 500ms is
+  // the capture-canvas race magnitude: a live panel answers in ms.
+  if (emitDebugDeadRuns.has(runId)) return;
+  let timedOut = false;
   try {
-    // Race against a timeout: on some browsers tabs.sendMessage can hang
-    // (neither resolve nor reject), which would stall the pipeline — the
-    // mask branch must resolve so inpaint can start.
-    // 5s is the MSG_TIMEOUT_MS value, inlined here instead of using
-    // withTimeout (same hang, same guard, older code). No event exists —
-    // the reply is the only signal the panel got the stage.
     await Promise.race([
       chrome.tabs.sendMessage(tabId, {
         type: MSG.DEBUG_STAGE, runId, stage, payload, debug: true,
       }),
-      new Promise((_, rej) => setTimeout(() => rej(new Error('emitDebug timeout')), 5000)),
+      new Promise((_, rej) => setTimeout(() => { timedOut = true; rej(new Error('emitDebug timeout')); }, 500)),
     ]);
-  } catch { /* content script not there yet or send hung */ }
+  } catch (e) {
+    if (!timedOut) {
+      emitDebugDeadRuns.add(runId);
+      diagPush('Debug panel unreachable for this run (' + String((e && e.message) || e).slice(0, 80) + '); skipping further debug stages.');
+    }
+  }
 }
 
 // DIAGNOSTIC (temporary): send the panel log WITHOUT the debugMode
@@ -1943,7 +2555,13 @@ async function persistRunRecord(runId, tabId, stage, extra) {
       };
       await chrome.storage.local.set({ [ACTIVE_RUNS_KEY]: all });
       persistedStageByRun.set(runId, stage);
-    } catch {}
+    } catch (e) {
+      // Log it, and mark the stage attempted: leaving the map unset
+      // made setProgress re-queue the same failing write on every
+      // progress tick. The next stage change retries naturally.
+      persistedStageByRun.set(runId, stage);
+      diagPush('Run record write failed (' + stage + '): ' + String((e && e.message) || e).slice(0, 80));
+    }
   });
 }
 async function clearRunRecord(runId) {
@@ -1954,8 +2572,11 @@ async function clearRunRecord(runId) {
         delete all[runId];
         await chrome.storage.local.set({ [ACTIVE_RUNS_KEY]: all });
       }
+    } catch (e) {
+      diagPush('Run record clear failed: ' + String((e && e.message) || e).slice(0, 80));
+    } finally {
       persistedStageByRun.delete(runId);
-    } catch {}
+    }
   });
 }
 
@@ -2060,8 +2681,16 @@ if (typeof chrome !== 'undefined' && chrome.alarms && chrome.alarms.onAlarm) {
       return;
     }
     if (!alarm.name.startsWith('ct-keepalive:')) return;
-    // No-op: the dispatch itself is the activity signal. Never touch
-    // runs, ML, or recovery here.
+    // The dispatch itself is the activity signal. But an alarm whose
+    // run no longer exists (worker died mid-pre-translate, record
+    // wiped by a version change) must clear itself — nobody else
+    // ever did, so it woke the worker every minute forever (SW-A
+    // M4). A live run's entry exists before its alarm is created, so
+    // this can never clear a just-started run's alarm.
+    const keepAliveRunId = alarm.name.slice('ct-keepalive:'.length);
+    if (!runs.has(keepAliveRunId)) {
+      try { const p = chrome.alarms.clear(alarm.name); if (p && p.catch) p.catch(() => {}); } catch {}
+    }
   });
 }
 
@@ -2072,8 +2701,28 @@ if (typeof chrome !== 'undefined' && chrome.alarms && chrome.alarms.onAlarm) {
 let diagProgressFails = 0;
 let diagProgressLastOk = 0;
 let lastProgressFailRunId = null;
+// currentRun ownership (SW-A M6): only the newest live foreground
+// run may own the popup status. A cancelled/superseded/zombie run's
+// late tick, or a pre-translate job's progress, used to overwrite it
+// unconditionally — popup showed the wrong stage/error, and an old
+// run's grantHosts could be offered on a different site. Targeted
+// pill sends below still go out (the tab's latestRunId gates them);
+// only the shared currentRun is guarded.
+function canOwnCurrentRun(runId) {
+  const entry = runs.get(runId);
+  if (!entry || entry.tabId === null || entry.tabId === undefined) return false;
+  if (currentRun && currentRun.runId === runId) return true;
+  if (entry.cancelled) return false;
+  if (!currentRun) return true;
+  const owner = runs.get(currentRun.runId);
+  if (!owner || owner.cancelled || isRunStale(owner)) return true;
+  return (entry.seq || 0) >= currentRunSeq;
+}
 function setProgress(runId, stage, progress, extra = {}) {
-  currentRun = { runId, stage, progress };
+  if (canOwnCurrentRun(runId)) {
+    currentRun = { runId, stage, progress };
+    currentRunSeq = runs.get(runId)?.seq || currentRunSeq;
+  }
   // 2.4.31: every progress report is proof the run is alive — stamp
   // it so the staleness bound (isRunStale) can tell a wedged run from
   // a live one.
@@ -2119,9 +2768,12 @@ function broadcastError(runId, error, grant) {
   // run needs, not just the first one, or the user has to grant again for
   // the next host. grant.hosts is the full list; grant.host is the first
   // (kept for the single-host fallback and the label).
-  currentRun = { runId, stage: 'error', progress: 0, error,
-    ...(grant && grant.host ? { grantHost: grant.host, grantLabel: grant.label || grant.host } : {}),
-    ...(grant && Array.isArray(grant.hosts) && grant.hosts.length ? { grantHosts: grant.hosts } : {}) };
+  if (canOwnCurrentRun(runId)) {
+    currentRun = { runId, stage: 'error', progress: 0, error,
+      ...(grant && grant.host ? { grantHost: grant.host, grantLabel: grant.label || grant.host } : {}),
+      ...(grant && Array.isArray(grant.hosts) && grant.hosts.length ? { grantHosts: grant.hosts } : {}) };
+    currentRunSeq = runs.get(runId)?.seq || currentRunSeq;
+  }
   const payload = { type: MSG.RUN_PROGRESS, runId, stage: 'error', error };
   if (grant && grant.host) { payload.grantHost = grant.host; payload.grantLabel = grant.label || grant.host; }
   if (grant && Array.isArray(grant.hosts) && grant.hosts.length) payload.grantHosts = grant.hosts;
@@ -2160,6 +2812,12 @@ async function isIncognitoTab(tabId) {
 // over another and overwrote its original marker. The no-uid/no-src
 // auto path replaces the detected main image.
 async function sendRender(tabId, runId, mode, imageDataUrl, w, h, blocks, timings, debug, extra = {}) {
+  // Final paint gate (re-audit M1): a cancelled run — including a
+  // swept wedged run whose entry is gone but whose tombstone
+  // remains — never paints, whatever path revived it. Callers
+  // checkCancelled before rendering, but an await between that
+  // check and this send is exactly where a sweep lands.
+  checkCancelled(runId);
   // DIAGNOSTIC (temporary): delivery is the decisive step — log the
   // attempt, any send failure, and the reply, so the log shows whether
   // the run finished inpaint and failed only at delivery.
@@ -2254,7 +2912,7 @@ async function renderFromTier1(tabId, runId, tier1Entry, tier1Key, settings, tim
   };
   let translated;
   try {
-    translated = await translateBlocks(blocks, effSettings, failoverNotice, translateController.signal, 30000, () => runs.get(runId)?.cancelled === true);
+    translated = await translateBlocks(blocks, effSettings, failoverNotice, translateController.signal, 30000, () => isCancelled(runId));
   } finally {
     clearTimeout(tier1TimeoutId);
   }
@@ -2281,7 +2939,7 @@ async function renderFromTier1(tabId, runId, tier1Entry, tier1Key, settings, tim
       }
     }
   } catch (e) {
-    console.warn('[ct] tier-2 cache write failed:', String((e && e.message) || e).slice(0, 120));
+    diagPush('Tier-2 cache write failed: ' + String((e && e.message) || e).slice(0, 120));
   }
   // Render with the translated blocks.
   const entry = { ...tier1Entry, blocks };
@@ -2295,14 +2953,13 @@ async function renderFromPageCache(tabId, runId, entry, settings, timings, srcUr
   // for the loop to use on the final 'done'.
   const progress = opts.onProgress || ((stage, frac, extra) => setProgress(runId, stage, frac, extra || {}));
   progress('render', 0.96);
-  const t0 = performance.now();
   // 2.4.35 (T1-17): heartbeat — the render round-trip is bounded at 30s
   // (DATA_TIMEOUT_MS) per send, but a dead content script that never
   // replies, retried across cache-hit pictures, can keep a run silent
   // long enough to look wedged. Re-stamp the render tick while waiting.
   await withLivenessBeat(() => progress('render', 0.96), () => sendRender(tabId, runId, entry.mode || 'replace',
     entry.imageDataUrl, entry.width, entry.height, entry.blocks,
-    { ...timings, cacheHit: Math.round(performance.now() - t0) },
+    timings,
     settings.debugMode, { srcUrl, uid: opts.uid }));
   // Label the pill so a cache serve never looks like a fresh translate:
   // full hits say "from cache"; Tier-1-after-translate says which backend
@@ -2442,6 +3099,12 @@ const MODEL_NETWORK_BACKOFF_MS = 30000;
 function isPermanentModelDownloadError(text) {
   if (typeof text !== 'string') return false;
   if (text.includes('model file not found on Hugging Face')) return true;
+  // Storage full / user deleted the model mid-download (2026-12-14
+  // Tier 2): retrying writes into the same full disk or resurrects a
+  // model the user just deleted. Permanent until the user acts; the
+  // give-up expires and a manual download clears it.
+  if (text.includes('storage quota exceeded')) return true;
+  if (text.includes('deleted during download')) return true;
   return /SHA-256 mismatch.*twice/.test(text);
 }
 // Transient server-side failures: 429 (rate-limited) or 5xx. The
@@ -2526,6 +3189,13 @@ function modelRestartDecision(fileId, counts, gaveUp) {
   counts.set(fileId, n);
   return 'restart';
 }
+// A counted 'restart' decision whose trigger then no-ops (attempt
+// already live / mark present) must not burn the restart budget —
+// no restart actually happened (SW-B L3).
+function refundRestartCount(counts, fileId) {
+  const n = counts.get(fileId) || 0;
+  if (n <= 1) counts.delete(fileId); else counts.set(fileId, n - 1);
+}
 // What waitForModels throws when a file may not be restarted again: the
 // permanent error text when that is the cause, else the 3-restart text.
 function modelWaitGiveUpMessage(fileId, gaveUp) {
@@ -2566,6 +3236,11 @@ let modelDownloadInflightPersistedAt = 0; // last chrome.storage.local write of 
 // the newest values without an unbounded queue.
 let modelDownloadInflightPersistRunning = false;
 let modelDownloadInflightPersistDirty = false;
+// Startup restore promises (SW-B M9): a trigger/persist landing
+// before the restore read finished used to overwrite the persisted
+// marks/give-ups of a download still running from the last lifetime.
+let modelDownloadInflightRestore = null;
+let modelDownloadGaveUpRestore = null;
 // 2.4.40 M3-F3: the storage write below had no timeout. With the
 // write held forever (a pathologically wedged storage backend —
 // ordinary failures reject and are handled correctly), no later
@@ -2621,6 +3296,12 @@ async function persistModelDownloadInflight(isHeartbeat) {
   // one heartbeat interval stale, well inside the 3-min stall window.
   if (modelDownloadInflightPersistRunning) { if (!isHeartbeat) modelDownloadInflightPersistDirty = true; return; }
   modelDownloadInflightPersistRunning = true;
+  // First write of the lifetime waits for the startup restore, so it
+  // snapshots the restored marks too instead of wiping them (M9).
+  if (modelDownloadInflightRestore) {
+    try { await modelDownloadInflightRestore; } catch {}
+    modelDownloadInflightRestore = null;
+  }
   try {
     for (;;) {
       modelDownloadInflightPersistDirty = false;
@@ -2818,13 +3499,25 @@ async function restoreModelDownloadInflight() {
 // that have since completed.
 const MODEL_DL_GAVEUP_KEY = 'ctModelDlGaveUp'; // chrome.storage.local: { fileId: { reason, permanent, at } }
 const MODEL_DL_GAVEUP_TTL_MS = 24 * 60 * 60 * 1000; // a give-up is forgotten after a day
-async function persistModelDownloadGaveUp() {
-  try {
-    const rec = {};
-    for (const [id, v] of modelDownloadGaveUp) rec[id] = { reason: (v && v.reason) || '', permanent: !!(v && v.permanent), at: (v && v.at) || Date.now() };
-    if (Object.keys(rec).length) await chrome.storage.local.set({ [MODEL_DL_GAVEUP_KEY]: rec });
-    else await chrome.storage.local.remove(MODEL_DL_GAVEUP_KEY);
-  } catch { /* storage write failed — the in-memory map still guards this lifetime */ }
+let modelDownloadGaveUpPersistChain = Promise.resolve();
+function persistModelDownloadGaveUp() {
+  // Serialized with snapshot-at-write-time (SW-B M7): overlapping
+  // unserialized writes could resolve out of order and resurrect a
+  // cleared give-up (or drop a fresh one). Also waits out the
+  // startup restore before the first write (SW-B M9).
+  modelDownloadGaveUpPersistChain = modelDownloadGaveUpPersistChain.then(async () => {
+    if (modelDownloadGaveUpRestore) {
+      try { await modelDownloadGaveUpRestore; } catch {}
+      modelDownloadGaveUpRestore = null;
+    }
+    try {
+      const rec = {};
+      for (const [id, v] of modelDownloadGaveUp) rec[id] = { reason: (v && v.reason) || '', permanent: !!(v && v.permanent), at: (v && v.at) || Date.now() };
+      if (Object.keys(rec).length) await chrome.storage.local.set({ [MODEL_DL_GAVEUP_KEY]: rec });
+      else await chrome.storage.local.remove(MODEL_DL_GAVEUP_KEY);
+    } catch { /* storage write failed — the in-memory map still guards this lifetime */ }
+  });
+  return modelDownloadGaveUpPersistChain;
 }
 async function restoreModelDownloadGaveUp() {
   try {
@@ -2866,6 +3559,7 @@ function clearModelDownloadStateForGroup(groupId) {
   let gaveUpChanged = false;
   for (const f of (g && g.files) || []) {
     modelDownloadErrors.delete(f.id);
+    modelByteProgress.delete(f.id);
     modelDownloadCompleted.delete(f.id);
     modelWatchdogRestarts.delete(f.id);
     modelWatchdogProgress.delete(f.id);
@@ -2887,6 +3581,20 @@ function triggerModelDownload(fileId) {
   // The watchdog alarm lives as long as any download is outstanding, so
   // a download that dies later still gets retried (2.3.2).
   ensureModelWatchdog();
+  // Startup restore still reading (SW-B M9): the persisted mark of a
+  // download running from the last lifetime is not in memory yet, so
+  // deciding now could duplicate-start it. Defer the decision until
+  // the restore lands; non-null return keeps callers' "started"
+  // bookkeeping (the deferred call re-checks the mark itself).
+  if (modelDownloadInflightRestore) {
+    const restoreP = modelDownloadInflightRestore;
+    const deferred = restoreP.then(() => {
+      if (modelDownloadInflightRestore === restoreP) modelDownloadInflightRestore = null;
+      return triggerModelDownload(fileId);
+    });
+    deferred.catch(() => {});
+    return deferred;
+  }
   if (modelDownloadInflight.has(fileId)) return null;
   // Per-file concurrency guard at the single entry point: an attempt
   // whose host call has not settled is still downloading (or waiting
@@ -2992,7 +3700,7 @@ function triggerModelDownload(fileId) {
       const cur = modelDownloadInflight.get(fileId);
       if (f && !f.done && !f.started && (!cur || cur.attempt === attempt)) { modelDownloadInflight.delete(fileId); persistModelDownloadInflight(); }
     }).catch(() => {});
-  });
+  }).catch(() => { /* a handler throw must not surface as an unhandled rejection (SW-B L8) */ });
   return p;
 }
 
@@ -3162,7 +3870,7 @@ async function waitForModels(runId, includeDistil) {
   const restartCounts = new Map(); // fileId -> restarts this wait (fresh per run)
   const gaveUp = new Map(); // fileId -> { reason, at } (permanent / capped this wait)
   for (;;) {
-    if (runs.get(runId)?.cancelled) throw new Error('cancelled');
+    if (isCancelled(runId)) throw Object.assign(new Error('cancelled'), { cancelled: true });
     let state;
     try { state = await getModelDownloadState({ includeDistil: useDistil }); } catch (e) {
       throw new Error('could not check downloaded models: ' + String((e && e.message) || e).slice(0, 100));
@@ -3208,14 +3916,16 @@ async function waitForModels(runId, includeDistil) {
         // (waiting out a rate limit inside the call): it is alive, and
         // restarting would duplicate it. Wait for it to settle.
         if (modelDownloadAttemptLive(f.id)) continue;
+        let counted = false;
         if (modelDownloadErrors.has(f.id)) {
           const decision = modelRestartDecision(f.id, restartCounts, gaveUp);
           if (decision === 'gaveup') throw new Error(modelWaitGiveUpMessage(f.id, gaveUp));
           if (decision === 'backoff') continue;
+          counted = decision === 'restart';
         }
         diagPush('Model download not in flight, restarting: ' + f.id);
         perFileProgress.delete(f.id);
-        triggerModelDownload(f.id);
+        if (!triggerModelDownload(f.id) && counted) refundRestartCount(restartCounts, f.id);
         continue;
       }
       if (f.started) continue;
@@ -3225,12 +3935,15 @@ async function waitForModels(runId, includeDistil) {
         // A file with a recorded hard failure is a re-trigger, not a first
         // attempt: a 404 used to re-trigger every second until the 15-min
         // cap. Gate it — permanent gives up at once, 429/5xx backs off.
+        let counted = false;
         if (modelDownloadErrors.has(f.id)) {
           const decision = modelRestartDecision(f.id, restartCounts, gaveUp);
           if (decision === 'gaveup') throw new Error(modelWaitGiveUpMessage(f.id, gaveUp));
           if (decision === 'backoff') continue;
+          counted = decision === 'restart';
         }
-        triggerModelDownload(f.id); continue;
+        if (!triggerModelDownload(f.id) && counted) refundRestartCount(restartCounts, f.id);
+        continue;
       }
       // A live attempt with no bytes yet may be waiting out a 429/5xx
       // inside the call — its silence is the wait, not death. Only a
@@ -3241,7 +3954,7 @@ async function waitForModels(runId, includeDistil) {
         if (decision === 'backoff') continue;
         diagPush('Model download never started, restarting: ' + f.id);
         modelDownloadInflight.delete(f.id);
-        triggerModelDownload(f.id);
+        if (!triggerModelDownload(f.id)) refundRestartCount(restartCounts, f.id);
       }
     }
     const frac = state.totalBytes ? state.loadedBytes / state.totalBytes : 0;
@@ -3255,7 +3968,10 @@ async function waitForModels(runId, includeDistil) {
       // byte count still grows — that is progress, not a stall.
       const loaded = modelLiveLoaded(f.id, f.loaded);
       const prev = perFileProgress.get(f.id);
-      if (!prev || prev.loaded !== loaded) {
+      // Only an INCREASE past the max seen resets the stall timer
+      // (SW-B L4): a decrease (chunk recount, resume rewind) or
+      // oscillation used to reset it forever without real progress.
+      if (!prev || loaded > prev.loaded) {
         perFileProgress.set(f.id, { loaded, at: now });
       } else if (now - prev.at > MODEL_DOWNLOAD_STALL_MS) {
         stalled.push(f);
@@ -3284,7 +4000,7 @@ async function waitForModels(runId, includeDistil) {
         diagPush('Model download stalled, restarting: ' + f.id);
         modelDownloadInflight.delete(f.id);
         perFileProgress.delete(f.id);
-        triggerModelDownload(f.id);
+        if (!triggerModelDownload(f.id)) refundRestartCount(restartCounts, f.id);
       }
     }
     if (Date.now() - t0 > MODEL_DOWNLOAD_WAIT_MS) {
@@ -3349,8 +4065,14 @@ function clearModelWatchdog() {
   } catch {}
 }
 async function modelWatchdogTick() {
-  // A run's wait loop owns restarts while it is active.
-  if (runs.size > 0) return;
+  // A foreground run's wait loop owns restarts while it is active.
+  // The old runs.size check also starved on the pre-translate job
+  // (tabId null, minutes long) and on wedged/cancelled entries that
+  // never settle — nobody owned a dead download then (SW-B M2).
+  sweepStaleRuns();
+  for (const [, r] of runs) {
+    if (r.tabId !== null && r.tabId !== undefined && !r.cancelled && !isRunStale(r)) return;
+  }
   let state;
   try { state = await getModelDownloadState({ includeDistil: await includeDistilModels() }); } catch { return; }
   // 2.4.41 M3-F1(b): the done-file sweep runs BEFORE the early return
@@ -3388,13 +4110,16 @@ async function modelWatchdogTick() {
         if (modelDownloadAttemptLive(f.id)) continue; // alive, waiting out a rate limit inside the call
         // A file with a recorded hard failure is a re-trigger, not a
         // first attempt — gate it the same way as the stall branch.
+        let counted = false;
         if (modelDownloadErrors.has(f.id)) {
           if (modelDownloadGaveUp.has(f.id)) continue;
           const decision = modelRestartDecision(f.id, modelWatchdogRestarts, modelDownloadGaveUp);
           if (decision === 'gaveup') { diagPush('Model download gave up (' + f.id + '): ' + ((modelDownloadGaveUp.get(f.id) || {}).reason || 'too many restarts')); continue; }
           if (decision === 'backoff') continue;
+          counted = decision === 'restart';
         }
-        triggerModelDownload(f.id); continue;
+        if (!triggerModelDownload(f.id) && counted) refundRestartCount(modelWatchdogRestarts, f.id);
+        continue;
       }
       if (!modelDownloadAttemptLive(f.id) && Date.now() - modelDownloadLastActive(inflight) > MODEL_DOWNLOAD_STALL_MS) {
         if (modelDownloadGaveUp.has(f.id)) continue;
@@ -3403,7 +4128,7 @@ async function modelWatchdogTick() {
         if (decision === 'backoff') continue;
         diagPush('Model download never started, restarting: ' + f.id);
         modelDownloadInflight.delete(f.id);
-        triggerModelDownload(f.id);
+        if (!triggerModelDownload(f.id)) refundRestartCount(modelWatchdogRestarts, f.id);
       }
       continue;
     }
@@ -3413,20 +4138,23 @@ async function modelWatchdogTick() {
     if (!modelDownloadInflight.has(f.id)) {
       if (modelDownloadAttemptLive(f.id)) continue; // alive, waiting out a rate limit inside the call
       if (modelDownloadGaveUp.has(f.id)) continue;
+      let counted = false;
       if (modelDownloadErrors.has(f.id)) {
         const decision = modelRestartDecision(f.id, modelWatchdogRestarts, modelDownloadGaveUp);
         if (decision === 'gaveup') { diagPush('Model download gave up (' + f.id + '): ' + ((modelDownloadGaveUp.get(f.id) || {}).reason || 'too many restarts')); continue; }
         if (decision === 'backoff') continue;
+        counted = decision === 'restart';
       }
       diagPush('Model download not in flight, restarting: ' + f.id);
       modelWatchdogProgress.delete(f.id);
-      triggerModelDownload(f.id);
+      if (!triggerModelDownload(f.id) && counted) refundRestartCount(modelWatchdogRestarts, f.id);
       continue;
     }
     const prev = modelWatchdogProgress.get(f.id);
     // Live bytes, not chunk counts — same slow-download fix as waitForModels.
     const loaded = modelLiveLoaded(f.id, f.loaded);
-    if (!prev || prev.loaded !== loaded) {
+    // Increase past max-seen only (SW-B L4), same as waitForModels.
+    if (!prev || loaded > prev.loaded) {
       // Real progress resets the consecutive-restart count: the watchdog
       // ticks for hours, so 3 stalls spread over a day with progress
       // between them must not strand the file. Only consecutive restarts
@@ -3456,7 +4184,7 @@ async function modelWatchdogTick() {
       diagPush('Model download stalled, restarting: ' + f.id);
       modelDownloadInflight.delete(f.id);
       modelWatchdogProgress.delete(f.id);
-      triggerModelDownload(f.id);
+      if (!triggerModelDownload(f.id)) refundRestartCount(modelWatchdogRestarts, f.id);
     }
   }
   // 2.4.30 (A-D8): the watchdog may have set or cleared give-ups above
@@ -3485,10 +4213,10 @@ ensureModelWatchdog();
 // Same reason for the persisted in-flight marks: a background restart must
 // re-read them before the first tick/run, or a still-running download gets
 // a duplicate start.
-restoreModelDownloadInflight();
+modelDownloadInflightRestore = restoreModelDownloadInflight();
 // 2.4.30 (A-D8): same reason for the persisted give-ups — a background
 // restart must not forget a file the watchdog gave up on.
-restoreModelDownloadGaveUp();
+modelDownloadGaveUpRestore = restoreModelDownloadGaveUp();
 
 // Daily support popup: the first time the user hits the 40/day free limit
 // ON EACH DAY, remind them the free auto-translate limit is reached and
@@ -3505,8 +4233,9 @@ restoreModelDownloadGaveUp();
 // an unknown past day, so the popup can show again today.
 const SUPPORT_POPUP_KEY = 'ctSupportPopup';
 let supportPopupSendInFlight = false; // one send at a time — two tabs hitting the limit together must not both render
+let supportPopupPendingTab = null; // second tab's request, retried once if the first send did not show
 async function maybeShowSupportPopupAtLimit(tabId) {
-  if (supportPopupSendInFlight) return;
+  if (supportPopupSendInFlight) { supportPopupPendingTab = tabId; return; }
   // 2.4.22 (SW-A-1): set the guard synchronously at entry and hold it in
   // the finally below — two tabs hitting the limit together used to both
   // pass the flag and the shownDate check before either set it, rendering
@@ -3533,11 +4262,28 @@ async function maybeShowSupportPopupAtLimit(tabId) {
       // Get Pro button without a second source of truth.
       const resp = await withTimeout(chrome.tabs.sendMessage(tabId, { type: MSG.SHOW_SUPPORT, checkoutUrl: DODO_CHECKOUT_URL }), MSG_TIMEOUT_MS, 'show support');
       if (resp && resp.ok) shown = true;
-    } catch { /* tab gone / no content script — retry at the next limit hit */ }
+    } catch (e) {
+      // A timeout means a receiver existed but answered slowly — the
+      // modal very likely rendered; recording shown stops a second
+      // modal stacking on the next limit hit. A no-receiver rejection
+      // means nothing rendered: retry at the next limit hit.
+      if (e && /timed out/.test(String(e.message || e))) shown = true;
+    }
     if (!shown) return;
     try { await chrome.storage.local.set({ [SUPPORT_POPUP_KEY]: { shown: true, shownDate: dateStr() } }); } catch {}
   } catch { /* storage read failed — try again at the next limit hit */ }
-  finally { supportPopupSendInFlight = false; }
+  finally {
+    supportPopupSendInFlight = false;
+    // A second tab hit the limit during the send: retry for it once.
+    // If the first send showed, the shownDate check makes this a no-op.
+    if (supportPopupPendingTab !== null && supportPopupPendingTab !== tabId) {
+      const t = supportPopupPendingTab;
+      supportPopupPendingTab = null;
+      maybeShowSupportPopupAtLimit(t);
+    } else {
+      supportPopupPendingTab = null;
+    }
+  }
 }
 
 // Shared page-cache lookup (normal runs + pre-translation): Tier 1 first,
@@ -3569,9 +4315,14 @@ async function lookupPageCache(rgba, w, h, settings, tabId, tier) {
       // translations render as the original, so both used to count as
       // a hit and the page looked untranslated forever (a transient
       // OCR/translate failure saved as "no text").
-      const usableTranslations = Array.isArray(translations) &&
-        translations.some(t => typeof t === 'string' && t.trim());
       const hasBlocks = Array.isArray(tier1Entry.blocks) && tier1Entry.blocks.length > 0;
+      // Alignment (SW-B L7): translations are positional; a Tier-2
+      // entry whose length differs from the Tier-1 block count would
+      // paint each translation on the wrong block. Treat as
+      // Tier-1-only (re-translate) instead of a full hit.
+      const usableTranslations = Array.isArray(translations) &&
+        (!hasBlocks || translations.length === tier1Entry.blocks.length) &&
+        translations.some(t => typeof t === 'string' && t.trim());
       if (usableTranslations && hasBlocks) {
         // Full hit: apply cached translations to the Tier-1 blocks.
         const blocks = tier1Entry.blocks.map((b, i) => ({
@@ -3609,7 +4360,6 @@ async function lookupPageCache(rgba, w, h, settings, tabId, tier) {
     if (legacy) diagPush('  Cached entry is empty (no usable translation) — running the full pipeline instead.');
     return null;
   } catch (e) {
-    console.warn('[ct] page-cache lookup failed:', String((e && e.message) || e).slice(0, 120));
     diagPush('Cache lookup failed: ' + String((e && e.message) || e).slice(0, 120));
     return null;
   }
@@ -3658,7 +4408,6 @@ async function writePageCache(rgba, w, h, finalDataUrl, blocks, effSettings, set
     // from Tier-1's, so the distinct-image collapse missed it). The v1
     // READ fallback stays, so entries written by older builds still serve.
   } catch (e) {
-    console.warn('[ct] page-cache write failed:', String((e && e.message) || e).slice(0, 120));
     diagPush('Cache write failed: ' + String((e && e.message) || e).slice(0, 120));
   }
 }
@@ -3667,7 +4416,8 @@ async function writePageCache(rgba, w, h, finalDataUrl, blocks, effSettings, set
 // After a run finishes, translate the next page's single picture in the
 // background and write it to the page cache, so opening it is instant.
 // Best-effort only: any failure just means the next page translates
-// normally when visited. Never opens a tab (a 403 picture is skipped);
+// normally when visited. A picture download the worker cannot read
+// falls back to a quiet background tab (fallbackCaptureViaTab);
 // never chains (one page ahead only); only runs when the next page has
 // exactly one picture above the size limit.
 // The job's runs entry carries tabId null on purpose: cancelRunsForTab
@@ -3819,8 +4569,15 @@ function ensureNextPageRulesLoaded() {
   }
   return nextPageRulesLoad;
 }
+let nextPageRulesSaveChain = Promise.resolve();
 function saveNextPageRules() {
-  try { chrome.storage.local.set({ [NEXT_PAGE_RULES_KEY]: nextPageRules || {} }).catch(() => {}); } catch {}
+  // Serialized, snapshot at write time (SW-B M7): overlapping
+  // fire-and-forget writes could land out of order and resurrect
+  // older rules.
+  nextPageRulesSaveChain = nextPageRulesSaveChain.then(async () => {
+    try { await chrome.storage.local.set({ [NEXT_PAGE_RULES_KEY]: nextPageRules || {} }); } catch {}
+  });
+  return nextPageRulesSaveChain;
 }
 // Score one outcome for a learned rule (ok = the predicted page exists /
 // the user opened it). A miss streak of 10 drops the rule (see
@@ -3940,6 +4697,63 @@ function pickSingleQualifying(withSize, minSize) {
   return qualifying.length === 1 ? qualifying[0] : null;
 }
 
+// Resolve candidate sizes for runPretranslate (re-audit M3).
+// probe(url) downloads one picture and returns {rgba,w,h}.
+// - A declared-size qualifier is NOT probed: probing it made a
+//   probe 403/timeout skip a picture that pretranslateImage would
+//   have captured via its background-tab fallback, and downloaded
+//   every candidate on the normal single-picture page. Its actual
+//   dims are still verified in pretranslateImage after capture.
+//   Accepted cost: a display-inflated declared size (800px display,
+//   300px file) counts as the qualifier and is then rejected there
+//   with no second candidate tried.
+// - Unknown / partly-declared sizes are probed (cap 8 attempts)
+//   to verify them; both dims declared below the minimum is not
+//   probed (a small display of a big file is the one miss kept:
+//   probing every thumbnail on icon-heavy pages is the unbounded
+//   cost the cap exists to avoid).
+// - A probe failure skips that candidate: it had no qualifying
+//   declared size to fall back to, and size is never guessed. A
+//   declared qualifier never reaches the probe, so a probe
+//   403/timeout can no longer skip it.
+// - Only the FIRST qualifying probe's pixels are retained (the
+//   likely target, reused by pretranslateImage); every other
+//   probe's RGBA is dropped as soon as its size is known, instead
+//   of holding up to 8 capped RGBA buffers until selection.
+async function resolvePretranslateSizes(candidates, minSize, probe) {
+  const withSize = [];
+  let downloads = 0;
+  const ordered = [...candidates].sort((a, b) => Math.max(b.w || 0, b.h || 0) - Math.max(a.w || 0, a.h || 0));
+  const qualifies = (x) => Math.max(x.w || 0, x.h || 0) >= minSize;
+  for (const c of ordered) {
+    let w = c.w || 0, h = c.h || 0;
+    let probed = null;
+    const declaredQualifies = Math.max(w, h) >= minSize;
+    const declaredBelowMin = w > 0 && h > 0 && Math.max(w, h) < minSize;
+    if (!declaredQualifies && !declaredBelowMin && downloads < 8) {
+      // 2.4.22 (SW-A-4): count every probe attempt, not just
+      // successes — failed probes used to loop unbounded (one
+      // ~11s probe per sizeless picture on a blocking host).
+      downloads++;
+      try {
+        const px = await probe(c.url);
+        w = px.w; h = px.h; probed = px;
+      } catch (e) {
+        if (e && e.cancelled) throw e;
+        diagPush('Pre-translate: size check failed, skipping ' + c.url.slice(0, 80) + ': ' + String((e && e.message) || e).slice(0, 80));
+        continue;
+      }
+    }
+    // Retain pixels only for the first qualifier; a non-qualifier
+    // or a second qualifier (which ends the search with no target)
+    // releases its RGBA here, not at selection time.
+    if (probed && !(qualifies({ w, h }) && !withSize.some(qualifies))) probed = null;
+    withSize.push({ url: c.url, w, h, probed });
+    if (withSize.filter(qualifies).length >= 2) break;
+  }
+  return withSize;
+}
+
 function cancelPretranslate() {
   const job = pretranslateJob;
   if (!job) return;
@@ -3960,14 +4774,24 @@ function cancelPretranslate() {
 // does the rest.
 const PRETRANSLATE_PENDING_KEY = 'ct-pretranslate-pending';
 const MAX_PRETRANSLATE_RESUMES = 2; // same bound as orphan auto-resume
-async function persistPretranslateJob(rec) {
-  try { await chrome.storage.local.set({ [PRETRANSLATE_PENDING_KEY]: rec }); } catch {}
+let pretranslateRecordChain = Promise.resolve();
+function persistPretranslateJob(rec) {
+  // Persist and clear share one chain (SW-B M7): a clear queued
+  // behind a persist must not delete the newer job's record, and a
+  // persist must not resurrect a cleared one.
+  pretranslateRecordChain = pretranslateRecordChain.then(async () => {
+    try { await chrome.storage.local.set({ [PRETRANSLATE_PENDING_KEY]: rec }); } catch {}
+  });
+  return pretranslateRecordChain;
 }
-async function clearPretranslateJob(nextUrl) {
-  try {
-    const rec = (await chrome.storage.local.get(PRETRANSLATE_PENDING_KEY))[PRETRANSLATE_PENDING_KEY];
-    if (rec && (!nextUrl || rec.nextUrl === nextUrl)) await chrome.storage.local.remove(PRETRANSLATE_PENDING_KEY);
-  } catch {}
+function clearPretranslateJob(nextUrl) {
+  pretranslateRecordChain = pretranslateRecordChain.then(async () => {
+    try {
+      const rec = (await chrome.storage.local.get(PRETRANSLATE_PENDING_KEY))[PRETRANSLATE_PENDING_KEY];
+      if (rec && (!nextUrl || rec.nextUrl === nextUrl)) await chrome.storage.local.remove(PRETRANSLATE_PENDING_KEY);
+    } catch {}
+  });
+  return pretranslateRecordChain;
 }
 // Pure decision for recoverPretranslateJob (tested): 'resume' when the job
 // is still wanted and the source tab is still on the source page; 'drop'
@@ -3989,7 +4813,7 @@ function startPretranslateJob(nextUrl, sourceTabId, sourceUrl, settings, learned
   const job = { url: nextUrl, runId, done: null, learnedKey: learnedKey || null };
   pretranslateJob = job;
   const abortController = new AbortController();
-  runs.set(runId, { cancelled: false, tabId: null, stage: 'pretranslate', abortController, startedAt: Date.now(), lastProgressAt: Date.now() });
+  runs.set(runId, { cancelled: false, tabId: null, stage: 'pretranslate', abortController, startedAt: Date.now(), lastProgressAt: Date.now(), seq: ++runSeq });
   keepAliveStart(runId);
   persistPretranslateJob({ nextUrl, sourceUrl, sourceTabId, learnedKey: job.learnedKey, startedAt, attempts });
   job.done = (async () => {
@@ -4021,6 +4845,7 @@ function startPretranslateJob(nextUrl, sourceTabId, sourceUrl, settings, learned
       }
     } finally {
       runs.delete(runId);
+      emitDebugDeadRuns.delete(runId);
       keepAliveStop(runId);
       if (pretranslateJob === job) pretranslateJob = null;
       clearPretranslateJob(nextUrl);
@@ -4061,13 +4886,28 @@ async function joinOrCancelPretranslate(runId, tabUrl, isAuto = true) {
     // page translation on a phone takes ~30-60s. The job is NOT cancelled
     // — it keeps running in the background, and its cache write still
     // helps a later run.
+    // Cancel during the join stops the wait at once (SW-B M5): the
+    // old wait ignored Cancel for up to the full 60s.
+    const joinSignal = runs.get(runId)?.abortController?.signal;
+    let onJoinAbort = null;
     try {
-      await withTimeout(job.done, 60000, 'pre-translate join');
+      await Promise.race([
+        withTimeout(job.done, 60000, 'pre-translate join'),
+        new Promise((_, rej) => {
+          if (!joinSignal) return;
+          if (joinSignal.aborted) { rej(Object.assign(new Error('cancelled'), { cancelled: true })); return; }
+          onJoinAbort = () => rej(Object.assign(new Error('cancelled'), { cancelled: true }));
+          joinSignal.addEventListener('abort', onJoinAbort, { once: true });
+        }),
+      ]);
     } catch (e) {
+      if (e && e.cancelled) throw e;
       if (/timed out/.test(String((e && e.message) || ''))) {
         diagPush('Pre-translate join timed out after 60s — proceeding with this run instead of waiting.');
       }
       // a failed job just means this run does the work
+    } finally {
+      if (joinSignal && onJoinAbort) { try { joinSignal.removeEventListener('abort', onJoinAbort); } catch {} }
     }
     // 2.2.12: a run cancelled while waiting for the job must stop here,
     // not do the injection + inventory work and abort later.
@@ -4099,7 +4939,10 @@ async function pretranslateNextPage(sourceTabId, sourceUrl, settings) {
     if (gate.pro && proCheckDue(settings)) validateProLicense(settings).then(r => { if (r && r.ok === false) diagPush('Pro license check failed: ' + (r.error || 'unknown') + ' — keeping Pro state.'); }).catch(() => {});
   }
   try { if (await isIncognitoTab(sourceTabId)) return; } catch { /* proceed */ }
-  cancelPretranslate();
+  // NOTE: no cancelPretranslate here (SW-B M4). Cancelling before
+  // discovery killed a same-URL job that was about to finish, and a
+  // no-next-page outcome left nothing running. The cancel decision
+  // happens after the next URL is known, below.
   // Learned rule first: if this site has an active learned rule, build the
   // next URL from it directly — no link needed. Otherwise ask the page
   // (built-in rules: rel=next, link text, +1, dash+1, ?page=).
@@ -4164,6 +5007,11 @@ async function pretranslateNextPage(sourceTabId, sourceUrl, settings) {
     diagPush('Pre-translate: skipping ' + nextUrl.slice(0, 80) + ' — soft-failure backoff (' + softFail.fails + ' failure(s), retry in ' + Math.max(1, Math.round((softFail.retryAt - Date.now()) / 60000)) + ' min).');
     return;
   }
+  // A job already translating this exact next page keeps running —
+  // restarting it would redo finished work.
+  if (pretranslateJob && samePageUrl(pretranslateJob.url, nextUrl)) return;
+  // A different next page supersedes the old job.
+  cancelPretranslate();
   // Remember the prediction so the next navigation can score it.
   if (learned) predictedNext.set(sourceTabId, { url: nextUrl, key: learned.key, sourceUrl, pattern: learned.pattern });
   startPretranslateJob(nextUrl, sourceTabId, sourceUrl, settings, learned ? learned.key : null);
@@ -4176,8 +5024,13 @@ async function pretranslateNextPage(sourceTabId, sourceUrl, settings) {
 // for the next load instead of dropping the job.
 async function recoverPretranslateJob() {
   try {
+    // A job already running (started by a trigger before this
+    // recovery read landed) wins — resuming would duplicate it and
+    // clear its record (SW-B M8).
+    if (pretranslateJob) return;
     const rec = (await chrome.storage.local.get(PRETRANSLATE_PENDING_KEY))[PRETRANSLATE_PENDING_KEY];
     if (!rec || !rec.nextUrl) return;
+    if (pretranslateJob) return;
     const settings = await getSettings().catch(() => null);
     if (!settings) return;
     // Master switch: a pending job is dropped like the pre-translate-off
@@ -4194,6 +5047,16 @@ async function recoverPretranslateJob() {
       await clearPretranslateJob(rec.nextUrl);
       return;
     }
+    // Quota gate before resume (SW-B M8): the fresh-trigger path
+    // checks canAutoOrPre; a resume at the free limit would do
+    // counted work past it.
+    const gate = await canAutoOrPre(settings);
+    if (!gate.ok) {
+      diagPush('Pre-translate: resume skipped — free limit reached (' + gate.used + '/' + gate.limit + ' images today): ' + rec.nextUrl);
+      await clearPretranslateJob(rec.nextUrl);
+      return;
+    }
+    if (pretranslateJob) return;
     const attempts = (rec.attempts || 0) + 1;
     diagPush('Pre-translate: resuming ' + rec.nextUrl + ' after background restart (attempt ' + attempts + ' of ' + MAX_PRETRANSLATE_RESUMES + ').');
     startPretranslateJob(rec.nextUrl, rec.sourceTabId, rec.sourceUrl, settings, rec.learnedKey, attempts, rec.startedAt);
@@ -4204,6 +5067,7 @@ async function recoverPretranslateJob() {
 
 async function runPretranslate(job, sourceTabId, settings) {
   const runId = job.runId;
+  try { await loadGpuInpaintDead(); } catch {}
   const nextUrl = job.url;
   // ---- fetch the next page (15s cap; credentials 'include' so the
   // site's cookies ride along — the fetch runs from the extension origin,
@@ -4251,7 +5115,10 @@ async function runPretranslate(job, sourceTabId, settings) {
       if (pageCtype && !pageCtype.includes('text/html')) throw new Error('next page returned ' + pageCtype.split(';')[0].trim() + ', not HTML');
       const len = Number(res.headers.get('content-length') || 0);
       if (len > 5 * 1024 * 1024) throw new Error('next page too big');
-      html = await res.text();
+      // Enforce the cap while streaming too (SW-B M10): chunked
+      // responses carry no content-length, so the header check alone
+      // let an unbounded body into memory.
+      html = new TextDecoder().decode(await readResponseBytesCapped(res, 5 * 1024 * 1024));
       // NOTE: a successful fetch is NOT scored — the URL merely exists,
       // which says nothing about whether it is the right next page. Only
       // the user's next navigation scores success (they opened the
@@ -4272,47 +5139,30 @@ async function runPretranslate(job, sourceTabId, settings) {
     candidates = [{ url: nextUrl, w: 0, h: 0 }];
   }
   if (!candidates.length) { diagPush('Pre-translate: no pictures on ' + nextUrl); return false; }
-  // ---- resolve sizes: declared dims first; download the rest (cap 8) until
-  // 2 qualify — then there is no single picture to translate, stop early.
-  const minSize = settings.minImageSize || 460;
-  const withSize = [];
-  let downloads = 0;
-  const ordered = [...candidates].sort((a, b) => Math.max(b.w || 0, b.h || 0) - Math.max(a.w || 0, a.h || 0));
-  for (const c of ordered) {
-    let w = c.w || 0, h = c.h || 0;
-    if ((!w || !h) && downloads < 8) {
-      // No declared size: download to learn it. A 403 here just skips
-      // this picture (the size probe never opens a fallback tab — the
-      // full capture in pretranslateImage does that if it gets this far).
-      // 2.4.22 (SW-A-4): count every probe attempt, not just successes —
-      // failed probes used to loop unbounded (one ~11s probe per sizeless
-      // picture on a blocking host).
-      downloads++;
-      try {
-        const px = await fetchImagePixels(c.url, nextUrl);
-        w = px.w; h = px.h;
-      } catch (e) {
-        diagPush('Pre-translate: size check failed, skipping ' + c.url.slice(0, 80) + ': ' + String((e && e.message) || e).slice(0, 80));
-        continue;
-      }
-      checkCancelled(runId);
-    }
-    withSize.push({ url: c.url, w, h });
-    if (withSize.filter(x => Math.max(x.w, x.h) >= minSize).length >= 2) break;
-  }
+  // ---- resolve sizes (resolvePretranslateSizes, re-audit M3):
+  // declared qualifiers are not probed, unknown sizes are probed
+  // (cap 8) until 2 qualify — then there is no single picture.
+  const minSize = settings.minImageSize ?? 460;
+  const withSize = await resolvePretranslateSizes(candidates, minSize, async (url) => {
+    const px = await fetchImagePixels(url, nextUrl, { signal: runs.get(runId)?.abortController?.signal });
+    checkCancelled(runId);
+    return px;
+  });
   const target = pickSingleQualifying(withSize, minSize);
   if (!target) {
     diagPush(`Pre-translate: ${withSize.filter(x => Math.max(x.w, x.h) >= minSize).length} qualifying pictures on ${nextUrl} (need exactly 1) — skipping.`);
     return false;
   }
-  return await pretranslateImage(job, target.url, nextUrl, sourceTabId, settings);
+  const probedTarget = target.probed || null;
+  for (const x of withSize) x.probed = null; // release other probes' pixels before the job runs
+  return await pretranslateImage(job, target.url, nextUrl, sourceTabId, settings, probedTarget);
 }
 
 // Translate one picture headlessly into the page cache: no tab, no pill,
 // no render. Mirrors runOneImage's stages (capture -> cache -> detect ->
 // blocks -> OCR -> translate + mask/inpaint -> cache write) with the
 // tab-bound steps removed.
-async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings) {
+async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, probedPixels = null) {
   const runId = job.runId;
   // Master switch: a job that started before the flip must not translate
   // this picture. (The entry gate in pretranslateNextPage re-reads fresh;
@@ -4326,8 +5176,12 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings) 
     // background, so no pill notice on the user's current page.
     let rgba, w, h;
     try {
-      ({ rgba, w, h } = await fetchImagePixels(imageUrl, pageUrl));
+      // Reuse the size probe's pixels (SW-B L5): the chosen picture
+      // was already downloaded once to learn its size.
+      if (probedPixels && probedPixels.rgba) ({ rgba, w, h } = probedPixels);
+      else ({ rgba, w, h } = await fetchImagePixels(imageUrl, pageUrl, { signal: runs.get(runId)?.abortController?.signal }));
     } catch (e) {
+      if (e && e.cancelled) throw e;
       // A dead link (404) or a rate-limited host (429) must not open a
       // background tab: the tab would hit the same dead/rate-limited URL.
       // Skip the candidate instead.
@@ -4344,7 +5198,13 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings) 
       }
     }
     checkCancelled(runId);
-    if (meanBrightness(rgba) < 0.004) { diagPush('Pre-translate: blank picture, skipping.'); return false; }
+    // Actual dims recheck: declared/display size qualified it, the
+    // real file may be below the minimum (SW-B L5).
+    if (Math.max(w, h) < (settings.minImageSize ?? 460)) {
+      diagPush('Pre-translate: picture is ' + w + 'x' + h + ', below the minimum size — skipping.');
+      return false;
+    }
+    if (isBlankCapture(rgba)) { diagPush('Pre-translate: blank picture, skipping.'); return false; }
     {
       const cs = renderScale(w, h);
       if (cs < 1) {
@@ -4433,6 +5293,9 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings) 
       timeoutId = setTimeout(() => { try { translateController.abort(); } catch {} }, TRANSLATE_TIMEOUT_MS);
       const backstopP = new Promise((_, reject) => {
         backstopId = setTimeout(() => {
+          // Abort the work too (SW-C L7): rejecting the race alone
+          // left the backend call running and burning quota.
+          try { translateController.abort(); } catch {}
           reject(new Error('translate timed out — the translation backend may be stuck'));
         }, TRANSLATE_BACKSTOP_MS);
       });
@@ -4446,7 +5309,7 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings) 
       let translated;
       try {
         translated = await Promise.race([
-          translateBlocks(blocks, effSettings, failoverNotice, translateController.signal, 30000, () => runs.get(runId)?.cancelled === true),
+          translateBlocks(blocks, effSettings, failoverNotice, translateController.signal, 30000, () => isCancelled(runId)),
           backstopP,
         ]);
       } finally {
@@ -4494,7 +5357,7 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings) 
               runId, patches: wirePatches,
               onProgress: () => {},
               diag: diagPush,
-              isCancelled: () => runs.get(runId)?.cancelled === true,
+              isCancelled: () => isCancelled(runId),
             });
           } catch (e) {
             checkCancelled(runId);
@@ -4515,7 +5378,7 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings) 
               runId, patches: wirePatches,
               onProgress: () => {},
               diag: diagPush,
-              isCancelled: () => runs.get(runId)?.cancelled === true,
+              isCancelled: () => isCancelled(runId),
             });
           } catch (e) {
             checkCancelled(runId);
@@ -4604,6 +5467,7 @@ async function pretranslateTier1Only(job, tier1Entry, tier1Key, settings, imageU
   timeoutId = setTimeout(() => { try { translateController.abort(); } catch {} }, TRANSLATE_TIMEOUT_MS);
   const backstopP = new Promise((_, reject) => {
     backstopId = setTimeout(() => {
+      try { translateController.abort(); } catch {}
       reject(new Error('translate timed out — the translation backend may be stuck'));
     }, TRANSLATE_BACKSTOP_MS);
   });
@@ -4617,7 +5481,7 @@ async function pretranslateTier1Only(job, tier1Entry, tier1Key, settings, imageU
   let translated;
   try {
     translated = await Promise.race([
-      translateBlocks(blocks, effSettings, failoverNotice, translateController.signal, 30000, () => runs.get(runId)?.cancelled === true),
+      translateBlocks(blocks, effSettings, failoverNotice, translateController.signal, 30000, () => isCancelled(runId)),
       backstopP,
     ]);
   } finally {
@@ -4645,7 +5509,7 @@ async function pretranslateTier1Only(job, tier1Entry, tier1Key, settings, imageU
       });
     }
   } catch (e) {
-    console.warn('[ct] pre-translate tier-2 cache write failed:', String((e && e.message) || e).slice(0, 120));
+    diagPush('Pre-translate tier-2 cache write failed: ' + String((e && e.message) || e).slice(0, 120));
   }
   if (!hasTranslation) {
     diagPush('Pre-translate: all translations empty, not counting quota: ' + imageUrl.slice(0, 80));
@@ -4671,7 +5535,7 @@ async function runPipeline(tabId, opts = {}) {
   // stamps its own location when RUN_STARTED arrives, which is truth;
   // a stale worker-side URL would refuse honest renders.
   const runPageUrl = (typeof opts.pageUrl === 'string' && opts.pageUrl) ? opts.pageUrl : '';
-  runs.set(runId, { cancelled: false, tabId, abortController, startedAt: Date.now(), lastProgressAt: Date.now(), pageUrl: runPageUrl });
+  runs.set(runId, { cancelled: false, tabId, abortController, startedAt: Date.now(), lastProgressAt: Date.now(), pageUrl: runPageUrl, seq: ++runSeq });
   // A foreground run just started — gray out the right-click send item
   // (it is global, so it grays out on every tab until the run ends).
   refreshContextMenuEnabled();
@@ -4681,6 +5545,8 @@ async function runPipeline(tabId, opts = {}) {
   // crashed instead of logging). runTotal/runAlreadyDone match the run
   // header; doneImgs counts the pictures translated in this run.
   let runTotal = 0, runAlreadyDone = 0;
+  let pipeRef = null; // pipelined queue state, for footer totals (SW-C M5)
+  const diagProgressFailsAtStart = (typeof diagProgressFails !== 'undefined') ? diagProgressFails : 0;
   const doneImgs = [];
   // Finished pictures that count toward the free daily quota (auto runs
   // only — see countFinishedQuota below). Function scope, like doneImgs,
@@ -4707,7 +5573,7 @@ async function runPipeline(tabId, opts = {}) {
   // Auto-resume needs the page address (same-page check) and the resume
   // count (loop guard) in the run record. Read the tab URL now, at run start.
   let runTabUrl = '';
-  try { const t0 = await chrome.tabs.get(tabId).catch(() => null); runTabUrl = (t0 && t0.url) || ''; } catch {}
+  try { const t0 = await chrome.tabs.get(tabId).catch(() => null); runTabUrl = runPageUrl || (t0 && t0.url) || ''; } catch {}
   persistRunRecord(runId, tabId, 'capture', {
     resumes: opts.resume ? (opts.resumeCount || 0) + 1 : 0,
     url: runTabUrl,
@@ -4733,6 +5599,13 @@ async function runPipeline(tabId, opts = {}) {
   // serves never enter the list (see the per-image loop).
   const countFinishedQuota = async () => {
     if (!opts.auto || !settings || !doneCountEntries.length) return;
+    // Swept wedged run (re-audit M1): it counts no quota at all.
+    // Its replacement owns the page now and either cache-serves
+    // these pictures (free) or redoes and counts them itself;
+    // counting here too is the double-count the sweep exists to
+    // prevent. An ordinary user cancel has no tombstone and its
+    // finished pictures still count in the catch below.
+    if (typeof sweptRunTombstones !== 'undefined' && sweptRunTombstones.has(runId)) return;
     if (proIsActive(settings) || !anyProFeatureOn(settings)) return;
     // Splice only AFTER the write lands: splicing first meant a storage
     // throw lost the count silently (the catch-path retry saw an empty
@@ -4769,6 +5642,10 @@ async function runPipeline(tabId, opts = {}) {
     // (settings.ocrDistilTest) is the same run-start snapshot, so
     // toggling the test mid-run cannot flip the gate.
     const runUseDistil = !!settings.ocrDistilTest;
+    // A run starting before the startup GPU-dead load landed would
+    // retry a known-dead GPU (SW-A L1 remainder). The load is one
+    // storage read, already in flight since worker start.
+    try { await loadGpuInpaintDead(); } catch {}
     keepAliveStart(runId); // FIX2: hold the background alive for this run only; released in finally.
     // ML worker warm-up (item 6, 2026-11-26 — James: start it from the
     // beginning of the whole pipeline): on Firefox the ML worker is only
@@ -4831,7 +5708,10 @@ async function runPipeline(tabId, opts = {}) {
         }
         modelsReady = true;
       } catch (e) {
-        modelsError = e;
+        // Cancellation is not a model failure: making it sticky
+        // turned every later picture's error into 'cancelled' even
+        // when the run continued (SW-B L9).
+        if (!(e && e.cancelled)) modelsError = e;
         throw e;
       }
     }
@@ -4889,13 +5769,16 @@ async function runPipeline(tabId, opts = {}) {
     // Gate on the host permission first: without it injection always fails, and
     // the error below names the fix instead of a cryptic browser message.
     const tab = await chrome.tabs.get(tabId).catch(() => null);
-    const tabUrl = (tab && tab.url) || '';
+    // The trigger's live URL is truth when known (SW-C M4): the tab
+    // object can hold the previous page on Vivaldi, and tabUrl drives
+    // the permission host, pre-translate join, referrer and record.
+    const tabUrl = runPageUrl || (tab && tab.url) || '';
     const tabHost = hostOf(tabUrl);
     // 2.1.57: store the page address again now that it is known for sure.
     // The run-start read can miss (tab still restoring after a background
     // restart), and a record without it can never auto-resume.
     if (tabUrl) persistRunRecord(runId, tabId, persistedStageByRun.get(runId) || 'capture', { url: tabUrl });
-    if (tabHost && !(await hasPageHostAccess(tabHost))) {
+    if (tabHost && !(await hasPageHostAccess(tabHost, tabUrl))) {
       throw settings.allowAllSites
         ? new Error('"Allow all sites" is on, but the extension no longer has access to all sites (the permission may have been revoked) — reopen Settings → Site access and turn it back on.')
         : hostAccessError(tabHost);
@@ -4979,6 +5862,7 @@ async function runPipeline(tabId, opts = {}) {
     let refillPipelineQueue = null;
     if (isPipelined) {
       pipe = { seen: new Set(), pickedCount: 0, skippedDetail: [], skippedSeen: new Set(), alreadyDone: 0, ignored: 0, lastProgress: 0, gatedCount: 0, pillSent: false };
+      pipeRef = pipe;
     }
     if (opts.auto && !manualSrc) {
       // TODO: the 20s cap has no measured origin in the code — scroll time
@@ -5258,6 +6142,11 @@ async function runPipeline(tabId, opts = {}) {
     // effect (the grant landing) only, and its return value is dropped.
     if (!opts.auto) {
       const promptP = promptForHostPermissions([...allOrigins]);
+      // UI-1 provenance (2026-12-14 Tier 2): when the prompt grants,
+      // record these patterns as owned by the page site so removing
+      // that site revokes exactly them. Fire-and-forget on settle —
+      // a late grant inside the grace window records too.
+      if (pageHost) promptP.then((g) => { if (g) recordGrantOwners([...allOrigins], 'site:' + pageHost).catch(() => {}); }).catch(() => {});
       try {
         await withTimeout(promptP, PERMISSION_PROMPT_TIMEOUT_MS, 'host permission prompt');
       } catch (e) {
@@ -5303,7 +6192,9 @@ async function runPipeline(tabId, opts = {}) {
       // translated — but it is logged, so the reason it never appears is
       // visible. (The old "inventory-diag big-pic hosts" line did this.)
       if (inventoryMissing && inventoryMissing.length) diagPush('Host permission missing for ' + inventoryMissing.join(', ') + ' (pictures not in this run).');
-      diagPush(`Run: ${runTotal} picture${runTotal === 1 ? '' : 's'} on ${headerHosts}, ${runAlreadyDone} already translated, all hosts allowed`);
+      // Pipelined: more pictures may still load, so the header count
+      // is "so far", not the final total (SW-C M5).
+      diagPush(`Run: ${runTotal} picture${runTotal === 1 ? '' : 's'}${pipe ? ' so far' : ''} on ${headerHosts}, ${runAlreadyDone} already translated, all hosts allowed`);
     }
     // Pipelined: the gate above covered exactly these pictures. Pictures
     // appended to `images` later were never seen by it, so the loop
@@ -5405,7 +6296,7 @@ async function runPipeline(tabId, opts = {}) {
         }
       }
       const capMean = meanBrightness(rgba);
-      if (capMean < 0.004) {
+      if (isBlankCapture(rgba)) {
         throw new Error(
           `captured image came back blank (all pixels black) via "${tier}" — ` +
           `the page's picture could not be read. Reload the page and try again; ` +
@@ -5666,6 +6557,7 @@ async function runPipeline(tabId, opts = {}) {
         }, TRANSLATE_TIMEOUT_MS);
         const backstopP = new Promise((_, reject) => {
           backstopId = setTimeout(() => {
+            try { translateController.abort(); } catch {}
             reject(new Error('translate timed out — the translation backend may be stuck'));
           }, TRANSLATE_BACKSTOP_MS);
         });
@@ -5682,7 +6574,7 @@ async function runPipeline(tabId, opts = {}) {
             }
           };
           translated = await Promise.race([
-            translateBlocks(blocks, effSettings, failoverNotice, translateController.signal, 30000, () => runs.get(runId)?.cancelled === true),
+            translateBlocks(blocks, effSettings, failoverNotice, translateController.signal, 30000, () => isCancelled(runId)),
             backstopP,
           ]);
         } finally {
@@ -5802,7 +6694,7 @@ async function runPipeline(tabId, opts = {}) {
                 runId, patches: wirePatches,
                 onProgress: (frac) => parProgress('inpaint', frac),
                 diag: diagPush,
-                isCancelled: () => runs.get(runId)?.cancelled === true,
+                isCancelled: () => isCancelled(runId),
               }));
               inpaintPath = 'gpu';
             } catch (e) {
@@ -5844,7 +6736,7 @@ async function runPipeline(tabId, opts = {}) {
                 runId, patches: wirePatches,
                 onProgress: (frac) => parProgress('inpaint', frac),
                 diag: diagPush,
-                isCancelled: () => runs.get(runId)?.cancelled === true,
+                isCancelled: () => isCancelled(runId),
               }));
               inpaintPath = 'gpu';
             } catch (e) {
@@ -5903,10 +6795,6 @@ async function runPipeline(tabId, opts = {}) {
               p.x, p.y);
           }
           pasteMs = Math.round(performance.now() - pasteT0);
-          // DIAG (2.0.8): one line per patch — size, tile count, fast-path
-          // hit, and ms — so the fix follows the real shape, not a guess.
-          if (r && Array.isArray(r.patchStats)) {
-          }
           // 2.0.27: LEARN the spread from this run's merged patches.
           // For a merged patch, the base model (no spread) predicts
           // patchCostMs; the per-pixel part of (actual / predicted) is
@@ -5953,15 +6841,6 @@ async function runPipeline(tabId, opts = {}) {
           } catch {}
         }
         const totalInpaintMs = Math.round(performance.now() - t0i);
-        // DIAG (2.1.9): split the call-vs-GPU gap. host = the SW's host
-        // check (ping) before the send; doc = the offscreen handler from
-        // entry to reply (includes the worker call); worker = the GPU
-        // worker's patch loop; load = model load. transit = call - host -
-        // doc = the SW<->doc message hops both ways. Doc overhead (handler
-        // work outside the worker) is doc - load - worker. GPU path only.
-        if (patches.length && inpaintPath === 'gpu' && splitHostMs != null) {
-          const transitMs = callMs - (splitHostMs || 0) - (splitDocMs || 0);
-        }
         parProgress('inpaint', 1);
         await imgEmitDebug('inpaint', {
           title: `Inpaint — ${patches.length} patches`,
@@ -6092,7 +6971,7 @@ async function runPipeline(tabId, opts = {}) {
         // own timeout (translate 30s, inpaint ML timeout) and its result
         // is discarded; the run continues to the next image.
         const cancelOnFail = p => p.catch(e => {
-          const r = runs.get(runId);
+          const r = runCancelState(runId);
           if (r) {
             if (!r.userCancelled && !e.cancelled && !r.branchError) r.branchError = e;
           }
@@ -6144,7 +7023,9 @@ async function runPipeline(tabId, opts = {}) {
       // 2.4.22 (SW-B-3): a previous picture's branch failure must not
       // poison this picture — a stale branchError turned a later user
       // cancel into a noisy failure and misattributed the final error.
-      { const _r = runs.get(runId); if (_r) _r.branchError = null; }
+      { const _r = runCancelState(runId); if (_r) _r.branchError = null; }
+      // A cancelled/swept run starts no further picture (M1).
+      checkCancelled(runId);
       // Pipelined: `images` grows as later pictures load (refill appends
       // at the end of each picture — array iterators see appended items),
       // so the label and total are read fresh for each picture.
@@ -6232,7 +7113,7 @@ async function runPipeline(tabId, opts = {}) {
         // — is recorded and the next picture runs. The old check
         // (`e.cancelled || isCancelled`) rethrew on any branch failure,
         // so one bad picture killed a 50-image run (2.2.12).
-        if (e && runs.get(runId)?.userCancelled) throw e;
+        if (e && runCancelState(runId)?.userCancelled) throw e;
         if (/Out of memory/i.test(String((e && e.message) || ''))) throw e;
         // 403 auto fallback (auto path only — manual send has its own
         // fallback in the handler, so it must not double-attempt): the
@@ -6311,6 +7192,11 @@ async function runPipeline(tabId, opts = {}) {
       alreadyDone = pipe.alreadyDone;
       ignored = pipe.ignored;
     }
+    // Cancelled/swept while the last picture settled: classify as
+    // cancelled, never as a successful done over the replacement
+    // run (re-audit M1). The catch counts an ordinary cancel's
+    // finished pictures; a swept run counts none (above).
+    checkCancelled(runId);
     if (!doneImgs.length) {
       // 2.4.22 (SW-B-4): every picture finished as no-text — the page
       // simply has no text. Return ok with a note, not an error pill.
@@ -6345,12 +7231,17 @@ async function runPipeline(tabId, opts = {}) {
     // capture.
     // Run footer (human-readable log, James): one line with the outcome,
     // then one line per missed picture. Written last so it survives.
+    // Footer totals refresh from the pipeline queue (SW-C M5): the
+    // header-time snapshot undercounts pictures picked later.
+    if (pipeRef) { runTotal = pipeRef.pickedCount; runAlreadyDone = pipeRef.alreadyDone; }
     try {
       const missed = [...(skippedDetail || []), ...missedDetail];
       // Done counts the pictures translated in this run plus the ones that
       // were already translated (header total, so the two lines agree).
       const doneCount = doneImgs.length + runAlreadyDone;
       diagPush(`Run done. ${doneCount} of ${runTotal} picture${runTotal === 1 ? '' : 's'} done${missed.length ? ', ' + missed.length + ' missed' : ''}.`);
+      const pfDelta = (typeof diagProgressFails !== 'undefined' ? diagProgressFails : 0) - diagProgressFailsAtStart;
+      if (pfDelta > 0) diagPush('  (' + pfDelta + ' progress update(s) could not be delivered to the page.)');
       for (const m of missed) diagPush(`  Missed ${m.idx ? '#' + m.idx + ' ' : ''}${m.w}x${m.h} ${hostOf(m.src) || '?'} — ${m.reason}`);
     } catch { /* accounting is best-effort — the run already succeeded */ }
     // Surface the outcome on the PAGE too: runs take minutes and the popup is
@@ -6380,8 +7271,12 @@ async function runPipeline(tabId, opts = {}) {
     // failure (recorded by cancelOnFail) is not a user cancel: the abort
     // flag it sets must not swallow it. Prefer the recorded failure so
     // inpaint/timeout/translate errors always notify.
-    const branchError = runs.get(runId)?.branchError;
-    let quietCancel = (runs.get(runId)?.userCancelled || ((e && e.cancelled) || isCancelled(runId))) && !branchError;
+    // runCancelState, not runs.get: a swept run's entry is gone,
+    // and its tombstone carries this classification (M1) — reading
+    // the deleted entry made its late failure a real error.
+    const cancelState = runCancelState(runId);
+    const branchError = cancelState?.branchError;
+    let quietCancel = (cancelState?.userCancelled || ((e && e.cancelled) || isCancelled(runId))) && !branchError;
     // 2.4.37 (L6-LOW-1): mark the run dead SYNCHRONOUSLY at catch entry,
     // before the awaits below (content-script inject, emitDebug,
     // sendDiagLog). Until the finally deletes the record, the failed run
@@ -6430,12 +7325,15 @@ async function runPipeline(tabId, opts = {}) {
     // doneImgs live in function scope (see above) so this catch can read
     // them; a try-scoped let/const is invisible here.
     {
+      if (pipeRef) { runTotal = pipeRef.pickedCount; runAlreadyDone = pipeRef.alreadyDone; }
       const doneCount = doneImgs.length + runAlreadyDone;
       if (msg === 'cancelled') {
         diagPush(`Run cancelled. ${doneCount} of ${runTotal} picture${runTotal === 1 ? '' : 's'} done.`);
       } else {
         diagPush(`Run failed: ${String(msg).slice(0, 120)}. ${doneCount} of ${runTotal} picture${runTotal === 1 ? '' : 's'} done.`);
       }
+      const pfDelta = (typeof diagProgressFails !== 'undefined' ? diagProgressFails : 0) - diagProgressFailsAtStart;
+      if (pfDelta > 0) diagPush('  (' + pfDelta + ' progress update(s) could not be delivered to the page.)');
     }
     // DIAGNOSTIC (temporary): send AFTER the summary is pushed, so the
     // panel log includes it. Error runs only (not user cancels), and only
@@ -6450,6 +7348,9 @@ async function runPipeline(tabId, opts = {}) {
       ...(e && e.fallbackUrl ? { fallbackUrl: e.fallbackUrl } : {}) };
   } finally {
     runs.delete(runId);
+    // Pipeline settled: the swept-run tombstone has done its job.
+    if (typeof sweptRunTombstones !== 'undefined') sweptRunTombstones.delete(runId);
+    emitDebugDeadRuns.delete(runId);
     // The run ended — re-enable the right-click send item if no other
     // foreground run is active (the helper checks the runs map).
     refreshContextMenuEnabled();
@@ -6475,6 +7376,10 @@ async function runPipeline(tabId, opts = {}) {
   // full-chain result is already saved for this machine, do not send the
   // trigger at all. Fail open: any error or missing value still sends it.
   if (result && result.ok && !directHandlers()) {
+    // Fire-and-forget (SW-C L11): the trigger confirmation below can
+    // take seconds (3 tries x 3s + host ensure); the run's result
+    // must not wait on bench bookkeeping.
+    (async () => {
     try {
       // 2.1.25: log only lines that tell something. The old code logged
       // "run ok, checking saved count" + "already measured N, skipping"
@@ -6589,6 +7494,7 @@ async function runPipeline(tabId, opts = {}) {
       };
       setTimeout(tick, 15000);
     })();
+    })().catch(() => {});
   } else if (!result || !result.ok) {
     benchTracePush('threads bench trigger: run not ok (ok=' + (result && result.ok) + '), skipping');
   }
@@ -6637,7 +7543,7 @@ async function detectSliced(rgba, w, h, threshold, runId, pxKeys, onSlice) {
 // Fires the pipeline automatically when an allowed page finishes loading —
 // no button click needed. One run per page load; only for the active tab.
 const autoFired = new Map(); // tabId -> {url, at}
-chrome.tabs.onRemoved.addListener(tabId => { autoFired.delete(tabId); lastTabUrl.delete(tabId); predictedNext.delete(tabId); lastLongPressSrc.delete(tabId); pageNavLoops.delete(tabId); pageNavLastWant.delete(tabId); saveLastTabUrl(); });
+chrome.tabs.onRemoved.addListener(tabId => { autoFired.delete(tabId); autoWatchLastByTab.delete(tabId); autoWatchLimitByTab.delete(tabId); lastTabUrl.delete(tabId); predictedNext.delete(tabId); lastLinkClick.delete(tabId); lastLongPressSrc.delete(tabId); pageNavLoops.delete(tabId); pageNavLastWant.delete(tabId); saveLastTabUrl(); });
 
 // Auto-download on install (2.2.2): start fetching missing models in the
 // background right after install, so the first run usually finds them
@@ -6679,7 +7585,17 @@ chrome.runtime.onInstalled.addListener(details => {
   saveDetectedCores((typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || null, 'onInstalled');
   chrome.storage.local.get(['modelFingerprint']).then(async ({ modelFingerprint: stored }) => {
     const current = computeModelFingerprint();
-    const modelsChanged = stored !== current;
+    let modelsChanged = stored !== current;
+    // SH-1 (2026-12-14 Tier 2): deep-check stored chunk sizes of done
+    // files once per install/update; a wrong-size chunk under a valid
+    // stamp is deleted here so download-all below re-downloads it.
+    try {
+      const v = await verifyDownloadedModelFiles();
+      if (v && v.repaired && v.repaired.length) {
+        diagPush('Model verify: repaired ' + v.repaired.join(', ') + ' — re-downloading.');
+        modelsChanged = true;
+      }
+    } catch {}
     if (details.reason === 'update' && !modelsChanged) return;
     if (modelsChanged) {
       try { await chrome.storage.local.set({ modelFingerprint: current }); } catch {}
@@ -6698,12 +7614,13 @@ chrome.runtime.onInstalled.addListener(details => {
 // anyway, and executeScript only lands where the user granted host
 // access. Bounded so a tab switch never stalls on a hung injection;
 // failure returns null and the caller falls back to the tab URL.
-async function askLiveUrl(tabId) {
+async function askLiveUrl(tabId, allowInject = true) {
   const ask = () => withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/get-url' }), 400, 'live url');
   try {
     const r = await ask();
     if (r && r.url) return r.url;
   } catch {}
+  if (!allowInject) return null;
   try {
     await withTimeout(chrome.scripting.executeScript({ target: { tabId }, files: CONTENT_SCRIPT_FILES }), 1500, 'content script injection');
     const r = await ask();
@@ -6735,8 +7652,24 @@ async function askLiveUrl(tabId) {
 // (tabs.onUpdated 'loading'), so refresh still triggers.
 const pageNavLoops = new Map(); // tabId -> { want } (the live loop's target)
 const pageNavLastWant = new Map(); // tabId -> last completed want (hash-only guard)
+// Mirror of content.js routeHashOf (2026-12-14 Tier 2): a route-like
+// fragment IS the page identity on a hash-routed reader; stripping it
+// made every hash page flip dedupe as "same page" in firePageNav too.
+function routeHashOf(href) {
+  const i = String(href || '').indexOf('#');
+  if (i < 0) return '';
+  const h = String(href).slice(i + 1);
+  if (!h) return '';
+  if (h.includes('/') || /^\d+$/.test(h) ||
+      /^[a-z_-]+=\d+/i.test(h) ||
+      /^(page|chapter|ch|episode|ep|p)[-_/=]?\d+/i.test(h)) return '#' + h;
+  return '';
+}
+function navIdentityOf(href) {
+  return String(href || '').split('#')[0] + routeHashOf(href);
+}
 async function firePageNav(tabId, navUrl) {
-  const want = String(navUrl || '').split('#')[0];
+  const want = navIdentityOf(navUrl);
   if (!want) return;
   // NOTE on the typeof guards: nav-trigger-test.mjs extracts this
   // function into a sandbox without the module maps. In the real
@@ -6763,7 +7696,7 @@ async function firePageNav(tabId, navUrl) {
       const target = loops ? (loops.get(tabId) || {}).want : want;
       if (!target) return;
       const live = await askLiveUrl(tabId);
-      if (live && live.split('#')[0] === target) {
+      if (live && navIdentityOf(live) === target) {
         if (lastWant) lastWant.set(tabId, target);
         const tab = await chrome.tabs.get(tabId).catch(() => null);
         if (tab && tab.active) maybeAutoStart(tabId, { ...tab, url: live }, 'page-nav', true);
@@ -6816,24 +7749,75 @@ async function syncAutoWatchAlarm() {
     }
   } catch {}
 }
+// Per-tab alarm-watch memory (re-audit L6): the single persisted
+// URL made several windows' active tabs look like new arrivals to
+// each other on alternating ticks. The persisted string stays as
+// the restart seed (last page seen); this map remembers each
+// tab's page for the worker's lifetime. The limit map bounds the
+// limit re-check: a limit skip is deliberately not stored (day
+// rollover / Pro purchase must re-fire while sitting on the
+// page), but re-running the gate + diag line every 30s tick is
+// churn — re-check at most once per 2-min dedupe window instead.
+const autoWatchLastByTab = new Map(); // tabId -> nav identity
+const autoWatchLimitByTab = new Map(); // tabId -> {url, at}
 async function autoWatchCheck() {
   try {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => [null]);
-    if (!tab || tab.id == null || !/^https?:\/\//.test(tab.url || '')) return;
+    // All windows (SW-C L4): currentWindow from a worker context is
+    // arbitrary with several windows open; per-tab memory + the
+    // stored seed + dedupe guard against alternating-window refire.
+    const tabs = await chrome.tabs.query({ active: true }).catch(() => []);
     const settings = await getSettings().catch(() => null);
     if (!settings || !settings.autoTranslateOnLoad || settings.extensionEnabled === false) return;
-    const host = hostOf(tab.url);
-    if (!host || (!settings.allowAllSites && !isSiteAllowed(host, settings.siteWhitelist || []))) return;
-    const cur = tab.url.split('#')[0];
-    const got = await chrome.storage.local.get(AUTO_WATCH_URL_KEY).catch(() => ({}));
-    if (got[AUTO_WATCH_URL_KEY] === cur) return; // same page as last check: not a new arrival
-    await chrome.storage.local.set({ [AUTO_WATCH_URL_KEY]: cur }).catch(() => {});
-    const live = await askLiveUrl(tab.id);
-    // The user may have moved on while we asked; only fire for the
-    // tab still showing.
-    const [now] = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => [null]);
-    if (!now || now.id !== tab.id) return;
-    maybeAutoStart(tab.id, { ...tab, url: live || cur }, 'alarm-check', true);
+    // typeof guards: nav-trigger-test.mjs extracts this function
+    // without the module maps / navIdentityOf; there the stored
+    // string alone decides, as before. In the real worker both
+    // are always defined.
+    const identityOf = (typeof navIdentityOf === 'function') ? navIdentityOf : (u) => String(u || '').split('#')[0];
+    const lastByTab = (typeof autoWatchLastByTab !== 'undefined') ? autoWatchLastByTab : null;
+    const limitByTab = (typeof autoWatchLimitByTab !== 'undefined') ? autoWatchLimitByTab : null;
+    for (const tab of tabs || []) {
+      if (!tab || tab.id == null || !/^https?:\/\//.test(tab.url || '')) continue;
+      const host = hostOf(tab.url);
+      if (!host || (!settings.allowAllSites && !isSiteAllowed(host, settings.siteWhitelist || []))) continue;
+      // Route-hash identity (re-audit M2/L6): an anchor fragment is
+      // the same page, a route fragment is a different page — the
+      // same identity content and firePageNav use. Stripping the
+      // whole hash meant hash-routed pages never alarm-fired.
+      const cur = identityOf(tab.url);
+      if (lastByTab && lastByTab.get(tab.id) === cur) continue;
+      const got = await chrome.storage.local.get(AUTO_WATCH_URL_KEY).catch(() => ({}));
+      if (got[AUTO_WATCH_URL_KEY] && identityOf(got[AUTO_WATCH_URL_KEY]) === cur) {
+        if (lastByTab) lastByTab.set(tab.id, cur);
+        continue; // same page as last check: not a new arrival
+      }
+      // Limit backoff: same page, limit-skipped within the dedupe
+      // window — do not re-ask the page or re-run the gate yet.
+      const limitSkip = limitByTab ? limitByTab.get(tab.id) : null;
+      if (limitSkip && limitSkip.url === cur && Date.now() - limitSkip.at < 120000) continue;
+      const live = await askLiveUrl(tab.id);
+      // The user may have moved on while we asked; only fire for a
+      // tab still active.
+      const nowTabs = await chrome.tabs.query({ active: true }).catch(() => []);
+      if (!(nowTabs || []).some(t => t && t.id === tab.id)) continue;
+      const decision = await maybeAutoStart(tab.id, { ...tab, url: live || cur }, 'alarm-check', true);
+      // Remember the page actually fired (live identity), not the
+      // possibly stale tab-object identity.
+      const firedIdentity = identityOf(live || cur);
+      // Store only after the decision (SW-C L3), and not on a limit
+      // skip: day rollover / a Pro purchase while sitting on the
+      // page can then re-fire (after the backoff above). The
+      // support popup has its own daily guard, so no popup spam.
+      if (decision && decision.skipped === 'limit') {
+        if (limitByTab) limitByTab.set(tab.id, { url: firedIdentity, at: Date.now() });
+      } else {
+        if (limitByTab) limitByTab.delete(tab.id);
+        if (lastByTab) {
+          lastByTab.set(tab.id, firedIdentity);
+          while (lastByTab.size > 64) lastByTab.delete(lastByTab.keys().next().value);
+        }
+        await chrome.storage.local.set({ [AUTO_WATCH_URL_KEY]: firedIdentity }).catch(() => {});
+      }
+    }
   } catch {}
 }
 
@@ -6890,7 +7874,12 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   // page-load exists to avoid. onActivated only fires on tab switches;
   // the AUTO_START handler passes injectFirst=false.
   if (!changeInfo || changeInfo.status !== 'complete') return;
-  maybeAutoStart(tabId, tab, 'page-load', true);
+  // Live URL first (SW-C M4), like tab-activated: the tab object can
+  // hold the previous page on Vivaldi. Fall back to it when the page
+  // does not answer.
+  askLiveUrl(tabId).then((live) => {
+    maybeAutoStart(tabId, live && live !== (tab && tab.url) ? { ...tab, url: live } : tab, 'page-load', true);
+  }).catch(() => { maybeAutoStart(tabId, tab, 'page-load', true); });
 });
 
 // 2.4.28: worker-side trigger for a tab switch (James: "what would
@@ -6924,7 +7913,14 @@ chrome.tabs.onActivated.addListener((activeInfo) => {
       // fix an absent script, and the fallback to a possibly stale
       // tab URL then died silently at the host gate. The fallback
       // still names itself in the log when even injection fails.
-      askLiveUrl(tabId).then((url) => {
+      // Inject only when the tab's host is allowed (SW-C L5):
+      // switching to any random tab used to inject the content
+      // script into it just to ask its URL.
+      getSettings().then((settings) => {
+        const host = hostOf(tab.url || '');
+        const allowed = !!host && (settings.allowAllSites || isSiteAllowed(host, settings.siteWhitelist || []));
+        return askLiveUrl(tabId, allowed);
+      }).catch(() => askLiveUrl(tabId, false)).then((url) => {
         if (!url) diagPush('Auto-translate: page did not answer the live-URL ask, using the tab URL: tab ' + tabId);
         maybeAutoStart(tab.id, url && url !== tab.url ? { ...tab, url } : tab, 'tab-activated', true);
       });
@@ -7026,7 +8022,17 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
   // claim and returns. A fast-path autoFired check here (same 2-min
   // window the inner check uses) also skips the getSettings round-trip
   // for a trigger that arrives while a run is already starting.
-  const claimUrl = (tab && tab.url) || '';
+  // One URL identity for every source (re-audit M2): content sends
+  // the route-hash identity (anchor stripped, route kept), worker
+  // paths pass the full live/tab href. Comparing exact strings
+  // let both claims pass dedupe on a #comments page, and the
+  // second trigger then cancelled the first run seconds in.
+  // Normalize here — claim, autoFired, log and run pageUrl all
+  // carry this identity. typeof guard keeps extracted copies
+  // runnable without navIdentityOf (identity = raw URL there).
+  const claimUrl = (typeof navIdentityOf === 'function')
+    ? navIdentityOf((tab && tab.url) || '')
+    : ((tab && tab.url) || '');
   const srcTag0 = ' (' + source + ')';
   // NOTE on the typeof guard: one-tab-only-test.mjs extracts this
   // function into a sandbox whose dep object has no autoStartPending.
@@ -7035,7 +8041,9 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
   // runnable (claim skipped, inner autoFired dedupe still applies).
   const pendingMap = (typeof autoStartPending !== 'undefined') ? autoStartPending : null;
   const pendingClaim = pendingMap ? pendingMap.get(tabId) : undefined;
-  if (pendingClaim && pendingClaim.url === claimUrl) {
+  // A claim older than the 2-min dedupe window is expired (SW-C L6):
+  // a wedged trigger must not block the page forever.
+  if (pendingClaim && pendingClaim.url === claimUrl && Date.now() - (pendingClaim.at || 0) < 120000) {
     diagPush('Auto-translate skipped — same page within 2 minutes: ' + claimUrl.slice(0, 120) + srcTag0);
     return { skipped: 'dedupe' };
   }
@@ -7044,7 +8052,8 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
     diagPush('Auto-translate skipped — same page within 2 minutes: ' + claimUrl.slice(0, 120) + srcTag0);
     return { skipped: 'dedupe' };
   }
-  if (pendingMap) pendingMap.set(tabId, { url: claimUrl, at: Date.now() });
+  const claimStamp = Date.now();
+  if (pendingMap) pendingMap.set(tabId, { url: claimUrl, at: claimStamp });
   try {
     try {
       const srcTag = ' (' + source + ')';
@@ -7086,7 +8095,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
       // after the page loaded) or a gate may stop it, and the log then
       // shows which. Silent for disallowed sites (chrome:// tabs would
       // flood the log). One line per trigger.
-      const url = tab.url || '';
+      const url = claimUrl; // normalized identity (M2), not the raw href
       // Master switch: off stops auto-translate before the run starts.
       // (The content-script inject above still ran — it carries the
       // anti-right-click override, which is not translation.)
@@ -7250,6 +8259,38 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
           return { skipped: 'other-tab' };
         }
       }
+      // Live-URL re-verify (SW-C M3): the gate + cancel awaits above
+      // can take seconds; the user may have navigated meanwhile, and
+      // starting now would translate (and render on) the wrong page.
+      // No answer fails open — the content render guard still
+      // refuses to paint a stale run. typeof guards keep the
+      // extracted-function harness runnable.
+      if (typeof askLiveUrl === 'function' && typeof samePageUrl === 'function') {
+        const liveNow = await askLiveUrl(tabId).catch(() => null);
+        // Route-aware compare (M2): an anchor change is the same
+        // page, a route-hash change is a different one —
+        // samePageUrl strips both and missed the route flip.
+        const liveChanged = liveNow && ((typeof navIdentityOf === 'function')
+          ? navIdentityOf(liveNow) !== url
+          : !samePageUrl(liveNow, url));
+        if (liveChanged) {
+          const cur = autoFired.get(tabId);
+          if (cur && cur.url === url && cur.at === ownAt) autoFired.delete(tabId);
+          diagPush('Auto-translate skipped — page changed while starting: ' + url.slice(0, 120) + ' -> ' + liveNow.slice(0, 120) + srcTag);
+          return { skipped: 'navigated' };
+        }
+      }
+      // Master switch flipped during the gate await: off stops this
+      // start too, and our dedupe record goes with it.
+      {
+        const fresh = await getSettings().catch(() => null);
+        if (fresh && fresh.extensionEnabled === false) {
+          const cur = autoFired.get(tabId);
+          if (cur && cur.url === url && cur.at === ownAt) autoFired.delete(tabId);
+          diagPush('Extension off — skipping ' + url.slice(0, 120) + srcTag);
+          return { skipped: 'disabled' };
+        }
+      }
       // 2.4.30 (D3): the run continues in the background — the decision
       // ({started:true}) is returned now, so the AUTO_START handler can
       // ack the content script with the outcome instead of acking blind
@@ -7286,7 +8327,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
     // different URL on this tab must survive.
     if (pendingMap) {
       const curClaim = pendingMap.get(tabId);
-      if (curClaim && curClaim.url === claimUrl) pendingMap.delete(tabId);
+      if (curClaim && curClaim.url === claimUrl && curClaim.at === claimStamp) pendingMap.delete(tabId);
     }
   }
 }
@@ -7318,26 +8359,45 @@ function menuPatternsFor(settings) {
   // item on every site, not just its own.
   return [...new Set(hosts.flatMap(h => hostMatchPatterns(h)))];
 }
-async function refreshContextMenu() {
-  if (!chrome.contextMenus || !chrome.contextMenus.create) return;
-  try {
-    await chrome.contextMenus.removeAll();
-    const settings = await getSettings().catch(() => ({}));
-    const patterns = menuPatternsFor(settings);
-    if (patterns && !patterns.length) return; // nothing allowed: no menu item
-    const props = {
-      id: CTX_MENU_ID,
-      title: chrome.i18n.getMessage('ctx_send_image') || 'Send to Comic Translate 4 Free',
-      contexts: ['image'],
-    };
-    if (patterns) props.documentUrlPatterns = patterns;
-    await chrome.contextMenus.create(props);
-    // A run may already be going (settings changed mid-run): set the
-    // menu's enabled state to match the runs map at once.
-    refreshContextMenuEnabled();
-  } catch (e) {
-    console.warn('[ct] context menu setup failed:', String((e && e.message) || e).slice(0, 120));
-  }
+let contextMenuChain = Promise.resolve();
+let contextMenuKey = undefined; // last created menu: patterns + title + locale
+function refreshContextMenu() {
+  // Serialized (SW-C L1): overlapping removeAll/create pairs could
+  // interleave and leave no menu item, or a stale-pattern one.
+  contextMenuChain = contextMenuChain.then(async () => {
+    if (!chrome.contextMenus || !chrome.contextMenus.create) return;
+    try {
+      const settings = await getSettings().catch(() => ({}));
+      const patterns = menuPatternsFor(settings);
+      const title = chrome.i18n.getMessage('ctx_send_image') || 'Send to Comic Translate 4 Free';
+      let locale = '';
+      try { locale = (chrome.i18n.getUILanguage && chrome.i18n.getUILanguage()) || ''; } catch {}
+      // Unchanged key: skip the removeAll/create churn (and its
+      // no-menu window); just refresh the enabled state. Title +
+      // locale ride in the key (re-audit L7): a UI-language change
+      // alone used to leave the menu title in the old language
+      // until patterns changed or the worker restarted.
+      const menuKey = JSON.stringify({ patterns, title, locale });
+      if (menuKey === contextMenuKey) { refreshContextMenuEnabled(); return; }
+      await chrome.contextMenus.removeAll();
+      contextMenuKey = menuKey;
+      if (patterns && !patterns.length) return; // nothing allowed: no menu item
+      const props = {
+        id: CTX_MENU_ID,
+        title,
+        contexts: ['image'],
+      };
+      if (patterns) props.documentUrlPatterns = patterns;
+      await chrome.contextMenus.create(props);
+      // A run may already be going (settings changed mid-run): set the
+      // menu's enabled state to match the runs map at once.
+      refreshContextMenuEnabled();
+    } catch (e) {
+      contextMenuKey = undefined; // force a rebuild next time
+      console.warn('[ct] context menu setup failed:', String((e && e.message) || e).slice(0, 120));
+    }
+  });
+  return contextMenuChain;
 }
 // One tab at a time (2.3.89, James): gray out the right-click "Send to
 // Comic Translate 4 Free" item while a run is going. A Chrome context menu
@@ -7350,18 +8410,26 @@ async function refreshContextMenu() {
 // ends (runPipeline set/finally), and after the menu is (re)created, so
 // the state follows the runs map. A missing menu item (not yet created, or
 // removed because no sites are allowed) fails silently.
-async function refreshContextMenuEnabled() {
-  try {
-    if (!chrome.contextMenus || !chrome.contextMenus.update) return;
-    let anyForeground = false;
-    for (const [, r] of runs) {
-      // 2.4.31: a stale run must not keep the menu item grayed out.
-      if (r.cancelled || r.tabId === null || r.tabId === undefined || isRunStale(r)) continue;
-      anyForeground = true;
-      break;
-    }
-    await chrome.contextMenus.update(CTX_MENU_ID, { enabled: !anyForeground });
-  } catch { /* menu not created yet: stay silent */ }
+let contextMenuEnabledChain = Promise.resolve();
+function refreshContextMenuEnabled() {
+  // Serialized, state computed at execution time (SW-C L2): two
+  // overlapping updates could land out of order and leave the item
+  // enabled during a run (or grayed after it).
+  contextMenuEnabledChain = contextMenuEnabledChain.then(async () => {
+    sweepStaleRuns();
+    try {
+      if (!chrome.contextMenus || !chrome.contextMenus.update) return;
+      let anyForeground = false;
+      for (const [, r] of runs) {
+        // 2.4.31: a stale run must not keep the menu item grayed out.
+        if (r.cancelled || r.tabId === null || r.tabId === undefined || isRunStale(r)) continue;
+        anyForeground = true;
+        break;
+      }
+      await chrome.contextMenus.update(CTX_MENU_ID, { enabled: !anyForeground });
+    } catch { /* menu not created yet: stay silent */ }
+  });
+  return contextMenuEnabledChain;
 }
 // Explain a manual tap that starts nothing, on the page, instead of
 // silently doing nothing. The pill tap already replied {ok:true}
@@ -8128,6 +9196,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return false;
     }
     Promise.resolve(req).then(async granted => {
+      if (granted) {
+        // UI-1 provenance (2026-12-14 Tier 2): record which site this
+        // picture-host grant belongs to, so removing that site can
+        // revoke it and no other site's grant.
+        const pageHost = sender.tab && sender.tab.url ? hostOf(sender.tab.url) : null;
+        if (pageHost) recordGrantOwners(imageHostOrigins(msg.host), 'site:' + pageHost).catch(() => {});
+      }
       if (granted && sender.tab && sender.tab.id != null) {
         const tabId = sender.tab.id;
         // Master switch first: a grant re-run while off starts nothing
@@ -8172,7 +9247,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     try {
       switch (msg && msg.type) {
         case MSG.TRANSLATE_PAGE: {
-          const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+          // From a content script, the sender's tab is the target —
+          // not whichever tab is active (SW-C L8). The popup (no
+          // sender.tab) keeps the active-tab behavior.
+          const [tab] = (sender && sender.tab && sender.tab.id != null)
+            ? [sender.tab]
+            : await chrome.tabs.query({ active: true, currentWindow: true });
           if (!tab || tab.id == null) throw new Error('no active tab');
           if (/^chrome:\/\//.test(tab.url || '')) throw new Error('cannot run on chrome:// pages');
           const settings = await getSettings();
@@ -8254,6 +9334,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           const targetTab = (msg && typeof msg.tabId === 'number') ? msg.tabId : null;
           if (msg && msg.otherTabs && targetTab !== null) {
             await cancelRunsForOtherTabs(targetTab);
+          } else if (targetTab === null && sender && sender.tab && sender.tab.id != null) {
+            // A content script cancelling with no tabId means ITS
+            // tab, never every tab (SW-C L8). The popup (no
+            // sender.tab) keeps the cancel-all fallback.
+            await cancelRunsForTab(sender.tab.id);
           } else if (targetTab === null) {
             await cancelRunsWhere(() => true);
           } else {
@@ -8418,6 +9503,19 @@ async function failOrphanedRun(orphanRunId, rec, msg) {
   // pipeline finally never ran for it). Best-effort; never blocks error.
   try { await pixelPruneRun(orphanRunId); } catch {}
   if (rec.tabId == null) return false;
+  // A fresh live run on this tab owns it (SW-C M10): RUN_STARTED for
+  // the orphan would steal latestRunId and the error would stomp the
+  // fresh run's pill. Record/alarm already cleared above; send
+  // nothing.
+  if (typeof runs !== 'undefined') {
+    for (const [liveId, liveRun] of runs) {
+      if (liveId !== orphanRunId && liveRun.tabId === rec.tabId && !liveRun.cancelled &&
+          !((typeof isRunStale === 'function') && isRunStale(liveRun))) {
+        diagPush('Dead run not failed on the page — a fresh run already owns this tab.');
+        return false;
+      }
+    }
+  }
   const tab = await chrome.tabs.get(rec.tabId).catch(() => null);
   if (!tab) return false;
   try { await withTimeout(chrome.scripting.executeScript({ target: { tabId: rec.tabId }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection'); } catch {}
@@ -8426,7 +9524,7 @@ async function failOrphanedRun(orphanRunId, rec, msg) {
   // the dead run's ORIGINAL page — without it the page re-stamps its
   // current location as the run's page, defeating the render guard for
   // exactly the orphaned run it should guard.
-  const orphanPageUrl = rec.pageUrl || rec.url || '';
+  const orphanPageUrl = (typeof navIdentityOf === 'function') ? navIdentityOf(rec.pageUrl || rec.url || '') : (rec.pageUrl || rec.url || '');
   try { await withTimeout(chrome.tabs.sendMessage(rec.tabId, { type: MSG.RUN_STARTED, runId: orphanRunId, ...(orphanPageUrl ? { pageUrl: orphanPageUrl } : {}) }), MSG_TIMEOUT_MS, 'content script ping'); } catch {}
   // 2.4.22 (SW-B-11): return whether the error actually reached the tab
   // — callers treated unconditional true as "error sent" even when the
@@ -8484,7 +9582,15 @@ async function recoverOrphanedRuns() {
           let superseded = false;
           try {
             const tab = await chrome.tabs.get(rec.tabId).catch(() => null);
-            if (tab && tab.url === rec.url) {
+            // Route-hash identity (re-audit M2): rec.url may carry an
+            // anchor the auto claim stripped, and a route-hash flip
+            // is a different page samePageUrl cannot see. Claims
+            // below compare/store this identity, like maybeAutoStart.
+            const recIdentity = (typeof navIdentityOf === 'function') ? navIdentityOf(rec.url) : rec.url;
+            const samePage = tab && ((typeof navIdentityOf === 'function')
+              ? navIdentityOf(tab.url || '') === recIdentity
+              : ((typeof samePageUrl === 'function') ? samePageUrl(tab.url, rec.url) : tab.url === rec.url));
+            if (samePage) {
               await withTimeout(chrome.scripting.executeScript({ target: { tabId: rec.tabId }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection').catch(() => {});
               const r = await withTimeout(chrome.tabs.sendMessage(rec.tabId, { type: 'ct/list-images' }), DATA_TIMEOUT_MS, 'list-images').catch(() => null);
               const list = (r && r.images) || [];
@@ -8526,8 +9632,8 @@ async function recoverOrphanedRuns() {
               // only reached the synchronous claim (not yet autoFired) is
               // still a run about to start on this page.
               const pendingNow = (typeof autoStartPending !== 'undefined') ? autoStartPending.get(rec.tabId) : undefined;
-              const claimedNow = !!((firedNow && firedNow.url === rec.url && Date.now() - firedNow.at < 120000) ||
-                (pendingNow && pendingNow.url === rec.url));
+              const claimedNow = !!((firedNow && firedNow.url === recIdentity && Date.now() - firedNow.at < 120000) ||
+                (pendingNow && pendingNow.url === recIdentity));
               if (liveNow || claimedNow) {
                 diagPush('Dead run not resumed — a fresh run already started on this page.');
                 await clearRunRecord(orphanRunId);
@@ -8553,7 +9659,7 @@ async function recoverOrphanedRuns() {
                 // re-check below must tell our claim from a fresher one
                 // a trigger set while we waited.
                 const resumeClaimAt = Date.now();
-                if (typeof autoFired !== 'undefined') autoFired.set(rec.tabId, { url: rec.url, at: resumeClaimAt });
+                if (typeof autoFired !== 'undefined') autoFired.set(rec.tabId, { url: recIdentity, at: resumeClaimAt });
                 // Clear the dead run's record + keepalive alarm so it is
                 // not recovered again, then start the resumed run.
                 await clearRunRecord(orphanRunId);
@@ -8607,15 +9713,15 @@ async function recoverOrphanedRuns() {
                 }
                 const firedNow2 = (typeof autoFired !== 'undefined') ? autoFired.get(rec.tabId) : undefined;
                 const pendingNow2 = (typeof autoStartPending !== 'undefined') ? autoStartPending.get(rec.tabId) : undefined;
-                const claimedNow2 = !!((firedNow2 && firedNow2.url === rec.url && firedNow2.at > resumeClaimAt) ||
-                  (pendingNow2 && pendingNow2.url === rec.url));
+                const claimedNow2 = !!((firedNow2 && firedNow2.url === recIdentity && firedNow2.at > resumeClaimAt) ||
+                  (pendingNow2 && pendingNow2.url === recIdentity));
                 const otherNow2 = (typeof foregroundRunState === 'function') ? foregroundRunState(rec.tabId).other : false;
                 if (liveNow2 || claimedNow2 || otherNow2) {
                   if (liveNow2 || claimedNow2) diagPush('Dead run not resumed — a fresh run already started on this page.');
                   else diagPush('Dead run not resumed — a run is already going on another tab.');
                   if (typeof autoFired !== 'undefined') {
                     const cur2 = autoFired.get(rec.tabId);
-                    if (cur2 && cur2.url === rec.url && cur2.at === resumeClaimAt) autoFired.delete(rec.tabId);
+                    if (cur2 && cur2.url === recIdentity && cur2.at === resumeClaimAt) autoFired.delete(rec.tabId);
                   }
                   superseded = true;
                 } else {
@@ -8627,7 +9733,7 @@ async function recoverOrphanedRuns() {
                   // re-stamped away. Records written before the flag
                   // existed have no auto field — those resume as auto,
                   // the pre-flag behaviour.
-                  runPipeline(rec.tabId, { resume: true, resumeCount: resumes, auto: rec.auto !== false, pageUrl: rec.pageUrl || rec.url }).catch(() => {});
+                  runPipeline(rec.tabId, { resume: true, resumeCount: resumes, auto: rec.auto !== false, pageUrl: (typeof navIdentityOf === 'function') ? navIdentityOf(rec.pageUrl || rec.url) : (rec.pageUrl || rec.url) }).catch(() => {});
                   resumed = true;
                 }
               }
