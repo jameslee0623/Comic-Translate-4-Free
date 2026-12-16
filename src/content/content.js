@@ -966,7 +966,11 @@
     const area = renderAreaFor(block, srcLang);
     const [x1, y1, x2, y2] = area;
     const rw = Math.max(8, x2 - x1), rh = Math.max(8, y2 - y1);
-    const vertical = isCJK(text) && rh > rw * 1.5;
+    // Korean is written horizontally in modern usage — a tall bubble must
+    // not force Hangul into vertical columns (user report 2026-12-16).
+    // Vertical stays for Japanese/Chinese text in tall boxes.
+    const hasHangul = /[\uac00-\ud7af]/.test(text);
+    const vertical = isCJK(text) && !hasHangul && rh > rw * 1.5;
     const autoSize = estimateFontSize(block, maxSize, minSize);
     // Start from 1.2x the estimated original size (not maxSize): the estimate
     // is approximate (box area + char count), so 1.2x gives headroom to reach
