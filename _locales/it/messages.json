@@ -660,6 +660,6 @@
     "message": "Testo verticale nei fumetti alti"
   },
   "vertical_text_hint": {
-    "message": "Se attivo, le traduzioni CJK nei fumetti alti sono scritte in verticale. Predefinito: disattivato per il coreano, attivo per le altre lingue."
+    "message": "Se attivo, le traduzioni cinese, giapponese, coreano nei fumetti alti sono scritte in verticale. Predefinito: disattivato per il coreano, attivo per le altre lingue."
   }
 }

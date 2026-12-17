@@ -660,6 +660,6 @@
     "message": "Teks vertikal di balon tinggi"
   },
   "vertical_text_hint": {
-    "message": "Jika aktif, terjemahan CJK di balon tinggi ditulis vertikal. Default mati untuk Korea, aktif untuk bahasa lain."
+    "message": "Jika aktif, terjemahan Cina, Jepang, Korea di balon tinggi ditulis vertikal. Default mati untuk Korea, aktif untuk bahasa lain."
   }
 }

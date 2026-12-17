@@ -129,8 +129,8 @@
     <div class="langfield"><label for="sourceLang" data-i18n="source_lang">Source language</label><select id="sourceLang"></select></div>
     <div class="langfield"><label for="targetLang" data-i18n="target_lang">Target language</label><select id="targetLang"></select></div>
   </div>
-  <div class="row"><label for="verticalText" data-i18n="vertical_text">Vertical text in tall bubbles</label><label class="switch"><input type="checkbox" id="verticalText"><span class="slider"></span></label></div>
-  <p class="hint" data-i18n="vertical_text_hint">When on, CJK translations in tall bubbles are written vertically. Default off for Korean, on for other languages.</p>
+  <div class="row" id="verticalTextRow"><label for="verticalText" data-i18n="vertical_text">Vertical text in tall bubbles</label><label class="switch"><input type="checkbox" id="verticalText"><span class="slider"></span></label></div>
+  <p class="hint" id="verticalTextHint" data-i18n="vertical_text_hint">When on, Chinese, Japanese, Korean translations in tall bubbles are written vertically. Default off for Korean, on for other languages.</p>
 
   <h2 data-i18n="translation_backend" id="engineSection">Translating engine</h2>
   <div class="row"><label for="backend" data-i18n="backend">Translating engine</label><select id="backend">

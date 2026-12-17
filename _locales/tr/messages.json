@@ -660,6 +660,6 @@
     "message": "Uzun balonlarda dikey metin"
   },
   "vertical_text_hint": {
-    "message": "Açıkken, uzun balonlardaki CJK çevirileri dikey yazılır. Korece için varsayılan kapalı, diğer diller için açık."
+    "message": "Açıkken, uzun balonlardaki Çince, Japonca, Korece çevirileri dikey yazılır. Korece için varsayılan kapalı, diğer diller için açık."
   }
 }

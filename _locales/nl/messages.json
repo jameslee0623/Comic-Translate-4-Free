@@ -660,6 +660,6 @@
     "message": "Verticale tekst in hoge tekstballonnen"
   },
   "vertical_text_hint": {
-    "message": "Aan: CJK-vertalingen in hoge tekstballonnen worden verticaal geschreven. Standaard uit voor Koreaans, aan voor andere talen."
+    "message": "Aan: Chinees, Japans, Koreaans-vertalingen in hoge tekstballonnen worden verticaal geschreven. Standaard uit voor Koreaans, aan voor andere talen."
   }
 }

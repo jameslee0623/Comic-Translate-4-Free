@@ -660,6 +660,6 @@
     "message": "Vertikaler Text in hohen Sprechblasen"
   },
   "vertical_text_hint": {
-    "message": "Wenn aktiviert, werden CJK-Übersetzungen in hohen Sprechblasen vertikal geschrieben. Standard: aus für Koreanisch, an für andere Sprachen."
+    "message": "Wenn aktiviert, werden Chinesisch, Japanisch, Koreanisch-Übersetzungen in hohen Sprechblasen vertikal geschrieben. Standard: aus für Koreanisch, an für andere Sprachen."
   }
 }

@@ -660,6 +660,6 @@
     "message": "Texto vertical en bocadillos altos"
   },
   "vertical_text_hint": {
-    "message": "Si está activado, las traducciones CJK en bocadillos altos se escriben en vertical. Por defecto desactivado para coreano y activado para otros idiomas."
+    "message": "Si está activado, las traducciones chino, japonés, coreano en bocadillos altos se escriben en vertical. Por defecto desactivado para coreano y activado para otros idiomas."
   }
 }

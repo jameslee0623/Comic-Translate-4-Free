@@ -28,7 +28,26 @@ let lastSettings = {};
 // otherwise any unrelated save would lock in today's language default
 // and switching target language later would stop following it.
 let verticalTextTouched = false;
+let verticalTextTouchedValue = null; // user's flip, kept while a non-CJK target forces the display off
 const verticalTextDefault = targetLang => targetLang !== 'ko';
+// Only CJK targets can render vertical; gray the switch out otherwise.
+const CJK_TARGET_LANGS = new Set(['ja', 'ko', 'zh-CN', 'zh-TW', 'yue']);
+function refreshVerticalTextEnabled() {
+  const cjk = CJK_TARGET_LANGS.has($('targetLang').value);
+  $('verticalText').disabled = !cjk;
+  $('verticalTextRow').style.opacity = cjk ? '' : '0.45';
+  $('verticalTextHint').style.opacity = cjk ? '' : '0.45';
+  if (!cjk) {
+    // Non-CJK text never renders vertical, so the switch shows off.
+    // Display only — collect() keeps the stored value while disabled.
+    $('verticalText').checked = false;
+  } else if (verticalTextTouched) {
+    setChecked('verticalText', verticalTextTouchedValue);
+  } else {
+    setChecked('verticalText', typeof lastSettings.verticalText === 'boolean'
+      ? lastSettings.verticalText : verticalTextDefault($('targetLang').value));
+  }
+}
 
 // --- auto-save: every change persists within ~0.4s, no Save button ---
 let saveTimer = null;
@@ -345,7 +364,9 @@ function applyToForm(s) {
   setChecked('pretranslateNext', s.pretranslateNextPage !== false);
   setChecked('playDing', s.playDing !== false);
   verticalTextTouched = false;
+  verticalTextTouchedValue = null;
   setChecked('verticalText', typeof s.verticalText === 'boolean' ? s.verticalText : verticalTextDefault(s.targetLang));
+  refreshVerticalTextEnabled();
   setChecked('allowAllSites', s.allowAllSites);
   // Corrupt stored types must not brick the form (2026-12-14 audit
   // M8): settings reads are normalized, but stay defensive here too.
@@ -653,12 +674,16 @@ chrome.storage.onChanged.addListener((changes, area) => {
 
 // Registered before the auto-save loop below so collect() already sees
 // the touch when the switch's own save runs.
-$('verticalText')?.addEventListener('change', () => { verticalTextTouched = true; });
+$('verticalText')?.addEventListener('change', () => {
+  verticalTextTouched = true;
+  verticalTextTouchedValue = $('verticalText').checked;
+});
 // Unset switch follows the target language's default live in the form.
 $('targetLang')?.addEventListener('change', () => {
   if (!verticalTextTouched && typeof lastSettings.verticalText !== 'boolean') {
     setChecked('verticalText', verticalTextDefault($('targetLang').value));
   }
+  refreshVerticalTextEnabled();
 });
 
 // Every control auto-saves; no Save button.
@@ -711,7 +736,7 @@ function collect() {
     siteWhitelist: [...allowedSites], autoTranslateOnLoad: $('autoTranslate').disabled ? !!lastSettings.autoTranslateOnLoad : $('autoTranslate').checked,
     pretranslateNextPage: $('pretranslateNext').disabled ? lastSettings.pretranslateNextPage !== false : $('pretranslateNext').checked,
     playDing: $('playDing').checked,
-    verticalText: verticalTextTouched ? $('verticalText').checked : (typeof lastSettings.verticalText === 'boolean' ? lastSettings.verticalText : null),
+    verticalText: (verticalTextTouched && !$('verticalText').disabled) ? $('verticalText').checked : (typeof lastSettings.verticalText === 'boolean' ? lastSettings.verticalText : null),
     allowAllSites: $('allowAllSites').checked,
   };
 }

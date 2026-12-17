@@ -660,6 +660,6 @@
     "message": "Vertical text in tall bubbles"
   },
   "vertical_text_hint": {
-    "message": "When on, CJK translations in tall bubbles are written vertically. Default off for Korean, on for other languages."
+    "message": "When on, Chinese, Japanese, Korean translations in tall bubbles are written vertically. Default off for Korean, on for other languages."
   }
 }
