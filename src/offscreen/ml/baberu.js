@@ -2177,10 +2177,17 @@ export class BaberuOCR {
           // crop fine (12px glyphs at 8.7 model px). Run it now as the
           // fallback, and accept it only when it agrees with the halves'
           // own reads: non-empty, EOS before the ceiling, and at least
-          // PRESERVE_MIN of its 5-char runs appear in
+          // JOIN_AGREE_MIN of its 5-char runs appear in
           // the halves' combined text (measured 0.75 for the genuine
-          // Asura block against 0.03 for an unrelated hallucination —
-          // the same 0.5 bar a genuine re-read already has to clear). A
+          // Asura block against 0.03 for an unrelated hallucination).
+          // The bar is JOIN_AGREE_MIN, not PRESERVE_MIN (2026-12-16,
+          // nhentai 643595 p8/p10): when the split axis itself was wrong
+          // (a y-cut through vertical Japanese columns), the halves are
+          // garbled fragments of the true text, so a perfect single
+          // pass only shares 0.375-0.423 of its runs with them — under
+          // the 0.5 preserve bar, and the block returned empty. 0.25 is
+          // the already-calibrated genuine-vs-unrelated line (see
+          // JOIN_AGREE_MIN); filler still shares ~none. A
           // filler single pass shares ~none of its runs with the halves
           // and is still rejected; an empty single pass scores 1 by the
           // containment rule, so it is excluded explicitly.
@@ -2213,7 +2220,7 @@ export class BaberuOCR {
             const singleOk = single.text.trim().length > 0 && single.stopped === 'eos'
               && single.nTok < CEILING_TOKENS
               && (!hasRepeatLoop(single.text) || hasRepeatLoop(text))
-              && shingleContainment(single.text, firstHalf + ' ' + secondHalf) >= PRESERVE_MIN;
+              && shingleContainment(single.text, firstHalf + ' ' + secondHalf) >= JOIN_AGREE_MIN;
             if (singleOk) {
               // hitCeiling is the RETURNED text's flag (audit L9): the
               // accepted single pass ended on EOS below the ceiling by
