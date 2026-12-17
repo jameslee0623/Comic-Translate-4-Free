@@ -404,8 +404,8 @@
   "support_title": {
     "message": "اس پروجیکٹ کے بارے میں"
   },
-  "feedback_email": {
-    "message": "✉️ ای میل کے ذریعے رائے بھیجیں"
+  "feedback_link": {
+    "message": "💬 رائے بھیجیں"
   },
   "pretranslate_next": {
     "message": "اگلا صفحہ پہلے سے ترجمہ کریں"

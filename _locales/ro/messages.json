@@ -371,8 +371,8 @@
   "support_title": {
     "message": "Despre acest proiect"
   },
-  "feedback_email": {
-    "message": "✉️ Trimite feedback prin e-mail"
+  "feedback_link": {
+    "message": "💬 Trimite feedback"
   },
   "pretranslate_next": {
     "message": "Pretradu pagina următoare"

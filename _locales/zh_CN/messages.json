@@ -371,8 +371,8 @@
   "support_title": {
     "message": "关于此项目"
   },
-  "feedback_email": {
-    "message": "✉️ 通过电子邮件发送反馈"
+  "feedback_link": {
+    "message": "💬 发送反馈"
   },
   "pretranslate_next": {
     "message": "预先翻译下一页"

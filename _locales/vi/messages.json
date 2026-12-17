@@ -371,8 +371,8 @@
   "support_title": {
     "message": "Về dự án này"
   },
-  "feedback_email": {
-    "message": "✉️ Gửi góp ý qua email"
+  "feedback_link": {
+    "message": "💬 Gửi góp ý"
   },
   "pretranslate_next": {
     "message": "Dịch trước trang tiếp theo"

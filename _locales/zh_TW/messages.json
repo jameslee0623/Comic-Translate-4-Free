@@ -371,8 +371,8 @@
   "support_title": {
     "message": "關於此專案"
   },
-  "feedback_email": {
-    "message": "✉️ 透過電子郵件傳送意見回饋"
+  "feedback_link": {
+    "message": "💬 傳送意見回饋"
   },
   "pretranslate_next": {
     "message": "預先翻譯下一頁"

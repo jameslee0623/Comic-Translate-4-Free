@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Feedback — Comic Translate 4 Free</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; padding: 0; font: 15px/1.6 system-ui, sans-serif; background: #141417; color: #e8e8ea; }
+  main { max-width: 760px; margin: 0 auto; padding: 32px 20px 64px; }
+  nav { max-width: 760px; margin: 0 auto; padding: 16px 20px 0; font-size: 14px; }
+  nav a { color: #8ab4f8; text-decoration: none; margin-right: 18px; }
+  nav a:hover { text-decoration: underline; }
+  h1 { font-size: 26px; color: #fff; margin: 8px 0 4px; }
+  h2 { font-size: 19px; color: #fff; margin: 28px 0 8px; }
+  p, li { color: #d6d6da; }
+  a { color: #8ab4f8; }
+  label { display: block; color: #fff; font-weight: 600; margin: 20px 0 6px; }
+  input[type="email"], input[type="url"], select, textarea {
+    width: 100%; box-sizing: border-box; padding: 10px 12px;
+    background: #1d1d21; color: #e8e8ea; border: 1px solid #3a3a40;
+    border-radius: 8px; font: inherit;
+  }
+  textarea { min-height: 140px; resize: vertical; }
+  input[type="email"]:focus, input[type="url"]:focus, select:focus, textarea:focus {
+    outline: 2px solid #8ab4f8; outline-offset: 1px;
+  }
+  button {
+    margin-top: 20px; padding: 10px 22px; border: 0; border-radius: 8px;
+    background: #8ab4f8; color: #141417; font: inherit; font-weight: 700; cursor: pointer;
+  }
+  button:hover { background: #a8c7fa; }
+  button:disabled { background: #5a5a61; color: #d6d6da; cursor: wait; }
+  #error {
+    display: none; margin-top: 16px; padding: 14px 16px;
+    background: #2a1d1d; border: 1px solid #7a3a3a; border-radius: 8px; color: #f0c9c9;
+  }
+  .hint { font-size: 13px; color: #a8a8ae; margin-top: 6px; }
+  #thanks {
+    display: none; margin-top: 32px; padding: 20px;
+    background: #1d1d21; border: 1px solid #3a3a40; border-radius: 12px;
+  }
+</style>
+</head>
+<body>
+<nav><a href="index.html">Comic Translate 4 Free</a><a href="terms.html">Terms and Conditions</a><a href="privacy.html">Privacy Policy</a><a href="pricing.html">Pricing</a></nav>
+<main>
+<h1>Feedback</h1>
+<p>Found a bug, a bad translation, or missing a feature? Tell us — your
+feedback is how Comic Translate 4 Free gets better.</p>
+
+<form id="feedbackForm">
+  <label for="type">Type</label>
+  <select id="type" name="type">
+    <option value="Bug">Bug</option>
+    <option value="Translation quality">Translation quality</option>
+    <option value="Feature request">Feature request</option>
+    <option value="Other">Other</option>
+  </select>
+
+  <label for="feedback">Your feedback</label>
+  <textarea id="feedback" name="feedback" required
+            placeholder="What happened? What did you expect? Anything helps."></textarea>
+
+  <label for="pageUrl">Page URL (optional)</label>
+  <input type="url" id="pageUrl" name="page_url"
+         placeholder="https://example.com/the-page-where-it-happened">
+  <p class="hint">If the problem happened on a specific page, its address helps
+  us reproduce it.</p>
+
+  <label for="email">Your email (optional)</label>
+  <input type="email" id="email" name="email" autocomplete="email"
+         placeholder="you@example.com">
+  <p class="hint">Only needed if you want a reply — without an email we cannot
+  write back.</p>
+
+  <input type="checkbox" name="botcheck" style="display:none" tabindex="-1" autocomplete="off" aria-hidden="true">
+
+  <button type="submit" id="sendBtn">Send feedback</button>
+  <p class="hint">Sends directly from this page — no email app needed.</p>
+  <div id="error" aria-live="polite"></div>
+</form>
+
+<section id="thanks" aria-live="polite">
+  <h2>Thank you for the feedback</h2>
+  <p>We read every message. If you left your email and a reply is needed,
+  we will write back.</p>
+</section>
+</main>
+<script>
+  document.getElementById('feedbackForm').addEventListener('submit', function (e) {
+    e.preventDefault();
+    var type = document.getElementById('type').value;
+    var feedback = document.getElementById('feedback').value.trim();
+    var pageUrl = document.getElementById('pageUrl').value.trim();
+    var email = document.getElementById('email').value.trim();
+    if (!feedback) return;
+    var btn = document.getElementById('sendBtn');
+    var errorBox = document.getElementById('error');
+    btn.disabled = true;
+    btn.textContent = 'Sending…';
+    errorBox.style.display = 'none';
+    fetch('https://api.web3forms.com/submit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+      body: JSON.stringify({
+        access_key: 'ec6410fb-c1de-415c-a935-978a20c3aecb',
+        subject: 'Comic Translate 4 Free feedback',
+        from_name: 'Comic Translate 4 Free feedback page',
+        type: type,
+        feedback: feedback,
+        page_url: pageUrl,
+        email: email,
+        botcheck: document.querySelector('input[name="botcheck"]').checked
+      })
+    }).then(function (resp) {
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      return resp.json();
+    }).then(function (json) {
+      if (!json || json.success !== true) throw new Error('submit rejected');
+      document.getElementById('thanks').style.display = 'block';
+      document.getElementById('thanks').scrollIntoView({ behavior: 'smooth' });
+      btn.textContent = 'Sent';
+    }).catch(function () {
+      var subject = 'Comic Translate 4 Free feedback';
+      var body = 'Type: ' + type + '\n'
+        + (pageUrl ? 'Page URL: ' + pageUrl + '\n' : '')
+        + (email ? 'Email: ' + email + '\n' : '')
+        + '\nFeedback:\n' + feedback + '\n';
+      var mailto = 'mailto:jameslee0623@muse.ai'
+        + '?subject=' + encodeURIComponent(subject)
+        + '&body=' + encodeURIComponent(body);
+      errorBox.innerHTML = 'Sending failed. Please try again, or send your feedback by email: '
+        + '<a href="' + mailto + '">jameslee0623@muse.ai</a>.';
+      errorBox.style.display = 'block';
+      btn.disabled = false;
+      btn.textContent = 'Send feedback';
+    });
+  });
+</script>
+</body>
+</html>

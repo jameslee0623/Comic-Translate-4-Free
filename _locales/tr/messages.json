@@ -371,8 +371,8 @@
   "support_title": {
     "message": "Bu proje hakkında"
   },
-  "feedback_email": {
-    "message": "✉️ E-postayla geri bildirim gönder"
+  "feedback_link": {
+    "message": "💬 Geri bildirim gönder"
   },
   "pretranslate_next": {
     "message": "Sonraki sayfayı önceden çevir"

@@ -371,8 +371,8 @@
   "support_title": {
     "message": "Tentang proyek ini"
   },
-  "feedback_email": {
-    "message": "✉️ Kirim umpan balik melalui email"
+  "feedback_link": {
+    "message": "💬 Kirim umpan balik"
   },
   "pretranslate_next": {
     "message": "Terjemahkan halaman berikutnya terlebih dahulu"

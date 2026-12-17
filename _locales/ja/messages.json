@@ -371,8 +371,8 @@
   "support_title": {
     "message": "このプロジェクトについて"
   },
-  "feedback_email": {
-    "message": "✉️ メールでフィードバックを送る"
+  "feedback_link": {
+    "message": "💬 フィードバックを送る"
   },
   "pretranslate_next": {
     "message": "次のページを事前に翻訳する"

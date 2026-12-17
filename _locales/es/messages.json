@@ -404,8 +404,8 @@
   "support_title": {
     "message": "Acerca de este proyecto"
   },
-  "feedback_email": {
-    "message": "✉️ Enviar comentarios por correo electrónico"
+  "feedback_link": {
+    "message": "💬 Enviar comentarios"
   },
   "pretranslate_next": {
     "message": "Pretraducir la página siguiente"

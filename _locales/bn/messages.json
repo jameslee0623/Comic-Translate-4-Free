@@ -371,8 +371,8 @@
   "support_title": {
     "message": "এই প্রকল্প সম্পর্কে"
   },
-  "feedback_email": {
-    "message": "✉️ ইমেইলে মতামত পাঠান"
+  "feedback_link": {
+    "message": "💬 মতামত পাঠান"
   },
   "pretranslate_next": {
     "message": "পরের পৃষ্ঠাটি আগেই অনুবাদ করুন"

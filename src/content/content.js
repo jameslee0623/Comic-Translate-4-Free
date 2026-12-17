@@ -3011,7 +3011,7 @@
       }
     };
     btns.appendChild(rateBtn);
-    btns.appendChild(mkBtn('feedback_email', '✉️ Feedback by email', 'mailto:jameslee0623@muse.ai?subject=Comic%20Translate%204%20Free%20feedback'));
+    btns.appendChild(mkBtn('feedback_link', '💬 Send feedback', 'https://jameslee0623.github.io/Comic-Translate-4-Free/feedback.html'));
     // "Do not show again": closes the popup and stops it permanently — the
     // SW's daily gate checks the dismiss flag first and never sends again.
     // Bigger than a footnote (14px, same size as the body text).

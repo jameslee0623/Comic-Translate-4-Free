@@ -371,8 +371,8 @@
   "support_title": {
     "message": "Over dit project"
   },
-  "feedback_email": {
-    "message": "✉️ Stuur feedback per e-mail"
+  "feedback_link": {
+    "message": "💬 Stuur feedback"
   },
   "pretranslate_next": {
     "message": "De volgende pagina vooraf vertalen"

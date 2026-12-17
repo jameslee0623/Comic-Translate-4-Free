@@ -404,8 +404,8 @@
   "support_title": {
     "message": "О проекте"
   },
-  "feedback_email": {
-    "message": "✉️ Отправить отзыв по электронной почте"
+  "feedback_link": {
+    "message": "💬 Отправить отзыв"
   },
   "pretranslate_next": {
     "message": "Заранее перевести следующую страницу"

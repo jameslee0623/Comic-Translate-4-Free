@@ -404,8 +404,8 @@
   "support_title": {
     "message": "इस प्रोजेक्ट के बारे में"
   },
-  "feedback_email": {
-    "message": "✉️ ईमेल से फ़ीडबैक भेजें"
+  "feedback_link": {
+    "message": "💬 फ़ीडबैक भेजें"
   },
   "pretranslate_next": {
     "message": "अगला पृष्ठ पहले से अनुवाद करें"

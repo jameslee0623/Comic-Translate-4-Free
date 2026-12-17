@@ -1,7 +1,7 @@
 // Background service worker: pipeline orchestration, model management,
 // translation APIs, capture, debug emission. ML inference itself lives in
 // the offscreen document; pure-JS stages (blocks, mask) run here.
-import { MSG, STORE_URLS, FEEDBACK_MAILTO } from '../shared/contracts.js';
+import { MSG, STORE_URLS, FEEDBACK_URL } from '../shared/contracts.js';
 import { MODEL_GROUPS, getModelStatus, getModelDownloadState, deleteModelGroup, computeModelFingerprint, verifyDownloadedModelFiles } from '../shared/model-specs.js';
 import { getSettings, updateSettingsField } from '../shared/settings.js';
 import { canAutoOrPre, addProUsageForImages, anyProFeatureOn, proIsActive, proCheckDue, validateProLicense, DODO_CHECKOUT_URL, dateStr, PRO_FREE_DAILY_LIMIT } from '../shared/pro.js';
@@ -9683,7 +9683,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // is allowlisted so the Get Pro button can open the Pro checkout.
   if (msg && msg.type === MSG.OPEN_LINK && typeof msg.url === 'string') {
     const ok = msg.url === STORE_URLS.chrome || msg.url === STORE_URLS.firefox ||
-      msg.url === FEEDBACK_MAILTO || msg.url === DODO_CHECKOUT_URL;
+      msg.url === FEEDBACK_URL || msg.url === DODO_CHECKOUT_URL;
     if (!ok) { sendResponse({ ok: false, error: 'not an allowed link' }); return false; }
     (async () => {
       try { await chrome.tabs.create({ url: msg.url, active: true }); sendResponse({ ok: true }); }

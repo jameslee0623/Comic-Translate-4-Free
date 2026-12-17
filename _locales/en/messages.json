@@ -371,8 +371,8 @@
   "support_title": {
     "message": "About this project"
   },
-  "feedback_email": {
-    "message": "✉️ Send feedback by email"
+  "feedback_link": {
+    "message": "💬 Send feedback"
   },
   "pretranslate_next": {
     "message": "Pre-translate the next page"

@@ -371,8 +371,8 @@
   "support_title": {
     "message": "이 프로젝트에 대해"
   },
-  "feedback_email": {
-    "message": "✉️ 이메일로 피드백 보내기"
+  "feedback_link": {
+    "message": "💬 피드백 보내기"
   },
   "pretranslate_next": {
     "message": "다음 페이지를 미리 번역"
