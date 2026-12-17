@@ -385,6 +385,7 @@ async function load() {
   window.addEventListener('focus', refreshDiagLog);
   $('copyDiagLog').onclick = copyDiagLog;
   $('copyDiagLogFull').onclick = copyDiagLogFull;
+  $('copyDiagLogAll').onclick = copyDiagLogAll;
   $('clearCache').onclick = onClearCacheClick;
   const s = await getSettings();
   lastSettings = s;
@@ -1152,6 +1153,18 @@ async function copyDiagLog() {
 }
 async function copyDiagLogFull() {
   return copyDiagLogImages(10, $('copyDiagLogFull'), 'Copy log (10 images)');
+}
+// Full copy (James, 2026-12-17): entire stored log (up to 2000 lines)
+// + runs section, for sequence issues spanning more than 10 images.
+async function copyDiagLogAll() {
+  let text;
+  try {
+    const saved = await chrome.storage.local.get(['diagTrace', 'ct-active-runs']);
+    text = formatDiagLog(saved['diagTrace'], saved['ct-active-runs']);
+  } catch {
+    text = ($('diagLog') && $('diagLog').textContent) || '';
+  }
+  return writeDiagLogToClipboard(text, $('copyDiagLogAll'), 'Copy all log (2000 lines)');
 }
 
 let refreshModelsSeq = 0;
