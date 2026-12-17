@@ -2869,7 +2869,7 @@ async function sendRender(tabId, runId, mode, imageDataUrl, w, h, blocks, timing
 // skipping detect/OCR/inpaint entirely. Stores the Tier-2 entry for next time.
 // uid names the <img> for the multi-pic render; onProgress maps the stage
 // onto this image's slice of the run (defaults to the whole run).
-async function renderFromTier1(tabId, runId, tier1Entry, tier1Key, settings, timings, srcUrl, rgba, w, h, mode, tier, uid, onProgress) {
+async function renderFromTier1(tabId, runId, tier1Entry, tier1Key, settings, timings, srcUrl, rgba, w, h, mode, tier, uid, onProgress, onWorkDone) {
   checkCancelled(runId);
   const progress = onProgress || ((stage, frac, extra) => setProgress(runId, stage, frac, extra || {}));
   progress('translate', 0.5);
@@ -2916,11 +2916,16 @@ async function renderFromTier1(tabId, runId, tier1Entry, tier1Key, settings, tim
   } finally {
     clearTimeout(tier1TimeoutId);
   }
-  checkCancelled(runId);
   blocks.forEach((b, i) => { b.translation = translated[i]; });
   const translateMs = Math.round(performance.now() - t0);
   timings.translate = translateMs;
-  // Store Tier-2 entry for next time.
+  // Store Tier-2 entry for next time — BEFORE the cancel check and
+  // render (James, 2026-12-17: cache work when it is done, not at the
+  // very end). A cancel/navigation after translation finished must
+  // not discard it; the retry then full-cache-hits instead of
+  // re-translating. onWorkDone records the quota entry at the same
+  // moment, so the finished picture counts exactly once and the
+  // retry's cache serve counts zero.
   try {
     if (!(await isIncognitoTab(tabId))) {
       // 2.3.6: never store an all-empty tier-2 entry — it would count
@@ -2941,6 +2946,8 @@ async function renderFromTier1(tabId, runId, tier1Entry, tier1Key, settings, tim
   } catch (e) {
     diagPush('Tier-2 cache write failed: ' + String((e && e.message) || e).slice(0, 120));
   }
+  if (typeof onWorkDone === 'function') onWorkDone();
+  checkCancelled(runId);
   // Render with the translated blocks.
   const entry = { ...tier1Entry, blocks };
   return await renderFromPageCache(tabId, runId, entry, settings, timings, srcUrl, { uid, onProgress: progress });
@@ -6342,6 +6349,19 @@ async function runPipeline(tabId, opts = {}) {
     // dropped by the caller after each image, so only one image's bytes are
     // ever live alongside the WASM sessions.
     async function runOneImage(img, imgSetProgress, imgEmitDebug, imgTimings, imgPxKeys, imgT0, preCaptured, imgNo) {
+      // Quota entry recorded when the picture's work is DONE (cache
+      // written), not when render succeeds (James, 2026-12-17): a
+      // render failure/cancel after completion keeps the cache, the
+      // retry cache-serves free, and this entry is the one count.
+      // The per-image loop skips its own push when quotaCounted is
+      // set on the result. Manual runs never push (opts.auto gate;
+      // countFinishedQuota also gates on it).
+      let quotaEntryPushed = false;
+      const noteWorkDone = () => {
+        if (quotaEntryPushed || !opts.auto || !img.src) return;
+        quotaEntryPushed = true;
+        doneCountEntries.push({ key: img.src, w: img.w, h: img.h });
+      };
       // ---- 1. capture: the page's own picture (min-size gated), else viewport
       imgSetProgress('capture', 0.02);
       let t0 = performance.now();
@@ -6430,7 +6450,8 @@ async function runPipeline(tabId, opts = {}) {
           // Translate-only path: Tier-1 gave us inpainted base + OCR blocks.
           // Translate to the new targetLang, store Tier-2, render.
           const tier1Res = await renderFromTier1(tabId, runId, cacheHit.entry, cacheHit.tier1Key,
-            settings, imgTimings, manualSrc || img.src, rgba, w, h, mode, tier, img.uid, imgSetProgress);
+            settings, imgTimings, manualSrc || img.src, rgba, w, h, mode, tier, img.uid, imgSetProgress, noteWorkDone);
+          if (tier1Res) tier1Res.quotaCounted = quotaEntryPushed;
           const restoredPre = await restorePreDebugStages(imgEmitDebug, rgba, w, h, settings);
           await imgEmitDebug('cached', {
             title: 'Cached picture — Tier-1 (translate only)',
@@ -7115,15 +7136,29 @@ async function runPipeline(tabId, opts = {}) {
       imgTimings.inpaint = inpaintOut.totalInpaintMs;
       const { inpainted } = inpaintOut;
 
-      // ---- 8. render: translated text composited onto the image.
+      // ---- 8. cache, then render. Inpaint + translate are done: the
+      // work result is complete, so cache it NOW, before render
+      // (James, 2026-12-17 — nhentai 643595 p9->p8: both pictures
+      // finished, render refused 'page changed since run started',
+      // cache write after render never ran, retry redid everything).
+      // No checkCancelled before the write: a cancel/navigation
+      // landing after completion must not discard finished work.
+      // Cancel BEFORE completion still throws in the branches above
+      // and caches nothing. The write is awaited, so a retry run
+      // starting after this picture settles always sees the entry.
+      // Best-effort (writePageCache catches internally, skips
+      // incognito, refuses empty blocks / all-empty Tier-2).
+      // Heartbeat: IndexedDB round trip with no bound of its own.
+      imgSetProgress('render', 0.96);
+      const finalDataUrl = await rgbaToDataURL(inpainted, w, h, Math.max(w, h));
+      await withLivenessBeat(() => imgSetProgress('render', 0.96), () => writePageCache(rgba, w, h, finalDataUrl, blocks, effSettings, settings, tabId, mode));
+      noteWorkDone();
+      // Render: translated text composited onto the image.
       // mode 'replace' swaps the page's original <img>; 'overlay' shows it in the overlay.
       // NOTE: the finished picture travels as a WebP data URL — raw pixel buffers
       // don't survive chrome.tabs messaging from the service worker either.
-      checkCancelled(runId);
-      imgSetProgress('render', 0.96);
-      const finalDataUrl = await rgbaToDataURL(inpainted, w, h, Math.max(w, h));
       // Same tick as the send below: a cancellation can never slip in between
-      // and let a stale render reach the tab.
+      // and let a stale render reach the tab (sendRender re-checks too).
       checkCancelled(runId);
       imgTimings.total = Math.round(performance.now() - imgT0);
       // 2.4.35 (T1-17): heartbeat — same render round-trip silence as
@@ -7137,15 +7172,8 @@ async function runPipeline(tabId, opts = {}) {
       // total left render out while the panel breakdown included it.
       // Recompute the wall clock now that the render is done.
       imgTimings.total = Math.round(performance.now() - imgT0);
-      // ---- 9. page cache: remember this translated page for instant revisits.
-      // Best-effort — a cache failure must never fail the run. Skipped in
-      // incognito; a cancelled run never reaches this point (it throws above).
-      // 2.4.35 (T1-17): heartbeat — the cache write is an IndexedDB round
-      // trip with no bound of its own (a locked/contended store can stall
-      // it), so re-stamp the render tick while it runs.
-      await withLivenessBeat(() => imgSetProgress('render', 0.96), () => writePageCache(rgba, w, h, finalDataUrl, blocks, effSettings, settings, tabId, mode));
       // Fresh path done: report this image's backend for the final pill.
-      return { ok: true, doneExtra: { backendLabel: BACKEND_SHORT_LABEL[blocks?.[0]?.backendUsed || settings.translationBackend] || settings.translationBackend } };
+      return { ok: true, quotaCounted: quotaEntryPushed, doneExtra: { backendLabel: BACKEND_SHORT_LABEL[blocks?.[0]?.backendUsed || settings.translationBackend] || settings.translationBackend } };
     }
     for (const [imgIdx, img] of images.entries()) {
       // 2.4.22 (SW-B-3): a previous picture's branch failure must not
@@ -7209,7 +7237,7 @@ async function runPipeline(tabId, opts = {}) {
           doneImgs.push(imgIdx + 1);
           if (img.src) {
             doneSrcs.push(img.src);
-            if (!r || !r.cached) doneCountEntries.push({ key: img.src, w: img.w, h: img.h });
+            if ((!r || !r.cached) && !(r && r.quotaCounted)) doneCountEntries.push({ key: img.src, w: img.w, h: img.h });
           }
         } else noTextImgs++;
         if (r && r.doneExtra) lastDoneExtra = r.doneExtra;
@@ -7270,7 +7298,7 @@ async function runPipeline(tabId, opts = {}) {
               doneImgs.push(imgIdx + 1);
               if (img.src) {
                 doneSrcs.push(img.src);
-                if (!r2 || !r2.cached) doneCountEntries.push({ key: img.src, w: img.w, h: img.h });
+                if ((!r2 || !r2.cached) && !(r2 && r2.quotaCounted)) doneCountEntries.push({ key: img.src, w: img.w, h: img.h });
               }
             } else noTextImgs++;
             if (r2 && r2.doneExtra) lastDoneExtra = r2.doneExtra;
