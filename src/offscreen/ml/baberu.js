@@ -2217,10 +2217,19 @@ export class BaberuOCR {
             // looping one genuine phrase from the halves score ~1
             // and win over the fuller joined text (tail lost, repeat
             // never corroborated). Genuine chant loops in both reads.
-            const singleOk = single.text.trim().length > 0 && single.stopped === 'eos'
+            // Short singles (<20 chars) judge containment on 3-char runs,
+            // not 5: a 12-char genuine read has only 8 five-char runs and
+            // garbled halves break nearly all of them (681857 p8:
+            // な、なに！？今のおッ！？ scored 0.125 at n=5, under the bar,
+            // block empty; 0.70 at n=3). Unrelated/filler Japanese scores
+            // 0 at n=3 against the same halves, so JOIN_AGREE_MIN still
+            // separates genuine from hallucination at this length.
+            const singleTrim = single.text.trim();
+            const shingleN = singleTrim.length < 20 ? 3 : 5;
+            const singleOk = singleTrim.length > 0 && single.stopped === 'eos'
               && single.nTok < CEILING_TOKENS
               && (!hasRepeatLoop(single.text) || hasRepeatLoop(text))
-              && shingleContainment(single.text, firstHalf + ' ' + secondHalf) >= JOIN_AGREE_MIN;
+              && shingleContainment(single.text, firstHalf + ' ' + secondHalf, shingleN) >= JOIN_AGREE_MIN;
             if (singleOk) {
               // hitCeiling is the RETURNED text's flag (audit L9): the
               // accepted single pass ended on EOS below the ceiling by
