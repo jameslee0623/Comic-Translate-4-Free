@@ -107,8 +107,13 @@ function ctLangName(code, fallback) {
       // Chrome's ICU lacks names for some codes (ba/fj/rn seen
       // 2026-12-16) and DisplayNames.of() returns the code itself
       // instead of throwing — treat that as missing, use fallback.
-      const dn = _ctLangNames.of(code);
-      if (dn && dn !== code) name = dn;
+      // zh-TW/zh-CN are script choices, not region choices:
+      // DisplayNames renders them "Chinese (Taiwan)/(China)"; the
+      // script codes render "Traditional/Simplified Chinese" in
+      // every UI language (James, 2026-12-16).
+      const displayCode = code === 'zh-TW' ? 'zh-Hant' : code === 'zh-CN' ? 'zh-Hans' : code;
+      const dn = _ctLangNames.of(displayCode);
+      if (dn && dn !== displayCode) name = dn;
       else {
         let ui = 'en';
         try { ui = (chrome && chrome.i18n && chrome.i18n.getUILanguage && chrome.i18n.getUILanguage()) || ui; } catch { /* keep en */ }
