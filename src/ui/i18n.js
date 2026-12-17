@@ -76,7 +76,11 @@ function ctLangName(code, fallback) {
         } catch { /* navigator default below */ }
         _ctLangNames = new Intl.DisplayNames([ui], { type: 'language' });
       }
-      name = _ctLangNames.of(code) || fallback;
+      // Chrome's ICU lacks names for some codes (ba/fj/rn seen
+      // 2026-12-16) and DisplayNames.of() returns the code itself
+      // instead of throwing — treat that as missing, use fallback.
+      const dn = _ctLangNames.of(code);
+      name = (dn && dn !== code) ? dn : fallback;
     } catch {
       if (!_ctLangNames) _ctLangNamesFailed = true;
       name = fallback;
