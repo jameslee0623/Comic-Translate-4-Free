@@ -171,11 +171,32 @@ async function saveControl(key, el) {
   try {
     await writeSettings({ [settingsKey]: value });
     if (saveControlSeq[key] === seq) lastSavedControl[key] = value;
+    return true;
   } catch (e) {
     $('error').textContent = 'Could not save settings: ' + String((e && e.message) || e).slice(0, 100);
     if (saveControlSeq[key] === seq && el.value === value
         && lastSavedControl[key] != null) el.value = lastSavedControl[key];
+    return false;
   }
+}
+
+// Gemini picked with no API key: jump to Settings, key field
+// highlighted + setup steps shown (James, 2026-12-17). Selection is
+// saved first and stays Gemini. Reuse an already-open Settings tab
+// (set its hash so options.js runs the highlight) instead of
+// spawning duplicates; openOptionsPage cannot carry the hash.
+async function openGeminiKeySettings() {
+  const url = chrome.runtime.getURL('src/ui/options.html#gemini-key');
+  try {
+    const tabs = await chrome.tabs.query({ url: chrome.runtime.getURL('src/ui/options.html') + '*' });
+    if (tabs && tabs.length) {
+      const t = tabs[0];
+      await chrome.tabs.update(t.id, { active: true, url });
+      if (t.windowId != null && chrome.windows) await chrome.windows.update(t.windowId, { focused: true }).catch(() => {});
+      return;
+    }
+  } catch { /* fall through to create */ }
+  await chrome.tabs.create({ url }).catch(() => chrome.runtime.openOptionsPage());
 }
 
 // All popup settings writes go through this chain. Concurrent
@@ -795,7 +816,12 @@ $('masterSwitch').onchange = async e => {
   refreshStatus().catch(() => {});
 };
 
-$('backend').onchange = e => saveControl('backend', e.target);
+$('backend').onchange = async e => {
+  const saved = await saveControl('backend', e.target);
+  if (!saved || e.target.value !== 'gemini') return;
+  const s = await getSettings().catch(() => null);
+  if (s && !String(s.geminiApiKey || '').trim()) openGeminiKeySettings();
+};
 
 // ---- translated page cache (same stats as the Settings page) ----
 function fmtBytes(n) {

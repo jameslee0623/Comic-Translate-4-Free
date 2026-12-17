@@ -759,8 +759,11 @@ function geminiKeySet() {
   return !!String((lastSettings && lastSettings.geminiApiKey) || '').trim();
 }
 let geminiModalReturnFocus = null;
-function showGeminiSetupModal() {
-  if (lastSettings && lastSettings.geminiSetupDismissed) return;
+function showGeminiSetupModal(force = false) {
+  // force: explicit user action (picked Gemini in popup with no key)
+  // shows steps even if previously dismissed; dismiss only silences
+  // passive prompts.
+  if (!force && lastSettings && lastSettings.geminiSetupDismissed) return;
   const m = $('geminiSetupModal');
   if (!m || m.style.display === 'flex') return;
   geminiModalReturnFocus = document.activeElement;
@@ -798,9 +801,38 @@ $('geminiSetupDismiss').onclick = async () => {
 // Picking Gemini with no key shows the setup steps (programmatic .value
 // sets from applyToForm do not fire 'change', so loading the page with
 // Gemini already selected does not pop it up).
-$('backend').addEventListener('change', e => {
-  if (e.target.value === 'gemini' && !geminiKeySet()) showGeminiSetupModal();
+// Gemini picked with empty key (popup deep link or Settings backend
+// select): scroll to + highlight + focus the key field, show setup
+// steps. Explicit user action, so steps show even if previously
+// dismissed (James, 2026-12-17: whenever Gemini selected and key
+// empty, both popup and settings page).
+function highlightGeminiKeyAndShowSteps() {
+  const field = $('geminiKey');
+  if (!field) return;
   showEngineFields();
+  field.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  field.classList.add('highlight');
+  field.focus();
+  const stop = () => field.classList.remove('highlight');
+  field.addEventListener('input', stop, { once: true });
+  setTimeout(stop, 15000);
+  showGeminiSetupModal(true);
+}
+// Deep link #gemini-key (popup picked Gemini with empty key).
+// Runs after load (form filled, engine fields shown) and on
+// hashchange (already-open Settings tab reused by the popup).
+function focusGeminiKeyFromHash() {
+  if (location.hash !== '#gemini-key') return;
+  if (!$('geminiKey')) return;
+  // Popup already saved Gemini as backend; reflect it here too so
+  // the key row is visible even if storage sync has not landed yet.
+  if ($('backend')) $('backend').value = 'gemini';
+  highlightGeminiKeyAndShowSteps();
+}
+window.addEventListener('hashchange', focusGeminiKeyFromHash);
+$('backend').addEventListener('change', e => {
+  showEngineFields();
+  if (e.target.value === 'gemini' && !geminiKeySet()) highlightGeminiKeyAndShowSteps();
 });
 
 // Show only the selected engine's fields (the failover row is
@@ -1279,7 +1311,7 @@ async function refreshModels() {
 // old bare call rejected silently when storage was unavailable, so the
 // form never populated, formLoaded stayed false, and the Clear-cache
 // button (bound inside load()) did nothing.
-load().catch(e => {
+load().then(() => focusGeminiKeyFromHash()).catch(e => {
   const err = document.getElementById('error');
   if (err) err.textContent = 'Could not load settings: ' + String((e && e.message) || e).slice(0, 120);
   console.error('[ct] options load failed:', e);
