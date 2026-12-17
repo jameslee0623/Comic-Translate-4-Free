@@ -523,8 +523,11 @@ async function persistSettings(s, base = lastSettings) {
 
 let proValidateAttempted = false;
 // Pro (freemium): status line, today's usage, license activation.
-// The license key input is NOT part of collect() — it holds a new key to
-// activate, not the stored key. Activation stores the key via pro.js.
+// The license key input is NOT part of collect() and never auto-saves:
+// while inactive it holds a new key to activate; while active it shows
+// the stored key read-only, so the user can see which key is in use
+// (James, 2026-12-17) — deactivate first to change it. Activation and
+// deactivation store/clear the key via pro.js.
 async function refreshPro() {
   const statusEl = $('proStatus'), keyEl = $('proKey');
   const actBtn = $('proActivate'), deactBtn = $('proDeactivate'), resultEl = $('proResult'), getLink = $('proGet');
@@ -535,7 +538,19 @@ async function refreshPro() {
   statusEl.textContent = active ? (ctMsg('pro_unlimited') || 'Pro — unlimited auto-translate and pre-translate') : (ctMsg('pro_free_usage', [String(used), String(PRO_FREE_DAILY_LIMIT)]) || 'Free: ' + used + ' / ' + PRO_FREE_DAILY_LIMIT + ' auto images today');
   if (actBtn) actBtn.style.display = active ? 'none' : '';
   if (deactBtn) deactBtn.style.display = active ? '' : 'none';
-  if (keyEl && active) keyEl.value = '';
+  if (keyEl) {
+    if (active) {
+      keyEl.value = s.proLicenseKey || '';
+      keyEl.readOnly = true;
+    } else {
+      // Editable again for a new key. Clear only when the field was
+      // showing the stored key (read-only): refreshPro also runs on
+      // usage/storage ticks, and a key the user is typing or pasting
+      // must survive those.
+      if (keyEl.readOnly) keyEl.value = '';
+      keyEl.readOnly = false;
+    }
+  }
   // The link sits on the same line as the status (like the popup).
   // Free users see "Get Pro" (opens the Dodo checkout); subscribed users
   // see "Change Plan" (opens the Dodo Customer Portal, where they change
@@ -609,7 +624,7 @@ $('proActivate').onclick = async () => {
       resultEl.textContent = r.ok ? '✓ ' + (ctMsg('pro_activated') || 'Pro activated') : '✗ ' + (r.error || (ctMsg('pro_activation_failed') || 'activation failed'));
     }
     if (r.ok) {
-      $('proKey').value = '';
+      // refreshPro() below shows the now-stored key read-only.
       // Refresh lastSettings from storage so the next autoSave's
       // collect() starts from the activated state, not the pre-activation
       // snapshot (the storage onChanged echo does this too; read it
