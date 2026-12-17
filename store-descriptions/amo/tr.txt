@@ -1,0 +1,70 @@
+Manga'yı kendi dilinizde okuyun — doğrudan tarayıcıda.
+
+Comic Translate 4 Free, siz gezinirken manga ve çizgi roman sayfalarını otomatik olarak çevirir. Japonca, İngilizce, Basitleştirilmiş ve Geleneksel Çince okur (otomatik algılama ile) ve 114 dile çevirir. Bir sayfa açın, çevrilmiş sürüm orijinal resmin yerini alır — konuşma balonları sizin dilinizle dolar.
+
+✨ Özellikler
+
+⏺ Otomatik çeviri (Pro) — izin verilen bir sitede manga sayfası açın, çevrilmiş sürüm yerinde görünür, düğmeye tıklamak gerekmez. Günde 40 resim ücretsiz; Pro ile sınırsız.
+⏺ Manuel çeviri her zaman ücretsizdir — "Bu sayfayı çevir"e tıklayın, bir resme sağ tıklayın veya telefonda uzun basın. Manuel çeviri, Pro olsun ya da olmasın, günlük limite asla sayılmaz.
+⏺ Sayfadaki her resim — otomatik çeviri yalnızca ana resmi değil, sayfadaki tüm resimleri işler (çalıştırma başına 50'ye kadar).
+⏺ Sonraki sayfayı önceden çevir (Pro) — siz geçerli sayfayı okurken sonraki sayfanın resmi arka planda çevrilir, böylece açtığınız anda hazır olur (yalnızca bir resim; varsayılan olarak açık, Ayarlar'dan kapatabilirsiniz). Günde 40 resim ücretsiz; Pro ile sınırsız.
+⏺ Motor yedeklemesi — seçili çeviri motoru başarısız olursa veya yanlış dilde metin döndürürse uzantı, zaten doğru çevrilmiş balonları koruyarak otomatik olarak Google Translator'a geçer. Ücretsiz, her zaman açık.
+⏺ Herhangi bir resme sağ tıklayın — belirli bir resmi çevirmek için "Comic Translate 4 Free'ye Gönder"i seçin, minimum boyuttan küçük olsa bile. Telefonda resme uzun basın ve görünen küçük düğmeye dokunun.
+⏺ Google Translator, Gemini veya kendi yerel LM Studio sunucunuz üzerinden 114 hedef dil.
+⏺ Kaynak dili otomatik algılama — Japonca, İngilizce, Basitleştirilmiş/Geleneksel Çince, OCR ile çıkarılan metinden otomatik olarak tanımlanır.
+⏺ Uzun şerit / webtoon desteği — uzun sayfalar, metin keskin kalsın diye örtüşen bölümler hâlinde işlenir.
+⏺ 22 arayüz dili — uzantı arayüzü tarayıcınızın dil ayarını izler.
+⏺ Ana düğme — açılır penceredeki tek düğme uzantıyı tamamen kapatır veya açar.
+⏺ Aynı anda tek sekme — bir sekme çevirirken diğer sekmedeki çevir düğmesi grileşir. İptal düğmesinde "Diğer sekmeyi iptal et" yazar.
+
+🔒 Gizlilik
+
+⏺ Yapay zekâ makinenizde çalışır. Balon algılama, OCR ve iç boyama (inpainting) tamamen tarayıcınızda yerel olarak çalışır. Algılama ve OCR WebAssembly üzerinden çalışır. İç boyama Chrome'da GPU üzerinde (WebAssembly yedeğiyle), Firefox'ta ise WebAssembly üzerinden çalışır. Sayfalarınız cihazınızdan asla ayrılmaz.
+⏺ Yalnızca çevrilen metin gönderilir — yalnızca çıkarılan dizeler, seçtiğiniz çeviri hizmetine gider (Google / Gemini / yerel LM Studio'nuz).
+⏺ Hesap yok, izleme yok, telemetri yok. Tüm ayarlar ve önbelleğe alınan modeller tarayıcınızın yerel depolamasında kalır.
+
+🚀 Kurulum
+
+Firefox Add-ons'tan kurun — tek tık, otomatik güncellemeler.
+
+Kurulumdan sonra modeller arka planda otomatik olarak indirilir (~350 MB: algılayıcı, OCR, iç boyayıcı). Tarayıcıda önbelleğe alınır ve SHA-256 sağlama toplamıyla doğrulanır. Çeviri onlar bitmeden başlarsa onları bekler.
+
+💡 Nasıl Kullanılır
+
+1. Önce siteye izin verin — uzantı simgesine tıklayın ve "Bu site için izin ver"e basın (veya "Her siteyi çevir"i etkinleştirin). Çeviri yalnızca izin verdiğiniz yerlerde çalışır.
+
+2. Manga sayfasını yeniden yükleyin — sayfa yüklendiğinde otomatik olarak çevirmeye başlar. Sağ üstteki küçük düğme canlı ilerlemeyi gösterir (Yakalanıyor → Algılanıyor → OCR → …).
+3. Bitti — sayfanın resimleri yerinde çevrilmiş sürümleriyle değiştirilir.
+
+İpuçları:
+⏺ Herhangi bir resme sağ tıklayın → yalnızca o resmi çevirmek için Comic Translate 4 Free'ye Gönder.
+
+⏺ Bir site indirmeleri engellerse (HTTP 403), uzantı otomatik olarak arka plan sekmesi üzerinden yeniden dener.
+⏺ Çeviri motorunuzu Ayarlar'da seçin: Google Translator (anahtar gerekmez), Gemini (anahtar gerekli, önerilir — daha iyi manga çevirisi) veya LM Studio (yerel sunucu).
+
+🔑 Gemini API anahtarı alın
+
+Gemini en iyi manga çevirilerini verir. Çeviri motoru olarak kullanmak için:
+
+1. Google AI Studio'yu açın (https://aistudio.google.com/apikey) ve "Create API key"e tıklayın
+2. Sorulursa bir Google Cloud projesi seçin veya oluşturun
+3. Anahtarı kopyalayın
+4. Uzantının Ayarlar'ındaki Gemini API anahtarı alanına yapıştırın, sonra "Gemini bağlantısını kontrol et"e tıklayın
+5. Ayarlar'da çeviri motoru olarak Gemini'yi seçin
+
+💎 Pro
+
+Otomatik çeviri ve ön çeviri Pro özellikleridir — günde 40 resim ücretsiz, Pro aboneliğiyle sınırsız. Yalnızca tamamlanan otomatik çevrilmiş ve önceden çevrilmiş resimler sayılır, yüksekliği ne olursa olsun resim başına bir. Manuel çeviri her zaman ücretsiz ve sınırsızdır, asla sayılmaz.
+
+⏺ Bir lisans anahtarı satın alın, uzantının Ayarlar'ındaki Lisans anahtarı alanına yapıştırın ve "Pro'yu Etkinleştir"e tıklayın. Anahtar 5 tarayıcıda çalışır.
+⏺ 40 resimlik ücretsiz limite ulaştığınızda bir açılır pencere günde bir kez hatırlatır. Uzantıyı değerlendirdikten sonra "Pro Al" size bir indirim kodu sunar — kodu kopyalamak ve ödemeyi açmak için dokunun.
+
+⚠️ Bilinen Sorunlar
+
+⏺ Henüz Korece OCR yok — kaynak diller Japonca, İngilizce ve Basitleştirilmiş/Geleneksel Çincedir. (Korece, çeviri hedefi olarak kullanılabilir olmaya devam eder.)
+⏺ Büyük oturumlar — tek oturumda düzinelerce resim çevirmek uzantıyı arka planda yeniden başlatabilir. Bu olursa çalıştırma kaldığı yerden otomatik olarak devam eder.
+⏺ Firefox — modeller arka plan sayfasında çalışır (ekran dışı belge yok), belleği diğer her şeyle paylaşır. "no available backend found" görürseniz tarayıcıyı yeniden başlatın.
+⏺ Firefox, Chrome'dan daha yavaştır — Firefox uzantıları çok iş parçacığı için paylaşılan belleği (SharedArrayBuffer) kullanamaz, bu yüzden model tek CPU iş parçacığında çalışır. Bu bir Firefox platform sınırıdır, uzantı hatası değildir (Mozilla hatası 1673477 (https://bugzilla.mozilla.org/show_bug.cgi?id=1673477)).
+⏺ Google Translator resmi olmayan ücretsiz uç noktayı kullanır ve hız sınırına takılabilir.
+
+PolyForm Noncommercial License 1.0.0 — LICENSE dosyasına bakın.

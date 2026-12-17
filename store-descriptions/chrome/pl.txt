@@ -1,0 +1,70 @@
+Czytaj mangę w swoim języku — bezpośrednio w przeglądarce.
+
+Comic Translate 4 Free automatycznie tłumaczy strony mangi i komiksów podczas przeglądania. Czyta język japoński, angielski, chiński uproszczony i tradycyjny (z automatycznym wykrywaniem) i tłumaczy na 114 języków. Otwórz stronę, a przetłumaczona wersja zastąpi oryginalny obraz w tym samym miejscu — dymki dialogowe wypełnione Twoim językiem.
+
+✨ Funkcje
+
+⏺ Automatyczne tłumaczenie (Pro) — otwórz stronę mangi na dozwolonej witrynie, a przetłumaczona wersja pojawi się w tym samym miejscu, bez konieczności klikania przycisku. Za darmo do 40 obrazów dziennie; bez limitu w wersji Pro.
+⏺ Ręczne tłumaczenie jest zawsze darmowe — kliknij Tłumacz, kliknij obraz prawym przyciskiem myszy lub naciśnij i przytrzymaj go na telefonie. Ręczne tłumaczenie nigdy nie wlicza się do dziennego limitu, z wersją Pro ani bez niej.
+⏺ Każdy obraz na stronie — automatyczne tłumaczenie obsługuje wszystkie obrazy na stronie (do 50 na jedno uruchomienie), nie tylko główny obraz.
+⏺ Wstępne tłumaczenie następnej strony (Pro) — podczas czytania bieżącej strony obraz następnej strony jest tłumaczony w tle, więc jest gotowy w momencie, gdy ją otworzysz (tylko jeden obraz; domyślnie włączone, wyłącz w Ustawieniach). Za darmo do 40 obrazów dziennie; bez limitu w wersji Pro.
+⏺ Przełączanie silnika w razie awarii — jeśli wybrany silnik tłumaczenia zawiedzie lub zwróci tekst w niewłaściwym języku, rozszerzenie automatycznie przełącza się na Google Translator, zachowując dymki, które już zostały poprawnie przetłumaczone. Darmowe, zawsze włączone.
+⏺ Kliknij prawym przyciskiem myszy dowolny obraz — wybierz „Wyślij do Comic Translate 4 Free”, aby przetłumaczyć konkretny obraz, nawet mniejszy niż minimalny rozmiar. Na telefonie naciśnij i przytrzymaj obraz i dotknij pojawiającej się pigułki.
+⏺ 114 języków docelowych za pośrednictwem Google Translator, Gemini lub własnego lokalnego serwera LM Studio.
+⏺ Automatyczne wykrywanie języka źródłowego — japoński, angielski, chiński uproszczony/tradycyjny rozpoznawane automatycznie na podstawie tekstu z OCR.
+⏺ Obsługa długich pasków / webtoonów — wysokie strony są przetwarzane w nakładających się segmentach, aby tekst pozostał ostry.
+⏺ 22 języki interfejsu — interfejs rozszerzenia dostosowuje się do ustawień języka przeglądarki.
+⏺ Główny przełącznik — jeden przełącznik w wyskakującym okienku całkowicie wyłącza lub włącza rozszerzenie.
+⏺ Jedna karta na raz — podczas tłumaczenia w jednej karcie przycisk Tłumacz w drugiej karcie jest wyszarzony. Przycisk anulowania ma napis „Anuluj inną kartę”.
+
+🔒 Prywatność
+
+⏺ Sztuczna inteligencja działa na Twoim komputerze. Wykrywanie dymków, OCR i inpainting działają lokalnie w przeglądarce. Wykrywanie i OCR działają za pośrednictwem WebAssembly. Inpainting działa na GPU w Chrome (z rezerwowym WebAssembly) oraz za pośrednictwem WebAssembly w Firefox. Twoje strony nigdy nie opuszczają urządzenia.
+⏺ Wysyłany jest tylko przetłumaczony tekst — tylko wyodrębnione ciągi trafiają do wybranej usługi tłumaczenia (Google / Gemini / Twój lokalny LM Studio).
+⏺ Brak konta, brak śledzenia, brak telemetrii. Wszystkie ustawienia i modele w pamięci podręcznej pozostają w lokalnej pamięci przeglądarki.
+
+🚀 Instalacja
+
+Zainstaluj z Chrome Web Store — jedno kliknięcie, automatyczne aktualizacje.
+
+Po zainstalowaniu modele pobierają się automatycznie w tle (~350 MB: detektor, OCR, inpainter). Są przechowywane w pamięci podręcznej przeglądarki i weryfikowane sumą kontrolną SHA-256. Jeśli tłumaczenie rozpocznie się, zanim się zakończą, poczeka na nie.
+
+💡 Jak używać
+
+1. Najpierw zezwól witrynie — kliknij ikonę rozszerzenia i naciśnij Zezwól tej witrynie (lub włącz ZEZWÓL WSZYSTKIM WITRYNOM). Tłumaczenie działa tylko tam, gdzie udzieliłeś uprawnień.
+
+2. Odśwież stronę mangi — tłumaczenie rozpocznie się automatycznie po załadowaniu strony. Pigułka w prawym górnym rogu pokazuje postęp na żywo (Przechwytywanie → Wykrywanie → OCR → …).
+3. Gotowe — obrazy na stronie zostaną zastąpione w tym samym miejscu przetłumaczonymi wersjami.
+
+Wskazówki:
+⏺ Kliknij prawym przyciskiem myszy dowolny obraz → Wyślij do Comic Translate 4 Free, aby przetłumaczyć tylko ten obraz.
+
+⏺ Jeśli witryna blokuje pobieranie (HTTP 403), rozszerzenie automatycznie ponawia próbę za pośrednictwem karty w tle.
+⏺ Wybierz silnik tłumaczenia w Ustawieniach: Google Translator (bez klucza), Gemini (wymagany klucz, zalecany — lepsze tłumaczenie mangi) lub LM Studio (serwer lokalny).
+
+🔑 Uzyskaj klucz API Gemini
+
+Gemini zapewnia najlepsze tłumaczenia mangi. Aby używać go jako silnika tłumaczenia:
+
+1. Otwórz Google AI Studio (https://aistudio.google.com/apikey) i kliknij „Create API key”
+2. W razie potrzeby wybierz lub utwórz projekt Google Cloud
+3. Skopiuj klucz
+4. Wklej go w pole klucza API Gemini w Ustawieniach rozszerzenia, a następnie kliknij „Sprawdź połączenie Gemini”
+5. Wybierz Gemini jako silnik tłumaczenia w Ustawieniach
+
+💎 Pro
+
+Automatyczne tłumaczenie i wstępne tłumaczenie to funkcje Pro — za darmo do 40 obrazów dziennie, bez limitu w ramach subskrypcji Pro. Liczą się tylko ukończone obrazy przetłumaczone automatycznie i wstępnie, jeden na obraz niezależnie od jego wysokości. Ręczne tłumaczenie jest zawsze darmowe i nielimitowane i nigdy się nie liczy.
+
+⏺ Kup klucz licencyjny, wklej go w pole klucza licencyjnego w Ustawieniach rozszerzenia i kliknij Aktywuj Pro. Klucz działa w 5 przeglądarkach.
+⏺ Po osiągnięciu darmowego limitu 40 obrazów wyskakujące okienko przypomni Ci o tym raz dziennie. Po ocenieniu rozszerzenia opcja Pobierz Pro zaoferuje Ci kod rabatowy — dotknij go, aby skopiować kod i otworzyć kasę.
+
+⚠️ Znane problemy
+
+⏺ Brak jeszcze koreańskiego OCR — języki źródłowe to japoński, angielski oraz chiński uproszczony/tradycyjny. (Koreański pozostaje dostępny jako język docelowy tłumaczenia.)
+⏺ Duże sesje — tłumaczenie dziesiątek obrazów w jednej sesji może spowodować ponowne uruchomienie rozszerzenia w tle. Jeśli tak się stanie, proces automatycznie wznowi się od miejsca, w którym się zatrzymał.
+⏺ Firefox — modele działają na stronie w tle (bez dokumentów poza ekranem), współdzieląc pamięć ze wszystkim innym. Uruchom ponownie przeglądarkę, jeśli zobaczysz „no available backend found”.
+⏺ Firefox jest wolniejszy niż Chrome — rozszerzenia Firefox nie mogą używać pamięci współdzielonej do wielowątkowości (SharedArrayBuffer), więc model działa na jednym wątku procesora. Jest to ograniczenie platformy Firefox, a nie błąd rozszerzenia (błąd Mozilli 1673477 (https://bugzilla.mozilla.org/show_bug.cgi?id=1673477)).
+⏺ Google Translator korzysta z nieoficjalnego darmowego punktu końcowego i może podlegać ograniczeniu liczby zapytań.
+
+PolyForm Noncommercial License 1.0.0 — zobacz LICENSE.

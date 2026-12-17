@@ -1,0 +1,70 @@
+Lees manga in je eigen taal — gewoon in je browser.
+
+Comic Translate 4 Free vertaalt manga- en comicpagina's automatisch terwijl je surft. Het leest Japans, Engels, Vereenvoudigd en Traditioneel Chinees (met automatische detectie) en vertaalt naar 114 talen. Open een pagina en de vertaalde versie vervangt de originele afbeelding op dezelfde plek — de tekstballonnen gevuld met jouw taal.
+
+✨ Functies
+
+⏺ Automatisch vertalen (Pro) — open een mangapagina op een toegestane site en de vertaalde versie verschijnt op dezelfde plek, zonder op een knop te klikken. Gratis voor 40 afbeeldingen per dag; onbeperkt met Pro.
+⏺ Handmatig vertalen is altijd gratis — klik op Translate, klik met de rechtermuisknop op een afbeelding of houd deze op een telefoon ingedrukt. Handmatig vertalen telt nooit mee voor de dagelijkse limiet, met of zonder Pro.
+⏺ Elke afbeelding op de pagina — automatisch vertalen verwerkt alle afbeeldingen op een pagina (tot 50 per run), niet alleen de hoofdafbeelding.
+⏺ Volgende pagina vooraf vertalen (Pro) — terwijl je de huidige pagina leest, wordt de afbeelding van de volgende pagina op de achtergrond vertaald, zodat deze klaar is zodra je hem opent (slechts één afbeelding; standaard aan, zet het uit in Instellingen). Gratis voor 40 afbeeldingen per dag; onbeperkt met Pro.
+⏺ Terugval van vertaalmachine — als de geselecteerde vertaalmachine faalt of tekst in de verkeerde taal teruggeeft, schakelt de extensie automatisch over naar Google Translator, waarbij de tekstballonnen die al correct waren vertaald behouden blijven. Gratis, altijd aan.
+⏺ Klik met de rechtermuisknop op een afbeelding — kies "Verzenden naar Comic Translate 4 Free" om een specifieke afbeelding te vertalen, zelfs als deze kleiner is dan de minimumgrootte. Houd op een telefoon de afbeelding ingedrukt en tik op de pil die verschijnt.
+⏺ 114 doeltalen via Google Translator, Gemini of je eigen lokale LM Studio-server.
+⏺ Automatische detectie van de brontaal — Japans, Engels, Vereenvoudigd/Traditioneel Chinees worden automatisch herkend uit de via OCR gelezen tekst.
+⏺ Ondersteuning voor lange strips / webtoons — hoge pagina's worden in overlappende segmenten verwerkt, zodat de tekst scherp blijft.
+⏺ 22 UI-talen — de interface van de extensie volgt de taalinstelling van je browser.
+⏺ Hoofdschakelaar — één schakelaar in de pop-up zet de extensie volledig uit of aan.
+⏺ Eén tabblad tegelijk — terwijl het ene tabblad vertaalt, is Translate in het andere tabblad grijs. Annuleren heet "Cancel other tab".
+
+🔒 Privacy
+
+⏺ De AI draait op je eigen computer. Detectie van tekstballonnen, OCR en inpainting draaien allemaal lokaal in je browser. Detectie en OCR draaien via WebAssembly. Inpainting draait op Chrome op de GPU (met WebAssembly als terugval) en op Firefox via WebAssembly. Je pagina's verlaten je apparaat nooit.
+⏺ Alleen vertaalde tekst wordt naar buiten gestuurd — alleen de geëxtraheerde tekenreeksen gaan naar de vertaaldienst die je kiest (Google / Gemini / je lokale LM Studio).
+⏺ Geen account, geen tracking, geen telemetrie. Alle instellingen en gecachete modellen blijven in de lokale opslag van je browser.
+
+🚀 Installatie
+
+Installeer vanuit Firefox Add-ons — één klik, automatische updates.
+
+Na installatie worden de modellen automatisch op de achtergrond gedownload (~350 MB: detector, OCR, inpainter). Ze worden in de browser gecachet en geverifieerd met een SHA-256-controlesom. Als een vertaling begint voordat ze klaar zijn, wacht deze erop.
+
+💡 Zo gebruik je het
+
+1. Sta eerst de site toe — klik op het extensiepictogram en druk op Deze site toestaan (of schakel ALLE SITES TOESTAAN in). Vertalen werkt alleen waar je toestemming hebt gegeven.
+
+2. Herlaad de mangapagina — deze begint automatisch te vertalen zodra de pagina laadt. Een pil rechtsboven toont de voortgang live (Capturing → Detecting → OCR → …).
+3. Klaar — de afbeeldingen op de pagina worden op dezelfde plek vervangen door de vertaalde versies.
+
+Tips:
+⏺ Klik met de rechtermuisknop op een afbeelding → Verzenden naar Comic Translate 4 Free om alleen die afbeelding te vertalen.
+
+⏺ Als een site downloads blokkeert (HTTP 403), probeert de extensie het automatisch opnieuw via een tabblad op de achtergrond.
+⏺ Kies je vertaalmachine in Instellingen: Google Translator (geen sleutel), Gemini (sleutel vereist, aanbevolen — betere mangavertaling) of LM Studio (lokale server).
+
+🔑 Een Gemini API-sleutel krijgen
+
+Gemini geeft de beste mangavertalingen. Om het als vertaalmachine te gebruiken:
+
+1. Open Google AI Studio (https://aistudio.google.com/apikey) en klik op "Create API key"
+2. Kies of maak een Google Cloud-project als daarom wordt gevraagd
+3. Kopieer de sleutel
+4. Plak deze in het veld Gemini API key in de Instellingen van de extensie en klik vervolgens op "Check Gemini connection"
+5. Kies Gemini als vertaalmachine in Instellingen
+
+💎 Pro
+
+Automatisch vertalen en vooraf vertalen zijn Pro-functies — gratis voor 40 afbeeldingen per dag, onbeperkt met een Pro-abonnement. Alleen voltooide automatisch en vooraf vertaalde afbeeldingen tellen mee, één per afbeelding, ongeacht de hoogte. Handmatig vertalen is altijd gratis en onbeperkt en telt nooit mee.
+
+⏺ Koop een licentiesleutel, plak deze in het veld License key in de Instellingen van de extensie en klik op Activate Pro. De sleutel werkt in 5 browsers.
+⏺ Wanneer je de gratis limiet van 40 afbeeldingen bereikt, herinnert een pop-up je daar één keer per dag aan. Nadat je de extensie hebt beoordeeld, biedt Get Pro je een kortingscode aan — tik erop om de code te kopiëren en de checkout te openen.
+
+⚠️ Bekende problemen
+
+⏺ Nog geen Koreaanse OCR — brontalen zijn Japans, Engels en Vereenvoudigd/Traditioneel Chinees. (Koreaans blijft beschikbaar als doeltaal.)
+⏺ Grote sessies — het vertalen van tientallen afbeeldingen in één sessie kan de extensie op de achtergrond herstarten. Als dat gebeurt, wordt de run automatisch hervat vanaf waar deze was gebleven.
+⏺ Firefox — modellen draaien op de achtergrondpagina (geen offscreen-documenten) en delen het geheugen met al het andere. Herstart de browser als je "no available backend found" ziet.
+⏺ Firefox is langzamer dan Chrome — Firefox-extensies kunnen geen gedeeld geheugen gebruiken voor multithreading (SharedArrayBuffer), dus het model draait op één CPU-thread. Dit is een beperking van het Firefox-platform, geen bug in de extensie (Mozilla-bug 1673477 (https://bugzilla.mozilla.org/show_bug.cgi?id=1673477)).
+⏺ Google Translator gebruikt het onofficiële gratis eindpunt en kan worden beperkt door rate limiting.
+
+PolyForm Noncommercial License 1.0.0 — zie LICENSE.
