@@ -655,5 +655,11 @@
   },
   "site_revoke_failed": {
     "message": "Site kaldırıldı, ancak tarayıcı erişiminin iptali başarısız oldu."
+  },
+  "vertical_text": {
+    "message": "Uzun balonlarda dikey metin"
+  },
+  "vertical_text_hint": {
+    "message": "Açıkken, uzun balonlardaki CJK çevirileri dikey yazılır. Korece için varsayılan kapalı, diğer diller için açık."
   }
 }

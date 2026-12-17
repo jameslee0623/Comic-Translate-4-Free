@@ -655,5 +655,11 @@
   },
   "site_revoke_failed": {
     "message": "Site eliminat, dar revocarea accesului în browser a eșuat."
+  },
+  "vertical_text": {
+    "message": "Text vertical în bule înalte"
+  },
+  "vertical_text_hint": {
+    "message": "Activat: traducerile CJK din bulele înalte sunt scrise vertical. Implicit dezactivat pentru coreeană, activat pentru alte limbi."
   }
 }

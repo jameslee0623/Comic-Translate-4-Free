@@ -655,5 +655,11 @@
   },
   "site_revoke_failed": {
     "message": "Sitio eliminado, pero no se pudo revocar su acceso en el navegador."
+  },
+  "vertical_text": {
+    "message": "Texto vertical en bocadillos altos"
+  },
+  "vertical_text_hint": {
+    "message": "Si está activado, las traducciones CJK en bocadillos altos se escriben en vertical. Por defecto desactivado para coreano y activado para otros idiomas."
   }
 }

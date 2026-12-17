@@ -655,5 +655,11 @@
   },
   "site_revoke_failed": {
     "message": "Sito rimosso, ma la revoca del suo accesso nel browser non è riuscita."
+  },
+  "vertical_text": {
+    "message": "Testo verticale nei fumetti alti"
+  },
+  "vertical_text_hint": {
+    "message": "Se attivo, le traduzioni CJK nei fumetti alti sono scritte in verticale. Predefinito: disattivato per il coreano, attivo per le altre lingue."
   }
 }

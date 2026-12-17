@@ -960,17 +960,20 @@
     return Math.min(maxSize, Math.max(minSize, est));
   }
 
-  function drawBlock(ctx, block, srcLang, maxSize, minSize) {
+  function drawBlock(ctx, block, srcLang, maxSize, minSize, verticalPref) {
     const text = (block.translation || block.text || '').trim();
     if (!text) return null;
     const area = renderAreaFor(block, srcLang);
     const [x1, y1, x2, y2] = area;
     const rw = Math.max(8, x2 - x1), rh = Math.max(8, y2 - y1);
-    // Korean is written horizontally in modern usage — a tall bubble must
-    // not force Hangul into vertical columns (user report 2026-12-16).
-    // Vertical stays for Japanese/Chinese text in tall boxes.
+    // Vertical switch (Settings, 2026-12-16): explicit true/false wins.
+    // Unset = language default — Korean horizontal (modern usage; user
+    // report 2026-12-16), other CJK vertical in tall boxes. The unset
+    // check is per-block on the text itself, so it holds even before
+    // any settings were ever saved.
     const hasHangul = /[\uac00-\ud7af]/.test(text);
-    const vertical = isCJK(text) && !hasHangul && rh > rw * 1.5;
+    const verticalAllowed = typeof verticalPref === 'boolean' ? verticalPref : !hasHangul;
+    const vertical = verticalAllowed && isCJK(text) && rh > rw * 1.5;
     const autoSize = estimateFontSize(block, maxSize, minSize);
     // Start from 1.2x the estimated original size (not maxSize): the estimate
     // is approximate (box area + char count), so 1.2x gives headroom to reach
@@ -3962,7 +3965,7 @@
             // One malformed block must not kill the whole render: skip it
             // (and log it) and draw the rest.
             let info = null;
-            try { info = drawBlock(wctx, b, srcLang, maxSize, minSize); }
+            try { info = drawBlock(wctx, b, srcLang, maxSize, minSize, settings.verticalText); }
             catch (e) { try { console.warn('[ct] skipping malformed block', e); } catch {} continue; }
             if (info) {
               // render_xyxy is debug info in original coordinates; scale to

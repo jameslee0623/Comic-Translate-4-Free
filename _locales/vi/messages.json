@@ -655,5 +655,11 @@
   },
   "site_revoke_failed": {
     "message": "Đã xóa trang web, nhưng không thu hồi được quyền truy cập của trình duyệt."
+  },
+  "vertical_text": {
+    "message": "Chữ dọc trong bong bóng cao"
+  },
+  "vertical_text_hint": {
+    "message": "Bật: bản dịch CJK trong bong bóng cao được viết dọc. Mặc định tắt cho tiếng Hàn, bật cho các ngôn ngữ khác."
   }
 }

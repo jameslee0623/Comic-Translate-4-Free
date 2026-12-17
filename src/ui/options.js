@@ -22,6 +22,13 @@ let allowedSites = [];
 // Full settings as last loaded — collect() spreads this first so auto-managed
 // fields with no UI (e.g. lmStudioModelId) survive every save.
 let lastSettings = {};
+// verticalText is tri-state in storage (null = language default). The
+// switch shows the resolved default, but collect() must not persist
+// that resolved value unless the user actually flips the switch —
+// otherwise any unrelated save would lock in today's language default
+// and switching target language later would stop following it.
+let verticalTextTouched = false;
+const verticalTextDefault = targetLang => targetLang !== 'ko';
 
 // --- auto-save: every change persists within ~0.4s, no Save button ---
 let saveTimer = null;
@@ -337,6 +344,8 @@ function applyToForm(s) {
   setChecked('autoTranslate', s.autoTranslateOnLoad);
   setChecked('pretranslateNext', s.pretranslateNextPage !== false);
   setChecked('playDing', s.playDing !== false);
+  verticalTextTouched = false;
+  setChecked('verticalText', typeof s.verticalText === 'boolean' ? s.verticalText : verticalTextDefault(s.targetLang));
   setChecked('allowAllSites', s.allowAllSites);
   // Corrupt stored types must not brick the form (2026-12-14 audit
   // M8): settings reads are normalized, but stay defensive here too.
@@ -469,7 +478,7 @@ const OPTIONS_OWNED_KEYS = [
   'lmStudioUrl', 'lmStudioApi', 'lmStudioKey', 'minImageSize',
   'debugMode', 'ocrDistilTest', 'bypassInpaint', 'backendFailover',
   'siteWhitelist', 'autoTranslateOnLoad', 'pretranslateNextPage',
-  'playDing', 'allowAllSites', 'geminiSetupDismissed',
+  'playDing', 'allowAllSites', 'geminiSetupDismissed', 'verticalText',
 ];
 const sameSettingValue = (a, b) => a === b || JSON.stringify(a) === JSON.stringify(b);
 async function persistSettings(s, base = lastSettings) {
@@ -642,11 +651,21 @@ chrome.storage.onChanged.addListener((changes, area) => {
   }
 });
 
+// Registered before the auto-save loop below so collect() already sees
+// the touch when the switch's own save runs.
+$('verticalText')?.addEventListener('change', () => { verticalTextTouched = true; });
+// Unset switch follows the target language's default live in the form.
+$('targetLang')?.addEventListener('change', () => {
+  if (!verticalTextTouched && typeof lastSettings.verticalText !== 'boolean') {
+    setChecked('verticalText', verticalTextDefault($('targetLang').value));
+  }
+});
+
 // Every control auto-saves; no Save button.
 for (const id of ['sourceLang', 'targetLang', 'backend', 'backendFailover', 'geminiKey',
     'lmStudioUrl', 'lmStudioApi', 'lmStudioKey',
     'minImageSize',
-    'debugMode', 'ocrDistilTest', 'bypassInpaint', 'autoTranslate', 'pretranslateNext', 'playDing']) {
+    'debugMode', 'ocrDistilTest', 'bypassInpaint', 'autoTranslate', 'pretranslateNext', 'playDing', 'verticalText']) {
   const el = $(id);
   if (!el) continue;
   const evt = el.type === 'text' || el.type === 'password' || el.type === 'number' ? 'input' : 'change';
@@ -692,6 +711,7 @@ function collect() {
     siteWhitelist: [...allowedSites], autoTranslateOnLoad: $('autoTranslate').disabled ? !!lastSettings.autoTranslateOnLoad : $('autoTranslate').checked,
     pretranslateNextPage: $('pretranslateNext').disabled ? lastSettings.pretranslateNextPage !== false : $('pretranslateNext').checked,
     playDing: $('playDing').checked,
+    verticalText: verticalTextTouched ? $('verticalText').checked : (typeof lastSettings.verticalText === 'boolean' ? lastSettings.verticalText : null),
     allowAllSites: $('allowAllSites').checked,
   };
 }

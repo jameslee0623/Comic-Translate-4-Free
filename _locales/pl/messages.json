@@ -655,5 +655,11 @@
   },
   "site_revoke_failed": {
     "message": "Witryna została usunięta, ale cofnięcie jej dostępu w przeglądarce nie powiodło się."
+  },
+  "vertical_text": {
+    "message": "Tekst pionowy w wysokich dymkach"
+  },
+  "vertical_text_hint": {
+    "message": "Włączone: tłumaczenia CJK w wysokich dymkach są pisane pionowo. Domyślnie wyłączone dla koreańskiego, włączone dla innych języków."
   }
 }

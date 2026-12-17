@@ -655,5 +655,11 @@
   },
   "site_revoke_failed": {
     "message": "Site verwijderd, maar het intrekken van de browsertoegang is mislukt."
+  },
+  "vertical_text": {
+    "message": "Verticale tekst in hoge tekstballonnen"
+  },
+  "vertical_text_hint": {
+    "message": "Aan: CJK-vertalingen in hoge tekstballonnen worden verticaal geschreven. Standaard uit voor Koreaans, aan voor andere talen."
   }
 }

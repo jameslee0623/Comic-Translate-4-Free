@@ -655,5 +655,11 @@
   },
   "site_revoke_failed": {
     "message": "Website entfernt, aber der Browserzugriff konnte nicht widerrufen werden."
+  },
+  "vertical_text": {
+    "message": "Vertikaler Text in hohen Sprechblasen"
+  },
+  "vertical_text_hint": {
+    "message": "Wenn aktiviert, werden CJK-Übersetzungen in hohen Sprechblasen vertikal geschrieben. Standard: aus für Koreanisch, an für andere Sprachen."
   }
 }

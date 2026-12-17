@@ -655,5 +655,11 @@
   },
   "site_revoke_failed": {
     "message": "Site supprimé, mais la révocation de son accès dans le navigateur a échoué."
+  },
+  "vertical_text": {
+    "message": "Texte vertical dans les bulles hautes"
+  },
+  "vertical_text_hint": {
+    "message": "Activé : les traductions CJK dans les bulles hautes s'écrivent verticalement. Par défaut désactivé pour le coréen, activé pour les autres langues."
   }
 }

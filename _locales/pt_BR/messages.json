@@ -655,5 +655,11 @@
   },
   "site_revoke_failed": {
     "message": "Site removido, mas não foi possível revogar o acesso no navegador."
+  },
+  "vertical_text": {
+    "message": "Texto vertical em balões altos"
+  },
+  "vertical_text_hint": {
+    "message": "Ativado: traduções CJK em balões altos são escritas na vertical. Padrão desligado para coreano, ligado para outros idiomas."
   }
 }

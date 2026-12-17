@@ -31,6 +31,7 @@ export const DEFAULT_SETTINGS = {
   pretranslateNextPage: true, // after a run finishes, translate the next page's single picture in the background into the page cache
   extensionEnabled: true, // master switch (popup, right of the title): when off, nothing translates — no auto, no manual, no pre-translate
   playDing: true, // play a chime when a translation finishes (toggle in Settings)
+  verticalText: null, // vertical render in tall bubbles (Settings switch): null = language default (Korean horizontal, others vertical); true/false = user's explicit choice
   // Pro (freemium, Dodo Payments license keys): free is 40 auto/pre-
   // translate images/day; manual translate is always free and unlimited
   // (2026-12-14 audit H1). Pro is unlimited. Engine failover is free,
@@ -246,6 +247,8 @@ export function normalizeSettings(s) {
   for (const k of BOOLEAN_SETTING_KEYS) {
     if (typeof out[k] !== 'boolean') out[k] = DEFAULT_SETTINGS[k];
   }
+  // Tri-state: only true/false/null are valid; anything else is unset.
+  if (typeof out.verticalText !== 'boolean') out.verticalText = null;
   if (typeof out.siteWhitelist === 'string') {
     out.siteWhitelist = out.siteWhitelist ? [out.siteWhitelist] : [];
   } else if (!Array.isArray(out.siteWhitelist)) {

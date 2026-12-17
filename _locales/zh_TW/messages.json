@@ -655,5 +655,11 @@
   },
   "site_revoke_failed": {
     "message": "網站已移除，但撤銷其瀏覽器存取權限失敗。"
+  },
+  "vertical_text": {
+    "message": "高對話框中直式文字"
+  },
+  "vertical_text_hint": {
+    "message": "開啟後，高對話框中的中日韓譯文將直式顯示。韓語預設關閉，其他語言預設開啟。"
   }
 }
