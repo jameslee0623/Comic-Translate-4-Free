@@ -8011,8 +8011,22 @@ async function saveDetectedCores(cores, source) {
   } catch { /* silent, never fails install or a run */ }
 }
 
+// Uninstall feedback page (James, 2026-12-17): browsers give extensions
+// no uninstall event, so this page is the only goodbye we get — it asks
+// why, and offers the THXU comeback code after feedback. Set on every
+// service-worker start (covers existing installs after update, where
+// onInstalled may not fire again for a code-only change) and on
+// install/update. Firefox loads this same module via background-ff.js.
+function setUninstallFeedbackPage() {
+  try {
+    chrome.runtime.setUninstallURL('https://jameslee0623.github.io/Comic-Translate-4-Free/uninstall.html');
+  } catch { /* best-effort, never blocks startup */ }
+}
+setUninstallFeedbackPage();
+
 chrome.runtime.onInstalled.addListener(details => {
   if (!details || (details.reason !== 'install' && details.reason !== 'update')) return;
+  setUninstallFeedbackPage();
   // Run before the early return below: a code-only update changes no
   // models, so the handler returns early for it — core detection must
   // still run on that first startup after the update.

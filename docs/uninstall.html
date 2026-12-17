@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sorry to see you leave — Comic Translate 4 Free</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; padding: 0; font: 15px/1.6 system-ui, sans-serif; background: #141417; color: #e8e8ea; }
+  main { max-width: 760px; margin: 0 auto; padding: 32px 20px 64px; }
+  nav { max-width: 760px; margin: 0 auto; padding: 16px 20px 0; font-size: 14px; }
+  nav a { color: #8ab4f8; text-decoration: none; margin-right: 18px; }
+  nav a:hover { text-decoration: underline; }
+  h1 { font-size: 26px; color: #fff; margin: 8px 0 4px; }
+  h2 { font-size: 19px; color: #fff; margin: 28px 0 8px; }
+  p, li { color: #d6d6da; }
+  a { color: #8ab4f8; }
+  label { display: block; color: #fff; font-weight: 600; margin: 20px 0 6px; }
+  input[type="email"], textarea {
+    width: 100%; box-sizing: border-box; padding: 10px 12px;
+    background: #1d1d21; color: #e8e8ea; border: 1px solid #3a3a40;
+    border-radius: 8px; font: inherit;
+  }
+  textarea { min-height: 140px; resize: vertical; }
+  input[type="email"]:focus, textarea:focus { outline: 2px solid #8ab4f8; outline-offset: 1px; }
+  button {
+    margin-top: 20px; padding: 10px 22px; border: 0; border-radius: 8px;
+    background: #8ab4f8; color: #141417; font: inherit; font-weight: 700; cursor: pointer;
+  }
+  button:hover { background: #a8c7fa; }
+  .hint { font-size: 13px; color: #a8a8ae; margin-top: 6px; }
+  #thanks {
+    display: none; margin-top: 32px; padding: 20px;
+    background: #1d1d21; border: 1px solid #3a3a40; border-radius: 12px;
+  }
+  .code {
+    display: inline-block; padding: 6px 18px; margin: 8px 0;
+    background: #232327; border: 1px dashed #8ab4f8; border-radius: 8px;
+    font-size: 24px; font-weight: 700; letter-spacing: 3px; color: #fff;
+  }
+</style>
+</head>
+<body>
+<nav><a href="index.html">Comic Translate 4 Free</a><a href="terms.html">Terms and Conditions</a><a href="privacy.html">Privacy Policy</a><a href="pricing.html">Pricing</a></nav>
+<main>
+<h1>Sorry to see you leave</h1>
+<p>Thanks for trying Comic Translate 4 Free. If something did not work, or the
+extension was not what you expected, we would honestly like to know — your
+feedback is how it gets better.</p>
+<p>Leave your email and tell us why you are leaving. As a thank-you, we will
+give you a discount code for <strong>100% off one Pro cycle</strong> if you ever
+want to come back.</p>
+
+<form id="feedbackForm">
+  <label for="email">Your email</label>
+  <input type="email" id="email" name="email" required autocomplete="email"
+         placeholder="you@example.com">
+  <p class="hint">Needed for the discount: the code is tied to your email, so use
+  the same email at checkout later.</p>
+
+  <label for="feedback">Why are you leaving? What went wrong?</label>
+  <textarea id="feedback" name="feedback" required
+            placeholder="Translation quality, speed, a bug, missing language, price — anything helps."></textarea>
+
+  <button type="submit">Send feedback</button>
+  <p class="hint">Sending opens your email app with the message ready to send to
+  jameslee0623@muse.ai. Nothing is sent until you press send there.</p>
+</form>
+
+<section id="thanks" aria-live="polite">
+  <h2>Thank you for the feedback</h2>
+  <p>Here is your comeback discount code:</p>
+  <p><span class="code">THXU</span></p>
+  <ul>
+    <li><strong>100% off one Pro cycle.</strong> Pick the <strong>Annual</strong> plan
+      at checkout — that makes it a free year. On a shorter plan the free cycle
+      is worth less.</li>
+    <li>Use the <strong>same email</strong> you entered above at checkout.</li>
+    <li>The code is not instant: it activates after we add your email, within a
+      few days / after we reply to your feedback email. If it does not work yet,
+      wait for our reply, then try again.</li>
+  </ul>
+</section>
+
+<h2>Had Pro active?</h2>
+<p>Uninstalling cannot deactivate your Pro license key, so the device seat stays
+counted. If you had Pro active in this browser, email us at
+<a href="mailto:jameslee0623@muse.ai">jameslee0623@muse.ai</a> and we will free
+the device seat for you.</p>
+</main>
+<script>
+  document.getElementById('feedbackForm').addEventListener('submit', function (e) {
+    e.preventDefault();
+    var email = document.getElementById('email').value.trim();
+    var feedback = document.getElementById('feedback').value.trim();
+    if (!email || !feedback) return;
+    var subject = 'Comic Translate 4 Free uninstall feedback';
+    var body = 'Email: ' + email + '\n\nFeedback:\n' + feedback + '\n';
+    window.location.href = 'mailto:jameslee0623@muse.ai'
+      + '?subject=' + encodeURIComponent(subject)
+      + '&body=' + encodeURIComponent(body);
+    document.getElementById('thanks').style.display = 'block';
+    document.getElementById('thanks').scrollIntoView({ behavior: 'smooth' });
+  });
+</script>
+</body>
+</html>
