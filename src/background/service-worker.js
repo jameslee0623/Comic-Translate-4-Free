@@ -4,7 +4,7 @@
 import { MSG, STORE_URLS, FEEDBACK_MAILTO } from '../shared/contracts.js';
 import { MODEL_GROUPS, getModelStatus, getModelDownloadState, deleteModelGroup, computeModelFingerprint, verifyDownloadedModelFiles } from '../shared/model-specs.js';
 import { getSettings, updateSettingsField } from '../shared/settings.js';
-import { canAutoOrPre, addProUsageForImages, anyProFeatureOn, proIsActive, proCheckDue, validateProLicense, DODO_CHECKOUT_URL, dateStr } from '../shared/pro.js';
+import { canAutoOrPre, addProUsageForImages, anyProFeatureOn, proIsActive, proCheckDue, validateProLicense, DODO_CHECKOUT_URL, dateStr, PRO_FREE_DAILY_LIMIT } from '../shared/pro.js';
 import { recordBenchRun } from '../shared/bench.js';
 import {
   makeTextBlock, mergeOverlappingBoxes, sortBlocks,
@@ -80,6 +80,22 @@ function diagPush(line) {
     // run-end missed accounting is written last, so it survives regardless.
     if (diagLogBuf.length > 2000) diagLogBuf.splice(0, diagLogBuf.length - 2000);
   } catch {}
+}
+
+// One quota count attempt, always logged (2026-12-17): counted +N with
+// today's total, or the exact skip reason. Before this a count that
+// did not move — distinct-URL rule (same picture already counted
+// today), Pro active, features off, write failure — was invisible in
+// the diag log, so "quota stopped counting" could not be diagnosed
+// from a pasted log.
+async function countQuotaLogged(entries, settings, label) {
+  if (proIsActive(settings)) { diagPush('Quota: not counted (' + label + ') — Pro active.'); return 0; }
+  if (!anyProFeatureOn(settings)) { diagPush('Quota: not counted (' + label + ') — auto/pre-translate both off.'); return 0; }
+  return addProUsageForImages(entries, (r) => {
+    if (r.added > 0) diagPush('Quota: +' + r.added + ' counted (' + label + '), today ' + r.total + '/' + PRO_FREE_DAILY_LIMIT + '.');
+    else diagPush('Quota: not counted (' + label + ') — ' + (r.reason || 'unknown')
+      + (Number.isFinite(r.total) ? ', today ' + r.total + '/' + PRO_FREE_DAILY_LIMIT : '') + '.');
+  });
 }
 
 // Human-readable log format (James, 2026-11-26): plain words, no repeats,
@@ -5715,7 +5731,7 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
     // height (long strips are 1:1). Pre-translate only runs when it is
     // on, so a Pro feature is always on here, but the gate keeps the
     // rule in one place (anyProFeatureOn).
-    if (!proIsActive(settings) && anyProFeatureOn(settings)) await addProUsageForImages([{ key: imageUrl, w, h }]);
+    await countQuotaLogged([{ key: imageUrl, w, h }], settings, 'pre-translate');
     return true;
   } finally {
     for (const k of pxKeys.splice(0)) await pixelDrop(k);
@@ -5802,7 +5818,7 @@ async function pretranslateTier1Only(job, tier1Entry, tier1Key, settings, imageU
   }
   // Freemium: one newly translated image against the free daily limit
   // (SC-7) — same as the full pre-translate path. Distinct images only.
-  if (!proIsActive(settings) && anyProFeatureOn(settings)) await addProUsageForImages([{ key: imageUrl, w: tier1Entry.width, h: tier1Entry.height }]);
+  await countQuotaLogged([{ key: imageUrl, w: tier1Entry.width, h: tier1Entry.height }], settings, 'pre-translate');
   return true;
 }
 
@@ -5891,7 +5907,14 @@ async function runPipeline(tabId, opts = {}) {
     // prevent. An ordinary user cancel has no tombstone and its
     // finished pictures still count in the catch below.
     if (typeof sweptRunTombstones !== 'undefined' && sweptRunTombstones.has(runId)) return;
-    if (proIsActive(settings) || !anyProFeatureOn(settings)) return;
+    if (proIsActive(settings) || !anyProFeatureOn(settings)) {
+      // Log the skip once and drop the entries: countFinishedQuota runs
+      // on both success and catch paths, and keeping the entries would
+      // log the same skip twice.
+      diagPush('Quota: not counted (auto) — ' + (proIsActive(settings) ? 'Pro active.' : 'auto/pre-translate both off.'));
+      doneCountEntries.splice(0, doneCountEntries.length);
+      return;
+    }
     // Splice only AFTER the write lands: splicing first meant a storage
     // throw lost the count silently (the catch-path retry saw an empty
     // list) and turned a successful run into a reported failure. On a
@@ -5899,7 +5922,11 @@ async function runPipeline(tabId, opts = {}) {
     // failure is logged, and the run result is untouched.
     const entries = doneCountEntries.slice();
     try {
-      await addProUsageForImages(entries);
+      await addProUsageForImages(entries, (r) => {
+        if (r.added > 0) diagPush('Quota: +' + r.added + ' counted (auto), today ' + r.total + '/' + PRO_FREE_DAILY_LIMIT + '.');
+        else diagPush('Quota: not counted (auto) — ' + (r.reason || 'unknown')
+          + (Number.isFinite(r.total) ? ', today ' + r.total + '/' + PRO_FREE_DAILY_LIMIT : '') + '.');
+      });
       doneCountEntries.splice(0, entries.length);
     } catch (e) {
       diagPush('Quota count write failed (' + entries.length + ' picture(s) not counted yet): ' + String((e && e.message) || e).slice(0, 120));

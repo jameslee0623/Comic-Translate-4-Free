@@ -167,7 +167,14 @@ export function anyProFeatureOn(settings) {
 // The chain is per-JS-context; both callers live in the service worker,
 // so they share this chain.
 let proUsageChain = Promise.resolve();
-export function addProUsageForImages(entries) {
+// onResult (optional): called once with the outcome — { added, total }
+// on a count, { added: 0, total, reason } when nothing was added
+// (already counted today / write failed / nothing countable). The
+// service worker turns it into a diag log line: before this, a count
+// that did not move (distinct-URL rule, write failure) left no trace
+// anywhere the user can copy (2026-12-17 quota investigation).
+export function addProUsageForImages(entries, onResult) {
+  const report = (r) => { try { if (onResult) onResult(r); } catch {} };
   // Each entry is a URL string (counts as 1 image) or { key/url/src, w, h }
   // (counts as 1 image — long strips are 1:1, see pagesForImage).
   // Distinct images only: a re-translation of the same URL is free.
@@ -192,7 +199,7 @@ export function addProUsageForImages(entries) {
       return null;
     })
     .filter(Boolean);
-  if (!list.length) return Promise.resolve(0);
+  if (!list.length) { report({ added: 0, reason: 'nothing countable (cache serve or empty)' }); return Promise.resolve(0); }
   const w = proUsageChain.then(async () => {
   try {
     const stored = await chrome.storage.local.get(USAGE_KEY);
@@ -215,19 +222,22 @@ export function addProUsageForImages(entries) {
       keySet.add(key);
       added += pages;
     }
-    if (!added) return 0;
+    if (!added) { report({ added: 0, total: Math.min(count, PRO_FREE_DAILY_LIMIT), reason: 'already counted today (same picture)' }); return 0; }
     // Bound the stored keys (the daily limit is 50, so 200 is generous).
     // Cap the stored count at the daily limit too: a run that finishes
     // past the limit (manual runs are not gated) used to push it to
     // 51/50, 52/50, ... and the display showed an impossible number.
     const keysArr = [...keySet].slice(-200);
-    await chrome.storage.local.set({ [USAGE_KEY]: { date: today, count: Math.min(count + added, PRO_FREE_DAILY_LIMIT), keys: keysArr } });
+    const total = Math.min(count + added, PRO_FREE_DAILY_LIMIT);
+    await chrome.storage.local.set({ [USAGE_KEY]: { date: today, count: total, keys: keysArr } });
+    report({ added, total });
     return added;
   } catch (e) {
     // Never silent (2026-12-14 audit M2): a failed count write means
     // the gate keeps passing on a stale count — log it so the failure
     // is visible instead of quota quietly not applying.
     try { console.warn('[ct] pro usage write failed:', String((e && e.message) || e).slice(0, 120)); } catch {}
+    report({ added: 0, reason: 'count write failed: ' + String((e && e.message) || e).slice(0, 120) });
     return 0;
   }
   });
