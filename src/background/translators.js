@@ -16,6 +16,9 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 let _translateLog = null;
 export function setTranslateLogger(fn) { _translateLog = typeof fn === 'function' ? fn : null; }
 function tlog(line) { try { if (_translateLog) _translateLog(line); } catch {} }
+function backendLabel(backend) {
+  return backend === 'gemini' ? 'Gemini' : backend === 'lmstudio' ? 'LM Studio' : backend === 'google' ? 'Google' : backend;
+}
 // Plain retry line for the diagnostic log (James, 2026-11-26): which
 // backend, what happened, which retry, how long the wait is. Status is a
 // number (HTTP) or 'network'.
@@ -292,14 +295,20 @@ function checkSourceLanguageOutput(out, texts, targetLang) {
   // carries them so failover can re-translate ONLY those bubbles and
   // keep the good ones, instead of discarding the whole batch.
   const badIndices = [];
-  const kanaRe = /[\u3040-\u309F\u30A0-\u30FF]/;
+  const badReasons = {}; // index -> short reason, for the diagnostic log
+  // Kana letters only: U+30FB (・) and U+30FC (ー, prolonged sound) are
+  // punctuation-like marks Gemini legitimately keeps in Chinese SFX
+  // renderings (喔ー挺隨和的嘛, 643595 p17 2026-12-17) — condemning the
+  // whole batch for a lone ー burned a second chance + Google failover
+  // on an otherwise perfect translation.
+  const kanaRe = /[\u3040-\u309F\u30A0-\u30FA\u30FD-\u30FF]/;
   const hangulRe = /[\uAC00-\uD7A3]/;
   const cjkRe = /[\u4E00-\u9FFF]/;
   const latinRe = /[A-Za-z\u00C0-\u024F]/;
   const latinWords = (s) => s.match(/[A-Za-z\u00C0-\u024F]+(?:'[A-Za-z]+)?/g) || [];
   const isZh = targetLang === 'zh-TW' || targetLang === 'zh-CN';
   const entries = [];
-  const markBad = (i, reason) => { badCount++; badIndices.push(i); if (bad < 0) { bad = i; why = reason; } };
+  const markBad = (i, reason) => { badCount++; badIndices.push(i); badReasons[i] = reason; if (bad < 0) { bad = i; why = reason; } };
   (out || []).forEach((t, i) => {
     const s = (t || '').trim();
     const src = (texts[i] || '').trim();
@@ -369,6 +378,7 @@ function checkSourceLanguageOutput(out, texts, targetLang) {
         : 'in Traditional Chinese, not Simplified';
       badCount = wrongEntries;
       badIndices.push(...wrongIndices);
+      for (const i of wrongIndices) badReasons[i] = why;
     }
   }
   if (bad < 0) {
@@ -402,6 +412,7 @@ function checkSourceLanguageOutput(out, texts, targetLang) {
           why = 'in Latin-script text, not the target language';
           badCount = proseEntries.length;
           badIndices.push(...proseEntries.map(e => e.i));
+          for (const e of proseEntries) badReasons[e.i] = why;
         }
       }
     } else if (targetLang === 'en') {
@@ -417,11 +428,12 @@ function checkSourceLanguageOutput(out, texts, targetLang) {
         bad = cjkEntry.i; why = 'not in English (no Latin text)';
         badCount = lettered.length;
         badIndices.push(...lettered.map(e => e.i));
+        for (const e of lettered) badReasons[e.i] = why;
       }
     }
   }
   if (bad < 0 && !kanjiOnly) return null;
-  return { bad, why, badCount, badIndices, kanjiOnly };
+  return { bad, why, badCount, badIndices, badReasons, kanjiOnly };
 }
 // Partial salvage (Tier 2, audit L2/L3/L4): a failed batch/page need
 // not discard its good bubbles — failover re-translates ONLY the bad
@@ -435,13 +447,26 @@ function checkSourceLanguageOutput(out, texts, targetLang) {
 // backend fails. With the switch ON a failed failover still fails
 // the page: painting (and caching) untranslated text is exactly what
 // the switch exists to prevent.
-function partialSalvage(out, texts, badIndices, targetLang) {
-  if (!Array.isArray(badIndices) || !badIndices.length || badIndices.length >= texts.length) return null;
+function partialSalvage(out, texts, badIndices, targetLang, diag) {
+  // diag (optional out-param): diag.rejectReason names why salvage was
+  // refused, for the diagnostic log — a silent whole-batch redo was
+  // undiagnosable from James's p17 log (2026-12-17).
+  if (!Array.isArray(badIndices) || !badIndices.length) {
+    if (diag) diag.rejectReason = 'no bad bubbles marked';
+    return null;
+  }
+  if (badIndices.length >= texts.length) {
+    if (diag) diag.rejectReason = `all ${texts.length} bubble(s) bad, nothing good to keep`;
+    return null;
+  }
   const badSet = new Set(badIndices);
-  const keptOut = [], keptTexts = [];
-  texts.forEach((t, i) => { if (!badSet.has(i)) { keptOut.push(out[i]); keptTexts.push(t); } });
+  const keptOut = [], keptTexts = [], keptIndices = [];
+  texts.forEach((t, i) => { if (!badSet.has(i)) { keptOut.push(out[i]); keptTexts.push(t); keptIndices.push(i); } });
   const keptHit = checkSourceLanguageOutput(keptOut, keptTexts, targetLang);
-  if (keptHit && keptHit.bad >= 0) return null;
+  if (keptHit && keptHit.bad >= 0) {
+    if (diag) diag.rejectReason = `kept bubbles fail the guard on their own (#${keptIndices[keptHit.bad] + 1} ${keptHit.why})`;
+    return null;
+  }
   return {
     results: texts.map((t, i) => (badSet.has(i) ? t : out[i])),
     badIndices: [...badIndices].sort((a, b) => a - b),
@@ -476,9 +501,18 @@ function applySourceLanguageGuard(out, texts, settings, backend) {
   // the failing OCR off the log). Kept on the error, not logged here —
   // the failover notice below logs the one combined line.
   err.guardSource = String(texts[hit.bad] || '').replace(/\s+/g, ' ').slice(0, 200);
+  // Diagnostic detail (James p17, 2026-12-17): which bubbles failed
+  // and why, so a guard failover is diagnosable from the log alone.
+  // Bubble numbers are 1-based positions in this batch. Reasons only,
+  // no source-text dump (guardSource already names the first one).
+  const badList = [...new Set(hit.badIndices)].sort((a, b) => a - b);
+  const shown = badList.slice(0, 6).map(i => `#${i + 1} ${(hit.badReasons && hit.badReasons[i]) || hit.why}`);
+  tlog(`  ${backendLabel(backend)} guard: ${badList.length} of ${texts.length} bubble(s) bad — ${shown.join('; ')}${badList.length > shown.length ? `; +${badList.length - shown.length} more` : ''}.`);
   // Salvageable good entries (L2): failover redoes only the bad ones.
-  const partial = partialSalvage(out, texts, hit.badIndices, settings.targetLang);
+  const salvageDiag = {};
+  const partial = partialSalvage(out, texts, hit.badIndices, settings.targetLang, salvageDiag);
   if (partial) err.partial = partial;
+  else tlog(`  Salvage rejected (${salvageDiag.rejectReason || 'unknown'}) — failover redoes the whole batch.`);
   throw err;
 }
 
@@ -673,8 +707,13 @@ async function googleFree(texts, src, dst, signal, deadlineAt, settings) {
     // salvage only if the kept entries pass it standalone (same rule
     // as guard partials); otherwise failover redoes the whole page.
     if (e && e.partial) {
-      const checked = partialSalvage(e.partial.results, texts, e.partial.badIndices, dst);
-      if (checked) e.partial = checked; else delete e.partial;
+      const salvageDiag = {};
+      const checked = partialSalvage(e.partial.results, texts, e.partial.badIndices, dst, salvageDiag);
+      if (checked) e.partial = checked;
+      else {
+        delete e.partial;
+        tlog(`  Salvage rejected (${salvageDiag.rejectReason || 'unknown'}) — failover redoes the whole batch.`);
+      }
     }
     throw e;
   }

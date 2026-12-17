@@ -17,4 +17,4 @@
 // the footer falls back to BUILD — showed a wrong build identity in
 // bug reports). build.sh still rewrites each built copy's BUILD to
 // that browser's manifest version and asserts the rewrite landed.
-export const BUILD = '2.4.60';
+export const BUILD = '2.4.61';
