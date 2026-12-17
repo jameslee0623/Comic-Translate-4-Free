@@ -61,6 +61,34 @@ function ctApplyI18n(root) {
 // not know a code. Cached: the UI language does not change mid-session.
 // A constructor failure is cached too (audit L19): retrying a throwing
 // constructor for every one of the 114 target options helps nobody.
+// Chrome ICU has no DisplayNames data for ba/fj/rn in ANY UI language
+// (checked all 22 locales x 114 targets in headless Chrome 2026-12-16:
+// only these three fall back). Localized names from full ICU data so
+// non-English UIs do not show English for just these three.
+const _ctLangNameFallbacks = {
+  "ar": { ba: "الباشكيرية", fj: "الفيجية", rn: "الرندي" },
+  "bn": { ba: "বাশকির", fj: "ফিজিয়ান", rn: "রুন্দি" },
+  "de": { ba: "Baschkirisch", fj: "Fidschi", rn: "Rundi" },
+  "en": { ba: "Bashkir", fj: "Fijian", rn: "Rundi" },
+  "es": { ba: "baskir", fj: "fiyiano", rn: "kirundi" },
+  "fa": { ba: "باشقیری", fj: "فیجیایی", rn: "روندیایی" },
+  "fr": { ba: "bachkir", fj: "fidjien", rn: "roundi" },
+  "hi": { ba: "बशख़िर", fj: "फिजियन", rn: "रुन्दी" },
+  "id": { ba: "Bashkir", fj: "Fiji", rn: "Rundi" },
+  "it": { ba: "baschiro", fj: "figiano", rn: "rundi" },
+  "ja": { ba: "バシキール語", fj: "フィジー語", rn: "ルンディ語" },
+  "ko": { ba: "바슈키르어", fj: "피지어", rn: "룬디어" },
+  "nl": { ba: "Basjkiers", fj: "Fijisch", rn: "Kirundi" },
+  "pl": { ba: "baszkirski", fj: "fidżijski", rn: "rundi" },
+  "pt-BR": { ba: "bashkir", fj: "fijiano", rn: "rundi" },
+  "ro": { ba: "bașkiră", fj: "fijiană", rn: "kirundi" },
+  "ru": { ba: "башкирский", fj: "фиджи", rn: "рунди" },
+  "tr": { ba: "Başkırtça", fj: "Fiji dili", rn: "Kirundi" },
+  "ur": { ba: "باشکیر", fj: "فجی", rn: "رونڈی" },
+  "vi": { ba: "Tiếng Bashkir", fj: "Tiếng Fiji", rn: "Tiếng Rundi" },
+  "zh-CN": { ba: "巴什基尔语", fj: "斐济语", rn: "隆迪语" },
+  "zh-TW": { ba: "巴什喀爾文", fj: "斐濟文", rn: "隆迪文" },
+};
 let _ctLangNames = null;
 let _ctLangNamesFailed = false;
 const _ctLangNameCache = new Map();
@@ -80,7 +108,13 @@ function ctLangName(code, fallback) {
       // 2026-12-16) and DisplayNames.of() returns the code itself
       // instead of throwing — treat that as missing, use fallback.
       const dn = _ctLangNames.of(code);
-      name = (dn && dn !== code) ? dn : fallback;
+      if (dn && dn !== code) name = dn;
+      else {
+        let ui = 'en';
+        try { ui = (chrome && chrome.i18n && chrome.i18n.getUILanguage && chrome.i18n.getUILanguage()) || ui; } catch { /* keep en */ }
+        const row = _ctLangNameFallbacks[ui] || _ctLangNameFallbacks[ui.split('-')[0]];
+        name = (row && row[code]) || fallback;
+      }
     } catch {
       if (!_ctLangNames) _ctLangNamesFailed = true;
       name = fallback;
