@@ -442,15 +442,24 @@ export function estimateEntryBytes(entry) {
 
 // entry: Tier-1 {imageDataUrl, width, height, blocks, mode} or
 // Tier-2 {translations, targetLang, backend} — shape-agnostic.
+// Tier-1 may also be PARTIAL (incremental per-stage caching,
+// 2026-12-17): {imageDataUrl: null, partial: 'ocr', width, height,
+// blocks, mode, sourceLang} — OCR done, inpaint not yet. The lookup
+// treats it as a resume point, never as a renderable entry.
+// opts.preserveImage: a partial Tier-1 write must never downgrade a
+// complete entry another run just finished (pre-translate vs
+// foreground race on the same picture): inside the put transaction,
+// if the stored entry has an image and the new one does not, the
+// stored image/mode are kept and the partial flag dropped.
 // SC-8 (2026-12-01): LRU eviction (~200 entries / 512 MB) — eviction is
 // by lastUsed (a hit refreshes it in pageCacheGet; entries that predate
 // lastUsed fall back to createdAt), and the scan, evict, and put all run
 // in ONE readwrite transaction, so two concurrent puts can no longer both
 // decide no eviction is needed and push the store past the limits.
-export async function pageCachePut(key, entry) {
+export async function pageCachePut(key, entry, opts = {}) {
   await initPageCache();
   if (cacheDisabled) return; // M14: do not write into an unproven store
-  const bytes = estimateEntryBytes(entry);
+  let bytes = estimateEntryBytes(entry);
   // M29: an entry larger than the whole cap is not stored at all. The
   // old code evicted EVERYTHING trying to fit it and then stored it
   // anyway, exceeding the cap it claimed to enforce.
@@ -467,7 +476,31 @@ export async function pageCachePut(key, entry) {
     // timestamps without materializing a single payload.
     const metaRq = st.getAll(metaRange());
     metaRq.onsuccess = () => {
-      const metas = (metaRq.result || []).map(m => ({
+      // preserveImage merge (see header): read the stored entry in
+      // this same transaction, then put the merged result.
+      if (opts.preserveImage && !entry.imageDataUrl) {
+        const getRq = st.get(key);
+        getRq.onsuccess = () => {
+          const old = getRq.result;
+          if (old && old.imageDataUrl) {
+            entry = { ...entry, imageDataUrl: old.imageDataUrl, mode: old.mode || entry.mode };
+            delete entry.partial;
+            bytes = estimateEntryBytes(entry);
+            // M29 guard re-check: the pre-merge partial was small, so
+            // it passed the cap check above; a merged entry over the
+            // cap would evict everything in doPut. Keep the stored
+            // complete entry untouched instead (review 2026-12-17).
+            if (bytes > PAGE_CACHE_MAX_BYTES) return;
+          }
+          doPut(metaRq.result);
+        };
+        getRq.onerror = () => doPut(metaRq.result);
+        return;
+      }
+      doPut(metaRq.result);
+    };
+    const doPut = (metaResult) => {
+      const metas = (metaResult || []).map(m => ({
         id: String(m.id).slice(META_PREFIX.length),
         bytes: m.bytes || 0, createdAt: m.createdAt || 0, lastUsed: m.lastUsed || 0,
       }));

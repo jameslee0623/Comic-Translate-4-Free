@@ -4294,10 +4294,15 @@ async function maybeShowSupportPopupAtLimit(tabId) {
 }
 
 // Shared page-cache lookup (normal runs + pre-translation): Tier 1 first,
-// then Tier 2; legacy v1 as fallback. Same shapes the callers already use:
-// a full hit returns the entry (blocks with translations), a Tier-1-only
-// hit returns {tier1Only, entry, tier1Key}, a legacy hit returns the entry,
-// a miss returns null. `tier` is only for the diag lines.
+// then Tier 2; legacy v1 as fallback. Shapes: a full hit returns the
+// entry (blocks with translations), a Tier-1-only hit returns
+// {tier1Only, entry, tier1Key}, a PARTIAL hit (incremental per-stage
+// caching, 2026-12-17: OCR blocks saved, inpaint not done) returns
+// {partial: true, entry, tier1Key, translations, backend} — translations
+// non-null only when a usable Tier-2 also exists (translate finished,
+// inpaint did not), so the caller resumes with mask/inpaint only. A
+// partial is NEVER returned as a renderable entry. A legacy hit returns
+// the entry, a miss returns null. `tier` is only for the diag lines.
 async function lookupPageCache(rgba, w, h, settings, tabId, tier) {
   try {
     if (await isIncognitoTab(tabId)) return null;
@@ -4330,7 +4335,29 @@ async function lookupPageCache(rgba, w, h, settings, tabId, tier) {
       const usableTranslations = Array.isArray(translations) &&
         (!hasBlocks || translations.length === tier1Entry.blocks.length) &&
         translations.some(t => typeof t === 'string' && t.trim());
-      if (usableTranslations && hasBlocks) {
+      // Partial Tier-1 (OCR saved, no inpainted base): resume point,
+      // not a hit. Blocks must carry OCR text — an all-empty-text
+      // partial is the same poison as an empty entry (transient OCR
+      // failure), so it falls through to a full miss and re-OCRs.
+      // A usable legacy full entry (older build) still beats a
+      // partial, so check it before returning the partial.
+      if (hasBlocks && !tier1Entry.imageDataUrl) {
+        if (!tier1Entry.blocks.some(b => b && typeof b.text === 'string' && b.text.trim())) {
+          diagPush('  Cached OCR entry is empty (no text) — running the full pipeline instead.');
+          tier1Entry = null;
+        } else {
+          const legacy = await pageCacheGet(await buildCacheKey(rgba, w, h, settings));
+          if (legacy && Array.isArray(legacy.blocks) &&
+              legacy.blocks.some(b => b && typeof b.translation === 'string' && b.translation.trim())) {
+            return legacy;
+          }
+          return {
+            partial: true, entry: tier1Entry, tier1Key,
+            translations: usableTranslations ? translations : null,
+            backend: usableTranslations ? (tier2Entry.backend || settings.translationBackend) : null,
+          };
+        }
+      } else if (usableTranslations && hasBlocks) {
         // Full hit: apply cached translations to the Tier-1 blocks.
         const blocks = tier1Entry.blocks.map((b, i) => ({
           ...b, translation: tier2Entry.translations[i] || '',
@@ -4342,7 +4369,7 @@ async function lookupPageCache(rgba, w, h, settings, tabId, tier) {
       // Tier-1 entry with no blocks is the same poison; fall through
       // to a full miss so the pipeline re-detects instead of
       // re-rendering the original forever.
-      if (hasBlocks) {
+      if (hasBlocks && tier1Entry) {
         // tier1Key, not the lookup's tier2Key: the Tier-2 write after
         // translating must key by the backend that REALLY produced the
         // text (failover), so the writer recomputes the Tier-2 key from
@@ -4372,51 +4399,114 @@ async function lookupPageCache(rgba, w, h, settings, tabId, tier) {
   }
 }
 
-// Shared page-cache write (normal runs + pre-translation): Tier 1 stores
-// the inpainted base + OCR'd blocks (translations stripped); Tier 2 stores
-// the translations for this targetLang/backend. Best-effort — a cache
-// failure must never fail the run. Skipped in incognito.
-async function writePageCache(rgba, w, h, finalDataUrl, blocks, effSettings, settings, tabId, mode) {
+// Incremental per-stage page-cache writes (James, 2026-12-17: "save
+// them right after each one is done"). The three expensive outputs are
+// saved as each stage completes, not together at the end:
+//   OCR done       -> Tier-1 partial {blocks, imageDataUrl: null}
+//   inpaint done   -> Tier-1 complete {inpainted base + blocks}
+//   translate done -> Tier-2 {translations}
+// A failure/cancel in a later stage then keeps the finished stages:
+// retry resumes from the partial (lookupPageCache) instead of redoing
+// OCR/inpaint/translate. Each writer is best-effort (a cache failure
+// must never fail the run), skipped in incognito, and returns true
+// when the stage is safely stored OR legitimately not stored
+// (incognito, empty guards) — false only on a write failure, so the
+// completion path can backstop-retry just the failed stage. Writes
+// are awaited: OCR/Tier-2 entries are a few KB (one IDB transaction,
+// milliseconds against seconds of stage work), and fire-and-forget
+// would lose exactly the kill-after-stage case this exists for. The
+// inpainted image (the one big write) is written once, in the
+// inpaint branch, overlapping the parallel translate branch.
+function blocksNoTranslations(blocks) {
+  return blocks.map(b => {
+    const { translation, ...rest } = b;
+    return rest;
+  });
+}
+
+// After OCR: blocks only. Never cache all-empty OCR text — a
+// transient OCR failure saved as "no text" would make every retry
+// resume from empty blocks and never re-OCR (same poison rule as
+// the empty-entry guards). preserveImage: never downgrade a
+// complete Tier-1 a concurrent run just wrote.
+async function writeOcrCache(tier1Key, w, h, blocks, effSettings, settings, tabId, mode) {
   try {
-    if (await isIncognitoTab(tabId)) return;
-    // 2.3.6: never cache an empty result. Zero blocks (a transient
-    // detect failure saved as "no text") writes nothing at all, so the
-    // next visit re-detects. Blocks with all-empty translations keep
-    // Tier-1 (blocks + base are valid) but skip Tier-2, so the next
-    // visit re-translates only instead of re-rendering the original.
-    if (!Array.isArray(blocks) || !blocks.length) return;
-    const t1Key = await buildCacheKeyTier1(rgba, w, h, settings);
-    const blocksNoTrans = blocks.map(b => {
-      const { translation, ...rest } = b;
-      return rest;
-    });
-    await pageCachePut(t1Key, {
+    if (await isIncognitoTab(tabId)) return true;
+    if (!Array.isArray(blocks) || !blocks.length) return true;
+    if (!blocks.some(b => b && typeof b.text === 'string' && b.text.trim())) return true;
+    await pageCachePut(tier1Key, {
+      imageDataUrl: null, partial: 'ocr', width: w, height: h,
+      blocks: blocksNoTranslations(blocks), mode,
+      sourceLang: effSettings.sourceLang,
+    }, { preserveImage: true });
+    return true;
+  } catch (e) {
+    diagPush('OCR cache write failed: ' + String((e && e.message) || e).slice(0, 120));
+    return false;
+  }
+}
+
+// After inpaint: complete Tier-1 (inpainted base + blocks). This is
+// the write writePageCache used to do at the end, moved into the
+// inpaint branch. Zero blocks writes nothing (2.3.6 empty guard).
+async function writeInpaintCache(tier1Key, w, h, finalDataUrl, blocks, effSettings, settings, tabId, mode) {
+  try {
+    if (await isIncognitoTab(tabId)) return true;
+    if (!Array.isArray(blocks) || !blocks.length) return true;
+    await pageCachePut(tier1Key, {
       imageDataUrl: finalDataUrl, width: w, height: h,
-      blocks: blocksNoTrans, mode,
-      // Resolved source language ('auto' already detected above) — reused
-      // verbatim on Tier-1 hits instead of re-detecting (G10).
+      blocks: blocksNoTranslations(blocks), mode,
+      // Resolved source language ('auto' already detected above) —
+      // reused verbatim on Tier-1 hits instead of re-detecting (G10).
       sourceLang: effSettings.sourceLang,
     });
-    const translations = blocks.map(b => b.translation || '');
-    if (!translations.some(t => t.trim())) return;
-    // Key by the backend that REALLY produced the text (blocks carry
-    // backendUsed from translateBlocks): failover output cached under
-    // the selected backend would be served as its work after recovery
-    // (2026-12-14 audit M13).
+    return true;
+  } catch (e) {
+    diagPush('Inpaint cache write failed: ' + String((e && e.message) || e).slice(0, 120));
+    return false;
+  }
+}
+
+// After translate: Tier-2 translations. All-empty translations are
+// refused (2.3.6: an all-empty Tier-2 would count as a hit and
+// re-render the original; the next visit re-translates only). Keyed
+// by the backend that REALLY produced the text (failover output
+// cached under the selected backend would be served as its work
+// after recovery, 2026-12-14 audit M13).
+async function writeTranslateCache(tier1Key, blocks, settings, tabId) {
+  try {
+    if (await isIncognitoTab(tabId)) return true;
+    const translations = (blocks || []).map(b => b.translation || '');
+    if (!translations.some(t => t.trim())) return true;
     const actualBackend = blocks.find(b => b && b.backendUsed)?.backendUsed;
-    const t2Key = buildCacheKeyTier2(t1Key, settings, actualBackend);
-    await pageCachePut(t2Key, {
+    await pageCachePut(buildCacheKeyTier2(tier1Key, settings, actualBackend), {
       translations,
       targetLang: settings.targetLang,
       backend: actualBackend || settings.translationBackend,
     });
-    // No legacy v1 write: the v1 backfill duplicated the image a third
-    // time and counted as a second image in stats (its key shape differs
-    // from Tier-1's, so the distinct-image collapse missed it). The v1
-    // READ fallback stays, so entries written by older builds still serve.
+    return true;
   } catch (e) {
-    diagPush('Cache write failed: ' + String((e && e.message) || e).slice(0, 120));
+    diagPush('Translation cache write failed: ' + String((e && e.message) || e).slice(0, 120));
+    return false;
   }
+}
+
+// Completion backstop (normal runs + pre-translation): write
+// whichever of inpaint/translate stage saves failed earlier.
+// need = {inpaint: bool, translate: bool}; both false = no-op.
+// No legacy v1 write: it duplicated the image and counted as a
+// second image in stats. The v1 READ fallback stays.
+async function writePageCache(rgba, w, h, finalDataUrl, blocks, effSettings, settings, tabId, mode, need = { inpaint: true, translate: true }) {
+  // Best-effort like the stage writers: a key-build failure here must
+  // not fail a run whose work is already done (review 2026-12-17 —
+  // this await sat outside any try, unlike the old writePageCache).
+  let t1Key;
+  try { t1Key = await buildCacheKeyTier1(rgba, w, h, settings); } catch (e) {
+    diagPush('Cache write failed: ' + String((e && e.message) || e).slice(0, 120));
+    return;
+  }
+  if (need.inpaint) await writeInpaintCache(t1Key, w, h, finalDataUrl, blocks, effSettings, settings, tabId, mode);
+  if (need.translate) await writeTranslateCache(t1Key, blocks, settings, tabId);
 }
 
 // ---------------------------------------------------------------- pre-translate the next page (2.2.5)
@@ -5288,9 +5378,32 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
       };
       preEmit('capture', { title: 'Captured page', image: await rgbaToDataURL(rgba, w, h), w, h, ms: Math.round(performance.now() - preT0) });
     }
-    // ---- cache lookup: a hit means there is nothing to do.
+    // ---- cache lookup: a full/Tier-1 hit means nothing (or only
+    // translation) to do. A PARTIAL hit (per-stage caching) resumes
+    // below with detect/OCR (and translate, when cached) skipped —
+    // it must NOT report done here.
     const cacheHit = await lookupPageCache(rgba, w, h, settings, sourceTabId, 'pretranslate');
-    if (cacheHit) {
+    let partialEntry = null, cachedTranslations = null, cachedBackend = null;
+    const stageSaved = { ocr: false, inpaint: false, translate: false };
+    let tier1Key = null;
+    try { tier1Key = await buildCacheKeyTier1(rgba, w, h, settings); } catch { /* backstop rebuilds */ }
+    if (cacheHit && cacheHit.partial) {
+      partialEntry = cacheHit.entry;
+      cachedTranslations = cacheHit.translations;
+      cachedBackend = cacheHit.backend;
+      tier1Key = cacheHit.tier1Key;
+      stageSaved.ocr = true;
+      if (cachedTranslations) stageSaved.translate = true;
+      diagPush('Pre-translate: resuming from cached ' + (cachedTranslations ? 'OCR + translation' : 'OCR') + ' ' + imageUrl.slice(0, 80));
+      preEmit('cached', {
+        title: 'Cached picture — partial (resume)',
+        note: cachedTranslations
+          ? 'Partial cache hit: OCR + translation from cache, only mask/inpaint ran.'
+          : 'Partial cache hit: OCR from cache, mask/inpaint/translate ran.',
+        rows: (partialEntry.blocks || []).map((b, i) => ({ text: b.text, translation: cachedTranslations ? cachedTranslations[i] : b.translation })),
+        w, h,
+      });
+    } else if (cacheHit) {
       // Already cached is a real done — unless the Tier-1-only path
       // produced all-empty translations, which stored nothing usable
       // and must stay retryable.
@@ -5306,7 +5419,16 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
       return cachedOk;
     }
     checkCancelled(runId);
-    // ---- detection (+ tall-image slicing)
+    // ---- detection (+ tall-image slicing). Skipped on partial resume.
+    let blocks = null;
+    let effSettings = settings;
+    if (partialEntry) {
+      blocks = partialEntry.blocks.map(b => ({ ...b }));
+      if (settings.sourceLang === 'auto') {
+        effSettings = { ...settings, sourceLang: partialEntry.sourceLang || detectPageLang(blocks.map(b => b.text)) || 'ja' };
+      }
+      for (const b of blocks) if (!b.source_lang) b.source_lang = effSettings.sourceLang;
+    } else {
     let detections;
     if (h / w > 3.5) {
       detections = await detectSliced(rgba, w, h, settings.detectionThreshold, runId, pxKeys);
@@ -5324,7 +5446,7 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
       image: settings.debugMode ? await rgbaToDataURL(rgba, w, h) : null,
     });
     // ---- text blocks
-    const blocks = buildBlocks(detections, w, h, rgba, settings);
+    blocks = buildBlocks(detections, w, h, rgba, settings);
     preEmit('blocks', {
       title: `Text blocks — ${blocks.length}`,
       blocks: blocks.map((b, i) => ({ i, text_class: b.text_class, xyxy: b.xyxy.map(v => Math.round(v)) })),
@@ -5359,18 +5481,25 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
       preEmit('ocr', { title: `OCR — ${crops.length} crops`, crops: thumbs });
     }
     // ---- source language
-    let effSettings = settings;
     if (settings.sourceLang === 'auto') {
       const detected = detectPageLang(blocks.map(b => b.text));
       effSettings = { ...settings, sourceLang: detected || 'ja' };
       for (const b of blocks) b.source_lang = effSettings.sourceLang;
     }
+    // OCR done: save partial Tier-1 NOW (per-stage caching).
+    if (tier1Key) stageSaved.ocr = await writeOcrCache(tier1Key, w, h, blocks, effSettings, settings, sourceTabId, 'replace');
+    } // end fresh detect/blocks/OCR (skipped on partial resume)
     // Failover is free, not a Pro feature (2026-11-26): never gated by
     // the daily limit, so a Gemini failure always falls over to Google.
     // ---- translate + mask/inpaint in parallel; render waits for both.
     const entry = runs.get(runId);
     const abortController = (entry && entry.abortController) || new AbortController();
     const runTranslate = async () => {
+      // Partial resume with cached translations: no backend call.
+      if (cachedTranslations) {
+        blocks.forEach((b, i) => { b.translation = cachedTranslations[i] || ''; b.backendUsed = cachedBackend || settings.translationBackend; });
+        return;
+      }
       // 30s aborts the CURRENT attempt so translateBlocks can fail over;
       // the 60s backstop kills a run wedged past stall (30s) + rescue
       // (20s) — the same pattern as runOneImage and pretranslateTier1Only,
@@ -5414,14 +5543,21 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
         if (timeoutId) clearTimeout(timeoutId);
         if (backstopId) clearTimeout(backstopId);
       }
-      checkCancelled(runId);
       blocks.forEach((b, i) => { b.translation = translated[i]; });
+      // Translate done: save Tier-2 NOW (per-stage caching).
+      if (tier1Key) stageSaved.translate = await writeTranslateCache(tier1Key, blocks, settings, sourceTabId);
+      checkCancelled(runId);
     };
     const runMaskInpaint = async () => {
       checkCancelled(runId);
       // Skip-inpaint (Debug setting): skip LaMa entirely — the page cache gets
       // the original image, and the text renders over it.
-      if (settings.bypassInpaint) return new Uint8ClampedArray(rgba);
+      if (settings.bypassInpaint) {
+        const inpainted = new Uint8ClampedArray(rgba);
+        const finalDataUrl = await rgbaToDataURL(inpainted, w, h, Math.max(w, h));
+        if (tier1Key) stageSaved.inpaint = await writeInpaintCache(tier1Key, w, h, finalDataUrl, blocks, effSettings, settings, sourceTabId, 'replace');
+        return { inpainted, finalDataUrl };
+      }
       const pageGray = toGrayU8(rgba, w, h);
       const { mask: fullMask, entries } = generateMask(rgba, w, h, pageGray, blocks, 5);
       preEmit('mask', {
@@ -5510,9 +5646,13 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
             p.x, p.y);
         }
       }
-      return inpainted;
+      // Inpaint done: encode + save complete Tier-1 NOW.
+      const finalDataUrl = await rgbaToDataURL(inpainted, w, h, Math.max(w, h));
+      if (tier1Key) stageSaved.inpaint = await writeInpaintCache(tier1Key, w, h, finalDataUrl, blocks, effSettings, settings, sourceTabId, 'replace');
+      return { inpainted, finalDataUrl };
     };
-    const [, inpainted] = await Promise.all([runTranslate(), runMaskInpaint()]);
+    const [, inpaintOut] = await Promise.all([runTranslate(), runMaskInpaint()]);
+    const inpainted = inpaintOut.inpainted;
     checkCancelled(runId);
     preEmit('translate', {
       title: `Translation — ${BACKEND_LABEL[blocks[0]?.backendUsed || settings.translationBackend] || settings.translationBackend}`,
@@ -5522,9 +5662,13 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
       title: 'Inpainted page (mask applied)',
       image: settings.debugMode ? await rgbaToDataURL(inpainted, w, h) : null,
     });
-    // ---- cache write (no render — the next visit renders from this entry).
-    const finalDataUrl = await rgbaToDataURL(inpainted, w, h, Math.max(w, h));
-    await writePageCache(rgba, w, h, finalDataUrl, blocks, effSettings, settings, sourceTabId, 'replace');
+    // ---- backstop cache write (no render): stages already saved
+    // themselves; retry only a failed stage save.
+    const finalDataUrl = inpaintOut.finalDataUrl || await rgbaToDataURL(inpainted, w, h, Math.max(w, h));
+    if (!stageSaved.inpaint || !stageSaved.translate) {
+      await writePageCache(rgba, w, h, finalDataUrl, blocks, effSettings, settings, sourceTabId, 'replace',
+        { inpaint: !stageSaved.inpaint, translate: !stageSaved.translate });
+    }
     // All-empty translations are not a usable translation: writePageCache
     // kept Tier-1 but stored no Tier-2, so the next visit re-translates.
     // Charging quota for it took 1 of the free 40 for work that produced
@@ -6445,7 +6589,35 @@ async function runPipeline(tabId, opts = {}) {
       // dropping staged pixel payloads), so cleanup is unchanged.
       checkCancelled(runId);
       const cacheHit = await lookupPageCache(rgba, w, h, settings, tabId, tier);
-      if (cacheHit) {
+      // Incremental per-stage caching (2026-12-17): a partial hit
+      // (OCR saved, inpaint not done; translations too when translate
+      // finished) resumes the pipeline below with those stages
+      // skipped. tier1Key is computed once here (digest memoized)
+      // and reused by every stage save. stageSaved tracks which
+      // stage saves landed; the completion backstop retries only
+      // the ones that failed.
+      let partialEntry = null, cachedTranslations = null, cachedBackend = null;
+      const stageSaved = { ocr: false, inpaint: false, translate: false };
+      let tier1Key = null;
+      try { tier1Key = await buildCacheKeyTier1(rgba, w, h, settings); } catch { /* stage saves retry key build via backstop */ }
+      if (cacheHit && cacheHit.partial) {
+        partialEntry = cacheHit.entry;
+        cachedTranslations = cacheHit.translations;
+        cachedBackend = cacheHit.backend;
+        tier1Key = cacheHit.tier1Key;
+        stageSaved.ocr = true;
+        if (cachedTranslations) stageSaved.translate = true;
+        diagPush('  Resuming from cached ' + (cachedTranslations ? 'OCR + translation' : 'OCR') + ' — detect/OCR' + (cachedTranslations ? '/translate' : '') + ' skipped.');
+        await restorePreDebugStages(imgEmitDebug, rgba, w, h, settings);
+        await imgEmitDebug('cached', {
+          title: 'Cached picture — partial (resume)',
+          note: cachedTranslations
+            ? 'Partial cache hit: OCR + translation from cache, only mask/inpaint ran on this visit.'
+            : 'Partial cache hit: OCR from cache, mask/inpaint/translate ran on this visit.',
+          rows: (partialEntry.blocks || []).map((b, i) => ({ text: b.text, translation: cachedTranslations ? cachedTranslations[i] : b.translation })),
+          w, h, ms: imgTimings.capture,
+        });
+      } else if (cacheHit) {
         if (cacheHit.tier1Only) {
           // Translate-only path: Tier-1 gave us inpainted base + OCR blocks.
           // Translate to the new targetLang, store Tier-2, render.
@@ -6479,7 +6651,22 @@ async function runPipeline(tabId, opts = {}) {
         return await renderFromPageCache(tabId, runId, cacheHit, settings, imgTimings, manualSrc || img.src, { fromCache: true, uid: img.uid, onProgress: imgSetProgress });
       }
 
-      // ---- 2. detection (+ tall-image slicing)
+      // ---- 2. detection (+ tall-image slicing). Skipped on a
+      // partial resume: blocks come from the cached OCR entry.
+      let blocks = null;
+      let effSettings = settings;
+      if (partialEntry) {
+        blocks = partialEntry.blocks.map(b => ({ ...b }));
+        if (settings.sourceLang === 'auto') {
+          effSettings = { ...settings, sourceLang: partialEntry.sourceLang || detectPageLang(blocks.map(b => b.text)) || 'ja' };
+        }
+        for (const b of blocks) if (!b.source_lang) b.source_lang = effSettings.sourceLang;
+        imgTimings.detect = 0; imgTimings.blocks = 0; imgTimings.ocr = 0;
+        imgTimings.blockCount = blocks.length;
+        // Inpaint still needs ML (mask is pure JS); bypass-inpaint
+        // resume needs no model at all.
+        if (!settings.bypassInpaint) { await ensureModels(); await ensureMlPrepped(); }
+      } else {
       checkCancelled(runId);
       // 2.4.30 (R2): the model wait is lazy — it runs here, after the
       // cache lookup above, so a full cache hit never waits for models.
@@ -6540,7 +6727,7 @@ async function runPipeline(tabId, opts = {}) {
       // ---- 3. text blocks
       checkCancelled(runId);
       t0 = performance.now();
-      const blocks = buildBlocks(detections, w, h, rgba, settings);
+      blocks = buildBlocks(detections, w, h, rgba, settings);
       imgTimings.blocks = Math.round(performance.now() - t0);
       imgTimings.blockCount = blocks.length;
       imgSetProgress('blocks', 0.3);
@@ -6658,12 +6845,16 @@ async function runPipeline(tabId, opts = {}) {
 
       // Auto-detect source language: Baberu reads all four scripts, so vote
       // across the OCR'd blocks. Undetectable -> 'ja', the old default.
-      let effSettings = settings;
       if (settings.sourceLang === 'auto') {
         const detected = detectPageLang(blocks.map(b => b.text));
         effSettings = { ...settings, sourceLang: detected || 'ja' };
         for (const b of blocks) b.source_lang = effSettings.sourceLang;
       }
+      // OCR done: save blocks NOW (partial Tier-1), before the
+      // parallel branches — a translate/inpaint failure or cancel
+      // after this point no longer discards the OCR work.
+      if (tier1Key) stageSaved.ocr = await writeOcrCache(tier1Key, w, h, blocks, effSettings, settings, tabId, mode);
+      } // end fresh detect/blocks/OCR (skipped on partial resume)
       // Failover is free, not a Pro feature (2026-11-26): never gated by
       // the daily limit, so a Gemini failure always falls over to Google.
 
@@ -6688,6 +6879,17 @@ async function runPipeline(tabId, opts = {}) {
       const runTranslate = async () => {
         parProgress('translate', 0);
         const t0t = performance.now();
+        // Partial resume with cached translations: no backend call.
+        if (cachedTranslations) {
+          blocks.forEach((b, i) => { b.translation = cachedTranslations[i] || ''; b.backendUsed = cachedBackend || settings.translationBackend; });
+          parProgress('translate', 1);
+          await imgEmitDebug('translate', {
+            title: `Translation — from cache (${BACKEND_LABEL[cachedBackend] || cachedBackend || settings.translationBackend})`,
+            rows: blocks.map(b => ({ text: b.text, translation: b.translation, backend: b.backendUsed })),
+            ms: 0,
+          });
+          return { translateMs: 0 };
+        }
         // 30s aborts the CURRENT attempt so translateBlocks can fail over:
         // rejecting the race directly used to bypass failover entirely, so a
         // stalled backend never failed over. The 60s backstop kills a
@@ -6730,9 +6932,13 @@ async function runPipeline(tabId, opts = {}) {
           if (timeoutId) clearTimeout(timeoutId);
           if (backstopId) clearTimeout(backstopId);
         }
-        checkCancelled(runId);
         blocks.forEach((b, i) => { b.translation = translated[i]; });
         const translateMs = Math.round(performance.now() - t0t);
+        // Translate done: save Tier-2 NOW, before any cancel check —
+        // an inpaint failure/cancel after this must not discard the
+        // translation (per-stage caching, 2026-12-17).
+        if (tier1Key) stageSaved.translate = await writeTranslateCache(tier1Key, blocks, settings, tabId);
+        checkCancelled(runId);
         parProgress('translate', 1);
         await imgEmitDebug('translate', {
           // Title shows the backend that ACTUALLY translated, not the
@@ -6757,6 +6963,16 @@ async function runPipeline(tabId, opts = {}) {
         });
         return { fullMask, entries, maskMs };
       };
+      // Inpaint done: encode + save complete Tier-1 NOW (per-stage
+      // caching, 2026-12-17) — a translate failure/cancel after this
+      // must not discard the inpaint. The encode overlaps the
+      // parallel translate branch on Chrome; the completion path
+      // reuses finalDataUrl instead of re-encoding.
+      const saveInpaintStage = async (inpainted) => {
+        const finalDataUrl = await rgbaToDataURL(inpainted, w, h, Math.max(w, h));
+        if (tier1Key) stageSaved.inpaint = await writeInpaintCache(tier1Key, w, h, finalDataUrl, blocks, effSettings, settings, tabId, mode);
+        return finalDataUrl;
+      };
       const runInpaint = async ({ fullMask, entries, maskMs }) => {
         checkCancelled(runId);
         // Skip-inpaint (Debug setting): skip LaMa entirely — the translated text
@@ -6764,7 +6980,9 @@ async function runPipeline(tabId, opts = {}) {
         // a device that dies loading LaMa stays alive.
         if (settings.bypassInpaint) {
           parProgress('inpaint', 1);
-          return { inpainted: new Uint8ClampedArray(rgba), inpaintMs: 0, maskMs, totalInpaintMs: 0 };
+          const inpainted = new Uint8ClampedArray(rgba);
+          const finalDataUrl = await saveInpaintStage(inpainted);
+          return { inpainted, finalDataUrl, inpaintMs: 0, maskMs, totalInpaintMs: 0 };
         }
         parProgress('inpaint', 0);
         const t0i = performance.now();
@@ -6990,12 +7208,13 @@ async function runPipeline(tabId, opts = {}) {
           } catch {}
         }
         const totalInpaintMs = Math.round(performance.now() - t0i);
+        const finalDataUrl = await saveInpaintStage(inpainted);
         parProgress('inpaint', 1);
         await imgEmitDebug('inpaint', {
           title: `Inpaint — ${patches.length} patches`,
           image: settings.debugMode ? await rgbaToDataURL(inpainted, w, h) : null, ms: inpaintMs,
         });
-        return { inpainted, inpaintMs, maskMs, totalInpaintMs };
+        return { inpainted, finalDataUrl, inpaintMs, maskMs, totalInpaintMs };
       };
 
       // Firefox runs ML in-process on a single thread: WASM inpaint blocks the
@@ -7012,8 +7231,9 @@ async function runPipeline(tabId, opts = {}) {
         // postMessage and translateEnd at the final reply, so mask/inpaint
         // (which run while the worker works) are NOT counted in it.
         let t0t = 0, translateEnd = 0;
+        // Partial resume with cached translations: no worker at all.
         const workerUrl = chrome.runtime.getURL('src/background/translate-worker.js');
-        const tWorker = new Worker(workerUrl, { type: 'module' });
+        const tWorker = cachedTranslations ? null : new Worker(workerUrl, { type: 'module' });
         // Track for cancellation: cancelRunsForTab terminates this immediately
         // instead of waiting for the 60s backstop or natural completion.
         runs.get(runId).translateWorker = tWorker;
@@ -7030,7 +7250,9 @@ async function runPipeline(tabId, opts = {}) {
         };
         // cancelRunsForTab uses this to abort the in-flight worker immediately.
         runs.get(runId).killTranslateWorker = killTranslateWorker;
-        const translateP = new Promise((resolve, reject) => {
+        const translateP = cachedTranslations
+          ? Promise.resolve({ translated: cachedTranslations, backendUsed: cachedBackend || settings.translationBackend })
+          : new Promise((resolve, reject) => {
           translateReject = reject;
           // 60s backstop only: the worker's own 30s abort triggers failover
           // inside translateBlocks, and stall (30s) + rescue (20s) needs up
@@ -7085,14 +7307,17 @@ async function runPipeline(tabId, opts = {}) {
           killTranslateWorker(e instanceof Error ? e : new Error(String(e)));
           throw e;
         }
-        try { tWorker.terminate(); } catch { /* already terminated by onmessage */ }
-        checkCancelled(runId);
+        try { if (tWorker) tWorker.terminate(); } catch { /* already terminated by onmessage */ }
         blocks.forEach((b, i) => {
           b.translation = translated.translated[i];
           b.backendUsed = translated.backendUsed;
         });
         translated = translated.translated;
-        const translateMs = Math.round(translateEnd - t0t);
+        const translateMs = cachedTranslations ? 0 : Math.round(translateEnd - t0t);
+        // Translate done: save Tier-2 NOW, before the cancel check
+        // (per-stage caching; inpaint already saved in its branch).
+        if (!cachedTranslations && tier1Key) stageSaved.translate = await writeTranslateCache(tier1Key, blocks, settings, tabId);
+        checkCancelled(runId);
         parProgress('translate', 1);
         await imgEmitDebug('translate', {
           // Same as the main path: the actual backend, not the configured one.
@@ -7136,22 +7361,24 @@ async function runPipeline(tabId, opts = {}) {
       imgTimings.inpaint = inpaintOut.totalInpaintMs;
       const { inpainted } = inpaintOut;
 
-      // ---- 8. cache, then render. Inpaint + translate are done: the
-      // work result is complete, so cache it NOW, before render
-      // (James, 2026-12-17 — nhentai 643595 p9->p8: both pictures
-      // finished, render refused 'page changed since run started',
-      // cache write after render never ran, retry redid everything).
-      // No checkCancelled before the write: a cancel/navigation
-      // landing after completion must not discard finished work.
-      // Cancel BEFORE completion still throws in the branches above
-      // and caches nothing. The write is awaited, so a retry run
-      // starting after this picture settles always sees the entry.
-      // Best-effort (writePageCache catches internally, skips
-      // incognito, refuses empty blocks / all-empty Tier-2).
-      // Heartbeat: IndexedDB round trip with no bound of its own.
+      // ---- 8. backstop cache, quota, then render. Each stage
+      // already saved its own output as it finished (OCR partial,
+      // inpaint Tier-1, translate Tier-2 — James, 2026-12-17); this
+      // only retries a stage save that FAILED, so the inpainted
+      // image is not written twice on the happy path. No
+      // checkCancelled before it: a cancel/navigation landing after
+      // completion must not discard finished work. Quota counts
+      // here, at work completion, exactly once (noteWorkDone) —
+      // unchanged by per-stage caching: a partial resume that
+      // completes counts once, its retry full-hits and counts zero,
+      // and same-URL-per-day dedupe covers a counted-then-partial
+      // retry. Heartbeat: IDB round trip with no bound of its own.
       imgSetProgress('render', 0.96);
-      const finalDataUrl = await rgbaToDataURL(inpainted, w, h, Math.max(w, h));
-      await withLivenessBeat(() => imgSetProgress('render', 0.96), () => writePageCache(rgba, w, h, finalDataUrl, blocks, effSettings, settings, tabId, mode));
+      const finalDataUrl = inpaintOut.finalDataUrl || await rgbaToDataURL(inpainted, w, h, Math.max(w, h));
+      if (!stageSaved.inpaint || !stageSaved.translate) {
+        await withLivenessBeat(() => imgSetProgress('render', 0.96), () => writePageCache(rgba, w, h, finalDataUrl, blocks, effSettings, settings, tabId, mode,
+          { inpaint: !stageSaved.inpaint, translate: !stageSaved.translate }));
+      }
       noteWorkDone();
       // Render: translated text composited onto the image.
       // mode 'replace' swaps the page's original <img>; 'overlay' shows it in the overlay.
