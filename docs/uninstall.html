@@ -28,6 +28,11 @@
     background: #8ab4f8; color: #141417; font: inherit; font-weight: 700; cursor: pointer;
   }
   button:hover { background: #a8c7fa; }
+  button:disabled { background: #5a5a61; color: #d6d6da; cursor: wait; }
+  #error {
+    display: none; margin-top: 16px; padding: 14px 16px;
+    background: #2a1d1d; border: 1px solid #7a3a3a; border-radius: 8px; color: #f0c9c9;
+  }
   .hint { font-size: 13px; color: #a8a8ae; margin-top: 6px; }
   #thanks {
     display: none; margin-top: 32px; padding: 20px;
@@ -62,9 +67,11 @@ want to come back.</p>
   <textarea id="feedback" name="feedback" required
             placeholder="Translation quality, speed, a bug, missing language, price — anything helps."></textarea>
 
-  <button type="submit">Send feedback</button>
-  <p class="hint">Sending opens your email app with the message ready to send to
-  jameslee0623@muse.ai. Nothing is sent until you press send there.</p>
+  <input type="text" name="_honey" style="display:none" tabindex="-1" autocomplete="off" aria-hidden="true">
+
+  <button type="submit" id="sendBtn">Send feedback</button>
+  <p class="hint">Sends directly from this page — no email app needed.</p>
+  <div id="error" aria-live="polite"></div>
 </form>
 
 <section id="thanks" aria-live="polite">
@@ -94,13 +101,40 @@ the device seat for you.</p>
     var email = document.getElementById('email').value.trim();
     var feedback = document.getElementById('feedback').value.trim();
     if (!email || !feedback) return;
-    var subject = 'Comic Translate 4 Free uninstall feedback';
-    var body = 'Email: ' + email + '\n\nFeedback:\n' + feedback + '\n';
-    window.location.href = 'mailto:jameslee0623@muse.ai'
-      + '?subject=' + encodeURIComponent(subject)
-      + '&body=' + encodeURIComponent(body);
-    document.getElementById('thanks').style.display = 'block';
-    document.getElementById('thanks').scrollIntoView({ behavior: 'smooth' });
+    var btn = document.getElementById('sendBtn');
+    var errorBox = document.getElementById('error');
+    btn.disabled = true;
+    btn.textContent = 'Sending…';
+    errorBox.style.display = 'none';
+    fetch('https://formsubmit.co/ajax/jameslee0623@muse.ai', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+      body: JSON.stringify({
+        email: email,
+        feedback: feedback,
+        _subject: 'Comic Translate 4 Free uninstall feedback',
+        _template: 'table',
+        _honey: document.querySelector('input[name="_honey"]').value
+      })
+    }).then(function (resp) {
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      return resp.json();
+    }).then(function () {
+      document.getElementById('thanks').style.display = 'block';
+      document.getElementById('thanks').scrollIntoView({ behavior: 'smooth' });
+      btn.textContent = 'Sent';
+    }).catch(function () {
+      var subject = 'Comic Translate 4 Free uninstall feedback';
+      var body = 'Email: ' + email + '\n\nFeedback:\n' + feedback + '\n';
+      var mailto = 'mailto:jameslee0623@muse.ai'
+        + '?subject=' + encodeURIComponent(subject)
+        + '&body=' + encodeURIComponent(body);
+      errorBox.innerHTML = 'Sending failed. Please try again, or send your feedback by email: '
+        + '<a href="' + mailto + '">jameslee0623@muse.ai</a>.';
+      errorBox.style.display = 'block';
+      btn.disabled = false;
+      btn.textContent = 'Send feedback';
+    });
   });
 </script>
 </body>
