@@ -491,7 +491,7 @@
     "message": "Pro"
   },
   "pro_desc": {
-    "message": "Translations count toward the free 40 images a day when any Pro feature is on. When all Pro features are off, translating is free. Pro unlocks unlimited use."
+    "message": "Переводы засчитываются в бесплатный лимит в 40 изображений в день, когда включена любая функция Pro. Когда все функции Pro выключены, перевод бесплатен. Pro открывает безлимитное использование."
   },
   "pro_status": {
     "message": "Status"

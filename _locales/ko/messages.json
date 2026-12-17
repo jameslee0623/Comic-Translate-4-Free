@@ -491,7 +491,7 @@
     "message": "Pro"
   },
   "pro_desc": {
-    "message": "Translations count toward the free 40 images a day when any Pro feature is on. When all Pro features are off, translating is free. Pro unlocks unlimited use."
+    "message": "Pro 기능 중 하나라도 켜져 있으면 번역이 하루 무료 40장 한도에 포함됩니다. 모든 Pro 기능이 꺼져 있으면 번역은 무료입니다. Pro를 사용하면 무제한으로 이용할 수 있습니다."
   },
   "pro_status": {
     "message": "Status"

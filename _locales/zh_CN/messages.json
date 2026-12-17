@@ -491,7 +491,7 @@
     "message": "Pro"
   },
   "pro_desc": {
-    "message": "Translations count toward the free 40 images a day when any Pro feature is on. When all Pro features are off, translating is free. Pro unlocks unlimited use."
+    "message": "当任一 Pro 功能开启时，翻译会计入每天免费的 40 张图片额度。当所有 Pro 功能都关闭时，翻译免费。Pro 可解锁无限使用。"
   },
   "pro_status": {
     "message": "Status"
