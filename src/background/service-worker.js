@@ -2940,6 +2940,7 @@ async function renderFromTier1(tabId, runId, tier1Entry, tier1Key, settings, tim
           translations: translated,
           targetLang: settings.targetLang,
           backend: actualBackend || settings.translationBackend,
+          intendedBackend: settings.translationBackend,
         });
       }
     }
@@ -4319,7 +4320,28 @@ async function lookupPageCache(rgba, w, h, settings, tabId, tier) {
     }
     if (tier1Entry) {
       const tier2Key = buildCacheKeyTier2(tier1Key, settings);
-      const tier2Entry = await pageCacheGet(tier2Key);
+      let tier2Entry = await pageCacheGet(tier2Key);
+      if (!tier2Entry) {
+        // Failover entry (2026-12-17, 643595 p23/p25): pre-translate
+        // selected Gemini, guard-failed, salvage/failover finished
+        // with Google, so Tier-2 was keyed 'google' (audit M13) and
+        // the foreground Gemini lookup missed — the whole translation
+        // re-ran (~12s) despite pre-translate reporting done. Serve
+        // the failover entry when it was produced FOR this exact
+        // backend selection (entry.intendedBackend): the foreground
+        // run would produce the same failover result. A deliberate
+        // backend switch does not serve it (intended mismatch), and
+        // the entry stays keyed/labelled by the actual backend.
+        // Tradeoff vs M13: within the session a revisit serves the
+        // failover result instead of retrying a recovered selected
+        // backend; clear cache / new session retries.
+        const selected = settings.translationBackend;
+        const candidates = selected === 'google' ? ['gemini', 'lmstudio'] : ['google'];
+        for (const cand of candidates) {
+          const e = await pageCacheGet(buildCacheKeyTier2(tier1Key, settings, cand));
+          if (e && e.intendedBackend === selected && e.backend === cand) { tier2Entry = e; break; }
+        }
+      }
       const translations = tier2Entry && tier2Entry.translations;
       // 2.3.6: an entry is only a full hit when it has a usable
       // translation — at least one non-empty string — and Tier-1
@@ -4483,6 +4505,7 @@ async function writeTranslateCache(tier1Key, blocks, settings, tabId) {
       translations,
       targetLang: settings.targetLang,
       backend: actualBackend || settings.translationBackend,
+      intendedBackend: settings.translationBackend,
     });
     return true;
   } catch (e) {
@@ -5767,6 +5790,7 @@ async function pretranslateTier1Only(job, tier1Entry, tier1Key, settings, imageU
         translations: translated,
         targetLang: settings.targetLang,
         backend: actualBackend || settings.translationBackend,
+        intendedBackend: settings.translationBackend,
       });
     }
   } catch (e) {
