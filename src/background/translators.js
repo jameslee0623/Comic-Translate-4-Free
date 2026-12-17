@@ -291,6 +291,12 @@ const dropUntranslated = (settings) => settings?.backendFailover !== false;
 // Chinese translation, so it is accepted but noted (kanjiOnly).
 function checkSourceLanguageOutput(out, texts, targetLang) {
   let bad = -1, why = '', badCount = 0, kanjiOnly = false;
+  // batchLevel: the failure came from a batch check below (summed
+  // variant evidence / prose share / no-Latin), not a per-entry rule.
+  // The Gemini second chance retries per-entry failures bad-boxes-only,
+  // but a batch-level failure redoes the whole batch — its badIndices
+  // are evidence carriers, not necessarily the only wrong entries.
+  let batchLevel = false;
   // Indices of the bad entries (Tier 2, audit L2): the guard error
   // carries them so failover can re-translate ONLY those bubbles and
   // keep the good ones, instead of discarding the whole batch.
@@ -372,6 +378,7 @@ function checkSourceLanguageOutput(out, texts, targetLang) {
     const wrongTotal = targetLang === 'zh-TW' ? simpTotal : tradTotal;
     const rightTotal = targetLang === 'zh-TW' ? tradTotal : simpTotal;
     if (wrongTotal >= 2 && wrongTotal > rightTotal) {
+      batchLevel = true;
       bad = firstWrong;
       why = targetLang === 'zh-TW'
         ? 'in Simplified Chinese, not Traditional'
@@ -408,6 +415,7 @@ function checkSourceLanguageOutput(out, texts, targetLang) {
           letteredChars += (e.s.match(/[A-Za-z\u00C0-\u024F\u4E00-\u9FFF\u3040-\u309F\u30A0-\u30FF\uAC00-\uD7A3]/g) || []).length;
         }
         if (targetChars * 2 < letteredChars) {
+          batchLevel = true;
           bad = proseEntries[0].i;
           why = 'in Latin-script text, not the target language';
           badCount = proseEntries.length;
@@ -425,6 +433,7 @@ function checkSourceLanguageOutput(out, texts, targetLang) {
         n + (e.s.match(/[\u4E00-\u9FFF\uAC00-\uD7A3]/g) || []).length, 0);
       const cjkEntry = lettered.find(e => cjkRe.test(e.s) || hangulRe.test(e.s));
       if (lettered.length && !hasLatin && cjkEntry && cjkChars >= 4) {
+        batchLevel = true;
         bad = cjkEntry.i; why = 'not in English (no Latin text)';
         badCount = lettered.length;
         badIndices.push(...lettered.map(e => e.i));
@@ -433,7 +442,7 @@ function checkSourceLanguageOutput(out, texts, targetLang) {
     }
   }
   if (bad < 0 && !kanjiOnly) return null;
-  return { bad, why, badCount, badIndices, badReasons, kanjiOnly };
+  return { bad, why, badCount, badIndices, badReasons, kanjiOnly, batchLevel };
 }
 // Partial salvage (Tier 2, audit L2/L3/L4): a failed batch/page need
 // not discard its good bubbles — failover re-translates ONLY the bad
@@ -497,6 +506,15 @@ function applySourceLanguageGuard(out, texts, settings, backend) {
   err.guardFailure = true;
   err.guardWhy = hit.why;
   err.guardBadCount = hit.badCount;
+  // Bad indices + the first output itself (James, 2026-12-17): the
+  // Gemini second chance retries ONLY the bad bubbles and merges into
+  // this output, instead of resending the whole batch (slow, and a
+  // full retry can break finished bubbles — 643595 p21 retry came
+  // back Simplified on boxes that were fine). guardBatchLevel marks
+  // batch-check failures, which still retry in full.
+  err.guardBadIndices = [...new Set(hit.badIndices)].sort((a, b) => a - b);
+  err.guardOut = out;
+  err.guardBatchLevel = !!hit.batchLevel;
   // First bad source text, so the failover line can name it (James reads
   // the failing OCR off the log). Kept on the error, not logged here —
   // the failover notice below logs the one combined line.
@@ -1365,8 +1383,52 @@ async function gemini(texts, settings, signal, deadlineAt, promptOverride = null
         tlog(`  Gemini returned untranslated text (${e.guardWhy}) but only ${Math.max(0, Math.round(rem))}ms remain — failing over instead of retrying.`);
         throw e;
       }
-      tlog(`  Gemini returned untranslated text (${e.guardWhy}) — second chance: retrying once with a correction.`);
-      return gemini(texts, settings, signal, deadlineAt, geminiRetryPrompt(texts, settings, e.guardWhy), true);
+      // Bad-boxes-only second chance (James, 2026-12-17): a per-entry
+      // guard failure with some good bubbles retries ONLY the bad
+      // source texts — output tokens (the latency) drop to the bad
+      // subset, and finished bubbles cannot be broken by the retry.
+      // All-bad, batch-level, and parse failures (no indices) keep
+      // the full-batch retry.
+      const badIdx = (Array.isArray(e.guardBadIndices) ? e.guardBadIndices : [])
+        .filter(i => Number.isInteger(i) && i >= 0 && i < texts.length);
+      const badOnly = !e.guardBatchLevel && Array.isArray(e.guardOut) &&
+        e.guardOut.length === texts.length &&
+        badIdx.length > 0 && badIdx.length < texts.length;
+      if (!badOnly) {
+        tlog(`  Gemini returned untranslated text (${e.guardWhy}) — second chance: retrying once with a correction.`);
+        return gemini(texts, settings, signal, deadlineAt, geminiRetryPrompt(texts, settings, e.guardWhy), true);
+      }
+      tlog(`  Gemini returned untranslated text (${e.guardWhy}) — second chance: retrying ${badIdx.length} bad bubble(s) only.`);
+      const badTexts = badIdx.map(i => texts[i]);
+      let retryOut;
+      try {
+        retryOut = await gemini(badTexts, settings, signal, deadlineAt,
+          geminiRetryPrompt(badTexts, settings, e.guardWhy), true);
+      } catch (e2) {
+        // Cancellation is not a retry failure to salvage around.
+        if ((signal && signal.aborted) || (e2 && e2.cancelled)) throw e2;
+        if (e2 && e2.guardFailure && Array.isArray(e2.guardOut) &&
+            e2.guardOut.length === badTexts.length) {
+          // Still bad (maybe partly fixed): merge what came back and
+          // re-guard the merged batch — the throw carries a partial
+          // over the merged output, so salvage keeps every good
+          // bubble (including any the retry fixed) and Google redoes
+          // only the remaining bad ones.
+          const merged = e.guardOut.slice();
+          badIdx.forEach((idx, j) => { merged[idx] = e2.guardOut[j]; });
+          return applySourceLanguageGuard(merged, texts, settings, 'gemini');
+        }
+        // Retry transport/parse failure: keep the first reply's good
+        // bubbles — rethrow the original guard error, whose partial
+        // lets failover redo only the bad subset instead of the page.
+        tlog(`  Gemini second chance failed (${String((e2 && e2.message) || e2).slice(0, 80)}) — keeping finished bubbles, Google redoes the bad ones.`);
+        throw e;
+      }
+      const merged = e.guardOut.slice();
+      badIdx.forEach((idx, j) => { merged[idx] = retryOut[j]; });
+      // Re-guard the merged batch: the subset passed alone, but batch
+      // checks (variant totals, prose share) only see the whole page.
+      return applySourceLanguageGuard(merged, texts, settings, 'gemini');
     }
     throw e;
   }
