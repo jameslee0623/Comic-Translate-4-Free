@@ -222,10 +222,20 @@ function buildBubbleClipMask(cropW, cropH, bounds, bubbleXyxy, inset, pageGray, 
     // so fill >= 0.88 separates them. A component touching the crop edge
     // leaked into the page background (crop is bubble + 5px margin) and
     // is rejected either way.
+    // Fill must be measured AFTER hole-filling (2026-12-16, nhentai
+    // 643595 p5 on James's screen): glyph holes are not background, so
+    // measuring the raw component gave fill 0.815-0.851 for dense
+    // rectangular boxes — under 0.88, ellipse fallback, corner glyphs
+    // survived. Hole-filled, the same boxes measure 0.996-1.000 and the
+    // page's oval bubble 0.867, so the threshold separates as intended.
+    // (Touch stayed 0 even sampled inside: the detector bubble box is
+    // ~8-11px larger than the drawn box, so 3px inside the detector box
+    // is still outside the interior. Rect-like acceptance carries it.)
+    let filled = fillHoles(bubbleMask, cw, ch);
     const bRY1 = by1r - cyy1, bRY2 = by2r - cyy1, bRX1 = bx1r - cxx1, bRX2 = bx2r - cxx1;
     let compArea = 0, compX1 = cw, compY1 = ch, compX2 = -1, compY2 = -1;
     for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) {
-      if (!bubbleMask[y * cw + x]) continue;
+      if (!filled[y * cw + x]) continue;
       compArea++;
       if (x < compX1) compX1 = x; if (x > compX2) compX2 = x;
       if (y < compY1) compY1 = y; if (y > compY2) compY2 = y;
@@ -237,13 +247,12 @@ function buildBubbleClipMask(cropW, cropH, bounds, bubbleXyxy, inset, pageGray, 
       compX1 >= bRX1 - 6 && compY1 >= bRY1 - 6 && compX2 <= bRX2 + 6 && compY2 <= bRY2 + 6;
     let touch = 0, total = 0;
     const si = 3;
-    const sample = (yy, xx) => { if (yy >= 0 && yy < ch && xx >= 0 && xx < cw) { total++; if (bubbleMask[yy * cw + xx]) touch++; } };
+    const sample = (yy, xx) => { if (yy >= 0 && yy < ch && xx >= 0 && xx < cw) { total++; if (filled[yy * cw + xx]) touch++; } };
     for (let x = Math.max(0, bRX1 + si); x < Math.min(cw, bRX2 - si); x++) { sample(bRY1 + si, x); sample(bRY2 - 1 - si, x); }
     for (let y = Math.max(0, bRY1 + si); y < Math.min(ch, bRY2 - si); y++) { sample(y, bRX1 + si); sample(y, bRX2 - 1 - si); }
     const touchOk = total > 0 && touch / total >= 0.5;
     if (leaked || (!touchOk && !rectLike)) return ellipse;
 
-    let filled = fillHoles(bubbleMask, cw, ch);
     const segInset = Math.min(2, inset);
     if (segInset > 0) {
       // cross-shaped 3x3 erode
