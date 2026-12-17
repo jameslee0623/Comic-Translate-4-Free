@@ -760,9 +760,10 @@ function geminiKeySet() {
 }
 let geminiModalReturnFocus = null;
 function showGeminiSetupModal(force = false) {
-  // force: explicit user action (picked Gemini in popup with no key)
-  // shows steps even if previously dismissed; dismiss only silences
-  // passive prompts.
+  // Dismiss rule (James, 2026-12-17): once "Don't show again" is
+  // clicked, simply selecting Gemini (popup or Settings) never shows
+  // the steps again. force is only for "Check Gemini connection"
+  // with an empty key, which always shows the steps.
   if (!force && lastSettings && lastSettings.geminiSetupDismissed) return;
   const m = $('geminiSetupModal');
   if (!m || m.style.display === 'flex') return;
@@ -802,10 +803,10 @@ $('geminiSetupDismiss').onclick = async () => {
 // sets from applyToForm do not fire 'change', so loading the page with
 // Gemini already selected does not pop it up).
 // Gemini picked with empty key (popup deep link or Settings backend
-// select): scroll to + highlight + focus the key field, show setup
-// steps. Explicit user action, so steps show even if previously
-// dismissed (James, 2026-12-17: whenever Gemini selected and key
-// empty, both popup and settings page).
+// select): scroll to + highlight + focus the key field, and show the
+// setup steps unless previously dismissed (James, 2026-12-17:
+// "Don't show again" silences select-triggered steps forever, both
+// places; highlight/jump still happen).
 function highlightGeminiKeyAndShowSteps() {
   const field = $('geminiKey');
   if (!field) return;
@@ -816,7 +817,7 @@ function highlightGeminiKeyAndShowSteps() {
   const stop = () => field.classList.remove('highlight');
   field.addEventListener('input', stop, { once: true });
   setTimeout(stop, 15000);
-  showGeminiSetupModal(true);
+  showGeminiSetupModal();
 }
 // Deep link #gemini-key (popup picked Gemini with empty key).
 // Runs after load (form filled, engine fields shown) and on
@@ -872,8 +873,9 @@ $('checkLmStudio').onclick = async () => {
 
 $('checkGemini').onclick = async () => {
   // No key yet: show the setup steps instead of running a check that
-  // can only fail.
-  if (!geminiKeySet()) { showGeminiSetupModal(); return; }
+  // can only fail. Always shown, even if previously dismissed
+  // (James, 2026-12-17).
+  if (!geminiKeySet()) { showGeminiSetupModal(true); return; }
   const btn = $('checkGemini'), out = $('geminiResult');
   btn.disabled = true; out.className = 'check-result'; out.textContent = checkingText();
   try {
