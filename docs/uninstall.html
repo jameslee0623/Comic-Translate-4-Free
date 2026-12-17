@@ -67,7 +67,7 @@ want to come back.</p>
   <textarea id="feedback" name="feedback" required
             placeholder="Translation quality, speed, a bug, missing language, price — anything helps."></textarea>
 
-  <input type="text" name="_honey" style="display:none" tabindex="-1" autocomplete="off" aria-hidden="true">
+  <input type="checkbox" name="botcheck" style="display:none" tabindex="-1" autocomplete="off" aria-hidden="true">
 
   <button type="submit" id="sendBtn">Send feedback</button>
   <p class="hint">Sends directly from this page — no email app needed.</p>
@@ -106,20 +106,22 @@ the device seat for you.</p>
     btn.disabled = true;
     btn.textContent = 'Sending…';
     errorBox.style.display = 'none';
-    fetch('https://formsubmit.co/ajax/jameslee0623@muse.ai', {
+    fetch('https://api.web3forms.com/submit', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
       body: JSON.stringify({
+        access_key: 'ec6410fb-c1de-415c-a935-978a20c3aecb',
+        subject: 'Comic Translate 4 Free uninstall feedback',
+        from_name: 'Comic Translate 4 Free uninstall page',
         email: email,
         feedback: feedback,
-        _subject: 'Comic Translate 4 Free uninstall feedback',
-        _template: 'table',
-        _honey: document.querySelector('input[name="_honey"]').value
+        botcheck: document.querySelector('input[name="botcheck"]').checked
       })
     }).then(function (resp) {
       if (!resp.ok) throw new Error('HTTP ' + resp.status);
       return resp.json();
-    }).then(function () {
+    }).then(function (json) {
+      if (!json || json.success !== true) throw new Error('submit rejected');
       document.getElementById('thanks').style.display = 'block';
       document.getElementById('thanks').scrollIntoView({ behavior: 'smooth' });
       btn.textContent = 'Sent';
