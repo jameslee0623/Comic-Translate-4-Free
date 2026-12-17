@@ -5162,8 +5162,64 @@ async function runPretranslate(job, sourceTabId, settings) {
 // no render. Mirrors runOneImage's stages (capture -> cache -> detect ->
 // blocks -> OCR -> translate + mask/inpaint -> cache write) with the
 // tab-bound steps removed.
+
+// Saved pre-translate debug stages (James 2026-12-17): pre-translate
+// runs 1 page ahead in the background, so its stage outputs are saved
+// here (debug mode only) keyed by the picture's Tier-1 cache key.
+// When the user switches to that page and the picture serves from
+// cache, runOneImage fills the normal debug tab row back with these
+// payloads. Only the latest pre-translated picture is kept (evicts
+// previous). SW memory only: payloads are 420px thumbs + rows, a few
+// hundred KB typical; size-guarded below. SW restart loses them —
+// then it is just a long-ago cached pic: cached tab only, by design.
+let preDebugSaved = null; // {key, pageUrl, imageUrl, at, stages:{stage:payload}, bytes}
+const PRE_DEBUG_MAX_BYTES = 6 * 1024 * 1024;
+function savePreDebugStage(stage, payload) {
+  if (!preDebugSaved) return;
+  let bytes = 0;
+  try { bytes = JSON.stringify(payload).length; } catch { return; }
+  if (preDebugSaved.bytes + bytes > PRE_DEBUG_MAX_BYTES) {
+    // Over guard: keep text/rows, drop the image thumb for this stage.
+    const { image, mask, crops, ...rest } = payload;
+    payload = { ...rest, note: ((rest.note || '') + ' (image dropped: saved-debug size guard)').trim() };
+    try { bytes = JSON.stringify(payload).length; } catch { return; }
+    if (preDebugSaved.bytes + bytes > PRE_DEBUG_MAX_BYTES) return;
+  }
+  const old = preDebugSaved.stages[stage];
+  if (old) { try { preDebugSaved.bytes -= JSON.stringify(old).length; } catch {} }
+  preDebugSaved.stages[stage] = payload;
+  preDebugSaved.bytes += bytes;
+}
+
+
+// On a cache hit, restore saved pre-translate stages into the normal
+// debug tab row if this picture is the one just pre-translated
+// (James 2026-12-17). Returns true when restored. Long-ago cached
+// pic (no saved stages / key mismatch): false, cached tab only.
+async function restorePreDebugStages(imgEmitDebug, rgba, w, h, settings) {
+  if (!settings.debugMode || !preDebugSaved) return false;
+  let key;
+  try { key = await buildCacheKeyTier1(rgba, w, h, settings); } catch { return false; }
+  if (key !== preDebugSaved.key) return false;
+  const order = ['capture', 'detect', 'blocks', 'ocr', 'mask', 'translate', 'inpaint', 'render'];
+  let restored = 0;
+  for (const stage of order) {
+    const payload = preDebugSaved.stages[stage];
+    if (payload) { await imgEmitDebug(stage, payload); restored++; }
+  }
+  return restored > 0;
+}
+
 async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, probedPixels = null) {
   const runId = job.runId;
+  // Debug stages for the background run are SAVED, not shown (James
+  // 2026-12-17): filled back into the normal tab row when the user
+  // switches to this page and it serves from cache. Debug off: no save.
+  const preEmit = (stage, payload) => {
+    if (settings.debugMode) savePreDebugStage(stage,
+      { ...payload, title: (payload.title || stage) + ' — pre-translate' });
+  };
+  const preT0 = performance.now();
   // Master switch: a job that started before the flip must not translate
   // this picture. (The entry gate in pretranslateNextPage re-reads fresh;
   // this is the backstop for a job already running.)
@@ -5205,6 +5261,7 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
       return false;
     }
     if (isBlankCapture(rgba)) { diagPush('Pre-translate: blank picture, skipping.'); return false; }
+    diagPush('Pre-translate: picture ' + w + 'x' + h + ' ' + imageUrl.slice(0, 80));
     {
       const cs = renderScale(w, h);
       if (cs < 1) {
@@ -5212,6 +5269,17 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
         rgba = resizeBilinearRGBA(rgba, w, h, sw, sh);
         w = sw; h = sh;
       }
+    }
+    // Start the saved-debug record for THIS picture (evicts previous).
+    // Key = Tier-1 cache key of the normalized capture, the same key
+    // the switch-to-page cache hit will compute. Capture stage is
+    // saved here too (after normalize, so dims match the key).
+    if (settings.debugMode) {
+      preDebugSaved = {
+        key: await buildCacheKeyTier1(rgba, w, h, settings),
+        pageUrl, imageUrl, at: Date.now(), stages: {}, bytes: 0,
+      };
+      preEmit('capture', { title: 'Captured page', image: await rgbaToDataURL(rgba, w, h), w, h, ms: Math.round(performance.now() - preT0) });
     }
     // ---- cache lookup: a hit means there is nothing to do.
     const cacheHit = await lookupPageCache(rgba, w, h, settings, sourceTabId, 'pretranslate');
@@ -5222,6 +5290,12 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
       let cachedOk = true;
       if (cacheHit.tier1Only) cachedOk = await pretranslateTier1Only(job, cacheHit.entry, cacheHit.tier1Key, settings, imageUrl);
       diagPush('Pre-translate: already cached ' + imageUrl.slice(0, 80));
+      preEmit('cached', {
+        title: 'Cached picture — already cached',
+        note: cacheHit.tier1Only ? 'Tier-1 hit: translated from cached OCR blocks.' : 'Full cache hit: nothing to do.',
+        rows: ((cacheHit.blocks || cacheHit.entry?.blocks) || []).map(b => ({ text: b.text, translation: b.translation })),
+        w, h,
+      });
       return cachedOk;
     }
     checkCancelled(runId);
@@ -5237,8 +5311,17 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
       detections = r.boxes;
     }
     checkCancelled(runId);
+    preEmit('detect', {
+      title: `Detection — ${detections.length} boxes @ ≥${settings.detectionThreshold}`,
+      boxes: detections, w, h, threshold: settings.detectionThreshold,
+      image: settings.debugMode ? await rgbaToDataURL(rgba, w, h) : null,
+    });
     // ---- text blocks
     const blocks = buildBlocks(detections, w, h, rgba, settings);
+    preEmit('blocks', {
+      title: `Text blocks — ${blocks.length}`,
+      blocks: blocks.map((b, i) => ({ i, text_class: b.text_class, xyxy: b.xyxy.map(v => Math.round(v)) })),
+    });
     // No text: nothing to translate or cache (writePageCache refuses
     // empty blocks), and nothing to count toward the free quota.
     if (!blocks.length) { diagPush('Pre-translate: no text in ' + imageUrl.slice(0, 80)); return false; }
@@ -5260,6 +5343,14 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
       for (const res of r.results) blocks[res.id].text = res.text;
     }
     checkCancelled(runId);
+    if (settings.debugMode) {
+      const thumbs = [];
+      for (const c of crops.slice(0, 40)) {
+        const px = await pixelTake(c.key).catch(() => null);
+        if (px) { await pixelPut(c.key, px); thumbs.push({ id: c.id, text: blocks[c.id].text, thumb: await rgbaToDataURL(new Uint8ClampedArray(px), c.width, c.height, 200) }); }
+      }
+      preEmit('ocr', { title: `OCR — ${crops.length} crops`, crops: thumbs });
+    }
     // ---- source language
     let effSettings = settings;
     if (settings.sourceLang === 'auto') {
@@ -5326,6 +5417,10 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
       if (settings.bypassInpaint) return new Uint8ClampedArray(rgba);
       const pageGray = toGrayU8(rgba, w, h);
       const { mask: fullMask, entries } = generateMask(rgba, w, h, pageGray, blocks, 5);
+      preEmit('mask', {
+        title: `Mask — ${entries.length} block masks`,
+        mask: settings.debugMode ? await rgbaToDataURL(maskToRGBA(fullMask, w, h), w, h) : null,
+      });
       const spreadMap = await readInpaintSpread();
       const mergeKey = directHandlers() ? 'wasm1' : 'gpu';
       const mergeSpread = spreadMap[mergeKey] || INPAINT_COST_SPREAD;
@@ -5412,6 +5507,14 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
     };
     const [, inpainted] = await Promise.all([runTranslate(), runMaskInpaint()]);
     checkCancelled(runId);
+    preEmit('translate', {
+      title: `Translation — ${BACKEND_LABEL[blocks[0]?.backendUsed || settings.translationBackend] || settings.translationBackend}`,
+      rows: blocks.map(b => ({ text: b.text, translation: b.translation })),
+    });
+    preEmit('inpaint', {
+      title: 'Inpainted page (mask applied)',
+      image: settings.debugMode ? await rgbaToDataURL(inpainted, w, h) : null,
+    });
     // ---- cache write (no render — the next visit renders from this entry).
     const finalDataUrl = await rgbaToDataURL(inpainted, w, h, Math.max(w, h));
     await writePageCache(rgba, w, h, finalDataUrl, blocks, effSettings, settings, sourceTabId, 'replace');
@@ -5425,6 +5528,13 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
       return false;
     }
     diagPush('Pre-translate: done ' + imageUrl.slice(0, 80));
+    preEmit('render', {
+      title: 'Pre-translate done — cached, no render',
+      note: 'Next visit renders from cache. Total pre-translate time below.',
+      ms: Math.round(performance.now() - preT0),
+      image: settings.debugMode ? await rgbaToDataURL(inpainted, w, h) : null,
+    });
+    preEmit('diaglog', { title: 'Diagnostic log', log: diagLogBuf.join('\n') });
     // Freemium: one newly translated image against the free daily limit.
     // Pro users are not counted. Distinct images only — a re-translation
     // of the same URL is free. One image counts as one, whatever its
@@ -6321,12 +6431,30 @@ async function runPipeline(tabId, opts = {}) {
           // Translate to the new targetLang, store Tier-2, render.
           const tier1Res = await renderFromTier1(tabId, runId, cacheHit.entry, cacheHit.tier1Key,
             settings, imgTimings, manualSrc || img.src, rgba, w, h, mode, tier, img.uid, imgSetProgress);
+          const restoredPre = await restorePreDebugStages(imgEmitDebug, rgba, w, h, settings);
+          await imgEmitDebug('cached', {
+            title: 'Cached picture — Tier-1 (translate only)',
+            note: restoredPre
+              ? 'Pre-translated just now: stage tabs restored from the background pre-translate run. Only translation ran on this visit.'
+              : 'Tier-1 cache hit: detect / OCR / mask / inpaint from cache, only translation ran.',
+            rows: (cacheHit.entry.blocks || []).map(b => ({ text: b.text, translation: b.translation })),
+            w, h, ms: imgTimings.translate,
+          });
           if (tier1Res && tier1Res.ok && Number.isFinite(imgTimings.translate)) {
             diagPush(`  Translated by ${tier1Res.doneExtra?.backendLabel || settings.translationBackend} in ${imgTimings.translate} ms.`);
           }
           return tier1Res;
         }
         diagPush('  Served from cache.');
+        const restoredPre = await restorePreDebugStages(imgEmitDebug, rgba, w, h, settings);
+        await imgEmitDebug('cached', {
+          title: 'Cached picture — served from cache',
+          note: restoredPre
+            ? 'Pre-translated just now: stage tabs restored from the background pre-translate run.'
+            : 'Full cache hit: detect / OCR / mask / inpaint / translate skipped. Rows are the stored blocks.',
+          rows: (cacheHit.blocks || []).map(b => ({ text: b.text, translation: b.translation })),
+          w, h, ms: imgTimings.capture,
+        });
         return await renderFromPageCache(tabId, runId, cacheHit, settings, imgTimings, manualSrc || img.src, { fromCache: true, uid: img.uid, onProgress: imgSetProgress });
       }
 

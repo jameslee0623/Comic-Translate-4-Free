@@ -3271,10 +3271,10 @@
   }
 
   // ------------------------------------------------------------ overlay DOM
-  let overlay = null, debugPanel = null, debugBody = null, dbgBtn = null, debugStatus = null;  const stageTabs = {};   // stage -> payload
+  let overlay = null, debugPanel = null, debugBody = null, dbgBtn = null, debugStatus = null;  const stageTabs = {};   // stage -> payload (current page run)
   let lastRunTimes = null; // {totalMs, seqMs, breakdown} from the latest render — shown in the diaglog tab
   let currentDebugTab = null; // stage currently shown in the debug panel
-  const stageOrder = ['capture', 'detect', 'blocks', 'ocr', 'mask', 'inpaint', 'translate', 'render', 'diaglog'];
+  const stageOrder = ['capture', 'detect', 'blocks', 'ocr', 'mask', 'inpaint', 'translate', 'render', 'cached', 'diaglog'];
   let currentRunId = null;
   let latestRunId = null;   // run the service worker last started for this tab
   let latestRunPageUrl = null; // page identity (origin+path) the current run started on — renders for it must not paint after an SPA navigation
@@ -3469,6 +3469,23 @@
     return String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   }
 
+  // Log segmentation by picture (James 2026-12-16): a picture segment
+  // starts at its "Picture N:" line (main run) or "Pre-translate:
+  // picture" line, extended back over contiguous run-context lines.
+  // No markers (old log): fall back to everything.
+  function diagLogLastImages(lines, count) {
+    const starts = [];
+    lines.forEach((l, i) => {
+      if (/Picture \d+:/.test(l) || /Pre-translate: picture /.test(l)) {
+        let j = i;
+        while (j > 0 && /(Auto-translate|Manual send|Menu send|Run:|Force-load|Pre-translate: (starting|next|target)|Auto-start)/.test(lines[j - 1])) j--;
+        starts.push(j);
+      }
+    });
+    if (!starts.length) return lines;
+    return lines.slice(starts[Math.max(0, starts.length - count)]);
+  }
+
   function renderDebugTab(stage) {
     const p = stageTabs[stage];
     currentDebugTab = stage;
@@ -3495,6 +3512,7 @@
       html += `</p>`;
       if (times.breakdown) html += `<p style="color:#888;margin:0 0 8px">${esc(times.breakdown)}</p>`;
     }
+    if (p.note) html += `<p style="color:#8ab4f8;margin:0 0 8px">${esc(p.note)}</p>`;
     if (p.log) html += `<pre style="white-space:pre-wrap;word-break:break-all;text-align:left;color:#ddd;font:11px monospace;max-height:60vh;overflow:auto;border:1px solid #444;padding:8px">${esc(p.log)}</pre>`;
     if (p.ms != null) html += `<p style="color:#888">${esc(p.ms)} ms</p>`;
     if (p.error) html += `<p style="color:#f66">${esc(p.error)}</p>`;
@@ -3561,12 +3579,10 @@
         // event can replace "let the user see the result, then restore
         // the label". 1.5s is a UX choice, not a measured value.
         const done = (t) => { copyBtn.textContent = t; setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1500); };
-        // Only the latest 100 log lines (James, 2026-11-27) — same as the
-        // Settings "Copy log (latest 100)". The full log is up to 2000
-        // lines; 100 covers the recent end without pasting 2000 lines
-        // every time. The times header (total + breakdown) is prepended
-        // on top and is not part of the 100.
-        let text = (p.log || '').split('\n').slice(-100).join('\n');
+        // Single latest image's log (James, 2026-12-16) — same
+        // segmentation as Settings "Copy log (1 image)": from the last
+        // picture marker (plus its run-context lines) to the end.
+        let text = diagLogLastImages((p.log || '').split('\n'), 1).join('\n');
         if (lastRunTimes) {
           const saved = lastRunTimes.parallelMs != null && lastRunTimes.parallelMs > 0
             ? ` (parallelism saved ${lastRunTimes.parallelMs}ms vs sequential ${lastRunTimes.seqMs}ms)` : '';

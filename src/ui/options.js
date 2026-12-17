@@ -1079,37 +1079,45 @@ async function writeDiagLogToClipboard(text, btn, idleLabel) {
     } catch { done('Copy failed'); }
   }
 }
-// Normal copy (James, 2026-11-26): only the LATEST 100 lines. A full run
-// is ~200 lines, so 100 covers the recent end — the part that shows what
-// just went wrong — without pasting 2000 lines every time.
-async function copyDiagLog() {
-  const btn = $('copyDiagLog');
+// Log copy by picture (James, 2026-12-16): 1 image / 10 images instead
+// of 100 / 2000 lines. A picture segment starts at its "Picture N:"
+// line (main run) or "Pre-translate: picture" line, extended back over
+// contiguous run-context lines (auto-start, run header, manual send).
+// No markers in the log (old version): fall back to the whole log.
+function diagLogLastImages(trace, count) {
+  const lines = Array.isArray(trace) ? trace : [];
+  const starts = [];
+  lines.forEach((l, i) => {
+    const s = String(l);
+    if (/Picture \d+:/.test(s) || /Pre-translate: picture /.test(s)) {
+      let j = i;
+      while (j > 0 && /(Auto-translate|Manual send|Menu send|Run:|Force-load|Pre-translate: (starting|next|target)|Auto-start)/.test(String(lines[j - 1]))) j--;
+      starts.push(j);
+    }
+  });
+  if (!starts.length) return lines;
+  return lines.slice(starts[Math.max(0, starts.length - count)]);
+}
+async function copyDiagLogImages(count, btn, idleLabel) {
   let text;
   try {
     const saved = await chrome.storage.local.get(['diagTrace', 'ct-active-runs']);
     const trace = Array.isArray(saved['diagTrace']) ? saved['diagTrace'] : [];
-    text = formatDiagLog(trace.slice(-100), saved['ct-active-runs'], trace.length);
+    text = formatDiagLog(diagLogLastImages(trace, count), saved['ct-active-runs'], trace.length);
   } catch {
-    // Fall back to the displayed box, sliced to its last 100 lines.
     const shown = ($('diagLog') && $('diagLog').textContent) || '';
-    text = shown.split('\n').slice(-100).join('\n');
+    text = diagLogLastImages(shown.split('\n'), count).join('\n');
   }
-  return writeDiagLogToClipboard(text, btn, 'Copy log (latest 100)');
+  return writeDiagLogToClipboard(text, btn, idleLabel);
 }
-// Full copy: everything in storage (last 2000 lines) + the runs section.
-// Settings page only — this button lives inside #debugWrap and nowhere else.
-// Debug section is English only (James is the only user), so these two
-// labels are hardcoded on purpose — do not add locale keys for debug text.
+// Settings page only — these buttons live inside #debugWrap and nowhere
+// else. Debug section is English only (James is the only user), so the
+// labels are hardcoded on purpose — no locale keys for debug text.
+async function copyDiagLog() {
+  return copyDiagLogImages(1, $('copyDiagLog'), 'Copy log (1 image)');
+}
 async function copyDiagLogFull() {
-  const btn = $('copyDiagLogFull');
-  let text;
-  try {
-    const saved = await chrome.storage.local.get(['diagTrace', 'ct-active-runs']);
-    text = formatDiagLog(saved['diagTrace'], saved['ct-active-runs']);
-  } catch {
-    text = ($('diagLog') && $('diagLog').textContent) || '';
-  }
-  return writeDiagLogToClipboard(text, btn, 'Copy full log (2000 lines)');
+  return copyDiagLogImages(10, $('copyDiagLogFull'), 'Copy log (10 images)');
 }
 
 let refreshModelsSeq = 0;
