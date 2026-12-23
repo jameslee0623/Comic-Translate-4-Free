@@ -394,21 +394,124 @@ export function hostOf(url) {
  * local services). Image fetches to such hosts are allowed only
  * when the page itself is on a private host.
  */
-export function isPrivateHost(host) {
-  let h = String(host || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
-  if (!h) return false;
-  if (h === 'localhost' || h.endsWith('.localhost') || h === '::1' || h === '0.0.0.0') return true;
-  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
-  if (m) {
-    const [a, b] = [Number(m[1]), Number(m[2])];
-    return a === 127 || a === 10 || a === 0 ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168) ||
-      (a === 169 && b === 254) ||
-      (a === 100 && b >= 64 && b <= 127);
+function isPrivateIPv4(a, b) {
+  return a === 127 || a === 10 || a === 0 ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 169 && b === 254) ||
+    (a === 100 && b >= 64 && b <= 127);
+}
+
+// Expand an IPv6 literal to its 8 hextets, or null when unparsable.
+// Handles '::' compression and an embedded dotted-IPv4 tail
+// ('::ffff:127.0.0.1'). A regex over the text form misses compressed
+// forms like 'fd::1' (unique-local) and mapped forms like
+// '::ffff:7f00:1' (127.0.0.1), which is how URL.hostname spells them.
+function parseIPv6(h) {
+  let s = h.split('%')[0]; // drop zone id ('fe80::1%eth0')
+  const v4 = /(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(s);
+  if (v4) {
+    const o = v4.slice(1).map(Number);
+    if (o.some(n => n > 255)) return null;
+    s = s.slice(0, v4.index) +
+      ((o[0] << 8) | o[1]).toString(16) + ':' + ((o[2] << 8) | o[3]).toString(16);
   }
-  // IPv6 unique-local fc00::/7 and link-local fe80::/10.
-  return /^f[cd][0-9a-f]{2}:/.test(h) || /^fe[89ab][0-9a-f]:/.test(h);
+  const halves = s.split('::');
+  if (halves.length > 2) return null;
+  const part = t => (t === '' ? [] : t.split(':'));
+  let groups;
+  if (halves.length === 2) {
+    const left = part(halves[0]), right = part(halves[1]);
+    if (left.length + right.length > 7) return null;
+    groups = [...left, ...Array(8 - left.length - right.length).fill('0'), ...right];
+  } else {
+    groups = part(s);
+    if (groups.length !== 8) return null;
+  }
+  const nums = groups.map(g => (/^[0-9a-f]{1,4}$/.test(g) ? parseInt(g, 16) : NaN));
+  return nums.some(Number.isNaN) ? null : nums;
+}
+
+export function isPrivateHost(host) {
+  let h = String(host || '').toLowerCase().trim().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!h) return false;
+  // Names that only resolve on the local network: localhost, mDNS
+  // '.local' (printer.local), and the private-use '.internal' /
+  // '.home.arpa' namespaces.
+  if (h === 'localhost' || h.endsWith('.localhost') ||
+      h === 'local' || h.endsWith('.local') ||
+      h.endsWith('.internal') || h.endsWith('.home.arpa')) return true;
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (m) return isPrivateIPv4(Number(m[1]), Number(m[2]));
+  if (h.includes(':')) {
+    const g = parseIPv6(h);
+    if (!g) return false;
+    if (g.every(n => n === 0)) return true; // '::' unspecified
+    if (g.slice(0, 7).every(n => n === 0) && g[7] === 1) return true; // '::1'
+    // IPv4-mapped / compatible ('::ffff:7f00:1', '::7f00:1'): judge
+    // the embedded IPv4 address.
+    if (g.slice(0, 5).every(n => n === 0) && (g[5] === 0xffff || g[5] === 0)) {
+      return isPrivateIPv4(g[6] >> 8, g[6] & 0xff);
+    }
+    // 6to4 ('2002:7f00:1::') and Teredo ('2001:0:...') embed an
+    // IPv4 address in the next hextets — judge that address.
+    if (g[0] === 0x2002) return isPrivateIPv4(g[1] >> 8, g[1] & 0xff);
+    if (g[0] === 0x2001 && g[1] === 0) return isPrivateIPv4(g[2] >> 8, g[2] & 0xff);
+    // Global unicast is 2000::/3. Everything else — unique-local
+    // fc00::/7 (incl. compressed spellings like 'fd::1', whose first
+    // hextet is 0x00fd), link-local fe80::/10, multicast, discard,
+    // documentation, unallocated — is not a public host.
+    return (g[0] & 0xe000) !== 0x2000;
+  }
+  return false;
+}
+
+export function privateHostBlockedError(what) {
+  return Object.assign(
+    new Error(what + ' blocked: private/localhost host from a public page (HTTP 403)'),
+    { status: 403, privateBlocked: true });
+}
+
+/**
+ * fetch() with redirects followed one hop at a time, refusing any
+ * hop whose host is private/localhost when allowPrivate is false
+ * (the page itself is public). A plain fetch follows redirects
+ * unchecked, so a public image URL could 302 into
+ * http://127.0.0.1/... and the worker — which holds a localhost
+ * grant for LM Studio — would request the local service.
+ *
+ * Chrome answers a manual-redirect fetch with an opaque response
+ * (type 'opaqueredirect', status 0, no Location header), so the
+ * hop target cannot be checked there. That fails closed with a
+ * 403 the caller can route to the background-tab read, whose final
+ * tab URL is checked the same way; it never follows blindly.
+ * When allowPrivate (page itself private), redirects are the
+ * page's own business and fetch follows them as before.
+ */
+export async function fetchWithRedirectGuard(url, init, opts = {}) {
+  const doFetch = opts.fetchImpl || ((u, i) => fetch(u, i));
+  if (opts.allowPrivate) return doFetch(url, { ...init, redirect: 'follow' });
+  // 20 is the fetch spec's own redirect limit — the same cap a
+  // following fetch would apply, so no legitimate chain breaks.
+  const maxRedirects = opts.maxRedirects ?? 20;
+  let current = String(url);
+  for (let hop = 0; ; hop++) {
+    const host = hostOf(current);
+    if (!host) throw new Error('blocked: not an http(s) URL: ' + current.slice(0, 80));
+    if (isPrivateHost(host)) throw privateHostBlockedError(opts.what || 'download');
+    const res = await doFetch(current, { ...init, redirect: 'manual' });
+    if (res && res.type === 'opaqueredirect') {
+      throw Object.assign(
+        new Error((opts.what || 'download') + ' blocked: redirect target could not be verified (HTTP 403)'),
+        { status: 403, redirectUnverifiable: true });
+    }
+    const status = res ? res.status : 0;
+    const location = res && res.headers && typeof res.headers.get === 'function'
+      ? res.headers.get('location') : null;
+    if (![301, 302, 303, 307, 308].includes(status) || !location) return res;
+    if (hop >= maxRedirects) throw new Error('too many redirects (HTTP ' + status + ')');
+    current = new URL(location, current).href;
+  }
 }
 
 /**

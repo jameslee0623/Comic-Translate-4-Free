@@ -22,7 +22,7 @@ import {
   pageCacheGet, pageCachePut,
   pageCacheStats, clearPageCache,
 } from '../shared/page-cache.js';
-import { baseDomain, displayHost, hostOf, isPrivateHost, isSiteAllowed, isPublicSuffix, imageHostOrigins, originAccessPatterns, recordGrantOwners } from '../shared/site-access.js';
+import { baseDomain, displayHost, fetchWithRedirectGuard, hostOf, isPrivateHost, privateHostBlockedError, isSiteAllowed, isPublicSuffix, imageHostOrigins, originAccessPatterns, recordGrantOwners } from '../shared/site-access.js';
 import { urlShape, applyPattern, patternNumber, observeRules, observeLinkRules, observePicLinkRules, activeRuleFor, activeLinkTexts, activePicLinkRule, noteLearnResult } from '../shared/next-page-learn.js';
 
 // Skip-inpaint is a Debug setting now (settings.bypassInpaint), not a
@@ -1478,7 +1478,7 @@ async function fetchImagePixels(url, referrer, opts = {}) {
   // localhost host permission exists for LM Studio, not for page
   // pictures. A page itself on a private host may use its own.
   if (isPrivateHost(imgHost) && !isPrivateHost(pageHost)) {
-    throw Object.assign(new Error('image download blocked: private/localhost image host from a public page'), { status: 403, privateBlocked: true });
+    throw privateHostBlockedError('image download');
   }
   const sameSite = !!imgHost && !!pageHost &&
     (imgHost === pageHost || baseDomain(imgHost) === baseDomain(pageHost));
@@ -1559,10 +1559,11 @@ async function fetchImagePixels(url, referrer, opts = {}) {
       const onOuterAbort = () => { try { ctrl.abort(); } catch {} };
       if (outerSignal) outerSignal.addEventListener('abort', onOuterAbort, { once: true });
       try {
-        const res = await fetch(url, { ...init, signal: ctrl.signal });
-        // Redirect: log only. Real reader CDNs redirect across
-        // subdomains, so a cross-origin redirect is not refused here
-        // (unverified whether any host needs blocking — log, do not block).
+        // Redirects are followed hop by hop with a private-host
+        // check on every hop (public page): a plain fetch would
+        // follow a 302 into localhost unchecked.
+        const res = await fetchWithRedirectGuard(url, { ...init, signal: ctrl.signal },
+          { allowPrivate: isPrivateHost(pageHost), what: 'image download' });
 
         if (!res.ok) {
           lastErr = await imageHttpError(res);
@@ -2205,7 +2206,7 @@ async function loadPipelineImagePixels(tabId, info, settings, tabUrl, opts = {})
   // (the tab would hit the same rate limit).
   const workerTimedOut = /download: image download timed out after 11s/.test(failText);
   const workerServerError = /download: image download failed: HTTP 5\d\d/.test(failText);
-  if ((serverRefused || workerTimedOut || workerServerError) && info.src && !(isPrivateHost(hostOf(info.src) || '') && !isPrivateHost(hostOf(tabUrl) || ''))) err.fallbackUrl = info.src;
+  if ((serverRefused || workerTimedOut || workerServerError) && !/private\/localhost/.test(failText) && info.src && !(isPrivateHost(hostOf(info.src) || '') && !isPrivateHost(hostOf(tabUrl) || ''))) err.fallbackUrl = info.src;
   throw err;
 }
 
@@ -5053,7 +5054,7 @@ function pretranslateResumeDecision(rec, tab, settingsOn) {
 // start jobs here, so there is one copy of the lifecycle.
 function startPretranslateJob(nextUrl, sourceTabId, sourceUrl, settings, learnedKey, attempts = 0, startedAt = Date.now()) {
   const runId = 'pre-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
-  const job = { url: nextUrl, runId, done: null, learnedKey: learnedKey || null };
+  const job = { url: nextUrl, runId, done: null, learnedKey: learnedKey || null, sourceUrl: sourceUrl || '' };
   pretranslateJob = job;
   const abortController = new AbortController();
   runs.set(runId, { cancelled: false, tabId: null, stage: 'pretranslate', abortController, startedAt: Date.now(), lastProgressAt: Date.now(), seq: ++runSeq });
@@ -5349,7 +5350,12 @@ async function runPretranslate(job, sourceTabId, settings) {
       else runSignal.addEventListener('abort', onJobAbort, { once: true });
     }
     try {
-      const res = await fetch(nextUrl, { credentials: 'include', signal: ctrl.signal, headers: { Accept: 'text/html,*/*' } });
+      // Same redirect guard as image downloads: credentials ride
+      // along, so a next-page link redirecting into localhost must
+      // be refused before the hop is requested (public source page).
+      const res = await fetchWithRedirectGuard(nextUrl,
+        { credentials: 'include', signal: ctrl.signal, headers: { Accept: 'text/html,*/*' } },
+        { allowPrivate: isPrivateHost(hostOf(job.sourceUrl) || ''), what: 'next page fetch' });
       if (!res.ok) {
         // 429: read Retry-After and score the learned rule as a miss
         // WITHOUT retrying immediately — the catch below scores the miss;
@@ -5386,7 +5392,7 @@ async function runPretranslate(job, sourceTabId, settings) {
       // 'cancelled' error instead of scoring the learned rule down.
       if (isCancelled(runId)) checkCancelled(runId);
       // The predicted page failed to load: the learned rule missed.
-      if (job.learnedKey) noteLearnOutcome(job.learnedKey, false);
+      if (job.learnedKey && !(e && e.privateBlocked)) noteLearnOutcome(job.learnedKey, false);
       throw e;
     } finally { clearTimeout(to); if (runSignal) { try { runSignal.removeEventListener('abort', onJobAbort); } catch {} } }
   }
@@ -9272,12 +9278,22 @@ async function fallbackCaptureViaTab(origTabId, imageUrl, quiet) {
   // records the image failed, the manual send keeps its 403 pill) —
   // never a hang, never a silent skip.
   let sourceIncognito = false;
+  let sourceTabUrl = '';
   try {
     const srcTab = await chrome.tabs.get(origTabId);
     sourceIncognito = !!srcTab.incognito;
+    sourceTabUrl = srcTab.url || '';
   } catch (e) {
     diagPush('Background tab read refused: could not inspect the source tab (tabs.get failed) — refusing to open the image in a normal tab in case the source is incognito: ' + String((e && e.message) || e).slice(0, 120));
     throw new Error('could not inspect the source tab — refusing the background-tab read in case the source is incognito');
+  }
+  // A private/localhost picture from a public page never opens in a
+  // tab either (the worker-fetch guard's tab twin). Redirects into
+  // a private host are caught during the load below.
+  const pagePrivate = isPrivateHost(hostOf(sourceTabUrl) || '');
+  if (isPrivateHost(hostOf(imageUrl) || '') && !pagePrivate) {
+    diagPush('Background tab read refused: private/localhost picture from a public page: ' + imageUrl.slice(0, 80));
+    throw privateHostBlockedError('background tab read');
   }
   const notice = (text, sticky) =>
     chrome.tabs.sendMessage(origTabId, { type: MSG.PILL_NOTICE, text, sticky }).catch(() => {});
@@ -9367,7 +9383,14 @@ async function fallbackCaptureViaTab(origTabId, imageUrl, quiet) {
           try { t = await chrome.tabs.get(newTabId); } catch { return; }
           if (!t || t.status !== 'complete') return;
           const u = t.url || '';
-          if (/^https?:\/\//i.test(u)) { finishOk(); return; }
+          if (/^https?:\/\//i.test(u)) {
+            if (!pagePrivate && isPrivateHost(hostOf(u) || '')) {
+              finishErr(privateHostBlockedError('background tab read'));
+              chrome.tabs.remove(newTabId).catch(() => {});
+              return;
+            }
+            finishOk(); return;
+          }
           if (u && u !== 'about:blank') {
             // Error page (about:neterror, …): the load already failed, it
             // will never reach the picture — fail at once with the real address.
@@ -9380,7 +9403,17 @@ async function fallbackCaptureViaTab(origTabId, imageUrl, quiet) {
           // picture — keep waiting for the real load.
         };
         const listener = (tabId, changeInfo) => {
-          if (tabId === newTabId && changeInfo.status === 'complete') checkLoaded();
+          if (tabId !== newTabId) return;
+          // Redirect into a private/localhost host from a public
+          // page: close the tab the moment the address shows it,
+          // before the picture read — the tab twin of the fetch
+          // redirect guard.
+          if (!pagePrivate && changeInfo.url && isPrivateHost(hostOf(changeInfo.url) || '')) {
+            finishErr(privateHostBlockedError('background tab read'));
+            chrome.tabs.remove(newTabId).catch(() => {});
+            return;
+          }
+          if (changeInfo.status === 'complete') checkLoaded();
         };
         chrome.tabs.onUpdated.addListener(listener);
         // Already loaded (fast cache hit): don't wait for an event that fired.
@@ -9393,6 +9426,9 @@ async function fallbackCaptureViaTab(origTabId, imageUrl, quiet) {
       // picture on the page — so only a non-http(s) tab URL fails here.
       let tabUrl = '';
       try { const t = await chrome.tabs.get(newTabId); tabUrl = (t && t.url) || ''; } catch {}
+      if (tabUrl && !pagePrivate && isPrivateHost(hostOf(tabUrl) || '')) {
+        throw privateHostBlockedError('background tab read');
+      }
       if (tabUrl && !/^https?:\/\//i.test(tabUrl)) {
         const e = new Error('the image tab loaded an error page at ' + errorPageLabel(tabUrl));
         e.tabUrl = tabUrl;
@@ -9430,6 +9466,7 @@ async function fallbackCaptureViaTab(origTabId, imageUrl, quiet) {
     // 2.4.22 (SW-B-9): a missing-host failure is deterministic — a fresh
     // tab fails identically, so skip the retry (and its wasted tab + 1s).
     if (isMissingHost(e1)) throw e1;
+    if (e1 && e1.privateBlocked) throw e1;
     // ... and a run cancelled while the first attempt failed must not
     // retry either. No runId rides along here, so derive it: on the
     // quiet pre-translate path the caller is the singleton job; on the
