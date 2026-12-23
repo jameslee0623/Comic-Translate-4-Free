@@ -231,7 +231,7 @@ export async function buildCacheKey(rgba, w, h, settings) {
     models,
     String(!!settings.ocrDistilTest),
     String(!!settings.bypassInpaint),
-    modelIdSegment(settings),
+    modelIdSegment(settings, settings.translationBackend),
     // 2026-12-14 audit M13: drop-untranslated + backend identity
     // change the output, so they are key components (appended at the
     // end; baseImageKey's fixed-index mapping is unchanged, and old
@@ -267,8 +267,27 @@ function backendIdentity(settings, backend) {
 // so encode it explicitly.
 const encodeKeySegment = (v) => encodeURIComponent(String(v || '')).replace(/~/g, '%7E');
 // lmStudioModelId is likewise free text (a model id can contain
-// '~'); encode it wherever it is a key segment.
-const modelIdSegment = (settings) => encodeKeySegment(settings.lmStudioModelId);
+// '~'); encode it wherever it is a key segment. The segment is
+// present only when LM Studio is involved — the selected backend
+// or the actual (failover) backend: a Google/Gemini key carrying
+// the LM model id missed whenever the (irrelevant) LM model
+// setting changed. Selected-counts-too is deliberate for failover
+// entries: an lmstudio->google entry is keyed 'google' but was
+// produced FOR an lmstudio selection (intendedBackend), and
+// dropping the model segment there would keep serving the Google
+// fallback after the user switches LM models, instead of
+// retrying the new model. Write and read derive the segment the
+// same way (buildCacheKeyTier2 is the only derivation, called
+// with actualBackend on write and with the candidate backend on
+// the failover read), so the keys stay consistent. The segment
+// itself is never dropped from the key shape — empty string
+// keeps the segment count (startup prune expects 14) unchanged;
+// pre-fix non-LM entries keyed with a model id simply miss once
+// (session cache, one re-translation).
+const modelIdSegment = (settings, backend) =>
+  (backend === 'lmstudio' || settings.translationBackend === 'lmstudio')
+    ? encodeKeySegment(settings.lmStudioModelId)
+    : '';
 
 // Two-tier cache (P2): Tier 1 is target-independent (inpainted base + OCR'd
 // blocks). Tier 2 adds the target language + backend. A Tier-1 hit with a
@@ -301,16 +320,16 @@ export async function buildCacheKeyTier1(rgba, w, h, settings) {
 // old behaviour (keyed by the selected backend).
 export function buildCacheKeyTier2(tier1Key, settings, actualBackend) {
   const backend = actualBackend || settings.translationBackend;
-  // lmStudioModelId matters: swapping LM Studio models must not serve stale
-  // translations from the other model. Only relevant for lmstudio backend,
-  // but harmless to always include (empty string otherwise).
+  // lmStudioModelId matters when LM Studio is selected or actually
+  // produced the text: swapping LM Studio models must not serve
+  // stale translations from the other model (see modelIdSegment).
   // backendFailover (drop-untranslated) and backend identity also
   // change the output (M13); old shorter Tier-2 keys simply miss.
   return [
     tier1Key,
     't2',
     settings.targetLang, backend,
-    modelIdSegment(settings),
+    modelIdSegment(settings, backend),
     String(settings.backendFailover !== false),
     backendIdentity(settings, backend),
   ].join('~');
