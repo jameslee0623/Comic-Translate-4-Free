@@ -1450,7 +1450,12 @@ async function gemini(texts, settings, signal, deadlineAt, promptOverride = null
 // once on 429/5xx after ~1.5s. Returns { resp, bodyText } with the body
 // already read inside the same 10s bound. An AbortError is a timeout, not
 // "server down" — it throws a distinct timed-out error the caller surfaces.
-async function probeRequest(makeRequest) {
+// retry429=false for quota'd backends (Gemini): a 429 there means the
+// quota window is exhausted, so an immediate retry just burns another
+// request against it and discards the Retry-After the first answer
+// carried. 5xx/network still retry once. LM Studio (local, no quota)
+// keeps the 429 retry.
+async function probeRequest(makeRequest, { retry429 = true } = {}) {
   let lastErr = null;
   for (let attempt = 0; attempt <= 1; attempt++) {
     if (attempt > 0) await sleep(1500);
@@ -1459,7 +1464,7 @@ async function probeRequest(makeRequest) {
     const timer = setTimeout(() => { try { ctrl.abort(); } catch {} }, 10000);
     try {
       const resp = await makeRequest(ctrl.signal);
-      if (!resp.ok && attempt === 0 && (resp.status === 429 || resp.status >= 500)) {
+      if (!resp.ok && attempt === 0 && ((retry429 && resp.status === 429) || resp.status >= 500)) {
         lastErr = new Error('HTTP ' + resp.status);
         continue;
       }
@@ -1537,7 +1542,8 @@ export async function checkGemini(settings) {
         contents: [{ parts: [{ text: 'Say OK.' }] }],
         generationConfig: { temperature: 0 },
       }),
-    }));
+      // No 429 retry: quota exhausted, respect it (see probeRequest).
+    }), { retry429: false });
     if (!resp.ok) {
       const parsed = parseErrorBody(bodyText);
       if (resp.status === 429) {
