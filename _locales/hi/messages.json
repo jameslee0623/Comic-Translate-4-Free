@@ -87,7 +87,7 @@
   },
   "ctx_send_image": {
     "description": "Context menu item on images: send this image to the translation pipeline",
-    "message": "Send to Comic Translate 4 Free"
+    "message": "Comic Translate 4 Free पर भेजें"
   },
   "err_bypass_tip": {
     "message": "सुझाव: इस ब्लॉक को बायपास करने के लिए तस्वीर पर राइट-क्लिक करें और \"$1\" चुनें।",
@@ -506,13 +506,13 @@
     "message": "Pro — असीमित ऑटो-ट्रांसलेट और प्री-ट्रांसलेट"
   },
   "pro_key": {
-    "message": "License key"
+    "message": "लाइसेंस कुंजी"
   },
   "pro_key_ph": {
-    "message": "Paste your Pro license key"
+    "message": "अपनी Pro लाइसेंस कुंजी पेस्ट करें"
   },
   "pro_activate": {
-    "message": "Activate Pro"
+    "message": "Pro सक्रिय करें"
   },
   "pro_activated": {
     "message": "Pro सक्रिय हो गया — आपके समर्थन के लिए धन्यवाद!"
@@ -524,13 +524,13 @@
     "message": "सक्रियण विफल रहा"
   },
   "pro_deactivate": {
-    "message": "Deactivate"
+    "message": "निष्क्रिय करें"
   },
   "pro_deactivated": {
     "message": "Pro निष्क्रिय कर दिया गया"
   },
   "pro_get_short": {
-    "message": "Get Pro"
+    "message": "Pro लें"
   },
   "model_distil": {
     "message": "OCR (परीक्षण)"

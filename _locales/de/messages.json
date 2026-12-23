@@ -506,13 +506,13 @@
     "message": "Pro — unbegrenzte Auto-Übersetzung und Vorübersetzung"
   },
   "pro_key": {
-    "message": "License key"
+    "message": "Lizenzschlüssel"
   },
   "pro_key_ph": {
-    "message": "Paste your Pro license key"
+    "message": "Pro-Lizenzschlüssel einfügen"
   },
   "pro_activate": {
-    "message": "Activate Pro"
+    "message": "Pro aktivieren"
   },
   "pro_activated": {
     "message": "Pro aktiviert — danke für deine Unterstützung!"
@@ -524,13 +524,13 @@
     "message": "Aktivierung fehlgeschlagen"
   },
   "pro_deactivate": {
-    "message": "Deactivate"
+    "message": "Deaktivieren"
   },
   "pro_deactivated": {
     "message": "Pro deaktiviert"
   },
   "pro_get_short": {
-    "message": "Get Pro"
+    "message": "Pro holen"
   },
   "model_distil": {
     "message": "OCR (Test)"

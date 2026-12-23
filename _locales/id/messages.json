@@ -506,13 +506,13 @@
     "message": "Pro — terjemahan otomatis dan pra-terjemahan tanpa batas"
   },
   "pro_key": {
-    "message": "License key"
+    "message": "Kunci lisensi"
   },
   "pro_key_ph": {
-    "message": "Paste your Pro license key"
+    "message": "Tempel kunci lisensi Pro Anda"
   },
   "pro_activate": {
-    "message": "Activate Pro"
+    "message": "Aktifkan Pro"
   },
   "pro_activated": {
     "message": "Pro diaktifkan — terima kasih atas dukungan Anda!"
@@ -524,13 +524,13 @@
     "message": "aktivasi gagal"
   },
   "pro_deactivate": {
-    "message": "Deactivate"
+    "message": "Nonaktifkan"
   },
   "pro_deactivated": {
     "message": "Pro dinonaktifkan"
   },
   "pro_get_short": {
-    "message": "Get Pro"
+    "message": "Dapatkan Pro"
   },
   "model_distil": {
     "message": "OCR (pengujian)"

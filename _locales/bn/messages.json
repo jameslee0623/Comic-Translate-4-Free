@@ -57,7 +57,7 @@
     "message": "ডিসকাউন্ট কোড কপি করুন: 5STARS"
   },
   "ctx_send_image": {
-    "message": "Send to Comic Translate 4 Free",
+    "message": "Comic Translate 4 Free-তে পাঠান",
     "description": "Context menu item on images: send this image to the translation pipeline"
   },
   "err_bypass_tip": {
@@ -506,13 +506,13 @@
     "message": "Pro — সীমাহীন স্বয়ংক্রিয় অনুবাদ ও প্রাক-অনুবাদ"
   },
   "pro_key": {
-    "message": "License key"
+    "message": "লাইসেন্স কী"
   },
   "pro_key_ph": {
-    "message": "Paste your Pro license key"
+    "message": "আপনার Pro লাইসেন্স কী পেস্ট করুন"
   },
   "pro_activate": {
-    "message": "Activate Pro"
+    "message": "Pro সক্রিয় করুন"
   },
   "pro_activated": {
     "message": "Pro সক্রিয় হয়েছে — আপনার সমর্থনের জন্য ধন্যবাদ!"
@@ -524,13 +524,13 @@
     "message": "সক্রিয়করণ ব্যর্থ হয়েছে"
   },
   "pro_deactivate": {
-    "message": "Deactivate"
+    "message": "নিষ্ক্রিয় করুন"
   },
   "pro_deactivated": {
     "message": "Pro নিষ্ক্রিয় করা হয়েছে"
   },
   "pro_get_short": {
-    "message": "Get Pro"
+    "message": "Pro নিন"
   },
   "model_distil": {
     "message": "OCR (পরীক্ষামূলক)"

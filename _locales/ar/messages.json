@@ -506,13 +506,13 @@
     "message": "Pro — ترجمة تلقائية وترجمة مسبقة غير محدودة"
   },
   "pro_key": {
-    "message": "License key"
+    "message": "مفتاح الترخيص"
   },
   "pro_key_ph": {
-    "message": "Paste your Pro license key"
+    "message": "الصق مفتاح ترخيص Pro"
   },
   "pro_activate": {
-    "message": "Activate Pro"
+    "message": "تفعيل Pro"
   },
   "pro_activated": {
     "message": "تم تفعيل Pro — شكرًا لدعمك!"
@@ -524,13 +524,13 @@
     "message": "فشل التفعيل"
   },
   "pro_deactivate": {
-    "message": "Deactivate"
+    "message": "إلغاء التفعيل"
   },
   "pro_deactivated": {
     "message": "تم إلغاء تفعيل Pro"
   },
   "pro_get_short": {
-    "message": "Get Pro"
+    "message": "الحصول على Pro"
   },
   "model_distil": {
     "message": "OCR (تجريبي)"

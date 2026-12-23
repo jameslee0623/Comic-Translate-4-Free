@@ -506,13 +506,13 @@
     "message": "Pro — traducción automática y pretraducción ilimitadas"
   },
   "pro_key": {
-    "message": "License key"
+    "message": "Clave de licencia"
   },
   "pro_key_ph": {
-    "message": "Paste your Pro license key"
+    "message": "Pega tu clave de licencia Pro"
   },
   "pro_activate": {
-    "message": "Activate Pro"
+    "message": "Activar Pro"
   },
   "pro_activated": {
     "message": "Pro activado — ¡gracias por tu apoyo!"
@@ -524,13 +524,13 @@
     "message": "la activación falló"
   },
   "pro_deactivate": {
-    "message": "Deactivate"
+    "message": "Desactivar"
   },
   "pro_deactivated": {
     "message": "Pro desactivado"
   },
   "pro_get_short": {
-    "message": "Get Pro"
+    "message": "Obtener Pro"
   },
   "model_distil": {
     "message": "OCR (prueba)"

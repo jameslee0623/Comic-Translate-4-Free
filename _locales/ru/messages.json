@@ -506,13 +506,13 @@
     "message": "Pro — безлимитный автоперевод и предперевод"
   },
   "pro_key": {
-    "message": "License key"
+    "message": "Ключ лицензии"
   },
   "pro_key_ph": {
-    "message": "Paste your Pro license key"
+    "message": "Вставьте ключ лицензии Pro"
   },
   "pro_activate": {
-    "message": "Activate Pro"
+    "message": "Активировать Pro"
   },
   "pro_activated": {
     "message": "Pro активирован — спасибо за вашу поддержку!"
@@ -524,13 +524,13 @@
     "message": "активация не удалась"
   },
   "pro_deactivate": {
-    "message": "Deactivate"
+    "message": "Деактивировать"
   },
   "pro_deactivated": {
     "message": "Pro деактивирован"
   },
   "pro_get_short": {
-    "message": "Get Pro"
+    "message": "Получить Pro"
   },
   "model_distil": {
     "message": "OCR (тестирование)"
