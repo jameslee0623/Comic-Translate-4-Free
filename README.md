@@ -57,6 +57,9 @@ Comic Translate 4 Free translates manga and comic pages automatically as you bro
 - 22 UI languages — the extension interface follows your browser's language setting.
 - Target language defaults to your browser's language — change it anytime in Settings.
 - Master switch — one switch in the popup turns the extension fully off or on.
+- Vertical-text switch — in Settings, choose vertical columns or horizontal lines for tall bubbles in Chinese, Japanese, or Korean.
+- Feedback page — send feedback from the extension; an uninstall feedback page asks what went wrong.
+- Guide page — a first-run guide walks through model download, site access, the master switch, languages, and Gemini setup; reopen it anytime from Settings.
 
 ### 🔒 Privacy
 

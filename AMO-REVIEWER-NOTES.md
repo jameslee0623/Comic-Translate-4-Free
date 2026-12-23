@@ -1,6 +1,8 @@
-# AMO Submission Notes — comic-translate-4-free v1.8.77
+# AMO Submission Notes — comic-translate-4-free v1.9.0
 
-## Version notes (v1.8.77)
+## Version notes (v1.9.0)
+
+New in 1.9.0 / Chrome 2.5.0: Master switch, Vertical-text switch, Feedback page, first-run guide page.
 
 A browser extension that translates manga/comic pages in-place. All machine
 learning (text detection, OCR, inpainting) runs locally in the browser via
