@@ -2024,7 +2024,12 @@ export async function checkLmStudio(settings) {
     // the Settings button stuck on "checking…". 10s is an app-chosen
     // UX bound (a local-server probe should answer in well under a
     // second), not a server SLA.
-    ({ resp, bodyText } = await probeRequest((signal) => fetch(ep.models, { signal })));
+    // Same Authorization header the translate path sends (lmStudio()):
+    // a key-protected server used to pass/fail this check differently
+    // from real translation, which always sends the key.
+    const headers = {};
+    if ((settings.lmStudioKey || '').trim()) headers['Authorization'] = 'Bearer ' + settings.lmStudioKey.trim();
+    ({ resp, bodyText } = await probeRequest((signal) => fetch(ep.models, { signal, headers })));
   } catch (e) {
     if (e && e.probeTimeout) return { ok: false, error: e.message };
     return { ok: false, error: 'cannot reach ' + ep.models + ' (' + ep.label + ') — start the LM Studio server first' };
@@ -2042,16 +2047,29 @@ export async function checkLmStudio(settings) {
   try { data = JSON.parse(bodyText); } catch {
     return { ok: false, error: 'LM Studio: models reply was not JSON (server answered, but garbled)' };
   }
-  const models = (data && (data.data || data.models)) || [];
-  const names = models.map(m => m.key || m.id).filter(Boolean);
+  const rawModels = data && (data.data || data.models);
+  const models = Array.isArray(rawModels) ? rawModels : [];
+  let names = models.map(m => m && (m.key || m.id)).filter(Boolean);
   if (ep.flavor === 'lmstudio-v1') {
-    // Remember the loaded model now, so translations just send one POST.
-    const loaded = models.find(m => m && Array.isArray(m.loaded_instances) && m.loaded_instances.length > 0 && (m.key || m.id));
-    if (loaded) {
-      try {
-        await updateSettingsField('lmStudioModelId', loaded.key || loaded.id);
-      } catch { /* best-effort */ }
+    // The v1 models list includes DOWNLOADED models, not just loaded
+    // ones: ok only when loaded_instances is non-empty, matching what
+    // translation can actually use (lmStudioDiscoverModel). Counting
+    // every listed model reported "N models loaded" for a server with
+    // nothing loaded, and translation then failed.
+    const loadedModels = models.filter(m => m && Array.isArray(m.loaded_instances) && m.loaded_instances.length > 0 && (m.key || m.id));
+    if (!loadedModels.length) {
+      return {
+        ok: false,
+        error: names.length
+          ? `connected (${ep.label}) — but no model is loaded in LM Studio (${names.length} downloaded model${names.length > 1 ? 's' : ''} found; downloaded is not loaded) — load one in LM Studio, then check again`
+          : `connected (${ep.label}) — but no model is loaded in LM Studio — load one in LM Studio, then check again`,
+      };
     }
+    names = loadedModels.map(m => m.key || m.id);
+    // Remember the loaded model now, so translations just send one POST.
+    try {
+      await updateSettingsField('lmStudioModelId', names[0]);
+    } catch { /* best-effort */ }
   }
   if (!names.length) {
     return { ok: false, error: `connected (${ep.label}) — but no model is loaded in LM Studio` };
