@@ -7197,6 +7197,14 @@ async function runPipeline(tabId, opts = {}) {
           // skipped, so a missing navigator.gpu is visible, not silent.
           const callT0 = performance.now();
           if (directHandlers() && !gpuDowngradedThisRun && !(typeof navigator !== 'undefined' && navigator.gpu)) {
+            // The branch was empty: the comment above promised this
+            // line, so a Firefox without WebGPU silently took WASM
+            // with no trace in the log. Downgrade for the rest of
+            // the run too — navigator.gpu cannot appear mid-run, and
+            // the flag bounds this to one line per run instead of
+            // one per picture.
+            gpuDowngradedThisRun = true;
+            diagPush('  Inpaint skipped GPU (no WebGPU in this browser), using WASM.');
           }
           if (directHandlers() && !gpuDowngradedThisRun && gpuInpaintAllowed() && typeof navigator !== 'undefined' && navigator.gpu) {
             try {
