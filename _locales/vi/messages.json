@@ -28,15 +28,15 @@
     "description": "Checkbox: drop text the engine returns untranslated (guard + retry, then Google failover)"
   },
   "backend_failover_hint": {
-    "message": "Khi bật, văn bản Gemini trả về mà chưa dịch sẽ bị bỏ và thử lại bằng Google. Khi tắt, văn bản được giữ lại và OCR được ghi vào nhật ký.",
+    "message": "Khi bật, văn bản Gemini trả về mà chưa dịch sẽ bị bỏ và thử lại bằng Google Translate. Khi tắt, văn bản được giữ lại và OCR được ghi vào nhật ký.",
     "description": "Hint under the drop-untranslated checkbox"
   },
   "backend_google_note": {
-    "message": "Google không cần khóa và không cần cài đặt.",
+    "message": "Google Translate không cần khóa và không cần cài đặt.",
     "description": "Note shown only when Google is the selected engine"
   },
   "backend_google_opt": {
-    "message": "Google Translator (không cần khóa)"
+    "message": "Google Translate (không cần khóa)"
   },
   "backend_hint": {
     "message": "LM Studio phải đang chạy với máy chủ tương thích OpenAI đã bật (mặc định http://127.0.0.1:1234)."
@@ -791,7 +791,7 @@
     "description": "Guide section heading: get a Gemini translating engine key, optional recommended. Keep the key emoji and Gemini name."
   },
   "welcome_gemini_intro": {
-    "message": "Google là mặc định miễn phí, không cần khóa. Gemini với khóa của riêng bạn được khuyên dùng để dịch tốt hơn. LM Studio (cục bộ) cũng là tùy chọn trong Cài đặt. Nếu một công cụ lỗi, Google tự động thay thế.",
+    "message": "Google Translate là mặc định miễn phí, không cần khóa. Gemini với khóa của riêng bạn được khuyên dùng để dịch tốt hơn. LM Studio (cục bộ) cũng là tùy chọn trong Cài đặt. Nếu một công cụ lỗi, Google Translate tự động thay thế.",
     "description": "Guide Gemini section intro: Google free default, Gemini recommended, LM Studio local optional, Google failover."
   },
   "welcome_gemini_step2": {

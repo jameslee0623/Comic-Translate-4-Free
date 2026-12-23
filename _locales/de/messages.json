@@ -28,15 +28,15 @@
     "description": "Checkbox: drop text the engine returns untranslated (guard + retry, then Google failover)"
   },
   "backend_failover_hint": {
-    "message": "Wenn aktiviert, wird Text, den Gemini unübersetzt zurückgibt, verworfen und mit Google erneut versucht. Wenn deaktiviert, bleibt er erhalten und die OCR wird protokolliert.",
+    "message": "Wenn aktiviert, wird Text, den Gemini unübersetzt zurückgibt, verworfen und mit Google Translate erneut versucht. Wenn deaktiviert, bleibt er erhalten und die OCR wird protokolliert.",
     "description": "Hint under the drop-untranslated checkbox"
   },
   "backend_google_note": {
-    "message": "Google braucht keinen Schlüssel und keine Einrichtung.",
+    "message": "Google Translate braucht keinen Schlüssel und keine Einrichtung.",
     "description": "Note shown only when Google is the selected engine"
   },
   "backend_google_opt": {
-    "message": "Google Translator (kein Schlüssel)"
+    "message": "Google Translate (kein Schlüssel)"
   },
   "backend_hint": {
     "message": "LM Studio muss mit aktiviertem OpenAI-kompatiblen Server laufen (Standard: http://127.0.0.1:1234)."
@@ -791,7 +791,7 @@
     "description": "Guide section heading: get a Gemini translating engine key, optional recommended. Keep the key emoji and Gemini name."
   },
   "welcome_gemini_intro": {
-    "message": "Google ist der kostenlose Standard, kein Schlüssel nötig. Gemini mit eigenem Schlüssel wird für bessere Übersetzung empfohlen. LM Studio (lokal) ist in den Einstellungen ebenfalls optional. Fällt eine Engine aus, übernimmt Google automatisch.",
+    "message": "Google Translate ist der kostenlose Standard, kein Schlüssel nötig. Gemini mit eigenem Schlüssel wird für bessere Übersetzung empfohlen. LM Studio (lokal) ist in den Einstellungen ebenfalls optional. Fällt eine Engine aus, übernimmt Google Translate automatisch.",
     "description": "Guide Gemini section intro: Google free default, Gemini recommended, LM Studio local optional, Google failover."
   },
   "welcome_gemini_step2": {

@@ -40,15 +40,15 @@
     "description": "Checkbox: drop text the engine returns untranslated (guard + retry, then Google failover)"
   },
   "backend_failover_hint": {
-    "message": "चालू होने पर, Gemini द्वारा बिना अनुवाद लौटाया गया टेक्स्ट हटा दिया जाता है और Google से पुनः प्रयास किया जाता है। बंद होने पर, उसे रखा जाता है और OCR लॉग किया जाता है।",
+    "message": "चालू होने पर, Gemini द्वारा बिना अनुवाद लौटाया गया टेक्स्ट हटा दिया जाता है और Google Translate से पुनः प्रयास किया जाता है। बंद होने पर, उसे रखा जाता है और OCR लॉग किया जाता है।",
     "description": "Hint under the drop-untranslated checkbox"
   },
   "backend_google_note": {
-    "message": "Google के लिए न तो कुंजी चाहिए, न ही कोई सेटअप।",
+    "message": "Google Translate के लिए न तो कुंजी चाहिए, न ही कोई सेटअप।",
     "description": "Note shown only when Google is the selected engine"
   },
   "backend_google_opt": {
-    "message": "Google Translator (बिना की)"
+    "message": "Google Translate (बिना की)"
   },
   "backend_hint": {
     "message": "LM Studio चल रहा होना चाहिए और उसका OpenAI-कम्पैटिबल सर्वर चालू होना चाहिए (डिफ़ॉल्ट http://127.0.0.1:1234)।"
@@ -791,7 +791,7 @@
     "description": "Guide section heading: get a Gemini translating engine key, optional recommended. Keep the key emoji and Gemini name."
   },
   "welcome_gemini_intro": {
-    "message": "Google मुफ़्त डिफ़ॉल्ट है, कुंजी नहीं चाहिए। बेहतर अनुवाद के लिए अपनी कुंजी के साथ Gemini अनुशंसित है। LM Studio (स्थानीय) भी सेटिंग्स में वैकल्पिक है। इंजन विफल हो तो Google अपने आप संभाल लेता है।",
+    "message": "Google Translate मुफ़्त डिफ़ॉल्ट है, कुंजी नहीं चाहिए। बेहतर अनुवाद के लिए अपनी कुंजी के साथ Gemini अनुशंसित है। LM Studio (स्थानीय) भी सेटिंग्स में वैकल्पिक है। इंजन विफल हो तो Google Translate अपने आप संभाल लेता है।",
     "description": "Guide Gemini section intro: Google free default, Gemini recommended, LM Studio local optional, Google failover."
   },
   "welcome_gemini_step2": {

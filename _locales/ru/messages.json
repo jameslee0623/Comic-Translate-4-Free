@@ -40,15 +40,15 @@
     "description": "Checkbox: drop text the engine returns untranslated (guard + retry, then Google failover)"
   },
   "backend_failover_hint": {
-    "message": "Когда включено, текст, который Gemini вернул без перевода, отбрасывается и повторяется через Google. Когда выключено, он сохраняется, а OCR записывается в журнал.",
+    "message": "Когда включено, текст, который Gemini вернул без перевода, отбрасывается и повторяется через Google Translate. Когда выключено, он сохраняется, а OCR записывается в журнал.",
     "description": "Hint under the drop-untranslated checkbox"
   },
   "backend_google_note": {
-    "message": "Google не нужен ни ключ, ни настройка.",
+    "message": "Google Translate не нужен ни ключ, ни настройка.",
     "description": "Note shown only when Google is the selected engine"
   },
   "backend_google_opt": {
-    "message": "Google Translator (без ключа)"
+    "message": "Google Translate (без ключа)"
   },
   "backend_hint": {
     "message": "LM Studio должен быть запущен с включённым OpenAI-совместимым сервером (по умолчанию http://127.0.0.1:1234)."
@@ -791,7 +791,7 @@
     "description": "Guide section heading: get a Gemini translating engine key, optional recommended. Keep the key emoji and Gemini name."
   },
   "welcome_gemini_intro": {
-    "message": "Google — бесплатный вариант по умолчанию, ключ не нужен. Gemini со своим ключом рекомендуется для лучшего перевода. LM Studio (локально) также необязателен в Настройках. Если движок даст сбой, Google автоматически возьмёт работу на себя.",
+    "message": "Google Translate — бесплатный вариант по умолчанию, ключ не нужен. Gemini со своим ключом рекомендуется для лучшего перевода. LM Studio (локально) также необязателен в Настройках. Если движок даст сбой, Google Translate автоматически возьмёт работу на себя.",
     "description": "Guide Gemini section intro: Google free default, Gemini recommended, LM Studio local optional, Google failover."
   },
   "welcome_gemini_step2": {

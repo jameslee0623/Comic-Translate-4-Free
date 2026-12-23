@@ -28,15 +28,15 @@
     "description": "Checkbox: drop text the engine returns untranslated (guard + retry, then Google failover)"
   },
   "backend_failover_hint": {
-    "message": "Als dit aanstaat, wordt tekst die Gemini onvertaald teruggeeft verwijderd en opnieuw geprobeerd met Google. Als dit uitstaat, blijft de tekst staan en wordt de OCR gelogd.",
+    "message": "Als dit aanstaat, wordt tekst die Gemini onvertaald teruggeeft verwijderd en opnieuw geprobeerd met Google Translate. Als dit uitstaat, blijft de tekst staan en wordt de OCR gelogd.",
     "description": "Hint under the drop-untranslated checkbox"
   },
   "backend_google_note": {
-    "message": "Voor Google is geen sleutel en geen instelling nodig.",
+    "message": "Voor Google Translate is geen sleutel en geen instelling nodig.",
     "description": "Note shown only when Google is the selected engine"
   },
   "backend_google_opt": {
-    "message": "Google Translator (geen sleutel)"
+    "message": "Google Translate (geen sleutel)"
   },
   "backend_hint": {
     "message": "LM Studio moet draaien met de OpenAI-compatibele server ingeschakeld (standaard http://127.0.0.1:1234)."
@@ -791,7 +791,7 @@
     "description": "Guide section heading: get a Gemini translating engine key, optional recommended. Keep the key emoji and Gemini name."
   },
   "welcome_gemini_intro": {
-    "message": "Google is de gratis standaard, geen sleutel nodig. Gemini met je eigen sleutel wordt aanbevolen voor betere vertaling. LM Studio (lokaal) is ook optioneel in Instellingen. Als een motor faalt, neemt Google automatisch over.",
+    "message": "Google Translate is de gratis standaard, geen sleutel nodig. Gemini met je eigen sleutel wordt aanbevolen voor betere vertaling. LM Studio (lokaal) is ook optioneel in Instellingen. Als een motor faalt, neemt Google Translate automatisch over.",
     "description": "Guide Gemini section intro: Google free default, Gemini recommended, LM Studio local optional, Google failover."
   },
   "welcome_gemini_step2": {

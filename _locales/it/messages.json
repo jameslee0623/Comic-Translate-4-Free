@@ -28,15 +28,15 @@
     "description": "Checkbox: drop text the engine returns untranslated (guard + retry, then Google failover)"
   },
   "backend_failover_hint": {
-    "message": "Quando è attivo, il testo che Gemini restituisce non tradotto viene scartato e riprovato con Google. Quando è disattivo, viene mantenuto e l'OCR viene registrato.",
+    "message": "Quando è attivo, il testo che Gemini restituisce non tradotto viene scartato e riprovato con Google Translate. Quando è disattivo, viene mantenuto e l'OCR viene registrato.",
     "description": "Hint under the drop-untranslated checkbox"
   },
   "backend_google_note": {
-    "message": "Google non richiede chiave né configurazione.",
+    "message": "Google Translate non richiede chiave né configurazione.",
     "description": "Note shown only when Google is the selected engine"
   },
   "backend_google_opt": {
-    "message": "Google Translator (senza chiave)"
+    "message": "Google Translate (senza chiave)"
   },
   "backend_hint": {
     "message": "LM Studio deve essere in esecuzione con il server compatibile con OpenAI attivo (predefinito http://127.0.0.1:1234)."
@@ -791,7 +791,7 @@
     "description": "Guide section heading: get a Gemini translating engine key, optional recommended. Keep the key emoji and Gemini name."
   },
   "welcome_gemini_intro": {
-    "message": "Google è la scelta gratuita predefinita, senza chiave. Gemini con la tua chiave è consigliato per traduzioni migliori. Anche LM Studio (locale) è facoltativo nelle Impostazioni. Se un motore fallisce, Google subentra automaticamente.",
+    "message": "Google Translate è la scelta gratuita predefinita, senza chiave. Gemini con la tua chiave è consigliato per traduzioni migliori. Anche LM Studio (locale) è facoltativo nelle Impostazioni. Se un motore fallisce, Google Translate subentra automaticamente.",
     "description": "Guide Gemini section intro: Google free default, Gemini recommended, LM Studio local optional, Google failover."
   },
   "welcome_gemini_step2": {

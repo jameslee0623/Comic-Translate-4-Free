@@ -28,15 +28,15 @@
     "description": "Checkbox: drop text the engine returns untranslated (guard + retry, then Google failover)"
   },
   "backend_failover_hint": {
-    "message": "开启时，Gemini 未翻译就返回的文字会被舍弃，并改用 Google 重试。关闭时会保留原文，并将 OCR 记录到日志。",
+    "message": "开启时，Gemini 未翻译就返回的文字会被舍弃，并改用 Google Translate 重试。关闭时会保留原文，并将 OCR 记录到日志。",
     "description": "Hint under the drop-untranslated checkbox"
   },
   "backend_google_note": {
-    "message": "Google 不需要密钥，也不需要设置。",
+    "message": "Google Translate 不需要密钥，也不需要设置。",
     "description": "Note shown only when Google is the selected engine"
   },
   "backend_google_opt": {
-    "message": "Google Translator（无需密钥）"
+    "message": "Google Translate（无需密钥）"
   },
   "backend_hint": {
     "message": "LM Studio 须启用 OpenAI 兼容服务器并运行（默认 http://127.0.0.1:1234）。"
@@ -791,7 +791,7 @@
     "description": "Guide section heading: get a Gemini translating engine key, optional recommended. Keep the key emoji and Gemini name."
   },
   "welcome_gemini_intro": {
-    "message": "Google 是免费默认选项，无需密钥。推荐使用自己的 Gemini 密钥，翻译更好。LM Studio（本地）也可在设置中选用。引擎失败时，Google 会自动接管。",
+    "message": "Google Translate 是免费默认选项，无需密钥。推荐使用自己的 Gemini 密钥，翻译更好。LM Studio（本地）也可在设置中选用。引擎失败时，Google Translate 会自动接管。",
     "description": "Guide Gemini section intro: Google free default, Gemini recommended, LM Studio local optional, Google failover."
   },
   "welcome_gemini_step2": {

@@ -28,15 +28,15 @@
     "description": "Checkbox: drop text the engine returns untranslated (guard + retry, then Google failover)"
   },
   "backend_failover_hint": {
-    "message": "চালু থাকলে, Gemini অনুবাদ না করে ফেরত দেওয়া লেখা বাদ দিয়ে Google দিয়ে আবার চেষ্টা করা হয়। বন্ধ থাকলে, লেখাটি রাখা হয় এবং OCR লগ করা হয়।",
+    "message": "চালু থাকলে, Gemini অনুবাদ না করে ফেরত দেওয়া লেখা বাদ দিয়ে Google Translate দিয়ে আবার চেষ্টা করা হয়। বন্ধ থাকলে, লেখাটি রাখা হয় এবং OCR লগ করা হয়।",
     "description": "Hint under the drop-untranslated checkbox"
   },
   "backend_google_note": {
-    "message": "Google-এর জন্য কোনো কী বা সেটআপের প্রয়োজন নেই।",
+    "message": "Google Translate-এর জন্য কোনো কী বা সেটআপের প্রয়োজন নেই।",
     "description": "Note shown only when Google is the selected engine"
   },
   "backend_google_opt": {
-    "message": "Google Translator (কী লাগে না)"
+    "message": "Google Translate (কী লাগে না)"
   },
   "backend_hint": {
     "message": "LM Studio-এর OpenAI-সামঞ্জস্যপূর্ণ সার্ভার চালু থাকতে হবে (ডিফল্ট http://127.0.0.1:1234)।"
@@ -791,7 +791,7 @@
     "description": "Guide section heading: get a Gemini translating engine key, optional recommended. Keep the key emoji and Gemini name."
   },
   "welcome_gemini_intro": {
-    "message": "Google বিনামূল্যের ডিফল্ট, কী লাগে না। ভালো অনুবাদের জন্য নিজের কী দিয়ে Gemini সুপারিশ করা হয়। LM Studio (স্থানীয়) সেটিংসেও ঐচ্ছিক। ইঞ্জিন ব্যর্থ হলে Google স্বয়ংক্রিয়ভাবে দায়িত্ব নেয়।",
+    "message": "Google Translate বিনামূল্যের ডিফল্ট, কী লাগে না। ভালো অনুবাদের জন্য নিজের কী দিয়ে Gemini সুপারিশ করা হয়। LM Studio (স্থানীয়) সেটিংসেও ঐচ্ছিক। ইঞ্জিন ব্যর্থ হলে Google Translate স্বয়ংক্রিয়ভাবে দায়িত্ব নেয়।",
     "description": "Guide Gemini section intro: Google free default, Gemini recommended, LM Studio local optional, Google failover."
   },
   "welcome_gemini_step2": {

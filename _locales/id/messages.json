@@ -28,15 +28,15 @@
     "description": "Checkbox: drop text the engine returns untranslated (guard + retry, then Google failover)"
   },
   "backend_failover_hint": {
-    "message": "Jika aktif, teks yang dikembalikan Gemini tanpa terjemahan akan dibuang dan dicoba lagi dengan Google. Jika nonaktif, teks dipertahankan dan OCR dicatat.",
+    "message": "Jika aktif, teks yang dikembalikan Gemini tanpa terjemahan akan dibuang dan dicoba lagi dengan Google Translate. Jika nonaktif, teks dipertahankan dan OCR dicatat.",
     "description": "Hint under the drop-untranslated checkbox"
   },
   "backend_google_note": {
-    "message": "Google tidak butuh kunci maupun pengaturan.",
+    "message": "Google Translate tidak butuh kunci maupun pengaturan.",
     "description": "Note shown only when Google is the selected engine"
   },
   "backend_google_opt": {
-    "message": "Google Translator (tanpa kunci)"
+    "message": "Google Translate (tanpa kunci)"
   },
   "backend_hint": {
     "message": "LM Studio harus berjalan dengan server yang kompatibel OpenAI diaktifkan (bawaan http://127.0.0.1:1234)."
@@ -791,7 +791,7 @@
     "description": "Guide section heading: get a Gemini translating engine key, optional recommended. Keep the key emoji and Gemini name."
   },
   "welcome_gemini_intro": {
-    "message": "Google adalah bawaan gratis, tanpa kunci. Gemini dengan kunci Anda sendiri disarankan untuk terjemahan lebih baik. LM Studio (lokal) juga opsional di Pengaturan. Jika mesin gagal, Google mengambil alih otomatis.",
+    "message": "Google Translate adalah bawaan gratis, tanpa kunci. Gemini dengan kunci Anda sendiri disarankan untuk terjemahan lebih baik. LM Studio (lokal) juga opsional di Pengaturan. Jika mesin gagal, Google Translate mengambil alih otomatis.",
     "description": "Guide Gemini section intro: Google free default, Gemini recommended, LM Studio local optional, Google failover."
   },
   "welcome_gemini_step2": {
