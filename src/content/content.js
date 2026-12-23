@@ -3670,8 +3670,16 @@
     // 2.4.46: the page's own live URL, for the tab-activated trigger —
     // chrome.tabs.get can still hold the previous page's URL right after
     // a navigation on Vivaldi, and the worker must not gate or dedupe
-    // the switch on a stale address.
-    if (msg.type === 'ct/get-url') { sendResponse({ url: location.href.split('#')[0] }); return false; }
+    // the switch on a stale address. Full href, hash included: on a
+    // hash-routed reader the fragment IS the page identity, and
+    // stripping it here made firePageNav's live-URL check never match
+    // a route target (auto never fired) and collapsed every chapter
+    // into one dedupe identity. Every worker caller normalizes with
+    // navIdentityOf (route hash kept, anchor hash stripped) —
+    // firePageNav, autoWatchCheck, maybeAutoStart's claim and its
+    // live re-verify; the page-load/tab-activated callers pass the
+    // URL into maybeAutoStart, which normalizes it there.
+    if (msg.type === 'ct/get-url') { sendResponse({ url: location.href }); return false; }
     if (msg.type === 'ct/list-images') {
       // Multi-pic inventory: every qualifying picture, top to bottom.
       try { const images = collectPageImages(); sendResponse({ ok: true, images, total: allImages().length, diag: lastInventoryDiag, bigSrcs: lastBigSrcs }); }
