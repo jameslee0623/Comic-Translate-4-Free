@@ -646,7 +646,7 @@ $('proDeactivate').onclick = async () => {
   const r = await deactivateProLicense(s);
   // deactivateProLicense clears locally, but returns warned when Dodo
   // could not confirm the seat was freed — show that warning instead of
-  // a plain success, so the user knows the 2-device limit may still
+  // a plain success, so the user knows the 5-browser limit may still
   // count the seat. When the local clear itself failed (r.ok false) the
   // license is still stored, so report the failure, not a deactivation.
   if (resultEl) {

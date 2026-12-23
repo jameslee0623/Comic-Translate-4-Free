@@ -8122,8 +8122,7 @@ async function saveDetectedCores(cores, source) {
 
 // Uninstall feedback page (James, 2026-12-17): browsers give extensions
 // no uninstall event, so this page is the only goodbye we get — it asks
-// why, and offers the THXU comeback code after feedback. Set on every
-// service-worker start (covers existing installs after update, where
+// why. Set on every service-worker start (covers existing installs after update, where
 // onInstalled may not fire again for a code-only change) and on
 // install/update. Firefox loads this same module via background-ff.js.
 function setUninstallFeedbackPage() {
