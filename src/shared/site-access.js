@@ -387,6 +387,31 @@ export function hostOf(url) {
 }
 
 /**
+ * Private / loopback / link-local host. The manifest grants
+ * localhost for LM Studio; that grant must not let a public page
+ * make the worker fetch local-network image URLs (SSRF-ish: the
+ * response is decoded as a picture, but the request itself hits
+ * local services). Image fetches to such hosts are allowed only
+ * when the page itself is on a private host.
+ */
+export function isPrivateHost(host) {
+  let h = String(host || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!h) return false;
+  if (h === 'localhost' || h.endsWith('.localhost') || h === '::1' || h === '0.0.0.0') return true;
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (m) {
+    const [a, b] = [Number(m[1]), Number(m[2])];
+    return a === 127 || a === 10 || a === 0 ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 169 && b === 254) ||
+      (a === 100 && b >= 64 && b <= 127);
+  }
+  // IPv6 unique-local fc00::/7 and link-local fe80::/10.
+  return /^f[cd][0-9a-f]{2}:/.test(h) || /^fe[89ab][0-9a-f]:/.test(h);
+}
+
+/**
  * True when a whitelist entry may parent-match subdomains. An entry
  * that IS a public suffix ('co.uk', 'github.io') or a single label
  * ('com', 'uk') must never cover everything under it — a stored entry

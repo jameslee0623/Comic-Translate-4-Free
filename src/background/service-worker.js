@@ -22,7 +22,7 @@ import {
   pageCacheGet, pageCachePut,
   pageCacheStats, clearPageCache,
 } from '../shared/page-cache.js';
-import { baseDomain, displayHost, hostOf, isSiteAllowed, isPublicSuffix, imageHostOrigins, originAccessPatterns, recordGrantOwners } from '../shared/site-access.js';
+import { baseDomain, displayHost, hostOf, isPrivateHost, isSiteAllowed, isPublicSuffix, imageHostOrigins, originAccessPatterns, recordGrantOwners } from '../shared/site-access.js';
 import { urlShape, applyPattern, patternNumber, observeRules, observeLinkRules, observePicLinkRules, activeRuleFor, activeLinkTexts, activePicLinkRule, noteLearnResult } from '../shared/next-page-learn.js';
 
 // Skip-inpaint is a Debug setting now (settings.bypassInpaint), not a
@@ -1474,6 +1474,12 @@ async function fetchImagePixels(url, referrer, opts = {}) {
   // via the image Accept header and referrer strategy, just without cookies.
   const imgHost = hostOf(url) || '';
   const pageHost = hostOf(referrer) || '';
+  // Private/localhost image from a public page: blocked. The
+  // localhost host permission exists for LM Studio, not for page
+  // pictures. A page itself on a private host may use its own.
+  if (isPrivateHost(imgHost) && !isPrivateHost(pageHost)) {
+    throw Object.assign(new Error('image download blocked: private/localhost image host from a public page'), { status: 403, privateBlocked: true });
+  }
   const sameSite = !!imgHost && !!pageHost &&
     (imgHost === pageHost || baseDomain(imgHost) === baseDomain(pageHost));
   // Mimic the page's <img> load: image Accept header and the Priority
@@ -1762,7 +1768,7 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
     // the run's inventory call below.
     if (!opts.quiet && Array.isArray(r?.bigSrcs) && r.bigSrcs.length) {
       try {
-        inventoryMissing = await checkImageHostPermissions(r.bigSrcs.map(src => ({ src })));
+        inventoryMissing = await checkImageHostPermissions(r.bigSrcs.map(src => ({ src })), tabUrl);
         inventoryHosts = [...new Set(r.bigSrcs.map(s => { try { return new URL(s).hostname.toLowerCase(); } catch { return ''; } }).filter(Boolean))];
       } catch (e) { diagPush('Host permission check failed: ' + String((e && e.message) || e).slice(0, 80)); }
     }
@@ -2199,7 +2205,7 @@ async function loadPipelineImagePixels(tabId, info, settings, tabUrl, opts = {})
   // (the tab would hit the same rate limit).
   const workerTimedOut = /download: image download timed out after 11s/.test(failText);
   const workerServerError = /download: image download failed: HTTP 5\d\d/.test(failText);
-  if ((serverRefused || workerTimedOut || workerServerError) && info.src) err.fallbackUrl = info.src;
+  if ((serverRefused || workerTimedOut || workerServerError) && info.src && !(isPrivateHost(hostOf(info.src) || '') && !isPrivateHost(hostOf(tabUrl) || ''))) err.fallbackUrl = info.src;
   throw err;
 }
 
@@ -5493,6 +5499,10 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
       // A dead link (404) or a rate-limited host (429) must not open a
       // background tab: the tab would hit the same dead/rate-limited URL.
       // Skip the candidate instead.
+      if (e && e.privateBlocked) {
+        diagPush('Pre-translate: private/localhost picture from a public page, skipping: ' + imageUrl.slice(0, 80));
+        return false;
+      }
       if (e && (e.status === 404 || e.status === 429)) {
         diagPush('Pre-translate: picture download failed, skipping (' + (e.status === 404 ? 'image link no longer exists, HTTP 404' : 'image host rate-limiting, HTTP 429') + '): ' + imageUrl.slice(0, 80));
         return false;
@@ -6588,7 +6598,7 @@ async function runPipeline(tabId, opts = {}) {
         } catch { /* grace expired — prompt never fired; contains check below decides */ }
       }
     }
-    const missingHosts = await checkImageHostPermissions(images);
+    const missingHosts = await checkImageHostPermissions(images, tabUrl);
     if (missingHosts.length) {
       for (const h of missingHosts) await recordMissingHost('https://' + h + '/');
       diagPush('Host permission missing for ' + missingHosts.join(', ') + ' — open the popup and tap Grant access.');
@@ -7636,7 +7646,7 @@ async function runPipeline(tabId, opts = {}) {
         // isolation — the catch below records it and the next picture
         // runs) instead of failing the whole run.
         if (pipe && imgIdx >= pipe.gatedCount) {
-          const lateMissing = await checkImageHostPermissions([img]);
+          const lateMissing = await checkImageHostPermissions([img], tabUrl);
           if (lateMissing.length) {
             for (const h of lateMissing) await recordMissingHost('https://' + h + '/');
             diagPush('Host permission missing for ' + lateMissing.join(', ') + ' — open the popup and tap Grant access.');
@@ -9209,7 +9219,7 @@ async function promptForHostPermissions(allOrigins) {
   return promptGranted;
 }
 // records failures for the popup grant.
-async function checkImageHostPermissions(images) {
+async function checkImageHostPermissions(images, pageUrl) {
   const hosts = [];
   for (const im of images || []) {
     try {
@@ -9220,7 +9230,11 @@ async function checkImageHostPermissions(images) {
     } catch { /* unparsable src — skip it, the run fails open on it */ }
   }
   const missing = [];
+  const pagePrivate = isPrivateHost(hostOf(pageUrl) || '');
   for (const h of hosts) {
+    // Private image host from a public page counts as missing even
+    // though the manifest localhost grant would pass contains().
+    if (isPrivateHost(h) && !pagePrivate) { missing.push(h); continue; }
     let has = false;
     try {
       for (const p of originAccessPatterns(h)) {
