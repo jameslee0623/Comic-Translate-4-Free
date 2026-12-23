@@ -5,7 +5,12 @@
 //   be optional in Chrome or Firefox).
 // - With the manifest localhost/127.0.0.1 host grants, its session
 //   rules block a redirect into loopback before the GET is sent
-//   (private hit count 0), while a public redirect still loads.
+//   (private hit count 0), while a redirect to another hostname
+//   still loads. NOTE: cdn.example.com is mapped to 127.0.0.1 in
+//   this harness, so by resolved IP it is a DNS-rebinding name —
+//   this raw-fetch DNR test only proves hostname rules; the
+//   shipped fetch guard refuses that name via
+//   targetAddressSpace:'public' (dns-rebinding-test.mjs).
 // - It does NOT block router.local (no host pattern can name private
 //   IP ranges), which is why openGuardedTab only opens the guarded
 //   tab when <all_urls> is granted; without it, no tab is opened for

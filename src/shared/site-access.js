@@ -487,6 +487,18 @@ export function privateHostBlockedError(what) {
  * tab URL is checked the same way; it never follows blindly.
  * When allowPrivate (page itself private), redirects are the
  * page's own business and fetch follows them as before.
+ *
+ * Hostname checks cannot see DNS rebinding: a public name that
+ * resolves to 127.0.0.1 / a LAN address passes isPrivateHost.
+ * targetAddressSpace:'public' makes the browser verify the
+ * RESOLVED address is public and refuse before the request is
+ * sent (Chrome 142+ Local Network Access; verified headless —
+ * plain fetch to a rebinding name hit the local server, the same
+ * fetch with targetAddressSpace:'public' failed with 0 hits).
+ * Firefox parses the option in recent versions and has its own
+ * LNA blocking; where the option is unknown it is ignored and
+ * the hostname/redirect checks above remain (residual on old
+ * browsers, documented in hidden-audit/dns-rebinding-test.mjs).
  */
 export async function fetchWithRedirectGuard(url, init, opts = {}) {
   const doFetch = opts.fetchImpl || ((u, i) => fetch(u, i));
@@ -499,7 +511,8 @@ export async function fetchWithRedirectGuard(url, init, opts = {}) {
     const host = hostOf(current);
     if (!host) throw new Error('blocked: not an http(s) URL: ' + current.slice(0, 80));
     if (isPrivateHost(host)) throw privateHostBlockedError(opts.what || 'download');
-    const res = await doFetch(current, { ...init, redirect: 'manual' });
+    const res = await doFetch(current,
+      { ...init, redirect: 'manual', targetAddressSpace: 'public' });
     if (res && res.type === 'opaqueredirect') {
       throw Object.assign(
         new Error((opts.what || 'download') + ' blocked: redirect target could not be verified (HTTP 403)'),
@@ -512,6 +525,28 @@ export async function fetchWithRedirectGuard(url, init, opts = {}) {
     if (hop >= maxRedirects) throw new Error('too many redirects (HTTP ' + status + ')');
     current = new URL(location, current).href;
   }
+}
+
+/**
+ * True only on Chromium with Local Network Access (Chrome 142+:
+ * Request.targetAddressSpace exists). A background-tab navigation
+ * cannot carry targetAddressSpace and DNR rules match hostnames,
+ * not resolved IPs, so a rebinding hostname would sail through
+ * the tab guard — except Chromium LNA itself blocks/prompts the
+ * navigation when the resolved address is local (verified
+ * headless: extension-created tab to a rebinding name landed on
+ * ERR_BLOCKED_BY_LOCAL_NETWORK_ACCESS_CHECKS, 0 server hits).
+ * Firefox has LNA too, but its tab-navigation behaviour from an
+ * extension is unverified here, so the guarded tab stays closed
+ * there for public pages (fail soft / page-context fetch).
+ */
+export function hasChromiumLocalNetworkGuard() {
+  try {
+    const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
+    return typeof Request !== 'undefined' &&
+      'targetAddressSpace' in Request.prototype &&
+      /Chrome\//.test(ua) && !/Firefox\//.test(ua);
+  } catch { return false; }
 }
 
 

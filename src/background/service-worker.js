@@ -22,7 +22,7 @@ import {
   pageCacheGet, pageCachePut,
   pageCacheStats, clearPageCache,
 } from '../shared/page-cache.js';
-import { baseDomain, displayHost, fetchWithRedirectGuard, hostOf, isPrivateHost, privateHostBlockedError, privateHostDnrRegexFilters, privateBlockResourceTypeLists, isSiteAllowed, isPublicSuffix, imageHostOrigins, originAccessPatterns, recordGrantOwners } from '../shared/site-access.js';
+import { baseDomain, displayHost, fetchWithRedirectGuard, hasChromiumLocalNetworkGuard, hostOf, isPrivateHost, privateHostBlockedError, privateHostDnrRegexFilters, privateBlockResourceTypeLists, isSiteAllowed, isPublicSuffix, imageHostOrigins, originAccessPatterns, recordGrantOwners } from '../shared/site-access.js';
 import { urlShape, applyPattern, patternNumber, observeRules, observeLinkRules, observePicLinkRules, activeRuleFor, activeLinkTexts, activePicLinkRule, noteLearnResult } from '../shared/next-page-learn.js';
 
 // Skip-inpaint is a Debug setting now (settings.bypassInpaint), not a
@@ -1480,6 +1480,19 @@ async function imageHttpError(res) {
 // fallback: it was dead on auto/per-site paths and hijacked scroll),
 // and pre-translate backs off. Security does not depend on the
 // warning permission.
+//
+// DNS rebinding (re-audit round 5): DNR matches hostnames, not
+// resolved IPs, so a public name resolving to 127.0.0.1 passes
+// every rule. Fetch paths carry targetAddressSpace:'public'
+// (fetchWithRedirectGuard + content page fetches), which makes
+// the browser refuse a private resolved address pre-send. A tab
+// navigation cannot carry that option, so the guarded tab for a
+// public page additionally requires Chromium Local Network
+// Access (hasChromiumLocalNetworkGuard), which blocks/prompts
+// the navigation itself on a private resolved address —
+// verified headless, 0 hits. Without it (Firefox, old Chromium)
+// no tab opens for a public page: fail soft / page-context
+// fetch, whose targetAddressSpace + LNA cover the resolved IP.
 let privateBlockRuleSeq = 0;
 async function installPrivateBlockRules(tabId) {
   const dnr = chrome.declarativeNetRequest;
@@ -1537,6 +1550,11 @@ async function hasAllUrlsGrant() {
   catch { return false; }
 }
 async function openGuardedTab(url, { incognito = false, pagePrivate = false, beforeNavigate = null } = {}) {
+  if (!pagePrivate && !hasChromiumLocalNetworkGuard()) {
+    throw Object.assign(
+      new Error('background tab read refused: redirect target could not be verified without Chromium local-network checks (HTTP 403)'),
+      { status: 403, redirectUnverifiable: true, guardUnavailable: true });
+  }
   if (!pagePrivate && !(await hasAllUrlsGrant())) {
     throw Object.assign(
       new Error('background tab read refused: redirect target could not be verified without the allow-all-sites grant (HTTP 403)'),

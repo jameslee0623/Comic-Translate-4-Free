@@ -2093,17 +2093,24 @@
     return false;
   }
   // Redirect policy for page-context fetches: Chromium enforces
-  // Private Network Access on a public page's fetch — a redirect into
-  // a private host is preceded by a PNA preflight and the GET is
-  // blocked unless the local service explicitly opts in, so following
-  // redirects there cannot be used to hit a local service. Firefox
-  // has no PNA: following would send the private GET, so there the
-  // fetch is manual and an opaque redirect fails closed (the worker
-  // tiers take over).
+  // Local Network Access on a public page's fetch, and
+  // targetAddressSpace:'public' (below) makes the browser verify
+  // the RESOLVED address of the initial URL and every redirect
+  // hop is public, refusing pre-send otherwise — that is what
+  // stops DNS rebinding (public name resolving to 127.0.0.1),
+  // which hostname checks cannot see. Firefox parses the option
+  // in recent versions and has its own LNA blocking; its fetch
+  // stays manual so an opaque redirect fails closed there (the
+  // worker tiers take over). Where the option is unknown it is
+  // ignored and the hostname checks remain (old-browser residual).
   function pageFetchRedirectMode() {
     if (isPrivateHostName(location.hostname)) return 'follow';
     const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
     return /Firefox\//.test(ua) ? 'manual' : 'follow';
+  }
+  function pageFetchAddressSpace() {
+    return isPrivateHostName(location.hostname)
+      ? {} : { targetAddressSpace: 'public' };
   }
 
   // The run/job's immutable source page must still be this page's
@@ -2143,7 +2150,7 @@
       try {
         // credentials:'include' — send the page's cookies like its
         // own <img> does. Cookie-gated image hosts 403 without them.
-        const res = await fetch(srcUrl, { credentials: 'include', signal: ctrl.signal, redirect: pageFetchRedirectMode() });
+        const res = await fetch(srcUrl, { credentials: 'include', signal: ctrl.signal, redirect: pageFetchRedirectMode(), ...pageFetchAddressSpace() });
         if (res.type === 'opaqueredirect') {
           throw new Error('image download blocked: redirect target could not be verified (HTTP 403)');
         }
@@ -3852,7 +3859,7 @@
           const timer = setTimeout(() => { try { ctrl.abort(); } catch {} }, 15000);
           try {
             const res = await fetch(u.href, { credentials: 'include', signal: ctrl.signal,
-              redirect: pageFetchRedirectMode(), headers: { Accept: 'text/html,*/*' } });
+              redirect: pageFetchRedirectMode(), ...pageFetchAddressSpace(), headers: { Accept: 'text/html,*/*' } });
             if (res.type === 'opaqueredirect') throw new Error('next page redirect target could not be verified (HTTP 403)');
             if (!res.ok) throw new Error('next page fetch failed: HTTP ' + res.status);
             const ctype = (res.headers.get('content-type') || '').toLowerCase();
