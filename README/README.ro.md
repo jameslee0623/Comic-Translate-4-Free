@@ -87,6 +87,8 @@ După instalare, modelele se descarcă automat în fundal (~350 MB: detector, OC
 
    ![Allow the site from the popup](../docs/images/popup.png)
 
+   ![Allow one site from the popup](../docs/images/guide-allow-site.gif)
+
 2. Reîncarcă pagina de manga — începe să traducă automat când se încarcă pagina. O bulină în colțul din dreapta sus arată progresul live (Capturing → Detecting → OCR → …).
 3. Gata — imaginile paginii sunt înlocuite chiar acolo cu versiunile traduse.
 
@@ -94,6 +96,18 @@ Sfaturi:
 - Clic dreapta pe orice imagine → Trimite la Comic Translate 4 Free pentru a traduce doar acea imagine.
 
   ![Right-click to send an image](../docs/images/right-click.png)
+
+  ![Right-click a picture, choose Send to Comic Translate 4 Free](../docs/images/guide-right-click.gif)
+
+  ![Long-press on your phone, tap Translate this image](../docs/images/guide-long-press.gif)
+
+- Master switch — the switch next to the name in the popup turns everything on or off.
+
+  ![Master switch in the popup](../docs/images/guide-master-switch.gif)
+
+- Tall bubbles in Chinese, Japanese, or Korean — the vertical-text switch in Settings chooses vertical columns or horizontal lines.
+
+  ![Vertical or horizontal text in tall bubbles](../docs/images/guide-vertical-text.gif)
 
 - Dacă un site blochează descărcările (HTTP 403), extensia încearcă din nou automat printr-o filă de fundal.
 - Alege motorul de traducere în Setări: Google Translator (fără cheie), Gemini (cheie necesară, recomandat — traducere manga mai bună) sau LM Studio (server local).

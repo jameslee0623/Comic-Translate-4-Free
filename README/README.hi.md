@@ -87,6 +87,8 @@ Firefox:
 
    ![पॉपअप से साइट की अनुमति दें](../docs/images/popup.png)
 
+   ![Allow one site from the popup](../docs/images/guide-allow-site.gif)
+
 2. मंगा पेज को रीलोड करें — पेज लोड होते ही यह स्वचालित रूप से अनुवाद शुरू कर देता है। ऊपर-दाईं ओर एक पिल लाइव प्रगति दिखाती है (Capturing → Detecting → OCR → …)।
 3. हो गया — पेज की तस्वीरें वहीं अनुवादित संस्करणों से बदल जाती हैं।
 
@@ -94,6 +96,18 @@ Firefox:
 - किसी भी छवि पर राइट-क्लिक करें → सिर्फ़ उस तस्वीर का अनुवाद करने के लिए Send to Comic Translate 4 Free।
 
   ![तस्वीर भेजने के लिए राइट-क्लिक करें](../docs/images/right-click.png)
+
+  ![Right-click a picture, choose Send to Comic Translate 4 Free](../docs/images/guide-right-click.gif)
+
+  ![Long-press on your phone, tap Translate this image](../docs/images/guide-long-press.gif)
+
+- Master switch — the switch next to the name in the popup turns everything on or off.
+
+  ![Master switch in the popup](../docs/images/guide-master-switch.gif)
+
+- Tall bubbles in Chinese, Japanese, or Korean — the vertical-text switch in Settings chooses vertical columns or horizontal lines.
+
+  ![Vertical or horizontal text in tall bubbles](../docs/images/guide-vertical-text.gif)
 
 - यदि कोई साइट डाउनलोड ब्लॉक करती है (HTTP 403), एक्सटेंशन बैकग्राउंड टैब के माध्यम से स्वचालित रूप से पुनः प्रयास करता है।
 - सेटिंग्स में अपना अनुवाद इंजन चुनें: Google Translator (कोई कुंजी नहीं), Gemini (कुंजी ज़रूरी, अनुशंसित — बेहतर मंगा अनुवाद), या LM Studio (स्थानीय सर्वर)।

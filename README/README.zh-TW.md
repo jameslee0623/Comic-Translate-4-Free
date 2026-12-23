@@ -87,6 +87,8 @@ Firefox:
 
    ![在彈出視窗中授權網站](../docs/images/popup.png)
 
+   ![Allow one site from the popup](../docs/images/guide-allow-site.gif)
+
 2. 重新載入漫畫頁面 — 頁面載入時會自動開始翻譯。右上角的氣泡會顯示即時進度（Capturing → Detecting → OCR → …）。
 3. 完成 — 頁面圖片會在原地取代為翻譯後的版本。
 
@@ -94,6 +96,18 @@ Firefox:
 - 在任意圖片上按右鍵 → 傳送到 Comic Translate 4 Free，只翻譯那張圖片。
 
   ![按右鍵傳送圖片](../docs/images/right-click.png)
+
+  ![Right-click a picture, choose Send to Comic Translate 4 Free](../docs/images/guide-right-click.gif)
+
+  ![Long-press on your phone, tap Translate this image](../docs/images/guide-long-press.gif)
+
+- Master switch — the switch next to the name in the popup turns everything on or off.
+
+  ![Master switch in the popup](../docs/images/guide-master-switch.gif)
+
+- Tall bubbles in Chinese, Japanese, or Korean — the vertical-text switch in Settings chooses vertical columns or horizontal lines.
+
+  ![Vertical or horizontal text in tall bubbles](../docs/images/guide-vertical-text.gif)
 
 - 如果網站封鎖下載（HTTP 403），擴充功能會自動透過背景分頁重試。
 - 在設定中選擇你的翻譯引擎：Google Translator（不需金鑰）、Gemini（需要金鑰，建議使用——漫畫翻譯效果更好）或 LM Studio（本機伺服器）。

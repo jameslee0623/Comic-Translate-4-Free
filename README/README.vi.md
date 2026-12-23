@@ -87,6 +87,8 @@ Sau khi cài đặt, các mô hình sẽ tự động tải xuống ở chế đ
 
    ![Cấp quyền cho trang web từ cửa sổ bật lên](../docs/images/popup.png)
 
+   ![Allow one site from the popup](../docs/images/guide-allow-site.gif)
+
 2. Tải lại trang manga — nó bắt đầu dịch tự động khi trang tải. Một viên thuốc ở góc trên bên phải hiển thị tiến trình trực tiếp (Capturing → Detecting → OCR → …).
 3. Xong — các hình ảnh của trang được thay thế ngay tại chỗ bằng bản dịch.
 
@@ -94,6 +96,18 @@ Mẹo:
 - Nhấp chuột phải vào bất kỳ hình ảnh nào → Gửi đến Comic Translate 4 Free để chỉ dịch hình ảnh đó.
 
   ![Nhấp chuột phải để gửi một ảnh](../docs/images/right-click.png)
+
+  ![Right-click a picture, choose Send to Comic Translate 4 Free](../docs/images/guide-right-click.gif)
+
+  ![Long-press on your phone, tap Translate this image](../docs/images/guide-long-press.gif)
+
+- Master switch — the switch next to the name in the popup turns everything on or off.
+
+  ![Master switch in the popup](../docs/images/guide-master-switch.gif)
+
+- Tall bubbles in Chinese, Japanese, or Korean — the vertical-text switch in Settings chooses vertical columns or horizontal lines.
+
+  ![Vertical or horizontal text in tall bubbles](../docs/images/guide-vertical-text.gif)
 
 - Nếu một trang web chặn tải xuống (HTTP 403), tiện ích mở rộng sẽ tự động thử lại qua một tab nền.
 - Chọn công cụ dịch của bạn trong Cài đặt: Google Translator (không cần khóa), Gemini (cần khóa, được khuyến nghị — dịch manga tốt hơn), hoặc LM Studio (máy chủ cục bộ).

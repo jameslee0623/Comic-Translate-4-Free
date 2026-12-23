@@ -87,6 +87,8 @@ Firefox:
 
    ![在弹窗中授权站点](../docs/images/popup.png)
 
+   ![Allow one site from the popup](../docs/images/guide-allow-site.gif)
+
 2. 重新加载漫画页面 — 页面加载时会自动开始翻译。右上角的气泡会显示实时进度（Capturing → Detecting → OCR → …）。
 3. 完成 — 页面图片会在原地替换为翻译后的版本。
 
@@ -94,6 +96,18 @@ Firefox:
 - 右键点击任意图片 → 发送到 Comic Translate 4 Free，只翻译那张图片。
 
   ![右键发送图片](../docs/images/right-click.png)
+
+  ![Right-click a picture, choose Send to Comic Translate 4 Free](../docs/images/guide-right-click.gif)
+
+  ![Long-press on your phone, tap Translate this image](../docs/images/guide-long-press.gif)
+
+- Master switch — the switch next to the name in the popup turns everything on or off.
+
+  ![Master switch in the popup](../docs/images/guide-master-switch.gif)
+
+- Tall bubbles in Chinese, Japanese, or Korean — the vertical-text switch in Settings chooses vertical columns or horizontal lines.
+
+  ![Vertical or horizontal text in tall bubbles](../docs/images/guide-vertical-text.gif)
 
 - 如果某个网站阻止下载（HTTP 403），扩展会通过后台标签页自动重试。
 - 在设置中选择你的翻译引擎：Google Translator（无需密钥）、Gemini（需要密钥，推荐使用——漫画翻译效果更好）或 LM Studio（本地服务器）。

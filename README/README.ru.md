@@ -87,6 +87,8 @@ Firefox:
 
    ![Allow the site from the popup](../docs/images/popup.png)
 
+   ![Allow one site from the popup](../docs/images/guide-allow-site.gif)
+
 2. Перезагрузите страницу манги — перевод начнётся автоматически при загрузке страницы. Пилюля в правом верхнем углу показывает прогресс в реальном времени (Capturing → Detecting → OCR → …).
 3. Готово — картинки страницы заменяются на месте переведёнными версиями.
 
@@ -94,6 +96,18 @@ Firefox:
 - Щёлкните правой кнопкой мыши по любому изображению → Отправить в Comic Translate 4 Free, чтобы перевести только эту картинку.
 
   ![Right-click to send an image](../docs/images/right-click.png)
+
+  ![Right-click a picture, choose Send to Comic Translate 4 Free](../docs/images/guide-right-click.gif)
+
+  ![Long-press on your phone, tap Translate this image](../docs/images/guide-long-press.gif)
+
+- Master switch — the switch next to the name in the popup turns everything on or off.
+
+  ![Master switch in the popup](../docs/images/guide-master-switch.gif)
+
+- Tall bubbles in Chinese, Japanese, or Korean — the vertical-text switch in Settings chooses vertical columns or horizontal lines.
+
+  ![Vertical or horizontal text in tall bubbles](../docs/images/guide-vertical-text.gif)
 
 - Если сайт блокирует загрузки (HTTP 403), расширение автоматически повторяет попытку через фоновую вкладку.
 - Выберите движок перевода в настройках: Google Translator (без ключа), Gemini (требуется ключ, рекомендуется — лучший перевод манги) или LM Studio (локальный сервер).

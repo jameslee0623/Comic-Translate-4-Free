@@ -87,6 +87,8 @@ Firefox:
 
    ![السماح للموقع من النافذة المنبثقة](../docs/images/popup.png)
 
+   ![Allow one site from the popup](../docs/images/guide-allow-site.gif)
+
 2. أعد تحميل صفحة المانغا — تبدأ الترجمة تلقائيًا عند تحميل الصفحة. تظهر فقاعة في أعلى اليمين تقدمًا مباشرًا (Capturing → Detecting → OCR → …).
 3. تم — يتم استبدال صور الصفحة في مكانها بالنسخ المترجمة.
 
@@ -94,6 +96,18 @@ Firefox:
 - انقر بزر الماوس الأيمن على أي صورة ← إرسال إلى Comic Translate 4 Free لترجمة تلك الصورة فقط.
 
   ![النقر بزر الفأرة الأيمن لإرسال صورة](../docs/images/right-click.png)
+
+  ![Right-click a picture, choose Send to Comic Translate 4 Free](../docs/images/guide-right-click.gif)
+
+  ![Long-press on your phone, tap Translate this image](../docs/images/guide-long-press.gif)
+
+- Master switch — the switch next to the name in the popup turns everything on or off.
+
+  ![Master switch in the popup](../docs/images/guide-master-switch.gif)
+
+- Tall bubbles in Chinese, Japanese, or Korean — the vertical-text switch in Settings chooses vertical columns or horizontal lines.
+
+  ![Vertical or horizontal text in tall bubbles](../docs/images/guide-vertical-text.gif)
 
 - إذا حظر موقع ما التنزيلات (HTTP 403)، تعيد الإضافة المحاولة تلقائيًا عبر علامة تبويب في الخلفية.
 - اختر محرك الترجمة في الإعدادات: Google Translator (بدون مفتاح)، أو Gemini (يتطلب مفتاحًا، موصى به — ترجمة مانغا أفضل)، أو LM Studio (خادم محلي).

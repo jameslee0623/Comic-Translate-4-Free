@@ -87,6 +87,8 @@ Firefox:
 
    ![پاپ اپ سے سائٹ کو اجازت دیں](../docs/images/popup.png)
 
+   ![Allow one site from the popup](../docs/images/guide-allow-site.gif)
+
 2. مانگا صفحہ دوبارہ لوڈ کریں — صفحہ لوڈ ہوتے ہی یہ خودکار طور پر ترجمہ شروع کر دیتا ہے۔ اوپر دائیں جانب ایک پل لائیو پیش رفت دکھاتی ہے (Capturing → Detecting → OCR → …)۔
 3. ہو گیا — صفحے کی تصاویر وہیں ترجمہ شدہ ورژن سے بدل جاتی ہیں۔
 
@@ -94,6 +96,18 @@ Firefox:
 - کسی بھی تصویر پر رائٹ کلک کریں → صرف اس تصویر کا ترجمہ کرنے کے لیے Send to Comic Translate 4 Free۔
 
   ![تصویر بھیجنے کے لیے رائٹ کلک کریں](../docs/images/right-click.png)
+
+  ![Right-click a picture, choose Send to Comic Translate 4 Free](../docs/images/guide-right-click.gif)
+
+  ![Long-press on your phone, tap Translate this image](../docs/images/guide-long-press.gif)
+
+- Master switch — the switch next to the name in the popup turns everything on or off.
+
+  ![Master switch in the popup](../docs/images/guide-master-switch.gif)
+
+- Tall bubbles in Chinese, Japanese, or Korean — the vertical-text switch in Settings chooses vertical columns or horizontal lines.
+
+  ![Vertical or horizontal text in tall bubbles](../docs/images/guide-vertical-text.gif)
 
 - اگر کوئی سائٹ ڈاؤن لوڈ بلاک کرتی ہے (HTTP 403)، ایکسٹینشن بیک گراؤنڈ ٹیب کے ذریعے خودکار طور پر دوبارہ کوشش کرتا ہے۔
 - ترتیبات میں اپنا ترجمہ انجن منتخب کریں: Google Translator (کوئی کلید نہیں)، Gemini (کلید درکار، تجویز کردہ — بہتر مانگا ترجمہ)، یا LM Studio (مقامی سرور)۔

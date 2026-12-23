@@ -87,6 +87,8 @@ Firefox:
 
    ![পপআপ থেকে সাইটের অনুমতি দিন](../docs/images/popup.png)
 
+   ![Allow one site from the popup](../docs/images/guide-allow-site.gif)
+
 2. মাঙ্গা পৃষ্ঠাটি রিলোড করুন — পৃষ্ঠা লোড হলে এটি স্বয়ংক্রিয়ভাবে অনুবাদ শুরু করে। উপরের ডানদিকে একটি পিল লাইভ অগ্রগতি দেখায় (Capturing → Detecting → OCR → …)।
 3. সম্পন্ন — পৃষ্ঠার ছবিগুলি জায়গায় অনুবাদ করা সংস্করণগুলি দিয়ে প্রতিস্থাপিত হয়।
 
@@ -94,6 +96,18 @@ Firefox:
 - যেকোনো ছবিতে রাইট-ক্লিক করুন → শুধু সেই ছবিটি অনুবাদ করতে Send to Comic Translate 4 Free।
 
   ![ছবি পাঠাতে রাইট-ক্লিক করুন](../docs/images/right-click.png)
+
+  ![Right-click a picture, choose Send to Comic Translate 4 Free](../docs/images/guide-right-click.gif)
+
+  ![Long-press on your phone, tap Translate this image](../docs/images/guide-long-press.gif)
+
+- Master switch — the switch next to the name in the popup turns everything on or off.
+
+  ![Master switch in the popup](../docs/images/guide-master-switch.gif)
+
+- Tall bubbles in Chinese, Japanese, or Korean — the vertical-text switch in Settings chooses vertical columns or horizontal lines.
+
+  ![Vertical or horizontal text in tall bubbles](../docs/images/guide-vertical-text.gif)
 
 - কোনো সাইট ডাউনলোড ব্লক করলে (HTTP 403), এক্সটেনশনটি ব্যাকগ্রাউন্ড ট্যাবের মাধ্যমে স্বয়ংক্রিয়ভাবে আবার চেষ্টা করে।
 - সেটিংস-এ আপনার অনুবাদ ইঞ্জিন বেছে নিন: Google Translator (কী লাগে না), Gemini (কী আবশ্যক, প্রস্তাবিত — আরও ভালো মাঙ্গা অনুবাদ), অথবা LM Studio (স্থানীয় সার্ভার)।

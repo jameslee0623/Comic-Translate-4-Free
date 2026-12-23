@@ -51,11 +51,13 @@ build_one() {
     rsync -a --exclude 'node_modules' --exclude 'dist' --exclude '*.zip' \
       --exclude '.DS_Store' --exclude 'build.sh' --exclude 'manifest.firefox.json' --exclude '.git' \
       --exclude 'hidden-audit' --exclude 'package.json' --exclude 'package-lock.json' \
+      --exclude 'docs/images/guide-*.gif' \
       "$SRC/" "$outdir/"
   else
     rsync -a --exclude 'node_modules' --exclude 'dist' --exclude '*.zip' \
       --exclude '.DS_Store' --exclude 'build.sh' --exclude 'manifest.json' --exclude 'manifest.firefox.json' --exclude '.git' \
       --exclude 'hidden-audit' --exclude 'package.json' --exclude 'package-lock.json' \
+      --exclude 'docs/images/guide-*.gif' \
       "$SRC/" "$outdir/"
     cp "$SRC/manifest.firefox.json" "$outdir/manifest.json"
   fi

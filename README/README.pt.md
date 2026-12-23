@@ -87,6 +87,8 @@ Após instalar, os modelos são baixados automaticamente em segundo plano (~350 
 
    ![Permitindo o site pelo popup](../docs/images/popup.png)
 
+   ![Allow one site from the popup](../docs/images/guide-allow-site.gif)
+
 2. Recarregue a página do mangá — ela começa a traduzir automaticamente ao carregar. Uma pílula no canto superior direito mostra o progresso ao vivo (Capturing → Detecting → OCR → …).
 3. Pronto — as imagens da página são substituídas no lugar pelas versões traduzidas.
 
@@ -94,6 +96,18 @@ Dicas:
 - Clique com o botão direito em qualquer imagem → Enviar para Comic Translate 4 Free para traduzir só aquela imagem.
 
   ![Clique com o botão direito para enviar uma imagem](../docs/images/right-click.png)
+
+  ![Right-click a picture, choose Send to Comic Translate 4 Free](../docs/images/guide-right-click.gif)
+
+  ![Long-press on your phone, tap Translate this image](../docs/images/guide-long-press.gif)
+
+- Master switch — the switch next to the name in the popup turns everything on or off.
+
+  ![Master switch in the popup](../docs/images/guide-master-switch.gif)
+
+- Tall bubbles in Chinese, Japanese, or Korean — the vertical-text switch in Settings chooses vertical columns or horizontal lines.
+
+  ![Vertical or horizontal text in tall bubbles](../docs/images/guide-vertical-text.gif)
 
 - Se um site bloquear downloads (HTTP 403), a extensão tenta novamente automaticamente por meio de uma aba em segundo plano.
 - Escolha seu mecanismo de tradução em Configurações: Google Translator (sem chave), Gemini (chave necessária, recomendado — melhor tradução de mangá) ou LM Studio (servidor local).

@@ -87,6 +87,8 @@ Setelah menginstal, model diunduh secara otomatis di latar belakang (~350 MB: de
 
    ![Allow the site from the popup](../docs/images/popup.png)
 
+   ![Allow one site from the popup](../docs/images/guide-allow-site.gif)
+
 2. Muat ulang halaman manga — terjemahan dimulai secara otomatis saat halaman dimuat. Sebuah pil di kanan atas menunjukkan progres langsung (Capturing → Detecting → OCR → …).
 3. Selesai — gambar-gambar halaman diganti di tempatnya dengan versi terjemahan.
 
@@ -94,6 +96,18 @@ Kiat:
 - Klik kanan pada gambar apa pun → Kirim ke Comic Translate 4 Free untuk menerjemahkan hanya gambar itu.
 
   ![Right-click to send an image](../docs/images/right-click.png)
+
+  ![Right-click a picture, choose Send to Comic Translate 4 Free](../docs/images/guide-right-click.gif)
+
+  ![Long-press on your phone, tap Translate this image](../docs/images/guide-long-press.gif)
+
+- Master switch — the switch next to the name in the popup turns everything on or off.
+
+  ![Master switch in the popup](../docs/images/guide-master-switch.gif)
+
+- Tall bubbles in Chinese, Japanese, or Korean — the vertical-text switch in Settings chooses vertical columns or horizontal lines.
+
+  ![Vertical or horizontal text in tall bubbles](../docs/images/guide-vertical-text.gif)
 
 - Jika sebuah situs memblokir unduhan (HTTP 403), ekstensi akan otomatis mencoba lagi melalui tab latar belakang.
 - Pilih mesin terjemahan Anda di Pengaturan: Google Translator (tanpa kunci), Gemini (perlu kunci, direkomendasikan — terjemahan manga lebih baik), atau LM Studio (server lokal).

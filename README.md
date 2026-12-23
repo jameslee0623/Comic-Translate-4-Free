@@ -87,6 +87,8 @@ After installing, the models download automatically in the background (~350 MB: 
 
    ![Allow the site from the popup](docs/images/popup.png)
 
+   ![Allow one site from the popup](docs/images/guide-allow-site.gif)
+
 2. Reload the manga page — it starts translating automatically when the page loads. A pill in the top-right shows live progress (Capturing → Detecting → OCR → …).
 3. Done — the page's pictures are replaced in place with the translated versions.
 
@@ -94,6 +96,18 @@ Tips:
 - Right-click any image → Send to Comic Translate 4 Free to translate just that picture.
 
   ![Right-click to send an image](docs/images/right-click.png)
+
+  ![Right-click a picture, choose Send to Comic Translate 4 Free](docs/images/guide-right-click.gif)
+
+  ![Long-press on your phone, tap Translate this image](docs/images/guide-long-press.gif)
+
+- Master switch — the switch next to the name in the popup turns everything on or off.
+
+  ![Master switch in the popup](docs/images/guide-master-switch.gif)
+
+- Tall bubbles in Chinese, Japanese, or Korean — the vertical-text switch in Settings chooses vertical columns or horizontal lines.
+
+  ![Vertical or horizontal text in tall bubbles](docs/images/guide-vertical-text.gif)
 
 - If a site blocks downloads (HTTP 403), the extension automatically retries via a background tab.
 - Pick your translation engine in Settings: Google Translator (no key), Gemini (key required, recommended — better manga translation), or LM Studio (local server).

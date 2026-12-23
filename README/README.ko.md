@@ -87,6 +87,8 @@ Firefox:
 
    ![팝업에서 사이트 허용](../docs/images/popup.png)
 
+   ![Allow one site from the popup](../docs/images/guide-allow-site.gif)
+
 2. 만화 페이지를 새로고침하세요 — 페이지가 로드되면 자동으로 번역이 시작됩니다. 오른쪽 상단의 표시가 실시간 진행 상황을 보여줍니다(Capturing → Detecting → OCR → …).
 3. 완료 — 페이지의 이미지가 그 자리에서 번역된 버전으로 대체됩니다.
 
@@ -94,6 +96,18 @@ Firefox:
 - 모든 이미지를 마우스 오른쪽 버튼으로 클릭 → Comic Translate 4 Free로 보내기를 선택해 해당 이미지만 번역하세요.
 
   ![이미지 우클릭으로 전송](../docs/images/right-click.png)
+
+  ![Right-click a picture, choose Send to Comic Translate 4 Free](../docs/images/guide-right-click.gif)
+
+  ![Long-press on your phone, tap Translate this image](../docs/images/guide-long-press.gif)
+
+- Master switch — the switch next to the name in the popup turns everything on or off.
+
+  ![Master switch in the popup](../docs/images/guide-master-switch.gif)
+
+- Tall bubbles in Chinese, Japanese, or Korean — the vertical-text switch in Settings chooses vertical columns or horizontal lines.
+
+  ![Vertical or horizontal text in tall bubbles](../docs/images/guide-vertical-text.gif)
 
 - 사이트가 다운로드를 차단하면(HTTP 403), 확장 프로그램이 백그라운드 탭을 통해 자동으로 다시 시도합니다.
 - 설정에서 번역 엔진을 선택하세요: Google Translator(키 불필요), Gemini(키 필요, 권장 — 더 나은 만화 번역) 또는 LM Studio(로컬 서버).
