@@ -1,7 +1,7 @@
 // Regression: private/localhost block must not be bypassable by a
 // redirect hop or by an exotic host spelling (re-audit round 2 HIGH).
 // Run: node hidden-audit/private-redirect-test.mjs
-import { isPrivateHost, fetchWithRedirectGuard, privateHostDnrRegexFilters } from '../src/shared/site-access.js';
+import { isPrivateHost, fetchWithRedirectGuard, privateHostDnrRegexFilters, privateBlockResourceTypeLists } from '../src/shared/site-access.js';
 
 let fail = 0;
 const eq = (name, got, want) => {
@@ -13,7 +13,7 @@ const eq = (name, got, want) => {
 for (const h of [
   'localhost', 'foo.localhost', '127.0.0.1', '10.0.0.5', '172.16.0.1',
   '192.168.1.10', '169.254.1.1', '100.64.0.1', '0.0.0.0',
-  'printer.local', 'nas.home.arpa', 'box.internal',
+  'printer.local', 'nas.home.arpa', 'box.internal', 'my_host.local', 'foo_bar.localhost', 'a_b.internal',
   '::1', '[::1]', '::', 'fd::1', 'fc00::1', 'fd12:3456::1',
   'fe80::1', 'fe9a::1', 'febf::1',
   '::ffff:7f00:1', '[::ffff:7f00:1]', '::ffff:127.0.0.1',
@@ -117,6 +117,10 @@ async function run(name, routes, opts = {}) {
     'http://[::ffff:7f00:1]/', 'http://[2001:db8::1]/', 'http://[2001::1]/',
     'http://[2002:7f00:1::]/', 'http://[2002:a00:1::]/', 'http://[2002:c0a8:101::]/',
     'http://[ff02::1]/',
+    'ws://127.0.0.1:1234/socket', 'wss://192.168.1.1/socket',
+    'ws://printer.local/socket', 'http://my_host.local/x',
+    'http://foo_bar.localhost/x', 'https://a_b.internal/x',
+    'http://my_host.home.arpa/x', 'ws://[::1]/socket',
   ]) eq('dnr private ' + u, re.test(u), true);
   for (const u of [
     'https://example.com/x', 'https://cdn.example.co.uk/a.jpg', 'http://8.8.8.8/',
@@ -125,7 +129,25 @@ async function run(name, routes, opts = {}) {
     'http://notlocalhost.com/', 'http://local.example.com/',
     'http://[2606:4700::6810:85e5]/', 'http://[2002:808:808::]/',
     'http://[2002:ac20:1::]/', 'https://example.com@cdn.example.net/x',
+    'ws://example.com/socket', 'wss://cdn.example.net/socket',
+    'http://my_host.example.com/x', 'http://foo_bar.internal.example.com/x',
   ]) eq('dnr public ' + u, re.test(u), false);
+}
+
+// resourceTypes candidate lists: complete per browser, core last.
+{
+  const lists = privateBlockResourceTypeLists();
+  const has = (list, t) => list.includes(t);
+  eq('rt lists count', lists.length, 4);
+  eq('rt union beacon+imageset+webtransport',
+    ['beacon','imageset','webtransport','webbundle','xslt','web_manifest','speculative','json','xml_dtd','object_subrequest']
+      .every(t => has(lists[0], t)), true);
+  eq('rt chrome webtransport+webbundle, no beacon',
+    has(lists[1], 'webtransport') && has(lists[1], 'webbundle') && !has(lists[1], 'beacon'), true);
+  eq('rt firefox beacon+imageset, no webtransport',
+    has(lists[2], 'beacon') && has(lists[2], 'imageset') && !has(lists[2], 'webtransport'), true);
+  eq('rt every list main_frame+websocket+image',
+    lists.every(l => ['main_frame','websocket','image','other'].every(t => has(l, t))), true);
 }
 
 console.log(fail ? `\n${fail} FAIL` : '\nALL PASS');

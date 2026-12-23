@@ -107,19 +107,25 @@ try {
 
   // Guarded-tab replica using the shipped regex + DNR session rules,
   // exactly as openGuardedTab installs them (blank tab, rules, navigate).
-  const { privateHostDnrRegexFilters } = await import('../src/shared/site-access.js');
+  const { privateHostDnrRegexFilters, privateBlockResourceTypeLists } = await import('../src/shared/site-access.js');
+  const rtLists = JSON.stringify(privateBlockResourceTypeLists());
   const guarded = `
     (async () => {
       const filters = ${JSON.stringify(privateHostDnrRegexFilters())};
+      const RT_LISTS = ${rtLists};
       async function guardedLoad(url, pagePrivate = false) {
         const tab = await chrome.tabs.create({url: 'about:blank', active: false});
         const base = 200000000 + Math.floor(Math.random() * 1000000);
-        const addRules = filters.map((regexFilter, i) => ({
-          id: base + i, priority: 1, action: {type: 'block'},
-          condition: {regexFilter, isUrlFilterCaseSensitive: false, tabIds: [tab.id],
-            resourceTypes: ['main_frame','sub_frame','stylesheet','script','image','font','object','xmlhttprequest','ping','csp_report','media','websocket','other']},
-        }));
-        if (!pagePrivate) await chrome.declarativeNetRequest.updateSessionRules({addRules});
+        let addRules = null;
+        for (const resourceTypes of RT_LISTS) {
+          const rules = filters.map((regexFilter, i) => ({
+            id: base + i, priority: 1, action: {type: 'block'},
+            condition: {regexFilter, isUrlFilterCaseSensitive: false, tabIds: [tab.id], resourceTypes},
+          }));
+          if (pagePrivate) { addRules = rules; break; }
+          try { await chrome.declarativeNetRequest.updateSessionRules({addRules: rules}); addRules = rules; break; } catch {}
+        }
+        if (!addRules) throw new Error('rule install failed');
         let sawLoading = false;
         const finalP = new Promise(resolve => {
           const to = setTimeout(async () => {
@@ -169,15 +175,20 @@ try {
     (async () => {
       const filters = ${JSON.stringify(privateHostDnrRegexFilters())};
       const base = 210000000 + Math.floor(Math.random() * 1000000);
-      const addRules = filters.map((regexFilter, i) => ({
-        id: base + i, priority: 1, action: {type: 'block'},
-        condition: {regexFilter, isUrlFilterCaseSensitive: false, tabIds: [-1],
-          resourceTypes: ['main_frame','sub_frame','stylesheet','script','image','font','object','xmlhttprequest','ping','csp_report','media','websocket','other']},
-      }));
+      let addRules = null;
+      for (const resourceTypes of ${rtLists}) {
+        const rules = filters.map((regexFilter, i) => ({
+          id: base + i, priority: 1, action: {type: 'block'},
+          condition: {regexFilter, isUrlFilterCaseSensitive: false, tabIds: [-1], resourceTypes},
+        }));
+        try { await chrome.declarativeNetRequest.updateSessionRules({addRules: rules}); addRules = rules; break; } catch {}
+      }
+      if (!addRules) throw new Error('rule install failed');
       const hit = async (path) => {
         try { const r = await fetch('http://localhost:${PORT}' + path); return 'status ' + r.status; }
         catch (e) { return 'ERR ' + e.message; }
       };
+      await chrome.declarativeNetRequest.updateSessionRules({removeRuleIds: addRules.map(r => r.id)});
       const control = await hit('/redir-private');
       await chrome.declarativeNetRequest.updateSessionRules({addRules});
       const blocked = await hit('/redir-private');

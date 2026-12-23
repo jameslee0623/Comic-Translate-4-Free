@@ -2075,7 +2075,6 @@
   // - The truncated-body retry gets the same status/content-type/
   //   size checks as the first response (it used to skip the
   //   content-type check).
-  let screenshotState = null;
   // Private/localhost host test (content-script twin of the worker's
   // isPrivateHost, named + IPv4 ranges; exotic IPv6 is refused by the
   // worker tiers before this tier is reached with such a URL).
@@ -2100,14 +2099,28 @@
   // redirects there cannot be used to hit a local service. Firefox
   // has no PNA: following would send the private GET, so there the
   // fetch is manual and an opaque redirect fails closed (the worker
-  // tiers / screenshot fallback take over).
+  // tiers take over).
   function pageFetchRedirectMode() {
     if (isPrivateHostName(location.hostname)) return 'follow';
     const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
     return /Firefox\//.test(ua) ? 'manual' : 'follow';
   }
 
-  async function pageFetchImageDataUrl(srcUrl) {
+  // The run/job's immutable source page must still be this page's
+  // origin: a tab that navigated (e.g. to a private page) mid-run
+  // must not lend its new location's private status to a fetch for
+  // the public page the run started on. Mismatch = refuse, tiers
+  // fail soft. No source given = old caller, location stands.
+  function assertSourceOrigin(sourceUrl) {
+    if (!sourceUrl) return;
+    let origin = '';
+    try { origin = new URL(sourceUrl).origin; } catch { return; }
+    if (origin && origin !== location.origin) {
+      throw new Error('page changed since the run started — refusing page-context fetch (HTTP 403)');
+    }
+  }
+  async function pageFetchImageDataUrl(srcUrl, sourceUrl) {
+    assertSourceOrigin(sourceUrl);
     // A private/localhost picture from a public page is never fetched
     // here either (worker twin); the page's own <img> load is the
     // page's business, an extension-caused fetch is not.
@@ -3805,7 +3818,7 @@
         try {
           // Bounded download (size cap, deadline, checked retry):
           // see pageFetchImageDataUrl.
-          const dataUrl = await pageFetchImageDataUrl(msg.srcUrl);
+          const dataUrl = await pageFetchImageDataUrl(msg.srcUrl, msg.pageUrl);
           sendResponse({ ok: true, dataUrl });
         } catch (e) {
           // A fetch TypeError with no status is the expected CORS
@@ -3832,6 +3845,7 @@
       // PNA blocks a private hop; Firefox manual fails closed).
       (async () => {
         try {
+          assertSourceOrigin(msg.sourceUrl);
           const u = new URL(msg.url, location.href);
           if (u.origin !== location.origin) throw new Error('next page is cross-origin (HTTP 403)');
           const ctrl = new AbortController();
@@ -3852,53 +3866,6 @@
         }
       })();
       return true;
-    }
-    if (msg.type === 'ct/screenshot-prepare' || msg.type === 'ct/screenshot-scroll' || msg.type === 'ct/screenshot-restore') {
-      // Screenshot fallback (no network request): the worker crops
-      // captureVisibleTab shots of the picture element already on
-      // screen. Prepare finds the element, hides our own overlays,
-      // and reports its document rect; scroll moves one segment at a
-      // time; restore puts scroll + overlays back.
-      try {
-        if (msg.type === 'ct/screenshot-restore') {
-          if (screenshotState) {
-            for (const [el, vis] of screenshotState.hidden) { try { el.style.visibility = vis; } catch {} }
-            try { window.scrollTo(screenshotState.scrollX, screenshotState.scrollY); } catch {}
-            screenshotState = null;
-          }
-          sendResponse({ ok: true });
-          return false;
-        }
-        if (msg.type === 'ct/screenshot-scroll') {
-          window.scrollTo(msg.x || 0, msg.y || 0);
-          sendResponse({ ok: true, scrollX: window.scrollX, scrollY: window.scrollY });
-          return false;
-        }
-        const im = pickVisibleCopy(allImages().filter(x => {
-          if (!x.isConnected || !x.complete || !x.naturalWidth) return false;
-          const cur = x.currentSrc || x.src || '';
-          return realSrc(x) === msg.srcUrl || cur === msg.srcUrl;
-        }));
-        if (!im) { sendResponse({ ok: false, error: 'picture element not on screen' }); return false; }
-        if (im.dataset.ctOriginal) { sendResponse({ ok: false, error: 'picture already shows the translated render' }); return false; }
-        const hidden = [];
-        document.querySelectorAll('#ct-pill, #ct-overlay, #ct-lp-icon, #ct-support-modal').forEach(el => {
-          hidden.push([el, el.style.visibility]);
-          el.style.visibility = 'hidden';
-        });
-        screenshotState = { hidden, scrollX: window.scrollX, scrollY: window.scrollY };
-        const r = im.getBoundingClientRect();
-        sendResponse({ ok: true,
-          docX: r.left + window.scrollX, docY: r.top + window.scrollY,
-          w: r.width, h: r.height,
-          viewportW: window.innerWidth, viewportH: window.innerHeight,
-          dpr: window.devicePixelRatio || 1,
-          maxScrollX: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
-          maxScrollY: Math.max(0, document.documentElement.scrollHeight - window.innerHeight) });
-      } catch (e) {
-        sendResponse({ ok: false, error: String((e && e.message) || e).slice(0, 160) });
-      }
-      return false;
     }
     if (msg.type === 'ct/pill-notice') {
       // Custom pill message from the SW (e.g. 403-fallback status). Sticky

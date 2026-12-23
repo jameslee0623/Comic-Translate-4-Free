@@ -9,7 +9,7 @@
 // - It does NOT block router.local (no host pattern can name private
 //   IP ranges), which is why openGuardedTab only opens the guarded
 //   tab when <all_urls> is granted; without it, no tab is opened for
-//   an unverified redirect (screenshot/content-fetch fallbacks).
+//   an unverified redirect (clean fail-soft / content-fetch fallback).
 // Run: ./build.sh chrome && node hidden-audit/no-warning-ssrf-test.mjs
 import { spawn } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -92,16 +92,26 @@ try {
   eq('private IP range is not a valid match pattern',
     await evaluate(`chrome.permissions.contains({origins:['http://192.168.*/*']}).then(()=>'valid').catch(e=>'invalid')`),
     'invalid');
-  const { privateHostDnrRegexFilters } = await import('../src/shared/site-access.js');
+  const { privateHostDnrRegexFilters, privateBlockResourceTypeLists } = await import('../src/shared/site-access.js');
   const filters = JSON.stringify(privateHostDnrRegexFilters());
+  const rtLists = JSON.stringify(privateBlockResourceTypeLists());
   const guardedFetch = path => evaluate(`(async () => {
     const filters = ${filters};
     const base = 230000000 + Math.floor(Math.random() * 1000000);
-    const addRules = filters.map((regexFilter, i) => ({ id: base + i, priority: 1,
-      action: { type: 'block' },
-      condition: { regexFilter, isUrlFilterCaseSensitive: false, tabIds: [-1],
-        resourceTypes: ['main_frame','sub_frame','stylesheet','script','image','font','object','xmlhttprequest','ping','csp_report','media','websocket','other'] } }));
-    await chrome.declarativeNetRequest.updateSessionRules({ addRules });
+    // Install like the worker: most-complete resourceTypes list
+    // first, fall through on unknown-enum rejection.
+    let addRules = null, installedTypes = null;
+    for (const resourceTypes of ${rtLists}) {
+      const rules = filters.map((regexFilter, i) => ({ id: base + i, priority: 1,
+        action: { type: 'block' },
+        condition: { regexFilter, isUrlFilterCaseSensitive: false, tabIds: [-1], resourceTypes } }));
+      try {
+        await chrome.declarativeNetRequest.updateSessionRules({ addRules: rules });
+        addRules = rules; installedTypes = resourceTypes; break;
+      } catch (e) { globalThis.__ctRuleErr = String((e && e.message) || e); }
+    }
+    if (!addRules) return 'RULE-INSTALL-FAILED: ' + (globalThis.__ctRuleErr || '');
+    globalThis.__ctInstalledTypes = installedTypes;
     let r;
     try { const res = await fetch('http://cdn.example.com:${PORT}${path}'); r = 'status ' + res.status; }
     catch (e) { r = 'ERR'; }
@@ -117,6 +127,15 @@ try {
   hits = {};
   console.log('router.local redirect (documented gap, tab gate covers it):',
     await guardedFetch('/redir-router'), JSON.stringify(hits));
+  eq('rule install succeeded with a complete list', await evaluate(`Array.isArray(globalThis.__ctInstalledTypes) && globalThis.__ctInstalledTypes.includes('websocket')`), true);
+  console.log('installed resourceTypes:', await evaluate(`JSON.stringify(globalThis.__ctInstalledTypes)`));
+  // Private websocket: regex + resourceTypes cover ws/wss (unit
+  // test), but DNR-with-host-access only acts with host access to
+  // the ws URL — manifest grants are http:// loopback, and the
+  // guarded tab only opens under <all_urls>, which a fresh headless
+  // profile cannot grant. Live ws block is therefore unverified
+  // here; do not claim it.
+  console.log('note: private ws/wss covered by regex+resourceTypes unit test; live block needs <all_urls> grant, unverified headless');
   ws.close();
 } finally {
   chrome.kill();

@@ -516,7 +516,7 @@ export async function fetchWithRedirectGuard(url, init, opts = {}) {
 
 
 /**
- * RE2 regexFilters matching an http(s) URL whose HOST is private —
+ * RE2 regexFilters matching a URL (any scheme: http/https/ws/wss/…) whose HOST is private —
  * the declarativeNetRequest twin of isPrivateHost, for the
  * background-tab reads. A tab follows redirects itself, and closing
  * it when the private URL appears is too late: the GET already went
@@ -539,8 +539,10 @@ export async function fetchWithRedirectGuard(url, init, opts = {}) {
 export function privateHostDnrRegexFilters() {
   const end = '(?::[0-9]+)?(?:[/?#]|$)';
   const auth = '(?:[^/@]*@)?';
-  const named = '(?:(?:[a-z0-9-]+\\.)*(?:localhost|local|internal)' +
-    '|(?:[a-z0-9-]+\\.)+home\\.arpa)\\.?';
+  // Named split in two: one combined named regex + ws scheme
+  // compiled past Chrome's 2KB DNR regex limit (verified headless).
+  const named = '(?:[a-z0-9_-]+\\.)*(?:localhost|local|internal)\\.?';
+  const homeArpa = '(?:[a-z0-9_-]+\\.)+home\\.arpa\\.?';
   const v4 = '(?:(?:0|10|127)\\.[0-9]+\\.[0-9]+\\.[0-9]+' +
     '|172\\.(?:1[6-9]|2[0-9]|3[01])\\.[0-9]+\\.[0-9]+' +
     '|192\\.168\\.[0-9]+\\.[0-9]+' +
@@ -553,8 +555,35 @@ export function privateHostDnrRegexFilters() {
   // One rule per family: a single combined regex compiles past
   // Chrome's 2KB DNR regex memory limit and is silently skipped
   // (updateSessionRules rejects) — verified headless.
-  return [named, v4, v6a, v6b, v6c].map(host =>
-    '^https?://' + auth + '(?:' + host + ')' + end);
+  return [named, homeArpa, v4, v6a, v6b, v6c].map(host =>
+    '^[^:]+://' + auth + '(?:' + host + ')' + end);
+}
+
+/**
+ * DNR resourceTypes candidate lists, most complete first. Chrome and
+ * Firefox enums differ (Chrome: webtransport/webbundle, no beacon/
+ * imageset; Firefox: beacon/imageset/xslt/web_manifest/speculative/
+ * json/xml_dtd/object_subrequest, no webtransport), and older
+ * versions reject newer values — one unknown value rejects the whole
+ * atomic rule install. The caller tries each list until one installs:
+ * union (future browser accepting all), then each browser's complete
+ * current list, then the long-standing common core. Whichever installs
+ * is complete for that browser; a rejected attempt installs nothing.
+ */
+export function privateBlockResourceTypeLists() {
+  const chrome = ['main_frame', 'sub_frame', 'stylesheet', 'script',
+    'image', 'font', 'object', 'xmlhttprequest', 'ping', 'csp_report',
+    'media', 'websocket', 'webtransport', 'webbundle', 'other'];
+  const firefox = ['main_frame', 'sub_frame', 'stylesheet', 'script',
+    'image', 'object', 'object_subrequest', 'xmlhttprequest', 'xslt',
+    'ping', 'beacon', 'xml_dtd', 'font', 'media', 'websocket',
+    'csp_report', 'imageset', 'web_manifest', 'speculative', 'json',
+    'other'];
+  const core = ['main_frame', 'sub_frame', 'stylesheet', 'script',
+    'image', 'font', 'object', 'xmlhttprequest', 'ping', 'csp_report',
+    'media', 'websocket', 'other'];
+  const union = [...new Set([...chrome, ...firefox])];
+  return [union, chrome, firefox, core];
 }
 
 /**
