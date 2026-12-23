@@ -234,7 +234,24 @@ $('resumeDownloadBtn').onclick = async () => {
     renderModels();
   }
   refreshModels().catch(() => {});
+  startModelPoll(); // poll was stopped while stopped/error — resume needs the backstop again
 };
+
+// Poll while downloading (popup ticks the same way): a missed broadcast
+// must not leave the bar stuck below the truth. Stops when ready, when
+// the user stopped the download, or on a download error — nothing is
+// moving then, so a 3s wake-up forever helps nobody (audit D5).
+let modelPoll = null;
+function startModelPoll() {
+  if (modelPoll) return;
+  modelPoll = setInterval(() => {
+    const failed = [...fileProgress.values()].some(f => f.error);
+    if (modelsReady || downloadStopped || failed) {
+      clearInterval(modelPoll); modelPoll = null; return;
+    }
+    refreshModels().catch(() => {});
+  }, 3000);
+}
 
 // ---- 🗣️ Languages: the whole Settings section, same keys/lists ----
 // fillLangs + vertical-text tri-state mirror options.js exactly: the
@@ -332,7 +349,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local' || !changes.settings) return;
   getSettings().then(s => {
     if (document.activeElement !== $('masterSwitch')) applyMaster(s.extensionEnabled !== false);
-    if (s.allowAllSites) applyAllowAll(true);
+    applyAllowAll(!!s.allowAllSites); // both ways: revoking elsewhere re-enables the button here
     // Languages changed in popup/Settings show here (fillLangs itself
     // never stomps a dropdown the user is interacting with).
     if (document.activeElement !== $('sourceLang') &&
@@ -366,12 +383,7 @@ async function init() {
   if (!allowAll) $('allowAllBtn').disabled = false;
   renderModels();
   refreshModels().catch(() => {});
-  // Poll while downloading (popup ticks the same way): a missed
-  // broadcast must not leave the bar stuck below the truth.
-  const tick = setInterval(() => {
-    if (modelsReady) { clearInterval(tick); return; }
-    refreshModels().catch(() => {});
-  }, 3000);
+  startModelPoll();
 }
 init().catch(e => {
   $('error').textContent = 'Could not load: ' + String((e && e.message) || e).slice(0, 100);
