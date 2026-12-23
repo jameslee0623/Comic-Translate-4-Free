@@ -116,11 +116,10 @@ Firefox:
 
 Gemini даёт лучший перевод манги. Чтобы использовать его в качестве движка перевода:
 
-1. Откройте [Google AI Studio](https://aistudio.google.com/apikey) и нажмите «Create API key»
-2. Выберите или создайте проект Google Cloud, если потребуется
-3. Скопируйте ключ
-4. Вставьте его в поле Ключ API Gemini в настройках расширения и нажмите «Проверить соединение с Gemini»
-5. Выберите Gemini в качестве движка перевода в настройках
+1. Откройте страницу API-ключей [Google AI Studio](https://aistudio.google.com/apikey). Для новых пользователей Google создаёт ключ по умолчанию.
+2. Нажмите значок копирования в строке «Default Gemini API Key».
+3. Вставьте его в поле Ключ API Gemini в настройках расширения и нажмите «Проверить соединение с Gemini»
+4. Выберите Gemini в качестве движка перевода в настройках
 
 ![Copy the key in Google AI Studio](../docs/images/guide-gemini-copy-key.gif)
 

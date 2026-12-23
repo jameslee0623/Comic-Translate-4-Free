@@ -116,11 +116,10 @@ Firefox:
 
 Gemini は最高のマンガ翻訳を提供します。翻訳エンジンとして使うには：
 
-1. [Google AI Studio](https://aistudio.google.com/apikey) を開き、「APIキーを作成」をクリックする
-2. 求められた場合は Google Cloud プロジェクトを選択または作成する
-3. キーをコピーする
-4. 拡張機能の設定にある「Gemini APIキー」欄に貼り付け、「Gemini接続を確認」をクリックする
-5. 設定で Gemini を翻訳エンジンとして選択する
+1. [Google AI Studio](https://aistudio.google.com/apikey) の API キーページを開きます。新規ユーザーには、Google がデフォルトキーを作成します。
+2. 「Default Gemini API Key」の行のコピーアイコンをクリックします。
+3. 拡張機能の設定にある「Gemini APIキー」欄に貼り付け、「Gemini接続を確認」をクリックする
+4. 設定で Gemini を翻訳エンジンとして選択する
 
 ![Copy the key in Google AI Studio](../docs/images/guide-gemini-copy-key.gif)
 

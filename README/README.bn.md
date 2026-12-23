@@ -116,11 +116,10 @@ Firefox:
 
 Gemini সেরা মাঙ্গা অনুবাদ দেয়। এটিকে অনুবাদ ইঞ্জিন হিসাবে ব্যবহার করতে:
 
-1. [Google AI Studio](https://aistudio.google.com/apikey) খুলুন এবং "Create API key"-এ ক্লিক করুন
-2. জিজ্ঞাসা করা হলে একটি Google Cloud প্রকল্প বেছে নিন বা তৈরি করুন
-3. কীটি কপি করুন
-4. এক্সটেনশনের সেটিংস-এ Gemini API কী ক্ষেত্রে এটি পেস্ট করুন, তারপর "Gemini সংযোগ পরীক্ষা করুন"-এ ক্লিক করুন
-5. সেটিংস-এ অনুবাদ ইঞ্জিন হিসাবে Gemini বেছে নিন
+1. [Google AI Studio](https://aistudio.google.com/apikey) API কী পৃষ্ঠা খুলুন। নতুন ব্যবহারকারীদের জন্য Google একটি ডিফল্ট কী তৈরি করে দেয়।
+2. “Default Gemini API Key” সারিতে কপি আইকনে ক্লিক করুন।
+3. এক্সটেনশনের সেটিংস-এ Gemini API কী ক্ষেত্রে এটি পেস্ট করুন, তারপর "Gemini সংযোগ পরীক্ষা করুন"-এ ক্লিক করুন
+4. সেটিংস-এ অনুবাদ ইঞ্জিন হিসাবে Gemini বেছে নিন
 
 ![Copy the key in Google AI Studio](../docs/images/guide-gemini-copy-key.gif)
 

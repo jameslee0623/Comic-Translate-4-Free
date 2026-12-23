@@ -116,11 +116,10 @@ Firefox:
 
 Gemini는 최고의 만화 번역을 제공합니다. 번역 엔진으로 사용하려면:
 
-1. [Google AI Studio](https://aistudio.google.com/apikey)를 열고 "Create API key"를 클릭하세요
-2. 요청 시 Google Cloud 프로젝트를 선택하거나 생성하세요
-3. 키를 복사하세요
-4. 확장 프로그램 설정의 Gemini API 키 필드에 붙여넣은 다음 "Gemini 연결 확인"을 클릭하세요
-5. 설정에서 번역 엔진으로 Gemini를 선택하세요
+1. [Google AI Studio](https://aistudio.google.com/apikey) API 키 페이지를 여세요. 신규 사용자는 Google이 기본 키를 만들어 줍니다.
+2. “Default Gemini API Key” 행의 복사 아이콘을 클릭하세요.
+3. 확장 프로그램 설정의 Gemini API 키 필드에 붙여넣은 다음 "Gemini 연결 확인"을 클릭하세요
+4. 설정에서 번역 엔진으로 Gemini를 선택하세요
 
 ![Copy the key in Google AI Studio](../docs/images/guide-gemini-copy-key.gif)
 

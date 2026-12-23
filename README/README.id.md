@@ -116,11 +116,10 @@ Kiat:
 
 Gemini memberikan terjemahan manga terbaik. Untuk menggunakannya sebagai mesin terjemahan:
 
-1. Buka [Google AI Studio](https://aistudio.google.com/apikey) dan klik "Create API key"
-2. Pilih atau buat proyek Google Cloud jika diminta
-3. Salin kunci
-4. Tempelkan ke kolom 'Kunci API Gemini' di Pengaturan ekstensi, lalu klik 'Periksa koneksi Gemini'
-5. Pilih Gemini sebagai mesin terjemahan di Pengaturan
+1. Buka halaman kunci API [Google AI Studio](https://aistudio.google.com/apikey). Untuk pengguna baru, Google membuatkan kunci default untuk Anda.
+2. Klik ikon salin pada baris “Default Gemini API Key”.
+3. Tempelkan ke kolom 'Kunci API Gemini' di Pengaturan ekstensi, lalu klik 'Periksa koneksi Gemini'
+4. Pilih Gemini sebagai mesin terjemahan di Pengaturan
 
 ![Copy the key in Google AI Studio](../docs/images/guide-gemini-copy-key.gif)
 

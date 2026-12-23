@@ -116,11 +116,10 @@ Dicas:
 
 O Gemini oferece as melhores traduções de mangá. Para usá-lo como mecanismo de tradução:
 
-1. Abra o [Google AI Studio](https://aistudio.google.com/apikey) e clique em "Create API key"
-2. Escolha ou crie um projeto do Google Cloud, se solicitado
-3. Copie a chave
-4. Cole-a no campo Chave de API do Gemini nas Configurações da extensão e clique em "Testar conexão do Gemini"
-5. Escolha Gemini como mecanismo de tradução em Configurações
+1. Abra a página de chaves de API do [Google AI Studio](https://aistudio.google.com/apikey). Para novos usuários, o Google cria uma chave padrão para você.
+2. Clique no ícone de copiar na linha “Default Gemini API Key”.
+3. Cole-a no campo Chave de API do Gemini nas Configurações da extensão e clique em "Testar conexão do Gemini"
+4. Escolha Gemini como mecanismo de tradução em Configurações
 
 ![Copy the key in Google AI Studio](../docs/images/guide-gemini-copy-key.gif)
 

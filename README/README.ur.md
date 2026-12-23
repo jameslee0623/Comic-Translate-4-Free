@@ -116,11 +116,10 @@ Firefox:
 
 Gemini بہترین مانگا تراجم فراہم کرتا ہے۔ اسے ترجمہ انجن کے طور پر استعمال کرنے کے لیے:
 
-1. [Google AI Studio](https://aistudio.google.com/apikey) کھولیں اور "Create API key" پر کلک کریں
-2. اگر پوچھا جائے تو Google Cloud پروجیکٹ منتخب کریں یا بنائیں
-3. کی کاپی کریں
-4. اسے ایکسٹینشن کی ترتیبات میں Gemini API کی فیلڈ میں پیسٹ کریں، پھر "Gemini کنکشن چیک کریں" پر کلک کریں
-5. ترتیبات میں Gemini کو ترجمہ انجن کے طور پر منتخب کریں۔
+1. [Google AI Studio](https://aistudio.google.com/apikey) API کلیدوں کا صفحہ کھولیں۔ نئے صارفین کے لیے Google ایک ڈیفالٹ کلید بناتا ہے۔
+2. “Default Gemini API Key” قطار میں کاپی آئیکن پر کلک کریں۔
+3. اسے ایکسٹینشن کی ترتیبات میں Gemini API کی فیلڈ میں پیسٹ کریں، پھر "Gemini کنکشن چیک کریں" پر کلک کریں
+4. ترتیبات میں Gemini کو ترجمہ انجن کے طور پر منتخب کریں۔
 
 ![Copy the key in Google AI Studio](../docs/images/guide-gemini-copy-key.gif)
 

@@ -116,11 +116,10 @@ Mẹo:
 
 Gemini cung cấp những bản dịch manga tốt nhất. Để sử dụng nó làm công cụ dịch:
 
-1. Mở [Google AI Studio](https://aistudio.google.com/apikey) và nhấp vào "Create API key"
-2. Chọn hoặc tạo dự án Google Cloud nếu được yêu cầu
-3. Sao chép khóa
-4. Dán nó vào trường Khóa API Gemini trong Cài đặt của tiện ích mở rộng, sau đó nhấp vào "Kiểm tra kết nối Gemini"
-5. Chọn Gemini làm công cụ dịch trong Cài đặt.
+1. Mở trang khóa API của [Google AI Studio](https://aistudio.google.com/apikey). Với người dùng mới, Google tạo sẵn một khóa mặc định cho bạn.
+2. Nhấp vào biểu tượng sao chép ở hàng “Default Gemini API Key”.
+3. Dán nó vào trường Khóa API Gemini trong Cài đặt của tiện ích mở rộng, sau đó nhấp vào "Kiểm tra kết nối Gemini"
+4. Chọn Gemini làm công cụ dịch trong Cài đặt.
 
 ![Copy the key in Google AI Studio](../docs/images/guide-gemini-copy-key.gif)
 
