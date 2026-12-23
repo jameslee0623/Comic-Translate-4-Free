@@ -22,7 +22,7 @@ import {
   pageCacheGet, pageCachePut,
   pageCacheStats, clearPageCache,
 } from '../shared/page-cache.js';
-import { baseDomain, displayHost, fetchWithRedirectGuard, hostOf, isPrivateHost, privateHostBlockedError, isSiteAllowed, isPublicSuffix, imageHostOrigins, originAccessPatterns, recordGrantOwners } from '../shared/site-access.js';
+import { baseDomain, displayHost, fetchWithRedirectGuard, hostOf, isPrivateHost, privateHostBlockedError, privateHostDnrRegexFilters, isSiteAllowed, isPublicSuffix, imageHostOrigins, originAccessPatterns, recordGrantOwners } from '../shared/site-access.js';
 import { urlShape, applyPattern, patternNumber, observeRules, observeLinkRules, observePicLinkRules, activeRuleFor, activeLinkTexts, activePicLinkRule, noteLearnResult } from '../shared/next-page-learn.js';
 
 // Skip-inpaint is a Debug setting now (settings.bypassInpaint), not a
@@ -1449,6 +1449,151 @@ async function imageHttpError(res) {
 // with NO Referer, and some hosts/WAFs 403 anything else; hosts with
 // hotlink protection 403 requests with NO Referer. Trying both covers both
 // kinds; only a 403 falls through to the next attempt.
+
+// --- Private-host guard for background tabs (re-audit round 3) ---
+// A background tab follows redirects itself; closing it when a
+// private URL appears is too late, the GET already went out (and an
+// intermediate private hop may never show as the tab URL at all).
+// So the tab is created blank, declarativeNetRequest session rules
+// scoped to that one tab block every private-host request before it
+// is sent, and only then is the tab navigated. Rules are removed
+// when the tab closes. Fail closed: no DNR API (or the rule install
+// fails) means no tab read from a public page — an unguarded tab is
+// exactly the hole this closes. A page itself on a private host
+// needs no rules (its own network is its business, same rule as
+// fetchWithRedirectGuard's allowPrivate).
+let privateBlockRuleSeq = 0;
+async function installPrivateBlockRules(tabId) {
+  const dnr = chrome.declarativeNetRequest;
+  if (!dnr || typeof dnr.updateSessionRules !== 'function') {
+    throw Object.assign(
+      new Error('background tab read refused: declarativeNetRequest unavailable, cannot guard redirects'),
+      { status: 403, redirectUnverifiable: true });
+  }
+  // Unique ids per install: concurrent guarded tabs must not share
+  // (removing one tab's rules must not unguard another). Session
+  // rules die with the browser, so a leaked id only wastes a slot.
+  const base = 100000000 + ((Date.now() % 1000000) * 100) + (privateBlockRuleSeq++ % 100);
+  const filters = privateHostDnrRegexFilters();
+  const addRules = filters.map((regexFilter, i) => ({
+    id: base + i,
+    priority: 1,
+    action: { type: 'block' },
+    condition: {
+      regexFilter,
+      isUrlFilterCaseSensitive: false,
+      tabIds: [tabId],
+      // main_frame included explicitly: omitting resourceTypes
+      // would leave the navigation itself unguarded in some
+      // browsers. Every type the tab could request is listed.
+      resourceTypes: ['main_frame', 'sub_frame', 'stylesheet', 'script',
+        'image', 'font', 'object', 'xmlhttprequest', 'ping',
+        'csp_report', 'media', 'websocket', 'other'],
+    },
+  }));
+  await dnr.updateSessionRules({ addRules });
+  return addRules.map(r => r.id);
+}
+async function removePrivateBlockRules(ruleIds) {
+  if (!ruleIds || !ruleIds.length) return;
+  try {
+    await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: ruleIds });
+  } catch { /* session rules clear on browser exit; a failed remove leaks only slots */ }
+}
+// Open url in a background tab with the private-host block installed
+// BEFORE navigation. Returns {tabId, ruleIds}; caller closes the tab
+// and removes the rules in its finally. Incognito is verified on the
+// blank tab, before the URL is ever requested in it.
+async function openGuardedTab(url, { incognito = false, pagePrivate = false, beforeNavigate = null } = {}) {
+  const tab = await chrome.tabs.create({ url: 'about:blank', active: false, ...(incognito ? { incognito: true } : {}) });
+  if (!tab || tab.id == null) throw new Error('could not open background tab');
+  const tabId = tab.id;
+  let ruleIds = [];
+  try {
+    if (incognito) {
+      let createdIncognito = false;
+      try { const t = await chrome.tabs.get(tabId); createdIncognito = !!(t && t.incognito); } catch { createdIncognito = false; }
+      if (!createdIncognito) throw new Error('could not open an incognito background tab for an incognito picture');
+    }
+    if (!pagePrivate) ruleIds = await installPrivateBlockRules(tabId);
+    // The blank tab is already status 'complete': a load waiter
+    // registered after navigation can resolve on that stale state
+    // before the real page loads. Callers register their waiter
+    // here, before the navigation starts.
+    if (beforeNavigate) beforeNavigate(tabId);
+    await chrome.tabs.update(tabId, { url });
+    return { tabId, ruleIds };
+  } catch (e) {
+    await removePrivateBlockRules(ruleIds);
+    await chrome.tabs.remove(tabId).catch(() => {});
+    throw e;
+  }
+}
+async function closeGuardedTab(tabId, ruleIds) {
+  if (tabId != null) await chrome.tabs.remove(tabId).catch(() => {});
+  await removePrivateBlockRules(ruleIds);
+}
+
+
+// Wait for a guarded tab's navigation to finish. Registered via
+// openGuardedTab's beforeNavigate, so no event is missed. Resolves
+// the final http(s) URL; rejects privateBlocked when the final URL
+// is private (the DNR block stopped it — request never sent), an
+// error-page error for non-http(s) finals, timeout, or cancel.
+// A 'complete' only counts after a 'loading' was seen: the blank
+// tab the guard starts from is complete before navigation begins.
+function tabLoadWaiter(tabId, { pagePrivate = false, timeoutMs = CAPTURE_TAB_TIMEOUT_MS, signal = null, what = 'background tab read' } = {}) {
+  let settle;
+  const promise = new Promise((resolve, reject) => {
+    let done = false;
+    let sawLoading = false;
+    let timeout = null;
+    const finish = (fn, v) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timeout);
+      chrome.tabs.onUpdated.removeListener(listener);
+      if (signal) { try { signal.removeEventListener('abort', onAbort); } catch {} }
+      fn(v);
+    };
+    settle = finish;
+    const onAbort = () => finish(reject, Object.assign(new Error('cancelled'), { cancelled: true }));
+    if (signal) {
+      if (signal.aborted) { onAbort(); return; }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    timeout = setTimeout(() =>
+      finish(reject, new Error('timed out waiting for the tab to load')), timeoutMs);
+    const checkLoaded = async () => {
+      if (done || !sawLoading) return;
+      let t = null;
+      try { t = await chrome.tabs.get(tabId); } catch { return; }
+      if (!t || t.status !== 'complete') return;
+      const u = t.url || '';
+      if (/^https?:\/\//i.test(u)) {
+        if (!pagePrivate && isPrivateHost(hostOf(u) || '')) {
+          finish(reject, privateHostBlockedError(what));
+          return;
+        }
+        finish(resolve, u);
+        return;
+      }
+      if (u && u !== 'about:blank') {
+        const e = new Error('the tab loaded an error page at ' + u.slice(0, 120));
+        e.tabUrl = u;
+        finish(reject, e);
+      }
+    };
+    const listener = (id, changeInfo) => {
+      if (id !== tabId) return;
+      if (changeInfo.status === 'loading') sawLoading = true;
+      if (changeInfo.status === 'complete') checkLoaded();
+    };
+    chrome.tabs.onUpdated.addListener(listener);
+  });
+  return { promise, cancel: () => settle && settle(() => {}, null) };
+}
+
 async function fetchImagePixels(url, referrer, opts = {}) {
   // Cancellation + overall deadline (SW-A M9): the run's abort signal
   // and the capture cap deadline ride in opts; Cancel used to wait
@@ -4984,6 +5129,18 @@ async function resolvePretranslateSizes(candidates, minSize, probe) {
         w = px.w; h = px.h; probed = px;
       } catch (e) {
         if (e && e.cancelled) throw e;
+        // A redirecting picture (Chrome opaque redirect) is not a
+        // failed candidate: its size is unknown, not small. Keep it
+        // as a possible qualifier — dropping it made every
+        // redirecting CDN picture invisible to pre-translate. If it
+        // ends up the only possible picture, capture (guarded tab
+        // fallback included) verifies its real size.
+        if (e && e.redirectUnverifiable) {
+          diagPush('Pre-translate: size check hit a redirect, keeping candidate ' + c.url.slice(0, 80));
+          withSize.push({ url: c.url, w, h, probed: null, unverifiable: true });
+          continue;
+        }
+        withSize.dropped = (withSize.dropped || 0) + 1;
         diagPush('Pre-translate: size check failed, skipping ' + c.url.slice(0, 80) + ': ' + String((e && e.message) || e).slice(0, 80));
         continue;
       }
@@ -5322,6 +5479,72 @@ async function recoverPretranslateJob() {
   }
 }
 
+
+// Next-page HTML via a guarded background tab: the Chrome fallback
+// when the worker fetch hits a redirect it cannot verify (manual
+// mode answers opaque, no Location). The tab follows the redirect
+// like the user's own navigation would, with private-host requests
+// blocked before they are sent (openGuardedTab), and the rendered
+// document's HTML is read back. Reading needs host permission for
+// the final page — normally the source site's own grant, since a
+// next-page link stays on site; a cross-host redirect without a
+// grant fails as redirectUnverifiable, which is NOT scored as a
+// learned-rule miss (the prediction may be right, we just cannot
+// read the page). Returns {html, finalUrl}.
+async function fetchNextPageHtmlViaTab(nextUrl, sourceTabId, { pagePrivate = false, signal = null } = {}) {
+  let sourceIncognito = false;
+  try {
+    const srcTab = await chrome.tabs.get(sourceTabId);
+    sourceIncognito = !!srcTab.incognito;
+  } catch {
+    throw Object.assign(
+      new Error('next page tab read refused: could not inspect the source tab'),
+      { status: 403, redirectUnverifiable: true });
+  }
+  if (signal && signal.aborted) throw Object.assign(new Error('cancelled'), { cancelled: true });
+  let waiter = null;
+  let tabId, ruleIds;
+  try {
+    ({ tabId, ruleIds } = await openGuardedTab(nextUrl, {
+      incognito: sourceIncognito, pagePrivate,
+      beforeNavigate: (id) => {
+        waiter = tabLoadWaiter(id, { pagePrivate, timeoutMs: 15000, signal, what: 'next page fetch' });
+      },
+    }));
+  } catch (e) {
+    if (waiter) waiter.cancel();
+    throw e;
+  }
+  try {
+    let finalUrl;
+    try {
+      finalUrl = await waiter.promise;
+    } catch (e) {
+      if (e && (e.cancelled || e.privateBlocked)) throw e;
+      // Error page / timeout: the chain could not be verified to a
+      // readable page. Not a learned-rule miss.
+      throw Object.assign(e, { status: 403, redirectUnverifiable: true });
+    }
+    let html = '';
+    try {
+      const results = await withTimeout(chrome.scripting.executeScript({
+        target: { tabId },
+        func: () => (document.documentElement ? document.documentElement.outerHTML : ''),
+      }), MSG_TIMEOUT_MS, 'next page HTML read');
+      html = (results && results[0] && typeof results[0].result === 'string') ? results[0].result : '';
+    } catch (e) {
+      throw Object.assign(
+        new Error('next page HTML could not be read in a tab (missing host permission for the redirected page?): ' +
+          String((e && e.message) || e).slice(0, 120)),
+        { status: 403, redirectUnverifiable: true });
+    }
+    if (html.length > 5 * 1024 * 1024) throw new Error('next page too big');
+    return { html, finalUrl };
+  } finally {
+    await closeGuardedTab(tabId, ruleIds);
+  }
+}
+
 async function runPretranslate(job, sourceTabId, settings) {
   const runId = job.runId;
   // Last gate before any fetch/work, whatever path started the job.
@@ -5332,6 +5555,7 @@ async function runPretranslate(job, sourceTabId, settings) {
   // site's cookies ride along — the fetch runs from the extension origin,
   // so 'same-origin' would send none cross-origin).
   let html;
+  let htmlBaseUrl = nextUrl;
   {
     // TODO: why 15s here, when image downloads elsewhere get 11s? No
     // origin for 15s in the code — verify against real next-page fetch
@@ -5391,14 +5615,35 @@ async function runPretranslate(job, sourceTabId, settings) {
       // A cancelled job is not a missed prediction — surface the quiet
       // 'cancelled' error instead of scoring the learned rule down.
       if (isCancelled(runId)) checkCancelled(runId);
-      // The predicted page failed to load: the learned rule missed.
-      if (job.learnedKey && !(e && e.privateBlocked)) noteLearnOutcome(job.learnedKey, false);
-      throw e;
+      // Chrome answers a manual-redirect fetch opaque, so ANY
+      // redirecting next page (http->https, trailing slash, locale
+      // hop) lands here unverifiable — the prediction may be exactly
+      // right. Read the page in a guarded background tab instead of
+      // failing, and never score this as a learned-rule miss: that
+      // poisoned the rule for every redirecting reader. A tab-read
+      // failure (blocked private hop, no host grant for the final
+      // page) also throws without scoring.
+      if (e && e.redirectUnverifiable) {
+        diagPush('Pre-translate: next page redirects (target unverifiable by fetch) — reading it in a guarded background tab: ' + nextUrl.slice(0, 80));
+        const viaTab = await fetchNextPageHtmlViaTab(nextUrl, sourceTabId, {
+          pagePrivate: isPrivateHost(hostOf(job.sourceUrl) || ''),
+          signal: runSignal,
+        });
+        html = viaTab.html;
+        htmlBaseUrl = viaTab.finalUrl;
+        if (htmlBaseUrl !== nextUrl) diagPush('Pre-translate: next page redirected to ' + htmlBaseUrl.slice(0, 80));
+      } else {
+        // The predicted page failed to load: the learned rule missed.
+        // Private-blocked is not a miss either (the link was hostile,
+        // not wrong).
+        if (job.learnedKey && !(e && (e.privateBlocked || e.redirectUnverifiable))) noteLearnOutcome(job.learnedKey, false);
+        throw e;
+      }
     } finally { clearTimeout(to); if (runSignal) { try { runSignal.removeEventListener('abort', onJobAbort); } catch {} } }
   }
   checkCancelled(runId);
   // ---- find the one picture. A next link that IS an image counts directly.
-  let candidates = extractNextPageImages(html, nextUrl);
+  let candidates = extractNextPageImages(html, htmlBaseUrl);
   if (!candidates.length && /\.(jpe?g|png|webp|avif|gif)(\?|#|$)/i.test(nextUrl)) {
     candidates = [{ url: nextUrl, w: 0, h: 0 }];
   }
@@ -5408,18 +5653,31 @@ async function runPretranslate(job, sourceTabId, settings) {
   // (cap 8) until 2 qualify — then there is no single picture.
   const minSize = settings.minImageSize ?? 460;
   const withSize = await resolvePretranslateSizes(candidates, minSize, async (url) => {
-    const px = await fetchImagePixels(url, nextUrl, { signal: runs.get(runId)?.abortController?.signal });
+    const px = await fetchImagePixels(url, htmlBaseUrl, { signal: runs.get(runId)?.abortController?.signal });
     checkCancelled(runId);
     return px;
   });
-  const target = pickSingleQualifying(withSize, minSize);
+  let target = pickSingleQualifying(withSize, minSize);
+  if (!target && !withSize.dropped) {
+    // No proven qualifier, but exactly one candidate could still
+    // qualify (redirect-unverifiable size, or a partly-declared size
+    // the probe cap never reached) and every other candidate is a
+    // proven non-qualifier: that one picture is the page's picture.
+    // Capture rechecks its real dims before any quota counts.
+    const possible = withSize.filter(x => Math.max(x.w || 0, x.h || 0) < minSize &&
+      (x.unverifiable || !x.w || !x.h));
+    if (possible.length === 1 && !withSize.some(x => Math.max(x.w || 0, x.h || 0) >= minSize)) {
+      target = possible[0];
+      diagPush('Pre-translate: only possible picture has unverified size — capturing to verify: ' + target.url.slice(0, 80));
+    }
+  }
   if (!target) {
     diagPush(`Pre-translate: ${withSize.filter(x => Math.max(x.w, x.h) >= minSize).length} qualifying pictures on ${nextUrl} (need exactly 1) — skipping.`);
     return false;
   }
   const probedTarget = target.probed || null;
   for (const x of withSize) x.probed = null; // release other probes' pixels before the job runs
-  return await pretranslateImage(job, target.url, nextUrl, sourceTabId, settings, probedTarget);
+  return await pretranslateImage(job, target.url, htmlBaseUrl, sourceTabId, settings, probedTarget);
 }
 
 // Translate one picture headlessly into the page cache: no tab, no pill,
@@ -9289,7 +9547,9 @@ async function fallbackCaptureViaTab(origTabId, imageUrl, quiet) {
   }
   // A private/localhost picture from a public page never opens in a
   // tab either (the worker-fetch guard's tab twin). Redirects into
-  // a private host are caught during the load below.
+  // a private host are blocked before the request by the DNR rules
+  // openGuardedTab installs; the load checks below only classify
+  // the failure.
   const pagePrivate = isPrivateHost(hostOf(sourceTabUrl) || '');
   if (isPrivateHost(hostOf(imageUrl) || '') && !pagePrivate) {
     diagPush('Background tab read refused: private/localhost picture from a public page: ' + imageUrl.slice(0, 80));
@@ -9330,95 +9590,32 @@ async function fallbackCaptureViaTab(origTabId, imageUrl, quiet) {
   // to load, inject the content script and read the pixels.
   const attempt = async () => {
     let newTabId = null;
+    let ruleIds = [];
     try {
-      const newTab = await chrome.tabs.create({ url: imageUrl, active: false, ...(sourceIncognito ? { incognito: true } : {}) });
-      if (!newTab || newTab.id == null) throw new Error('could not open background tab');
-      newTabId = newTab.id;
-      // Verify the browser honoured the incognito request: some browsers
-      // ignore the incognito flag on tabs.create, which would silently
-      // put the incognito picture in a normal tab — the exact leak this
-      // fix closes. If the new tab is not incognito, close it (the
-      // attempt's finally removes newTabId) and fail instead of leaking.
-      if (sourceIncognito) {
-        let createdIncognito = false;
-        try { const t = await chrome.tabs.get(newTabId); createdIncognito = !!(t && t.incognito); } catch { createdIncognito = false; }
-        if (!createdIncognito) throw new Error('could not open an incognito background tab for an incognito picture');
+      // Guarded open: blank tab first, private-host DNR session rules
+      // scoped to it installed, THEN navigate. The old direct open
+      // requested every redirect hop — including a private one —
+      // before any URL check could close the tab. Incognito is
+      // verified on the blank tab inside openGuardedTab, before the
+      // picture URL is requested anywhere.
+      let waiter = null;
+      try {
+        ({ tabId: newTabId, ruleIds } = await openGuardedTab(imageUrl, {
+          incognito: sourceIncognito, pagePrivate,
+          beforeNavigate: (id) => { waiter = tabLoadWaiter(id, { pagePrivate }); },
+        }));
+      } catch (e) {
+        if (waiter) waiter.cancel();
+        throw e;
       }
-      // Wait for the image document to finish loading (its <img> is the page).
-      // Only a tab whose address is the picture (an http(s) URL) counts as
-      // loaded. A new tab starts at about:blank, which is 'complete'
-      // instantly — resolving on that blank 'complete' runs the script
-      // before the tab ever reaches the picture, and it fails with
-      // "Missing host permission for the tab". So every 'complete' is
-      // checked against the tab's real address: an http(s) address
-      // resolves, an error page (about:neterror) rejects at once with the
-      // real address, and about:blank keeps waiting for the real load.
-      await new Promise((resolve, reject) => {
-        let done = false;
-        const finishOk = () => {
-          if (done) return;
-          done = true;
-          clearTimeout(timeout);
-          chrome.tabs.onUpdated.removeListener(listener);
-          resolve();
-        };
-        const finishErr = (err) => {
-          if (done) return;
-          done = true;
-          clearTimeout(timeout);
-          chrome.tabs.onUpdated.removeListener(listener);
-          reject(err);
-        };
-        // 2.2.12: the timeout goes through finishErr, not a bare reject —
-        // the old bare reject never removed the onUpdated listener and
-        // never set done, leaking one listener per timed-out attempt.
-        // 20s is 10x the ~2s normal tab load (see CAPTURE_TAB_TIMEOUT_MS;
-        // the ~2s normal is estimated — tab overhead unmeasured — so this
-        // is the least certain of the capture timeouts). One stuck image
-        // tab costs at most 20s.
-        const timeout = setTimeout(() => finishErr(new Error('timed out waiting for the image tab to load')), CAPTURE_TAB_TIMEOUT_MS);
-        const checkLoaded = async () => {
-          if (done) return;
-          let t = null;
-          try { t = await chrome.tabs.get(newTabId); } catch { return; }
-          if (!t || t.status !== 'complete') return;
-          const u = t.url || '';
-          if (/^https?:\/\//i.test(u)) {
-            if (!pagePrivate && isPrivateHost(hostOf(u) || '')) {
-              finishErr(privateHostBlockedError('background tab read'));
-              chrome.tabs.remove(newTabId).catch(() => {});
-              return;
-            }
-            finishOk(); return;
-          }
-          if (u && u !== 'about:blank') {
-            // Error page (about:neterror, …): the load already failed, it
-            // will never reach the picture — fail at once with the real address.
-            // This is an error page, not a missing permission: name it so.
-            const e = new Error('the image tab loaded an error page at ' + errorPageLabel(u));
-            e.tabUrl = u;
-            finishErr(e);
-          }
-          // about:blank (or no address yet): the tab has not reached the
-          // picture — keep waiting for the real load.
-        };
-        const listener = (tabId, changeInfo) => {
-          if (tabId !== newTabId) return;
-          // Redirect into a private/localhost host from a public
-          // page: close the tab the moment the address shows it,
-          // before the picture read — the tab twin of the fetch
-          // redirect guard.
-          if (!pagePrivate && changeInfo.url && isPrivateHost(hostOf(changeInfo.url) || '')) {
-            finishErr(privateHostBlockedError('background tab read'));
-            chrome.tabs.remove(newTabId).catch(() => {});
-            return;
-          }
-          if (changeInfo.status === 'complete') checkLoaded();
-        };
-        chrome.tabs.onUpdated.addListener(listener);
-        // Already loaded (fast cache hit): don't wait for an event that fired.
-        checkLoaded();
-      });
+      // Wait for the image document to finish loading (its <img> is
+      // the page). tabLoadWaiter only counts a 'complete' after a
+      // 'loading' was seen — the blank guard tab is complete before
+      // navigation, and resolving on that ran the script before the
+      // picture arrived. A private final URL means the DNR block
+      // stopped the hop (request never sent); an error page rejects
+      // with its real address. 20s cap: CAPTURE_TAB_TIMEOUT_MS.
+      await waiter.promise;
       // The tab is 'complete' — read its real URL now. If the server
       // refused the picture the tab is on an error page (about:neterror),
       // not the picture, and no script can run there. A redirect to
@@ -9453,7 +9650,7 @@ async function fallbackCaptureViaTab(origTabId, imageUrl, quiet) {
       }
       throw e;
     } finally {
-      if (newTabId != null) await chrome.tabs.remove(newTabId).catch(() => {});
+      await closeGuardedTab(newTabId, ruleIds);
     }
   };
   try {

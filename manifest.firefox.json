@@ -59,7 +59,8 @@
     "storage",
     "tabs",
     "unlimitedStorage",
-    "contextMenus"
+    "contextMenus",
+    "declarativeNetRequest"
   ],
   "version": "1.8.78",
   "default_locale": "en",

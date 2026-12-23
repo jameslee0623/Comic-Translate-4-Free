@@ -514,6 +514,49 @@ export async function fetchWithRedirectGuard(url, init, opts = {}) {
   }
 }
 
+
+/**
+ * RE2 regexFilters matching an http(s) URL whose HOST is private —
+ * the declarativeNetRequest twin of isPrivateHost, for the
+ * background-tab reads. A tab follows redirects itself, and closing
+ * it when the private URL appears is too late: the GET already went
+ * out. Session rules scoped to that one tab block the request
+ * before it is sent, intermediate hops included.
+ *
+ * The URL DNR matches is the browser-canonicalised one: exotic IPv4
+ * spellings (0x7f.1, 2130706433, 0177.0.0.1) arrive as dotted
+ * decimal, IPv6 arrives bracketed with hextets as typed/compressed.
+ * RE2 has no lookahead, so the IPv6 non-global space is spelled as
+ * alternatives: a first hextet under 4 digits or starting '::'
+ * (never 2000::/3), a 4-digit first hextet outside 2xxx/3xxx, and
+ * the special cases inside global space isPrivateHost also refuses
+ * (Teredo 2001:0::/32, documentation 2001:db8::/32, 6to4 embedding
+ * a private IPv4). Userinfo is allowed before the host so
+ * http://example.com@127.0.0.1/ still matches; the end anchor
+ * (port, path, query, fragment, or end) keeps
+ * http://127.0.0.1@example.com/ and foo.internal.example.com out.
+ */
+export function privateHostDnrRegexFilters() {
+  const end = '(?::[0-9]+)?(?:[/?#]|$)';
+  const auth = '(?:[^/@]*@)?';
+  const named = '(?:(?:[a-z0-9-]+\\.)*(?:localhost|local|internal)' +
+    '|(?:[a-z0-9-]+\\.)+home\\.arpa)\\.?';
+  const v4 = '(?:(?:0|10|127)\\.[0-9]+\\.[0-9]+\\.[0-9]+' +
+    '|172\\.(?:1[6-9]|2[0-9]|3[01])\\.[0-9]+\\.[0-9]+' +
+    '|192\\.168\\.[0-9]+\\.[0-9]+' +
+    '|169\\.254\\.[0-9]+\\.[0-9]+' +
+    '|100\\.(?:6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\\.[0-9]+\\.[0-9]+)';
+  const v6a = '\\[(?:[0-9a-f]{0,3}:|::)[0-9a-f:]*\\]'; // compressed / short first hextet
+  const v6b = '\\[[014-9a-f][0-9a-f]{3}:[0-9a-f:]*\\]'; // first hextet outside 2000::/3
+  const v6c = '\\[(?:2001:(?:0*:|db8:)|2002::|2002:(?:0{1,3}|0?a[0-9a-f]{2}' +
+    '|7f[0-9a-f]{2}|ac1[0-9a-f]|c0a8|a9fe|64[4-7][0-9a-f]):)[0-9a-f:]*\\]';
+  // One rule per family: a single combined regex compiles past
+  // Chrome's 2KB DNR regex memory limit and is silently skipped
+  // (updateSessionRules rejects) — verified headless.
+  return [named, v4, v6a, v6b, v6c].map(host =>
+    '^https?://' + auth + '(?:' + host + ')' + end);
+}
+
 /**
  * True when a whitelist entry may parent-match subdomains. An entry
  * that IS a public suffix ('co.uk', 'github.io') or a single label

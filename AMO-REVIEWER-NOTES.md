@@ -63,3 +63,8 @@ The vendored `ort.min.js` (v1.30.0, MIT) is unmodified from the npm release.
   for translation, and — only for Pro users — license-key checks to
   Dodo Payments.
 - `data_collection_permissions` declares the websiteContent usage as required.
+- `declarativeNetRequest` is used only for session rules scoped to the
+  extension's own temporary background tab: they block requests to
+  private/localhost hosts while that tab follows a redirect, so a public
+  page cannot make the extension request a local service. No static or
+  dynamic rules, no request data is read.

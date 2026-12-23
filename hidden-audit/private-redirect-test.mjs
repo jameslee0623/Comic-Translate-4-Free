@@ -1,7 +1,7 @@
 // Regression: private/localhost block must not be bypassable by a
 // redirect hop or by an exotic host spelling (re-audit round 2 HIGH).
 // Run: node hidden-audit/private-redirect-test.mjs
-import { isPrivateHost, fetchWithRedirectGuard } from '../src/shared/site-access.js';
+import { isPrivateHost, fetchWithRedirectGuard, privateHostDnrRegexFilters } from '../src/shared/site-access.js';
 
 let fail = 0;
 const eq = (name, got, want) => {
@@ -100,6 +100,32 @@ async function run(name, routes, opts = {}) {
   }, { start: 'https://cdn.example.com/a.jpg' });
   eq('hop-scheme blocked', !!err, true);
   eq('hop-scheme not requested', calls.length, 1);
+}
+
+// DNR regex twin (background-tab guard): same verdicts on canonical URLs.
+{
+  const res = privateHostDnrRegexFilters().map(f => new RegExp(f, 'i'));
+  const re = { test: u => res.some(r => r.test(u)) };
+  for (const u of [
+    'http://127.0.0.1/x', 'http://127.0.0.1:8080', 'https://10.0.0.5/a',
+    'http://172.31.255.1/', 'http://192.168.1.1/', 'http://169.254.1.1/',
+    'http://100.64.0.1/', 'http://100.127.0.1/', 'http://0.0.0.0/',
+    'http://localhost:1234/a', 'http://foo.localhost/', 'http://printer.local/',
+    'http://box.internal/', 'http://nas.home.arpa/', 'http://localhost./',
+    'http://example.com@127.0.0.1/admin',
+    'http://[::1]/', 'http://[::]/', 'http://[fd::1]/', 'http://[fe80::1]:80/x',
+    'http://[::ffff:7f00:1]/', 'http://[2001:db8::1]/', 'http://[2001::1]/',
+    'http://[2002:7f00:1::]/', 'http://[2002:a00:1::]/', 'http://[2002:c0a8:101::]/',
+    'http://[ff02::1]/',
+  ]) eq('dnr private ' + u, re.test(u), true);
+  for (const u of [
+    'https://example.com/x', 'https://cdn.example.co.uk/a.jpg', 'http://8.8.8.8/',
+    'http://172.32.0.1/', 'http://100.128.0.1/', 'http://192.169.0.1/',
+    'http://127.0.0.1@example.com/', 'http://foo.internal.example.com/',
+    'http://notlocalhost.com/', 'http://local.example.com/',
+    'http://[2606:4700::6810:85e5]/', 'http://[2002:808:808::]/',
+    'http://[2002:ac20:1::]/', 'https://example.com@cdn.example.net/x',
+  ]) eq('dnr public ' + u, re.test(u), false);
 }
 
 console.log(fail ? `\n${fail} FAIL` : '\nALL PASS');
