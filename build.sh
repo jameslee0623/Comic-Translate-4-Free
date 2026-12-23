@@ -47,20 +47,21 @@ build_one() {
   local browser="$1" version="$2"
   local outdir="$DIST/$browser"
   mkdir -p "$outdir"
+  # Allowlist packaging: only what the extension ships. Anything else in
+  # the repo (README, store texts, .github, docs, build scripts, PRICING)
+  # must never reach the zip. The zip-content assert below enforces this.
+  cp -Rp "$SRC/src" "$SRC/_locales" "$SRC/icons" "$outdir/"
+  cp "$SRC/LICENSE" "$SRC/THIRD-PARTY-NOTICES.md" \
+     "$SRC/PRIVACY.md" "$SRC/TERMS.md" "$outdir/"
   if [ "$browser" = "chrome" ]; then
-    rsync -a --exclude 'node_modules' --exclude 'dist' --exclude '*.zip' \
-      --exclude '.DS_Store' --exclude 'build.sh' --exclude 'manifest.firefox.json' --exclude '.git' \
-      --exclude 'hidden-audit' --exclude 'package.json' --exclude 'package-lock.json' \
-      --exclude 'docs' \
-      "$SRC/" "$outdir/"
+    cp "$SRC/manifest.json" "$outdir/manifest.json"
   else
-    rsync -a --exclude 'node_modules' --exclude 'dist' --exclude '*.zip' \
-      --exclude '.DS_Store' --exclude 'build.sh' --exclude 'manifest.json' --exclude 'manifest.firefox.json' --exclude '.git' \
-      --exclude 'hidden-audit' --exclude 'package.json' --exclude 'package-lock.json' \
-      --exclude 'docs' \
-      "$SRC/" "$outdir/"
     cp "$SRC/manifest.firefox.json" "$outdir/manifest.json"
   fi
+  # Prune junk that can hide inside the allowlisted dirs.
+  find "$outdir" \( -name '.DS_Store' -o -name '__pycache__' -o -name 'node_modules' \
+      -o -name 'package.json' -o -name 'package-lock.json' \) \
+    -exec rm -rf {} + 2>/dev/null || true
   # BUILD in this copy = this browser's manifest version (footer + cache key).
   sed -i "s/const BUILD = '[^']*'/const BUILD = '$version'/" "$outdir/src/shared/version.js"
   python3 - <<EOF
@@ -88,6 +89,30 @@ EOF
   echo "files OK ($browser)"
   local zipname="comic-translate-4-free-v${version}-${browser}.zip"
   (cd "$outdir" && zip -qr "$DIST/$zipname" .)
+  # Zip-content assert: top level is exactly the allowlist, required files
+  # are present, and no repo junk slipped in under any path.
+  python3 - "$DIST/$zipname" <<'PYEOF'
+import sys, zipfile
+names = zipfile.ZipFile(sys.argv[1]).namelist()
+allowed_top = {'src', '_locales', 'icons', 'manifest.json', 'LICENSE',
+               'THIRD-PARTY-NOTICES.md', 'PRIVACY.md', 'TERMS.md'}
+top = {n.split('/')[0] for n in names if n.strip('/')}
+assert top <= allowed_top, f'zip junk at top level: {sorted(top - allowed_top)}'
+required = {'manifest.json', 'LICENSE', 'THIRD-PARTY-NOTICES.md',
+            'PRIVACY.md', 'TERMS.md', '_locales/en/messages.json',
+            'icons/icon128.png', 'src/background/service-worker.js',
+            'src/background/translators.js', 'src/content/content.js',
+            'src/ui/popup.html', 'src/ui/options.html'}
+missing = required - set(names)
+assert not missing, f'zip missing required files: {sorted(missing)}'
+forbidden = ('.github/', 'README', 'store-', 'PRICING', 'build.sh',
+             'build-docs-site.py', 'manifest.firefox.json', 'hidden-audit',
+             'docs/', '.gitignore', '.DS_Store', '__pycache__', 'node_modules',
+             'package.json', 'package-lock.json')
+bad = [n for n in names if any(f in n for f in forbidden)]
+assert not bad, f'zip contains forbidden paths: {bad[:10]}'
+print(f'zip contents OK: {len(names)} entries, top level {sorted(top)}')
+PYEOF
   echo "wrote $DIST/$zipname ($(du -h "$DIST/$zipname" | cut -f1))"
   mkdir -p "$LOCAL_DIR"
   cp "$DIST/$zipname" "$LOCAL_DIR/"
