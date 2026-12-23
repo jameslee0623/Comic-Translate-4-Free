@@ -713,12 +713,6 @@
   "welcome_quota_body": {
     "message": "آٹو ٹرانسلیٹ اور پری ٹرانسلیٹ دن میں 40 مختلف تصاویر کے لیے مفت ہیں۔ ہاتھ سے ترجمہ ہمیشہ مفت ہے اور کبھی شمار نہیں ہوتا۔ Pro روزانہ حد ختم کرتا ہے۔"
   },
-  "welcome_engine_title": {
-    "message": "ترجمہ انجن"
-  },
-  "welcome_engine_body": {
-    "message": "Google مفت ڈیفالٹ ہے، کلید نہیں چاہیے۔ Gemini (آپ کی اپنی کلید) اور LM Studio (مقامی) ترتیبات میں اختیاری ہیں۔ کوئی انجن ناکام ہو تو Google خودکار طور پر سنبھال لیتا ہے۔"
-  },
   "welcome_defaults_note": {
     "message": "آٹو ٹرانسلیٹ اور پری ٹرانسلیٹ آن شروع ہوتے ہیں۔ ترتیبات میں کسی بھی وقت بند کریں۔"
   },
@@ -791,6 +785,46 @@
   "welcome_horizontal_word": {
     "message": "افقی",
     "description": "Guide vertical demo label: horizontal"
+  },
+  "welcome_gemini_title": {
+    "message": "🔑 ترجمہ انجن کے لیے Gemini کلید حاصل کریں (اختیاری، تجویز کردہ)",
+    "description": "Guide section heading: get a Gemini translating engine key, optional recommended. Keep the key emoji and Gemini name."
+  },
+  "welcome_gemini_intro": {
+    "message": "Google مفت طے شدہ ہے، کلید درکار نہیں۔ بہتر ترجمے کے لیے اپنی کلید کے ساتھ Gemini تجویز کیا جاتا ہے۔ LM Studio (مقامی) بھی ترتیبات میں اختیاری ہے۔ اگر انجن ناکام ہو تو Google خودکار سنبھال لیتا ہے۔",
+    "description": "Guide Gemini section intro: Google free default, Gemini recommended, LM Studio local optional, Google failover."
+  },
+  "welcome_gemini_step2": {
+    "message": "اگر پوچھا جائے تو Google Cloud پروجیکٹ منتخب کریں یا بنائیں، پھر کلید کاپی کریں۔",
+    "description": "Guide Gemini setup step 2: pick or create a Google Cloud project if asked, copy the key."
+  },
+  "welcome_gemini_step3": {
+    "message": "اسے ترتیبات میں Gemini API کلید کے خانے میں چسپاں کریں، ”Check Gemini connection“ پر کلک کریں، پھر ترتیبات میں ترجمہ انجن کے طور پر Gemini منتخب کریں۔",
+    "description": "Guide Gemini setup step 3: paste key in Settings, check connection, pick Gemini engine. Match Settings labels."
+  },
+  "welcome_demo_gemini_copy_title": {
+    "message": "Google AI Studio میں کلید کاپی کریں",
+    "description": "Guide animation caption title: copy Gemini key in Google AI Studio"
+  },
+  "welcome_demo_gemini_copy_step1": {
+    "message": "1. اگر پوچھا جائے تو Google Cloud پروجیکٹ منتخب کریں یا بنائیں۔",
+    "description": "Guide animation caption: pick or create Google Cloud project"
+  },
+  "welcome_demo_gemini_copy_step2": {
+    "message": "2. کلید کاپی کریں۔",
+    "description": "Guide animation caption: copy the key"
+  },
+  "welcome_demo_gemini_paste_title": {
+    "message": "ترتیبات میں کلید چسپاں کریں",
+    "description": "Guide animation caption title: paste Gemini key in Settings"
+  },
+  "welcome_demo_gemini_paste_step1": {
+    "message": "1. کلید چسپاں کریں، پھر ”Check Gemini connection“ پر کلک کریں۔",
+    "description": "Guide animation caption: paste key and check Gemini connection. Match Settings labels."
+  },
+  "welcome_demo_gemini_paste_step2": {
+    "message": "2. ترجمہ انجن کے طور پر Gemini منتخب کریں۔",
+    "description": "Guide animation caption: pick Gemini as translating engine"
   },
   "show_guide_page": {
     "message": "📖 گائیڈ صفحہ دکھائیں"

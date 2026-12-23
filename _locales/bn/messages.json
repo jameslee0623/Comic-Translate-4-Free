@@ -713,12 +713,6 @@
   "welcome_quota_body": {
     "message": "অটো-ট্রান্সলেট ও প্রি-ট্রান্সলেট দিনে 40টি ভিন্ন ছবির জন্য ফ্রি। হাতে অনুবাদ সবসময় ফ্রি এবং কখনো গণনা হয় না। Pro দৈনিক সীমা তুলে দেয়।"
   },
-  "welcome_engine_title": {
-    "message": "অনুবাদ ইঞ্জিন"
-  },
-  "welcome_engine_body": {
-    "message": "Google ফ্রি ডিফল্ট, কী লাগে না। Gemini (নিজের কী) ও LM Studio (স্থানীয়) সেটিংসে ঐচ্ছিক। কোনো ইঞ্জিন ব্যর্থ হলে Google স্বয়ংক্রিয়ভাবে দায়িত্ব নেয়।"
-  },
   "welcome_defaults_note": {
     "message": "অটো-ট্রান্সলেট ও প্রি-ট্রান্সলেট চালু অবস্থায় শুরু হয়। সেটিংসে যেকোনো সময় বন্ধ করুন।"
   },
@@ -791,6 +785,46 @@
   "welcome_horizontal_word": {
     "message": "অনুভূমিক",
     "description": "Guide vertical demo label: horizontal"
+  },
+  "welcome_gemini_title": {
+    "message": "🔑 অনুবাদ ইঞ্জিনের জন্য Gemini কী নিন (ঐচ্ছিক, সুপারিশকৃত)",
+    "description": "Guide section heading: get a Gemini translating engine key, optional recommended. Keep the key emoji and Gemini name."
+  },
+  "welcome_gemini_intro": {
+    "message": "Google বিনামূল্যের ডিফল্ট, কী লাগে না। ভালো অনুবাদের জন্য নিজের কী দিয়ে Gemini সুপারিশ করা হয়। LM Studio (স্থানীয়) সেটিংসেও ঐচ্ছিক। ইঞ্জিন ব্যর্থ হলে Google স্বয়ংক্রিয়ভাবে দায়িত্ব নেয়।",
+    "description": "Guide Gemini section intro: Google free default, Gemini recommended, LM Studio local optional, Google failover."
+  },
+  "welcome_gemini_step2": {
+    "message": "জিজ্ঞাসা করা হলে Google Cloud প্রকল্প বেছে নিন বা তৈরি করুন, তারপর কী কপি করুন।",
+    "description": "Guide Gemini setup step 2: pick or create a Google Cloud project if asked, copy the key."
+  },
+  "welcome_gemini_step3": {
+    "message": "সেটিংসে Gemini API কী ঘরে পেস্ট করুন, “Check Gemini connection” ক্লিক করুন, তারপর সেটিংসে অনুবাদ ইঞ্জিন হিসেবে Gemini বেছে নিন।",
+    "description": "Guide Gemini setup step 3: paste key in Settings, check connection, pick Gemini engine. Match Settings labels."
+  },
+  "welcome_demo_gemini_copy_title": {
+    "message": "Google AI Studio-তে কী কপি করুন",
+    "description": "Guide animation caption title: copy Gemini key in Google AI Studio"
+  },
+  "welcome_demo_gemini_copy_step1": {
+    "message": "1. জিজ্ঞাসা করা হলে Google Cloud প্রকল্প বেছে নিন বা তৈরি করুন।",
+    "description": "Guide animation caption: pick or create Google Cloud project"
+  },
+  "welcome_demo_gemini_copy_step2": {
+    "message": "2. কী কপি করুন।",
+    "description": "Guide animation caption: copy the key"
+  },
+  "welcome_demo_gemini_paste_title": {
+    "message": "সেটিংসে কী পেস্ট করুন",
+    "description": "Guide animation caption title: paste Gemini key in Settings"
+  },
+  "welcome_demo_gemini_paste_step1": {
+    "message": "1. কী পেস্ট করুন, তারপর “Check Gemini connection” ক্লিক করুন।",
+    "description": "Guide animation caption: paste key and check Gemini connection. Match Settings labels."
+  },
+  "welcome_demo_gemini_paste_step2": {
+    "message": "2. অনুবাদ ইঞ্জিন হিসেবে Gemini বেছে নিন।",
+    "description": "Guide animation caption: pick Gemini as translating engine"
   },
   "show_guide_page": {
     "message": "📖 গাইড পৃষ্ঠা দেখান"

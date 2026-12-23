@@ -713,12 +713,6 @@
   "welcome_quota_body": {
     "message": "自動翻訳と先読み翻訳は、1日40枚の異なる画像まで無料です。手動翻訳はいつでも無料で、数えられることはありません。Pro で1日の上限がなくなります。"
   },
-  "welcome_engine_title": {
-    "message": "翻訳エンジン"
-  },
-  "welcome_engine_body": {
-    "message": "Google が無料の既定で、キーは不要です。Gemini（自分のキー）と LM Studio（ローカル）は設定で任意に使えます。エンジンが失敗すると Google が自動で引き継ぎます。"
-  },
   "welcome_defaults_note": {
     "message": "自動翻訳と先読み翻訳はオンで始まります。設定でいつでもオフにできます。"
   },
@@ -791,6 +785,46 @@
   "welcome_horizontal_word": {
     "message": "横書き",
     "description": "Guide vertical demo label: horizontal"
+  },
+  "welcome_gemini_title": {
+    "message": "🔑 Gemini翻訳エンジンのキーを取得（任意・おすすめ）",
+    "description": "Guide section heading: get a Gemini translating engine key, optional recommended. Keep the key emoji and Gemini name."
+  },
+  "welcome_gemini_intro": {
+    "message": "Googleはキー不要の無料の初期設定です。より良い翻訳には、自分のキーを使うGeminiがおすすめです。LM Studio（ローカル）も設定で任意に選べます。エンジンが失敗すると、Googleが自動で引き継ぎます。",
+    "description": "Guide Gemini section intro: Google free default, Gemini recommended, LM Studio local optional, Google failover."
+  },
+  "welcome_gemini_step2": {
+    "message": "求められたらGoogle Cloudプロジェクトを選択または作成し、キーをコピーします。",
+    "description": "Guide Gemini setup step 2: pick or create a Google Cloud project if asked, copy the key."
+  },
+  "welcome_gemini_step3": {
+    "message": "設定のGemini APIキー欄に貼り付け、「Check Gemini connection」をクリックして、設定で翻訳エンジンにGeminiを選びます。",
+    "description": "Guide Gemini setup step 3: paste key in Settings, check connection, pick Gemini engine. Match Settings labels."
+  },
+  "welcome_demo_gemini_copy_title": {
+    "message": "Google AI Studioでキーをコピー",
+    "description": "Guide animation caption title: copy Gemini key in Google AI Studio"
+  },
+  "welcome_demo_gemini_copy_step1": {
+    "message": "1. 求められたらGoogle Cloudプロジェクトを選択または作成します。",
+    "description": "Guide animation caption: pick or create Google Cloud project"
+  },
+  "welcome_demo_gemini_copy_step2": {
+    "message": "2. キーをコピーします。",
+    "description": "Guide animation caption: copy the key"
+  },
+  "welcome_demo_gemini_paste_title": {
+    "message": "設定にキーを貼り付け",
+    "description": "Guide animation caption title: paste Gemini key in Settings"
+  },
+  "welcome_demo_gemini_paste_step1": {
+    "message": "1. キーを貼り付け、「Check Gemini connection」をクリックします。",
+    "description": "Guide animation caption: paste key and check Gemini connection. Match Settings labels."
+  },
+  "welcome_demo_gemini_paste_step2": {
+    "message": "2. 翻訳エンジンにGeminiを選びます。",
+    "description": "Guide animation caption: pick Gemini as translating engine"
   },
   "show_guide_page": {
     "message": "📖 ガイドページを表示"

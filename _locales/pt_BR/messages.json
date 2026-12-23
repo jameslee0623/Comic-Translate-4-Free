@@ -713,12 +713,6 @@
   "welcome_quota_body": {
     "message": "Tradução automática e pré-tradução são grátis para 40 imagens diferentes por dia. Traduzir manualmente é sempre grátis e nunca conta. O Pro remove o limite diário."
   },
-  "welcome_engine_title": {
-    "message": "Mecanismo de tradução"
-  },
-  "welcome_engine_body": {
-    "message": "O Google é o padrão grátis, sem chave. Gemini (sua própria chave) e LM Studio (local) são opcionais nas Configurações. Se um mecanismo falhar, o Google assume automaticamente."
-  },
   "welcome_defaults_note": {
     "message": "Tradução automática e pré-tradução começam LIGADAS. Desligue quando quiser nas Configurações."
   },
@@ -791,6 +785,46 @@
   "welcome_horizontal_word": {
     "message": "Horizontal",
     "description": "Guide vertical demo label: horizontal"
+  },
+  "welcome_gemini_title": {
+    "message": "🔑 Pegue uma chave Gemini para o mecanismo de tradução (opcional, recomendado)",
+    "description": "Guide section heading: get a Gemini translating engine key, optional recommended. Keep the key emoji and Gemini name."
+  },
+  "welcome_gemini_intro": {
+    "message": "O Google é o padrão gratuito, sem chave. O Gemini com sua própria chave é recomendado para tradução melhor. O LM Studio (local) também é opcional nas Configurações. Se um mecanismo falhar, o Google assume automaticamente.",
+    "description": "Guide Gemini section intro: Google free default, Gemini recommended, LM Studio local optional, Google failover."
+  },
+  "welcome_gemini_step2": {
+    "message": "Escolha ou crie um projeto do Google Cloud se solicitado e copie a chave.",
+    "description": "Guide Gemini setup step 2: pick or create a Google Cloud project if asked, copy the key."
+  },
+  "welcome_gemini_step3": {
+    "message": "Cole no campo da chave de API do Gemini nas Configurações, clique em “Check Gemini connection” e escolha o Gemini como mecanismo de tradução nas Configurações.",
+    "description": "Guide Gemini setup step 3: paste key in Settings, check connection, pick Gemini engine. Match Settings labels."
+  },
+  "welcome_demo_gemini_copy_title": {
+    "message": "Copie a chave no Google AI Studio",
+    "description": "Guide animation caption title: copy Gemini key in Google AI Studio"
+  },
+  "welcome_demo_gemini_copy_step1": {
+    "message": "1. Escolha ou crie um projeto do Google Cloud se solicitado.",
+    "description": "Guide animation caption: pick or create Google Cloud project"
+  },
+  "welcome_demo_gemini_copy_step2": {
+    "message": "2. Copie a chave.",
+    "description": "Guide animation caption: copy the key"
+  },
+  "welcome_demo_gemini_paste_title": {
+    "message": "Cole a chave nas Configurações",
+    "description": "Guide animation caption title: paste Gemini key in Settings"
+  },
+  "welcome_demo_gemini_paste_step1": {
+    "message": "1. Cole a chave e clique em “Check Gemini connection”.",
+    "description": "Guide animation caption: paste key and check Gemini connection. Match Settings labels."
+  },
+  "welcome_demo_gemini_paste_step2": {
+    "message": "2. Escolha o Gemini como mecanismo de tradução.",
+    "description": "Guide animation caption: pick Gemini as translating engine"
   },
   "show_guide_page": {
     "message": "📖 Mostrar página de guia"

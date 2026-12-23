@@ -247,12 +247,87 @@
   .tallbubble .htext { animation: vtShowH 6s ease-in-out infinite; }
   @keyframes vtShowV { 0%,42% { opacity: 1; } 52%,92% { opacity: 0; } 100% { opacity: 1; } }
   @keyframes vtShowH { 0%,42% { opacity: 0; } 52%,92% { opacity: 1; } 100% { opacity: 0; } }
+  /* Gemini key section demos (James, 2026-12-23): copy key in AI
+     Studio, then paste + check + pick Gemini in Settings. */
+  h2.gemini-title { font-size: 20px; color: #fff; text-transform: none; letter-spacing: 0; }
+  .gemini-steps { margin: 14px 0 0; padding-left: 22px; color: #c9c9ce; }
+  .gemini-steps li { margin: 8px 0; }
+  .gemini-steps a { color: #8ab4f8; }
+  .stage-gemini { height: 300px; }
+  .mockdialog { position: absolute; left: 50%; top: 58px; transform: translateX(-50%);
+    width: min(320px, calc(100% - 28px)); background: #1b1b1f; border: 1px solid #3a3a40;
+    border-radius: 14px; padding: 16px; box-shadow: 0 14px 36px rgba(0,0,0,.55); font-size: 13px; }
+  .md-title { color: #fff; font-weight: 700; font-size: 15px; margin-bottom: 12px; }
+  .md-label { color: #9a9aa0; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; margin: 12px 0 6px; }
+  .md-field { position: relative; display: flex; align-items: center; gap: 8px; min-height: 40px;
+    border: 1px solid #3a3a40; border-radius: 8px; background: #232327; padding: 8px 12px; color: #e8e8ea; }
+  .md-field .grow { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .md-btn { position: relative; display: inline-block; margin-top: 14px; background: #1a73e8; color: #fff;
+    border-radius: 8px; padding: 10px 16px; font-weight: 600; }
+  .md-check { color: #7ee787; opacity: 0; margin-left: 8px; font-weight: 700; }
+  .ring-project { inset: -5px; } .ring-copy { inset: -5px; }
+  .ring-project { animation: ringProject 7s ease-in-out infinite; }
+  @keyframes ringProject { 0%,10% { opacity: 0; transform: scale(1.04); } 18%,38% { opacity: 1; transform: scale(1); }
+    46%,100% { opacity: 0; } }
+  .ring-copy { animation: ringCopy 7s ease-in-out infinite; }
+  @keyframes ringCopy { 0%,50% { opacity: 0; transform: scale(1.04); } 58%,86% { opacity: 1; transform: scale(1); }
+    94%,100% { opacity: 0; } }
+  .md-copied { animation: copiedCheck 7s ease-in-out infinite; }
+  @keyframes copiedCheck { 0%,62% { opacity: 0; } 68%,90% { opacity: 1; } 97%,100% { opacity: 0; } }
+  .cursor-g1 { animation: cursorG1 7s ease-in-out infinite; }
+  @keyframes cursorG1 { 0% { left: 30%; top: 78%; opacity: 0; } 6% { opacity: 1; }
+    20% { left: 58%; top: 128px; transform: scale(1); }
+    26% { left: 58%; top: 128px; transform: scale(.78); }
+    31% { left: 58%; top: 128px; transform: scale(1); }
+    54% { left: 38%; top: 238px; transform: scale(1); }
+    60% { left: 38%; top: 238px; transform: scale(.78); }
+    65% { left: 38%; top: 238px; transform: scale(1); opacity: 1; }
+    88% { left: 38%; top: 238px; opacity: 1; } 96%,100% { left: 38%; top: 238px; opacity: 0; } }
+  .md-dots { letter-spacing: 2px; opacity: 0; }
+  .md-dots { animation: pasteDots 8s ease-in-out infinite; }
+  @keyframes pasteDots { 0%,16% { opacity: 0; } 24%,92% { opacity: 1; } 98%,100% { opacity: 0; } }
+  .ring-keyfield { inset: -5px; } .ring-checkbtn { inset: -5px; }
+  .ring-keyfield { animation: ringKey 8s ease-in-out infinite; }
+  @keyframes ringKey { 0%,8% { opacity: 0; transform: scale(1.04); } 15%,30% { opacity: 1; transform: scale(1); }
+    38%,100% { opacity: 0; } }
+  .ring-checkbtn { animation: ringCheckBtn 8s ease-in-out infinite; }
+  @keyframes ringCheckBtn { 0%,36% { opacity: 0; transform: scale(1.04); } 43%,60% { opacity: 1; transform: scale(1); }
+    68%,100% { opacity: 0; } }
+  .md-ok { animation: okCheck 8s ease-in-out infinite; }
+  @keyframes okCheck { 0%,52% { opacity: 0; } 58%,92% { opacity: 1; } 98%,100% { opacity: 0; } }
+  .engine-google, .engine-gemini { position: absolute; left: 12px; right: 28px; top: 50%;
+    transform: translateY(-50%); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .engine-google { animation: engineGoogle 8s ease-in-out infinite; }
+  .engine-gemini { animation: engineGemini 8s ease-in-out infinite; }
+  @keyframes engineGoogle { 0%,68% { opacity: 1; } 76%,94% { opacity: 0; } 100% { opacity: 1; } }
+  @keyframes engineGemini { 0%,68% { opacity: 0; } 76%,94% { opacity: 1; } 100% { opacity: 0; } }
+  .ring-engine { inset: -5px; }
+  .ring-engine { animation: ringEngine 8s ease-in-out infinite; }
+  @keyframes ringEngine { 0%,64% { opacity: 0; transform: scale(1.04); } 71%,90% { opacity: 1; transform: scale(1); }
+    97%,100% { opacity: 0; } }
+  .cursor-g2 { animation: cursorG2 8s ease-in-out infinite; }
+  @keyframes cursorG2 { 0% { left: 30%; top: 82%; opacity: 0; } 6% { opacity: 1; }
+    16% { left: 56%; top: 142px; transform: scale(1); }
+    21% { left: 56%; top: 142px; transform: scale(.78); }
+    26% { left: 56%; top: 142px; transform: scale(1); }
+    44% { left: 42%; top: 196px; transform: scale(1); }
+    49% { left: 42%; top: 196px; transform: scale(.78); }
+    54% { left: 42%; top: 196px; transform: scale(1); }
+    72% { left: 58%; top: 96px; transform: scale(1); }
+    77% { left: 58%; top: 96px; transform: scale(.78); }
+    82% { left: 58%; top: 96px; transform: scale(1); opacity: 1; }
+    92% { left: 58%; top: 96px; opacity: 1; } 98%,100% { left: 58%; top: 96px; opacity: 0; } }
   @media (prefers-reduced-motion: reduce) {
     .pop-a, .ring-icon, .ring-allow, .mp-check, .cursor-a,
     .ring-switch, .mp-switch-b, .mp-switch-b i, .mp-body-b, .cursor-b,
     .ctxmenu, .ctx-send, .ring-send, .cursor-c, .touch-phone, .lppill, .lp-check,
     .vt-label-v, .vt-label-h, .vt-track, .vt-track i,
-    .tallbubble .vtext, .tallbubble .htext { animation: none; }
+    .tallbubble .vtext, .tallbubble .htext,
+    .ring-project, .ring-copy, .md-copied, .cursor-g1,
+    .md-dots, .ring-keyfield, .ring-checkbtn, .md-ok,
+    .engine-google, .engine-gemini, .ring-engine, .cursor-g2 { animation: none; }
+    .ring-copy, .md-copied, .md-dots, .md-ok, .ring-engine { opacity: 1; }
+    .engine-google { opacity: 0; }
     .ctxmenu, .lppill { opacity: 1; } .ctx-send { background: #1a73e8; color: #fff; }
     .ring-send { opacity: 1; } .lp-check { opacity: 1; }
     .touch { display: none; }
@@ -434,14 +509,53 @@
       <h3 data-i18n="pretranslate_next">Pre-translate the next page</h3>
       <p data-i18n="pretranslate_next_hint">While you read this page, the next page is translated in the background, so it is ready when you open it.</p>
     </section>
-    <section class="card">
-      <div class="ico">🔄</div>
-      <h3 data-i18n="welcome_engine_title">Translating engine</h3>
-      <p data-i18n="welcome_engine_body">Google is the free default, no key needed. Gemini (your own key) and LM Studio (local) are optional in Settings. If an engine fails, Google takes over automatically.</p>
-    </section>
   </div>
 
   <p class="note" data-i18n="welcome_defaults_note">Auto-translate and pre-translate start ON. Turn them off anytime in Settings.</p>
+
+  <h2 class="gemini-title" data-i18n="welcome_gemini_title">🔑 Get a Gemini Translating engine key (optional, recommended)</h2>
+  <section class="card">
+    <p data-i18n="welcome_gemini_intro">Google is the free default, no key needed. Gemini with your own key is recommended for better translation. LM Studio (local) is also optional in Settings. If an engine fails, Google takes over automatically.</p>
+    <ol class="gemini-steps">
+      <li><span data-i18n="gemini_setup_step1">Open Google AI Studio and create an API key.</span> <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">aistudio.google.com/apikey</a></li>
+      <li data-i18n="welcome_gemini_step2">Pick or create a Google Cloud project if asked, then copy the key.</li>
+      <li data-i18n="welcome_gemini_step3">Paste it into the Gemini API key field in Settings, click “Check Gemini connection”, then pick Gemini as the translating engine in Settings.</li>
+    </ol>
+    <div class="actions">
+      <a class="btn primary" href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer" data-i18n="gemini_setup_get_key">Get a Gemini key</a>
+    </div>
+    <div class="manual-demos">
+      <figure class="demo">
+        <div class="stage stage-gemini" aria-hidden="true">
+          <div class="browserbar"><span class="dot"></span><span class="dot"></span><span class="addr">aistudio.google.com/apikey</span></div>
+          <div class="mockdialog">
+            <div class="md-title">Google AI Studio</div>
+            <div class="md-label">Google Cloud project</div>
+            <div class="md-field"><span class="grow">My Project</span><span>▾</span><span class="ring ring-project"></span></div>
+            <div class="md-label" data-i18n="gemini_key">Gemini API key</div>
+            <div class="md-field"><span class="grow">••••••••••••••••</span></div>
+            <span class="md-btn"><span>Copy</span><span class="ring ring-copy"></span></span><span class="md-check md-copied">✓</span>
+          </div>
+          <svg class="cursor cursor-g1" viewBox="0 0 24 24"><path d="M5 3 L19 12 L12.5 13.5 L15.5 20 L12.8 21.4 L9.8 15 L5.5 18.5 Z" fill="#fff" stroke="#111" stroke-width="1.4"/></svg>
+        </div>
+        <figcaption><b data-i18n="welcome_demo_gemini_copy_title">Copy the key in Google AI Studio</b><span class="caption-step" data-i18n="welcome_demo_gemini_copy_step1">1. Pick or create a Google Cloud project if asked.</span><span class="caption-step" data-i18n="welcome_demo_gemini_copy_step2">2. Copy the key.</span></figcaption>
+      </figure>
+      <figure class="demo">
+        <div class="stage stage-gemini" aria-hidden="true">
+          <div class="mockdialog" style="top:26px">
+            <div class="md-title" data-i18n="options_settings">⚙️ Settings</div>
+            <div class="md-label" data-i18n="translation_backend">Translating engine</div>
+            <div class="md-field"><span class="engine-google" data-i18n="backend_google_opt">Google Translator (no key)</span><span class="engine-gemini" data-i18n="backend_gemini_opt">Gemini (key required, recommended)</span><span style="margin-left:auto">▾</span><span class="ring ring-engine"></span></div>
+            <div class="md-label" data-i18n="gemini_key">Gemini API key</div>
+            <div class="md-field"><span class="grow md-dots">••••••••••••••••</span><span class="ring ring-keyfield"></span></div>
+            <span class="md-btn"><span data-i18n="check_gemini">Check Gemini connection</span><span class="ring ring-checkbtn"></span></span><span class="md-check md-ok">✓</span>
+          </div>
+          <svg class="cursor cursor-g2" viewBox="0 0 24 24"><path d="M5 3 L19 12 L12.5 13.5 L15.5 20 L12.8 21.4 L9.8 15 L5.5 18.5 Z" fill="#fff" stroke="#111" stroke-width="1.4"/></svg>
+        </div>
+        <figcaption><b data-i18n="welcome_demo_gemini_paste_title">Paste the key in Settings</b><span class="caption-step" data-i18n="welcome_demo_gemini_paste_step1">1. Paste the key, then click “Check Gemini connection”.</span><span class="caption-step" data-i18n="welcome_demo_gemini_paste_step2">2. Pick Gemini as the translating engine.</span></figcaption>
+      </figure>
+    </div>
+  </section>
 
   <section class="card" style="margin-top:14px">
     <h3 data-i18n="welcome_settings_title">Make it yours</h3>

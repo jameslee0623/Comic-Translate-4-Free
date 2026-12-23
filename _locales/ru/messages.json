@@ -713,12 +713,6 @@
   "welcome_quota_body": {
     "message": "Автоперевод и предперевод бесплатны для 40 разных картинок в день. Ручной перевод всегда бесплатен и никогда не считается. Pro убирает дневной лимит."
   },
-  "welcome_engine_title": {
-    "message": "Движок перевода"
-  },
-  "welcome_engine_body": {
-    "message": "Google — бесплатный по умолчанию, ключ не нужен. Gemini (ваш ключ) и LM Studio (локальный) необязательны в Настройках. Если движок даст сбой, Google автоматически продолжит."
-  },
   "welcome_defaults_note": {
     "message": "Автоперевод и предперевод запускаются ВКЛЮЧЁННЫМИ. Отключайте в любое время в Настройках."
   },
@@ -791,6 +785,46 @@
   "welcome_horizontal_word": {
     "message": "Горизонтально",
     "description": "Guide vertical demo label: horizontal"
+  },
+  "welcome_gemini_title": {
+    "message": "🔑 Получите ключ Gemini для движка перевода (необязательно, рекомендуется)",
+    "description": "Guide section heading: get a Gemini translating engine key, optional recommended. Keep the key emoji and Gemini name."
+  },
+  "welcome_gemini_intro": {
+    "message": "Google — бесплатный вариант по умолчанию, ключ не нужен. Gemini со своим ключом рекомендуется для лучшего перевода. LM Studio (локально) также необязателен в Настройках. Если движок даст сбой, Google автоматически возьмёт работу на себя.",
+    "description": "Guide Gemini section intro: Google free default, Gemini recommended, LM Studio local optional, Google failover."
+  },
+  "welcome_gemini_step2": {
+    "message": "Выберите или создайте проект Google Cloud, если попросят, затем скопируйте ключ.",
+    "description": "Guide Gemini setup step 2: pick or create a Google Cloud project if asked, copy the key."
+  },
+  "welcome_gemini_step3": {
+    "message": "Вставьте его в поле ключа API Gemini в Настройках, нажмите «Check Gemini connection», затем выберите Gemini движком перевода в Настройках.",
+    "description": "Guide Gemini setup step 3: paste key in Settings, check connection, pick Gemini engine. Match Settings labels."
+  },
+  "welcome_demo_gemini_copy_title": {
+    "message": "Скопируйте ключ в Google AI Studio",
+    "description": "Guide animation caption title: copy Gemini key in Google AI Studio"
+  },
+  "welcome_demo_gemini_copy_step1": {
+    "message": "1. Выберите или создайте проект Google Cloud, если попросят.",
+    "description": "Guide animation caption: pick or create Google Cloud project"
+  },
+  "welcome_demo_gemini_copy_step2": {
+    "message": "2. Скопируйте ключ.",
+    "description": "Guide animation caption: copy the key"
+  },
+  "welcome_demo_gemini_paste_title": {
+    "message": "Вставьте ключ в Настройках",
+    "description": "Guide animation caption title: paste Gemini key in Settings"
+  },
+  "welcome_demo_gemini_paste_step1": {
+    "message": "1. Вставьте ключ, затем нажмите «Check Gemini connection».",
+    "description": "Guide animation caption: paste key and check Gemini connection. Match Settings labels."
+  },
+  "welcome_demo_gemini_paste_step2": {
+    "message": "2. Выберите Gemini движком перевода.",
+    "description": "Guide animation caption: pick Gemini as translating engine"
   },
   "show_guide_page": {
     "message": "📖 Показать страницу руководства"

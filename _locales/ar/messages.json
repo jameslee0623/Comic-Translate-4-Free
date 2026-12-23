@@ -713,12 +713,6 @@
   "welcome_quota_body": {
     "message": "الترجمة التلقائية والمسبقة مجانية لـ 40 صورة مختلفة يوميًا. الترجمة يدويًا مجانية دائمًا ولا تُحتسب أبدًا. Pro يزيل الحد اليومي."
   },
-  "welcome_engine_title": {
-    "message": "محرك الترجمة"
-  },
-  "welcome_engine_body": {
-    "message": "Google هو الافتراضي المجاني، دون حاجة إلى مفتاح. Gemini (مفتاحك الخاص) وLM Studio (محلي) اختياريان في الإعدادات. إذا فشل محرك، يتولى Google تلقائيًا."
-  },
   "welcome_defaults_note": {
     "message": "الترجمة التلقائية والمسبقة تبدآن مفعّلتين. أوقفهما في أي وقت من الإعدادات."
   },
@@ -791,6 +785,46 @@
   "welcome_horizontal_word": {
     "message": "أفقي",
     "description": "Guide vertical demo label: horizontal"
+  },
+  "welcome_gemini_title": {
+    "message": "🔑 احصل على مفتاح Gemini لمحرك الترجمة (اختياري، موصى به)",
+    "description": "Guide section heading: get a Gemini translating engine key, optional recommended. Keep the key emoji and Gemini name."
+  },
+  "welcome_gemini_intro": {
+    "message": "Google هو الافتراضي المجاني، دون مفتاح. يُوصى بـ Gemini بمفتاحك الخاص لترجمة أفضل. LM Studio (محلي) اختياري أيضًا في الإعدادات. إذا فشل محرك، يتولى Google تلقائيًا.",
+    "description": "Guide Gemini section intro: Google free default, Gemini recommended, LM Studio local optional, Google failover."
+  },
+  "welcome_gemini_step2": {
+    "message": "اختر مشروع Google Cloud أو أنشئه إذا طُلب منك، ثم انسخ المفتاح.",
+    "description": "Guide Gemini setup step 2: pick or create a Google Cloud project if asked, copy the key."
+  },
+  "welcome_gemini_step3": {
+    "message": "الصقه في حقل مفتاح Gemini API في الإعدادات، وانقر «Check Gemini connection»، ثم اختر Gemini محركًا للترجمة في الإعدادات.",
+    "description": "Guide Gemini setup step 3: paste key in Settings, check connection, pick Gemini engine. Match Settings labels."
+  },
+  "welcome_demo_gemini_copy_title": {
+    "message": "انسخ المفتاح في Google AI Studio",
+    "description": "Guide animation caption title: copy Gemini key in Google AI Studio"
+  },
+  "welcome_demo_gemini_copy_step1": {
+    "message": "1. اختر مشروع Google Cloud أو أنشئه إذا طُلب منك.",
+    "description": "Guide animation caption: pick or create Google Cloud project"
+  },
+  "welcome_demo_gemini_copy_step2": {
+    "message": "2. انسخ المفتاح.",
+    "description": "Guide animation caption: copy the key"
+  },
+  "welcome_demo_gemini_paste_title": {
+    "message": "الصق المفتاح في الإعدادات",
+    "description": "Guide animation caption title: paste Gemini key in Settings"
+  },
+  "welcome_demo_gemini_paste_step1": {
+    "message": "1. الصق المفتاح، ثم انقر «Check Gemini connection».",
+    "description": "Guide animation caption: paste key and check Gemini connection. Match Settings labels."
+  },
+  "welcome_demo_gemini_paste_step2": {
+    "message": "2. اختر Gemini محركًا للترجمة.",
+    "description": "Guide animation caption: pick Gemini as translating engine"
   },
   "show_guide_page": {
     "message": "📖 إظهار صفحة الدليل"

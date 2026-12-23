@@ -713,12 +713,6 @@
   "welcome_quota_body": {
     "message": "自动翻译和预翻译每天可免费翻译 40 张不同的图片。手动翻译永远免费，永不计数。Pro 取消每日上限。"
   },
-  "welcome_engine_title": {
-    "message": "翻译引擎"
-  },
-  "welcome_engine_body": {
-    "message": "Google 是免费默认引擎，无需密钥。Gemini（你自己的密钥）和 LM Studio（本地）可在设置中选用。引擎失败时，Google 会自动接手。"
-  },
   "welcome_defaults_note": {
     "message": "自动翻译和预翻译默认开启。可随时在设置中关闭。"
   },
@@ -791,6 +785,46 @@
   "welcome_horizontal_word": {
     "message": "横排",
     "description": "Guide vertical demo label: horizontal"
+  },
+  "welcome_gemini_title": {
+    "message": "🔑 获取 Gemini 翻译引擎密钥（可选，推荐）",
+    "description": "Guide section heading: get a Gemini translating engine key, optional recommended. Keep the key emoji and Gemini name."
+  },
+  "welcome_gemini_intro": {
+    "message": "Google 是免费默认选项，无需密钥。推荐使用自己的 Gemini 密钥，翻译更好。LM Studio（本地）也可在设置中选用。引擎失败时，Google 会自动接管。",
+    "description": "Guide Gemini section intro: Google free default, Gemini recommended, LM Studio local optional, Google failover."
+  },
+  "welcome_gemini_step2": {
+    "message": "如有提示，选择或创建 Google Cloud 项目，然后复制密钥。",
+    "description": "Guide Gemini setup step 2: pick or create a Google Cloud project if asked, copy the key."
+  },
+  "welcome_gemini_step3": {
+    "message": "粘贴到设置中的 Gemini API 密钥栏，点击“Check Gemini connection”，再在设置中选择 Gemini 作为翻译引擎。",
+    "description": "Guide Gemini setup step 3: paste key in Settings, check connection, pick Gemini engine. Match Settings labels."
+  },
+  "welcome_demo_gemini_copy_title": {
+    "message": "在 Google AI Studio 复制密钥",
+    "description": "Guide animation caption title: copy Gemini key in Google AI Studio"
+  },
+  "welcome_demo_gemini_copy_step1": {
+    "message": "1. 如有提示，选择或创建 Google Cloud 项目。",
+    "description": "Guide animation caption: pick or create Google Cloud project"
+  },
+  "welcome_demo_gemini_copy_step2": {
+    "message": "2. 复制密钥。",
+    "description": "Guide animation caption: copy the key"
+  },
+  "welcome_demo_gemini_paste_title": {
+    "message": "在设置中粘贴密钥",
+    "description": "Guide animation caption title: paste Gemini key in Settings"
+  },
+  "welcome_demo_gemini_paste_step1": {
+    "message": "1. 粘贴密钥，然后点击“Check Gemini connection”。",
+    "description": "Guide animation caption: paste key and check Gemini connection. Match Settings labels."
+  },
+  "welcome_demo_gemini_paste_step2": {
+    "message": "2. 选择 Gemini 作为翻译引擎。",
+    "description": "Guide animation caption: pick Gemini as translating engine"
   },
   "show_guide_page": {
     "message": "📖 显示指南页"

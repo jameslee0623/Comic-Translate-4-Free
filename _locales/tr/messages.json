@@ -713,12 +713,6 @@
   "welcome_quota_body": {
     "message": "Otomatik çeviri ve ön çeviri, günde 40 farklı resim için ücretsizdir. Elle çevirmek her zaman ücretsizdir ve asla sayılmaz. Pro günlük sınırı kaldırır."
   },
-  "welcome_engine_title": {
-    "message": "Çeviri motoru"
-  },
-  "welcome_engine_body": {
-    "message": "Google ücretsiz varsayılandır, anahtar gerekmez. Gemini (kendi anahtarınız) ve LM Studio (yerel) Ayarlar'da isteğe bağlıdır. Bir motor başarısız olursa Google otomatik devralır."
-  },
   "welcome_defaults_note": {
     "message": "Otomatik çeviri ve ön çeviri AÇIK başlar. Ayarlar'dan istediğiniz zaman kapatın."
   },
@@ -791,6 +785,46 @@
   "welcome_horizontal_word": {
     "message": "Yatay",
     "description": "Guide vertical demo label: horizontal"
+  },
+  "welcome_gemini_title": {
+    "message": "🔑 Çeviri motoru için Gemini anahtarı alın (isteğe bağlı, önerilir)",
+    "description": "Guide section heading: get a Gemini translating engine key, optional recommended. Keep the key emoji and Gemini name."
+  },
+  "welcome_gemini_intro": {
+    "message": "Google ücretsiz varsayılandır, anahtar gerekmez. Daha iyi çeviri için kendi anahtarınızla Gemini önerilir. LM Studio (yerel) da Ayarlar'da isteğe bağlıdır. Bir motor başarısız olursa Google otomatik devralır.",
+    "description": "Guide Gemini section intro: Google free default, Gemini recommended, LM Studio local optional, Google failover."
+  },
+  "welcome_gemini_step2": {
+    "message": "Sorulursa bir Google Cloud projesi seçin veya oluşturun, sonra anahtarı kopyalayın.",
+    "description": "Guide Gemini setup step 2: pick or create a Google Cloud project if asked, copy the key."
+  },
+  "welcome_gemini_step3": {
+    "message": "Ayarlar'daki Gemini API anahtarı alanına yapıştırın, “Check Gemini connection”a tıklayın, sonra Ayarlar'da çeviri motoru olarak Gemini'yi seçin.",
+    "description": "Guide Gemini setup step 3: paste key in Settings, check connection, pick Gemini engine. Match Settings labels."
+  },
+  "welcome_demo_gemini_copy_title": {
+    "message": "Anahtarı Google AI Studio'da kopyalayın",
+    "description": "Guide animation caption title: copy Gemini key in Google AI Studio"
+  },
+  "welcome_demo_gemini_copy_step1": {
+    "message": "1. Sorulursa bir Google Cloud projesi seçin veya oluşturun.",
+    "description": "Guide animation caption: pick or create Google Cloud project"
+  },
+  "welcome_demo_gemini_copy_step2": {
+    "message": "2. Anahtarı kopyalayın.",
+    "description": "Guide animation caption: copy the key"
+  },
+  "welcome_demo_gemini_paste_title": {
+    "message": "Anahtarı Ayarlar'a yapıştırın",
+    "description": "Guide animation caption title: paste Gemini key in Settings"
+  },
+  "welcome_demo_gemini_paste_step1": {
+    "message": "1. Anahtarı yapıştırın, sonra “Check Gemini connection”a tıklayın.",
+    "description": "Guide animation caption: paste key and check Gemini connection. Match Settings labels."
+  },
+  "welcome_demo_gemini_paste_step2": {
+    "message": "2. Çeviri motoru olarak Gemini'yi seçin.",
+    "description": "Guide animation caption: pick Gemini as translating engine"
   },
   "show_guide_page": {
     "message": "📖 Kılavuz sayfasını göster"

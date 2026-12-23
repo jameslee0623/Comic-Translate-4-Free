@@ -713,12 +713,6 @@
   "welcome_quota_body": {
     "message": "Terjemahan otomatis dan pra-terjemah gratis untuk 40 gambar berbeda per hari. Menerjemahkan manual selalu gratis dan tidak pernah dihitung. Pro menghapus batas harian."
   },
-  "welcome_engine_title": {
-    "message": "Mesin penerjemah"
-  },
-  "welcome_engine_body": {
-    "message": "Google adalah bawaan gratis, tanpa kunci. Gemini (kunci Anda sendiri) dan LM Studio (lokal) opsional di Pengaturan. Jika mesin gagal, Google mengambil alih otomatis."
-  },
   "welcome_defaults_note": {
     "message": "Terjemahan otomatis dan pra-terjemah mulai AKTIF. Matikan kapan saja di Pengaturan."
   },
@@ -791,6 +785,46 @@
   "welcome_horizontal_word": {
     "message": "Horizontal",
     "description": "Guide vertical demo label: horizontal"
+  },
+  "welcome_gemini_title": {
+    "message": "🔑 Dapatkan kunci Gemini untuk mesin terjemahan (opsional, disarankan)",
+    "description": "Guide section heading: get a Gemini translating engine key, optional recommended. Keep the key emoji and Gemini name."
+  },
+  "welcome_gemini_intro": {
+    "message": "Google adalah bawaan gratis, tanpa kunci. Gemini dengan kunci Anda sendiri disarankan untuk terjemahan lebih baik. LM Studio (lokal) juga opsional di Pengaturan. Jika mesin gagal, Google mengambil alih otomatis.",
+    "description": "Guide Gemini section intro: Google free default, Gemini recommended, LM Studio local optional, Google failover."
+  },
+  "welcome_gemini_step2": {
+    "message": "Pilih atau buat proyek Google Cloud jika diminta, lalu salin kuncinya.",
+    "description": "Guide Gemini setup step 2: pick or create a Google Cloud project if asked, copy the key."
+  },
+  "welcome_gemini_step3": {
+    "message": "Tempel ke kolom kunci API Gemini di Pengaturan, klik “Check Gemini connection”, lalu pilih Gemini sebagai mesin terjemahan di Pengaturan.",
+    "description": "Guide Gemini setup step 3: paste key in Settings, check connection, pick Gemini engine. Match Settings labels."
+  },
+  "welcome_demo_gemini_copy_title": {
+    "message": "Salin kunci di Google AI Studio",
+    "description": "Guide animation caption title: copy Gemini key in Google AI Studio"
+  },
+  "welcome_demo_gemini_copy_step1": {
+    "message": "1. Pilih atau buat proyek Google Cloud jika diminta.",
+    "description": "Guide animation caption: pick or create Google Cloud project"
+  },
+  "welcome_demo_gemini_copy_step2": {
+    "message": "2. Salin kuncinya.",
+    "description": "Guide animation caption: copy the key"
+  },
+  "welcome_demo_gemini_paste_title": {
+    "message": "Tempel kunci di Pengaturan",
+    "description": "Guide animation caption title: paste Gemini key in Settings"
+  },
+  "welcome_demo_gemini_paste_step1": {
+    "message": "1. Tempel kunci, lalu klik “Check Gemini connection”.",
+    "description": "Guide animation caption: paste key and check Gemini connection. Match Settings labels."
+  },
+  "welcome_demo_gemini_paste_step2": {
+    "message": "2. Pilih Gemini sebagai mesin terjemahan.",
+    "description": "Guide animation caption: pick Gemini as translating engine"
   },
   "show_guide_page": {
     "message": "📖 Tampilkan halaman panduan"

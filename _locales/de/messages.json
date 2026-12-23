@@ -713,12 +713,6 @@
   "welcome_quota_body": {
     "message": "Auto- und Vorab-Übersetzung sind für 40 verschiedene Bilder pro Tag kostenlos. Von Hand übersetzen ist immer kostenlos und zählt nie. Pro hebt das Tageslimit auf."
   },
-  "welcome_engine_title": {
-    "message": "Übersetzungs-Engine"
-  },
-  "welcome_engine_body": {
-    "message": "Google ist der kostenlose Standard, kein Schlüssel nötig. Gemini (eigener Schlüssel) und LM Studio (lokal) sind in den Einstellungen optional. Fällt eine Engine aus, übernimmt Google automatisch."
-  },
   "welcome_defaults_note": {
     "message": "Auto- und Vorab-Übersetzung starten EIN. Schalte sie jederzeit in den Einstellungen aus."
   },
@@ -791,6 +785,46 @@
   "welcome_horizontal_word": {
     "message": "Horizontal",
     "description": "Guide vertical demo label: horizontal"
+  },
+  "welcome_gemini_title": {
+    "message": "🔑 Gemini-Schlüssel für die Übersetzungs-Engine holen (optional, empfohlen)",
+    "description": "Guide section heading: get a Gemini translating engine key, optional recommended. Keep the key emoji and Gemini name."
+  },
+  "welcome_gemini_intro": {
+    "message": "Google ist der kostenlose Standard, kein Schlüssel nötig. Gemini mit eigenem Schlüssel wird für bessere Übersetzung empfohlen. LM Studio (lokal) ist in den Einstellungen ebenfalls optional. Fällt eine Engine aus, übernimmt Google automatisch.",
+    "description": "Guide Gemini section intro: Google free default, Gemini recommended, LM Studio local optional, Google failover."
+  },
+  "welcome_gemini_step2": {
+    "message": "Bei Nachfrage ein Google-Cloud-Projekt auswählen oder erstellen, dann den Schlüssel kopieren.",
+    "description": "Guide Gemini setup step 2: pick or create a Google Cloud project if asked, copy the key."
+  },
+  "welcome_gemini_step3": {
+    "message": "In das Feld „Gemini API key“ in den Einstellungen einfügen, auf „Check Gemini connection“ klicken und dann Gemini als Übersetzungs-Engine in den Einstellungen auswählen.",
+    "description": "Guide Gemini setup step 3: paste key in Settings, check connection, pick Gemini engine. Match Settings labels."
+  },
+  "welcome_demo_gemini_copy_title": {
+    "message": "Schlüssel in Google AI Studio kopieren",
+    "description": "Guide animation caption title: copy Gemini key in Google AI Studio"
+  },
+  "welcome_demo_gemini_copy_step1": {
+    "message": "1. Bei Nachfrage ein Google-Cloud-Projekt auswählen oder erstellen.",
+    "description": "Guide animation caption: pick or create Google Cloud project"
+  },
+  "welcome_demo_gemini_copy_step2": {
+    "message": "2. Den Schlüssel kopieren.",
+    "description": "Guide animation caption: copy the key"
+  },
+  "welcome_demo_gemini_paste_title": {
+    "message": "Schlüssel in den Einstellungen einfügen",
+    "description": "Guide animation caption title: paste Gemini key in Settings"
+  },
+  "welcome_demo_gemini_paste_step1": {
+    "message": "1. Schlüssel einfügen, dann auf „Check Gemini connection“ klicken.",
+    "description": "Guide animation caption: paste key and check Gemini connection. Match Settings labels."
+  },
+  "welcome_demo_gemini_paste_step2": {
+    "message": "2. Gemini als Übersetzungs-Engine auswählen.",
+    "description": "Guide animation caption: pick Gemini as translating engine"
   },
   "show_guide_page": {
     "message": "📖 Anleitungsseite zeigen"

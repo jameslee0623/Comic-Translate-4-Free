@@ -713,12 +713,6 @@
   "welcome_quota_body": {
     "message": "Dịch tự động và dịch trước miễn phí cho 40 hình khác nhau mỗi ngày. Dịch thủ công luôn miễn phí và không bao giờ bị tính. Pro bỏ giới hạn hằng ngày."
   },
-  "welcome_engine_title": {
-    "message": "Công cụ dịch"
-  },
-  "welcome_engine_body": {
-    "message": "Google là mặc định miễn phí, không cần khóa. Gemini (khóa của bạn) và LM Studio (cục bộ) là tùy chọn trong Cài đặt. Nếu một công cụ lỗi, Google tự động tiếp quản."
-  },
   "welcome_defaults_note": {
     "message": "Dịch tự động và dịch trước bắt đầu BẬT. Tắt bất cứ lúc nào trong Cài đặt."
   },
@@ -791,6 +785,46 @@
   "welcome_horizontal_word": {
     "message": "Ngang",
     "description": "Guide vertical demo label: horizontal"
+  },
+  "welcome_gemini_title": {
+    "message": "🔑 Lấy khóa Gemini cho công cụ dịch (tùy chọn, nên dùng)",
+    "description": "Guide section heading: get a Gemini translating engine key, optional recommended. Keep the key emoji and Gemini name."
+  },
+  "welcome_gemini_intro": {
+    "message": "Google là mặc định miễn phí, không cần khóa. Gemini với khóa của riêng bạn được khuyên dùng để dịch tốt hơn. LM Studio (cục bộ) cũng là tùy chọn trong Cài đặt. Nếu một công cụ lỗi, Google tự động thay thế.",
+    "description": "Guide Gemini section intro: Google free default, Gemini recommended, LM Studio local optional, Google failover."
+  },
+  "welcome_gemini_step2": {
+    "message": "Chọn hoặc tạo dự án Google Cloud nếu được hỏi, rồi sao chép khóa.",
+    "description": "Guide Gemini setup step 2: pick or create a Google Cloud project if asked, copy the key."
+  },
+  "welcome_gemini_step3": {
+    "message": "Dán vào trường khóa API Gemini trong Cài đặt, nhấp “Check Gemini connection”, rồi chọn Gemini làm công cụ dịch trong Cài đặt.",
+    "description": "Guide Gemini setup step 3: paste key in Settings, check connection, pick Gemini engine. Match Settings labels."
+  },
+  "welcome_demo_gemini_copy_title": {
+    "message": "Sao chép khóa trong Google AI Studio",
+    "description": "Guide animation caption title: copy Gemini key in Google AI Studio"
+  },
+  "welcome_demo_gemini_copy_step1": {
+    "message": "1. Chọn hoặc tạo dự án Google Cloud nếu được hỏi.",
+    "description": "Guide animation caption: pick or create Google Cloud project"
+  },
+  "welcome_demo_gemini_copy_step2": {
+    "message": "2. Sao chép khóa.",
+    "description": "Guide animation caption: copy the key"
+  },
+  "welcome_demo_gemini_paste_title": {
+    "message": "Dán khóa trong Cài đặt",
+    "description": "Guide animation caption title: paste Gemini key in Settings"
+  },
+  "welcome_demo_gemini_paste_step1": {
+    "message": "1. Dán khóa, rồi nhấp “Check Gemini connection”.",
+    "description": "Guide animation caption: paste key and check Gemini connection. Match Settings labels."
+  },
+  "welcome_demo_gemini_paste_step2": {
+    "message": "2. Chọn Gemini làm công cụ dịch.",
+    "description": "Guide animation caption: pick Gemini as translating engine"
   },
   "show_guide_page": {
     "message": "📖 Hiện trang hướng dẫn"
