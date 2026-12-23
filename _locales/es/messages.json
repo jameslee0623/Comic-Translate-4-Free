@@ -713,12 +713,6 @@
   "welcome_quota_body": {
     "message": "La traducción automática y la pretraducción son gratis para 40 imágenes distintas al día. Traducir a mano es siempre gratis y nunca cuenta. Pro elimina el límite diario."
   },
-  "welcome_lang_title": {
-    "message": "Idiomas"
-  },
-  "welcome_lang_body": {
-    "message": "Lee japonés, inglés y chino simplificado/tradicional. Traduce a 114 idiomas: elige el tuyo en la ventana emergente o en Ajustes."
-  },
   "welcome_engine_title": {
     "message": "Motor de traducción"
   },
@@ -733,6 +727,30 @@
   },
   "welcome_settings_body": {
     "message": "En Ajustes: idioma de destino, texto vertical en globos altos, sonido al terminar, sitios permitidos y motores."
+  },
+  "welcome_stop_download": {
+    "message": "⏹ Detener descarga"
+  },
+  "welcome_resume_download": {
+    "message": "▶ Reanudar descarga"
+  },
+  "welcome_download_stopped": {
+    "message": "Descarga detenida. La traducción necesita los modelos: reanúdala cuando quieras, continúa donde quedó."
+  },
+  "welcome_demo_site_title": {
+    "message": "Permitir un sitio desde la ventana emergente"
+  },
+  "welcome_demo_site_steps": {
+    "message": "1. Haz clic en el icono de la extensión en la barra de herramientas. 2. Haz clic en «Permitir este sitio»."
+  },
+  "welcome_demo_master_title": {
+    "message": "Interruptor principal en la ventana emergente"
+  },
+  "welcome_demo_master_steps": {
+    "message": "El interruptor junto al nombre activa o desactiva todo."
+  },
+  "welcome_lang_guide_body": {
+    "message": "Lee japonés, inglés y chino simplificado/tradicional. Elige aquí el idioma de origen y destino: es el mismo ajuste que en la ventana emergente y en Ajustes."
   },
   "show_guide_page": {
     "message": "📖 Mostrar página de guía"

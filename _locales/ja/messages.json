@@ -713,12 +713,6 @@
   "welcome_quota_body": {
     "message": "自動翻訳と先読み翻訳は、1日40枚の異なる画像まで無料です。手動翻訳はいつでも無料で、数えられることはありません。Pro で1日の上限がなくなります。"
   },
-  "welcome_lang_title": {
-    "message": "言語"
-  },
-  "welcome_lang_body": {
-    "message": "日本語、英語、簡体字／繁体字中国語を読み取ります。114言語に翻訳します — ポップアップか設定で選んでください。"
-  },
   "welcome_engine_title": {
     "message": "翻訳エンジン"
   },
@@ -733,6 +727,30 @@
   },
   "welcome_settings_body": {
     "message": "設定では：翻訳先言語、背の高い吹き出しの縦書き、完了音、許可サイト、エンジン。"
+  },
+  "welcome_stop_download": {
+    "message": "⏹ ダウンロードを停止"
+  },
+  "welcome_resume_download": {
+    "message": "▶ ダウンロードを再開"
+  },
+  "welcome_download_stopped": {
+    "message": "ダウンロードを停止しました。翻訳にはモデルが必要です。いつでも再開でき、止めたところから続きます。"
+  },
+  "welcome_demo_site_title": {
+    "message": "ポップアップから1つのサイトを許可"
+  },
+  "welcome_demo_site_steps": {
+    "message": "1. ツールバーの拡張機能アイコンをクリック。2.「このサイトを許可」をクリック。"
+  },
+  "welcome_demo_master_title": {
+    "message": "ポップアップのマスタースイッチ"
+  },
+  "welcome_demo_master_steps": {
+    "message": "名前の横のスイッチで全体のオン／オフを切り替えます。"
+  },
+  "welcome_lang_guide_body": {
+    "message": "日本語、英語、簡体字／繁体字中国語を読み取ります。ここで原文と翻訳先の言語を選んでください。ポップアップや設定と同じ設定です。"
   },
   "show_guide_page": {
     "message": "📖 ガイドページを表示"

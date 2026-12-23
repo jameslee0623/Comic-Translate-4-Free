@@ -1,10 +1,13 @@
 // First-run welcome page (James, 2026-12-22): opened once, only on a
 // fresh install (service-worker onInstalled, reason === 'install').
 // Teaches the main functions and shows the one-time model download
-// live. It only OBSERVES the install download — the same
-// ct/get-models + ct/model-progress mechanism popup/options use — and
-// never starts a download itself, so it cannot double-start one.
-import { getSettings, updateSettings as writeSettings } from '../shared/settings.js';
+// live. Progress uses the same ct/get-models + ct/model-progress
+// mechanism popup/options use. The Stop button (James, 2026-12-22)
+// aborts the download and persists a user-stopped flag in the worker
+// so no auto path restarts it; Resume is the explicit download-all
+// (source 'manual'), which clears the flag. Languages below are the
+// whole Settings 🗣️ section, same keys and lists (shared/settings.js).
+import { getSettings, updateSettings as writeSettings, NATIVE_LANGS, TARGET_LANGS } from '../shared/settings.js';
 const $ = id => document.getElementById(id);
 const escHtml = s => String(s == null ? '' : s).replace(/[&<>"]/g,
   c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -26,6 +29,7 @@ function bgMessage(msg, timeoutMs = 10000) {
 const fileProgress = new Map(); // fileId -> {loaded, total, error}
 let modelGroups = null;         // last ct/get-models required groups
 let modelsReady = false;
+let downloadStopped = false; // worker-persisted user stop (ct/get-models)
 
 function renderModels() {
   const summary = $('modelSummary'), list = $('modelList'), bar = $('modelBar');
@@ -74,8 +78,14 @@ function renderModels() {
     modelGroups.every(g => g.downloaded && !g.sizeMismatch);
   summary.textContent = modelsReady
     ? '✓ ' + (ctMsg('welcome_models_ready') || 'All models ready — you can start reading.')
-    : (ctMsg('downloading', [String(pct)]) || `downloading… ${pct}%`) +
-      (totalBytes ? ` (${fmtMB(loadedBytes)}/${fmtMB(totalBytes)})` : '');
+    : downloadStopped
+      ? (ctMsg('welcome_stop_download') || 'Stop download') +
+        (totalBytes ? ` (${fmtMB(loadedBytes)}/${fmtMB(totalBytes)})` : '')
+      : (ctMsg('downloading', [String(pct)]) || `downloading… ${pct}%`) +
+        (totalBytes ? ` (${fmtMB(loadedBytes)}/${fmtMB(totalBytes)})` : '');
+  $('stopDownloadBtn').hidden = modelsReady || downloadStopped;
+  $('resumeDownloadBtn').hidden = modelsReady || !downloadStopped;
+  $('downloadStoppedNote').hidden = modelsReady || !downloadStopped;
 }
 
 let refreshSeq = 0;
@@ -84,6 +94,7 @@ async function refreshModels() {
   const r = await bgMessage({ type: 'ct/get-models' });
   if (seq !== refreshSeq) return; // a newer refresh already answered
   if (r && r.ok && Array.isArray(r.models)) {
+    downloadStopped = !!r.stopped;
     modelGroups = r.models.filter(g => g.id !== 'ocr-distil');
     // Per-file errors the worker already recorded (a download that
     // failed before this page opened sends no broadcast to us).
@@ -97,7 +108,18 @@ async function refreshModels() {
 
 chrome.runtime.onMessage.addListener(msg => {
   if (!msg || msg.type !== 'ct/model-progress' || !msg.fileId) return;
-  if (msg.error) fileProgress.set(msg.fileId, { loaded: 0, total: 0, error: msg.error });
+  if (msg.stopped) {
+    downloadStopped = true;
+    fileProgress.delete(msg.fileId);
+    refreshModels().catch(() => {});
+    return;
+  }
+  if (msg.error && !String(msg.error).includes('download stopped by user')) {
+    fileProgress.set(msg.fileId, { loaded: 0, total: 0, error: msg.error });
+  } else if (msg.error) {
+    downloadStopped = true;
+    fileProgress.delete(msg.fileId);
+  }
   else if (msg.done) {
     fileProgress.delete(msg.fileId);
     refreshModels().catch(() => {}); // downloaded state is the worker's word
@@ -174,6 +196,101 @@ $('allowAllBtn').onclick = () => {
 
 $('settingsBtn').onclick = () => { chrome.runtime.openOptionsPage(); };
 
+// ---- stop / resume the model download ----
+$('stopDownloadBtn').onclick = async () => {
+  const btn = $('stopDownloadBtn');
+  btn.disabled = true;
+  const r = await bgMessage({ type: 'ct/stop-model-download' });
+  btn.disabled = false;
+  if (r && r.ok) {
+    downloadStopped = true;
+    for (const [id, v] of fileProgress) if (v.error) fileProgress.delete(id);
+    renderModels();
+  }
+  refreshModels().catch(() => {}); // worker state is the truth either way
+};
+$('resumeDownloadBtn').onclick = async () => {
+  const btn = $('resumeDownloadBtn');
+  btn.disabled = true;
+  // Explicit download-all = Resume: the worker clears the stopped flag
+  // for source 'manual' and continues from the stored chunks.
+  const r = await bgMessage({ type: 'ct/download-all-models' });
+  btn.disabled = false;
+  if (r && r.ok) {
+    downloadStopped = false;
+    for (const [id, v] of fileProgress) if (v.error) fileProgress.delete(id);
+    renderModels();
+  }
+  refreshModels().catch(() => {});
+};
+
+// ---- 🗣️ Languages: the whole Settings section, same keys/lists ----
+// fillLangs + vertical-text tri-state mirror options.js exactly: the
+// switch shows the language default, but only a user flip persists
+// verticalText — an untouched switch must not lock in today's default.
+let lastSettings = {};
+let verticalTextTouched = false;
+let verticalTextTouchedValue = null;
+const verticalTextDefault = targetLang => targetLang !== 'ko';
+const CJK_TARGET_LANGS = new Set(['ja', 'ko', 'zh-CN', 'zh-TW', 'yue']);
+function fillLangs(sel, list, val) {
+  if (document.activeElement === sel) return; // don't collapse an open list
+  sel.innerHTML = list.map(([c, n]) =>
+    `<option value="${escHtml(c)}">${escHtml(ctLangName(c, n))}</option>`).join('');
+  sel.value = list.some(([c]) => c === val) ? val : list[0][0];
+  sel.disabled = false;
+}
+function refreshVerticalTextEnabled() {
+  const cjk = CJK_TARGET_LANGS.has($('targetLang').value);
+  $('verticalText').disabled = !cjk;
+  $('verticalTextRow').style.opacity = cjk ? '' : '0.45';
+  $('verticalTextHint').style.opacity = cjk ? '' : '0.45';
+  if (!cjk) $('verticalText').checked = false;
+  else if (verticalTextTouched) $('verticalText').checked = verticalTextTouchedValue;
+  else $('verticalText').checked = typeof lastSettings.verticalText === 'boolean'
+    ? lastSettings.verticalText : verticalTextDefault($('targetLang').value);
+}
+function applyLanguages(settings) {
+  lastSettings = settings || {};
+  fillLangs($('sourceLang'), [['auto', ctMsg('source_auto') || 'Auto-detect'], ...NATIVE_LANGS], lastSettings.sourceLang);
+  fillLangs($('targetLang'), TARGET_LANGS, lastSettings.targetLang);
+  verticalTextTouched = false;
+  verticalTextTouchedValue = null;
+  $('verticalText').checked = typeof lastSettings.verticalText === 'boolean'
+    ? lastSettings.verticalText : verticalTextDefault(lastSettings.targetLang);
+  refreshVerticalTextEnabled();
+}
+function flashLangSaved() {
+  const el = $('langSaved');
+  el.style.opacity = 1;
+  clearTimeout(flashLangSaved.t);
+  flashLangSaved.t = setTimeout(() => { el.style.opacity = 0; }, 1200);
+}
+async function saveLanguage(patch) {
+  try {
+    await writeSettings(patch);
+    Object.assign(lastSettings, patch);
+    $('error').textContent = '';
+    flashLangSaved();
+  } catch (err) {
+    $('error').textContent = 'Could not save settings: ' + String((err && err.message) || err).slice(0, 100);
+    applyLanguages(lastSettings); // show what storage actually holds
+  }
+}
+$('sourceLang').onchange = e => saveLanguage({ sourceLang: e.target.value });
+$('targetLang').onchange = e => {
+  if (!verticalTextTouched && typeof lastSettings.verticalText !== 'boolean') {
+    $('verticalText').checked = verticalTextDefault(e.target.value);
+  }
+  refreshVerticalTextEnabled();
+  saveLanguage({ targetLang: e.target.value });
+};
+$('verticalText').onchange = e => {
+  verticalTextTouched = true;
+  verticalTextTouchedValue = e.target.checked;
+  saveLanguage({ verticalText: e.target.checked });
+};
+
 // Cross-page sync: a flip in the popup/Settings shows here too. Never
 // stomp the switch while the user is flipping it on this page.
 chrome.storage.onChanged.addListener((changes, area) => {
@@ -181,6 +298,11 @@ chrome.storage.onChanged.addListener((changes, area) => {
   getSettings().then(s => {
     if (document.activeElement !== $('masterSwitch')) applyMaster(s.extensionEnabled !== false);
     if (s.allowAllSites) applyAllowAll(true);
+    // Languages changed in popup/Settings show here (fillLangs itself
+    // never stomps a dropdown the user is interacting with).
+    if (document.activeElement !== $('sourceLang') &&
+        document.activeElement !== $('targetLang') &&
+        document.activeElement !== $('verticalText')) applyLanguages(s);
   }).catch(() => {});
 });
 
@@ -194,6 +316,7 @@ async function init() {
     $('error').textContent = 'Could not load settings: ' + String((e && e.message) || e).slice(0, 100);
   }
   applyMaster(settings.extensionEnabled !== false);
+  applyLanguages(settings);
   // Reconcile allow-all with the real <all_urls> permission, like the
   // popup: the permission is the source of truth, storage follows it.
   let allowAll = !!settings.allowAllSites;

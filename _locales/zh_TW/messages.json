@@ -713,12 +713,6 @@
   "welcome_quota_body": {
     "message": "自動翻譯和預翻譯每天可免費翻譯 40 張不同的圖片。手動翻譯永遠免費，永不計數。Pro 取消每日上限。"
   },
-  "welcome_lang_title": {
-    "message": "語言"
-  },
-  "welcome_lang_body": {
-    "message": "可讀取日語、英語和簡體/繁體中文。可翻譯成 114 種語言 — 在彈出視窗或設定中選擇你的語言。"
-  },
   "welcome_engine_title": {
     "message": "翻譯引擎"
   },
@@ -733,6 +727,30 @@
   },
   "welcome_settings_body": {
     "message": "在設定中：目標語言、高氣泡中的直排文字、完成提示音、允許的網站和引擎。"
+  },
+  "welcome_stop_download": {
+    "message": "⏹ 停止下載"
+  },
+  "welcome_resume_download": {
+    "message": "▶ 繼續下載"
+  },
+  "welcome_download_stopped": {
+    "message": "下載已停止。翻譯需要模型——隨時繼續，會從停止處接著下載。"
+  },
+  "welcome_demo_site_title": {
+    "message": "在彈出視窗中允許單一網站"
+  },
+  "welcome_demo_site_steps": {
+    "message": "1. 點擊工具列中的擴充功能圖示。2. 點擊「允許此網站」。"
+  },
+  "welcome_demo_master_title": {
+    "message": "彈出視窗中的總開關"
+  },
+  "welcome_demo_master_steps": {
+    "message": "名稱旁邊的開關可開啟或關閉全部功能。"
+  },
+  "welcome_lang_guide_body": {
+    "message": "可讀取日語、英語和簡體/繁體中文。在這裡選擇來源語言和目標語言——與彈出視窗和設定中的是同一設定。"
   },
   "show_guide_page": {
     "message": "📖 顯示指南頁"

@@ -2,7 +2,7 @@
 // translation APIs, capture, debug emission. ML inference itself lives in
 // the offscreen document; pure-JS stages (blocks, mask) run here.
 import { MSG, STORE_URLS, FEEDBACK_URL } from '../shared/contracts.js';
-import { MODEL_GROUPS, getModelStatus, getModelDownloadState, deleteModelGroup, computeModelFingerprint, verifyDownloadedModelFiles } from '../shared/model-specs.js';
+import { MODEL_GROUPS, getModelStatus, getModelDownloadState, deleteModelGroup, computeModelFingerprint, verifyDownloadedModelFiles, isModelDownloadStoppedError } from '../shared/model-specs.js';
 import { getSettings, updateSettingsField } from '../shared/settings.js';
 import { canAutoOrPre, addProUsageForImages, anyProFeatureOn, proIsActive, proCheckDue, validateProLicense, DODO_CHECKOUT_URL, dateStr, PRO_FREE_DAILY_LIMIT } from '../shared/pro.js';
 import { recordBenchRun } from '../shared/bench.js';
@@ -3152,6 +3152,9 @@ function isNetworkModelDownloadError(text) {
 function recordModelDownloadError(fileId, err) {
   const text = String((err && err.message) || err || '').slice(0, 300);
   if (!fileId || !text) return;
+  // Guide Stop button: a user stop must not become a recorded failure
+  // (restart/give-up policy would treat it as one on Resume).
+  if (isModelDownloadStoppedError(text)) return;
   // 2.4.41 M3-F1: the file already completed in this SW lifetime, so this
   // error belongs to a superseded (zombie) attempt that failed after the
   // file was done — its connection was the stalled one. Recording it
@@ -3592,6 +3595,39 @@ function clearModelDownloadStateForGroup(groupId) {
   if (gaveUpChanged) persistModelDownloadGaveUp();
 }
 
+// Guide Stop button (James, 2026-12-22): user-stopped model download.
+// Persisted, so a SW restart / popup open / watchdog tick / run start
+// never silently restarts a download the user stopped. Only an explicit
+// download action clears it: guide Resume + Settings Download-all /
+// per-file Download (source 'manual' / DOWNLOAD_MODEL) and the Distil
+// test toggle ('distil-enabled'). Auto sources ('install', 'run',
+// watchdog) are gated in downloadAllMissingModels, modelWatchdogTick,
+// waitForModels, and triggerModelDownload itself (the single entry).
+const MODEL_DL_STOPPED_KEY = 'ctModelDownloadStopped';
+let modelDownloadStopped = false;
+let modelDownloadStoppedLoad = null;
+function loadModelDownloadStopped() {
+  if (!modelDownloadStoppedLoad) {
+    modelDownloadStoppedLoad = (async () => {
+      try {
+        const saved = await chrome.storage.local.get(MODEL_DL_STOPPED_KEY);
+        modelDownloadStopped = !!(saved && saved[MODEL_DL_STOPPED_KEY]);
+      } catch { /* unreadable storage: in-memory value stands */ }
+      return modelDownloadStopped;
+    })();
+  }
+  return modelDownloadStoppedLoad;
+}
+async function setModelDownloadStopped(v) {
+  modelDownloadStopped = !!v;
+  modelDownloadStoppedLoad = Promise.resolve(modelDownloadStopped);
+  try {
+    if (v) await chrome.storage.local.set({ [MODEL_DL_STOPPED_KEY]: true });
+    else await chrome.storage.local.remove(MODEL_DL_STOPPED_KEY);
+  } catch { /* in-memory flag still gates this lifetime */ }
+}
+loadModelDownloadStopped();
+
 // Fire-and-forget one file's download. Returns the host call's promise,
 // or null if it is already going (same SW lifetime) — a duplicate start
 // would write the same chunk keys twice and corrupt the file. The
@@ -3602,6 +3638,9 @@ function clearModelDownloadStateForGroup(groupId) {
 // clear it (see below) — otherwise the wait loop skips the file forever
 // and no retry ever starts.
 function triggerModelDownload(fileId) {
+  // User stopped the download: no auto path may restart it. Explicit
+  // actions clear the flag before reaching here (see above).
+  if (modelDownloadStopped) return null;
   // The watchdog alarm lives as long as any download is outstanding, so
   // a download that dies later still gets retried (2.3.2).
   ensureModelWatchdog();
@@ -3650,6 +3689,9 @@ function triggerModelDownload(fileId) {
       // the attempt while the host is still starting.
       const live = modelDownloadLiveAttempts.get(fileId);
       if (live && live.attempt === attempt) live.startedAt = Date.now();
+      // Stop pressed while the host was starting: the abort registry
+      // had nothing to abort yet, so re-check the flag before sending.
+      if (modelDownloadStopped) throw new Error('download stopped by user for ' + fileId);
       return callMl({ type: MSG.ML_DOWNLOAD, fileId });
     },
     (e) => {
@@ -3747,12 +3789,24 @@ async function includeDistilModels() {
 // with a fresh mark is skipped. A file the watchdog gave up on, or one
 // with a permanent failure (404), is skipped too.
 async function downloadAllMissingModels(source, groupIds, includeDistil) {
+  await loadModelDownloadStopped();
+  if (modelDownloadStopped) {
+    if (source === 'manual' || source === 'distil-enabled') {
+      // Explicit user action = Resume: clear the stop and download.
+      await setModelDownloadStopped(false);
+      ensureModelWatchdog();
+      diagPush('Model download resumed (' + source + ')');
+    } else {
+      diagPush('Download all (' + source + '): skipped — user stopped the model download');
+      return { started: [], skippedGaveUp: [], stopped: true };
+    }
+  }
   let state;
   // 2.4.31 (R6): a run passes its run-start Distil snapshot in — the
   // flag must not flip mid-run. Callers outside a run (install,
   // watchdog, Settings) pass nothing and read it fresh, as before.
   const useDistil = (typeof includeDistil === 'boolean') ? includeDistil : await includeDistilModels();
-  try { state = await getModelDownloadState({ includeDistil: useDistil }); } catch { return { started: [], skippedGaveUp: [] }; }
+  try { state = await getModelDownloadState({ includeDistil: useDistil }); } catch { return { started: [], skippedGaveUp: [], stopped: false }; }
   // 2.4.31 (R5): a caller may scope the download to specific groups
   // (the per-file Download button in Settings) — only files in those
   // groups start. No groups (or an empty list) means all missing
@@ -3868,7 +3922,7 @@ async function downloadAllMissingModels(source, groupIds, includeDistil) {
   if (gaveUpChanged) persistModelDownloadGaveUp();
   if (started.length) diagPush('Download all (' + source + ')' + scope + ': started ' + started.length + ' model file(s): ' + started.join(', '));
   else if (missing.length) diagPush('Download all (' + source + ')' + scope + ': ' + missing.length + ' file(s) missing, none started' + (skippedGaveUp.length ? ' (' + skippedGaveUp.length + ' gave up)' : ''));
-  return { started, skippedGaveUp };
+  return { started, skippedGaveUp, stopped: false };
 }
 
 // Wait until all models are downloaded, showing progress in the pill.
@@ -3917,6 +3971,11 @@ async function waitForModels(runId, includeDistil) {
       for (const f of state.files) modelDownloadInflight.delete(f.id);
       persistModelDownloadInflight();
       return;
+    }
+    // User stopped the model download (guide Stop button): fail the run
+    // at once with the remedy instead of stalling to the 15-min cap.
+    if (modelDownloadStopped) {
+      throw new Error('model download stopped — resume it from the guide page (Settings > Show guide page) or Settings > Models');
     }
     // Start anything not downloading yet (covers a failed ensureMlHost
     // at the top, and a download that died before writing a chunk).
@@ -4089,6 +4148,8 @@ function clearModelWatchdog() {
   } catch {}
 }
 async function modelWatchdogTick() {
+  await loadModelDownloadStopped();
+  if (modelDownloadStopped) { clearModelWatchdog(); return; }
   // A foreground run's wait loop owns restarts while it is active.
   // The old runs.size check also starved on the pre-translate job
   // (tabId null, minutes long) and on wedged/cancelled entries that
@@ -9578,6 +9639,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         noteModelDownloadProgress(msg.fileId, msg.loaded);
       }
       if (typeof msg.error === 'string' && msg.error) recordModelDownloadError(msg.fileId, msg.error);
+      if (msg.stopped) modelDownloadErrors.delete(msg.fileId);
       // 2.4.41 M3-F1/F2: as feedModelDownloadDone above — remember the
       // completion, and only clear the live maps when no attempt is in
       // flight, so a zombie done message cannot wipe the live attempt.
@@ -9826,7 +9888,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           // of the generic "downloading" line.
           const errors = {};
           for (const [id, rec] of modelDownloadErrors) errors[id] = rec.error;
-          sendResponse({ ok: true, models: await getModelStatus({ includeDistil: await includeDistilModels() }), errors });
+          sendResponse({ ok: true, models: await getModelStatus({ includeDistil: await includeDistilModels() }), errors, stopped: await loadModelDownloadStopped() });
           break;
         }
         case MSG.DOWNLOAD_MODEL: {
@@ -9836,6 +9898,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           // 2.4.30 (A-D8): a per-file retry is the user's deliberate
           // choice for that one file, so it clears the watchdog give-up
           // (permanent or not) and its recorded error before triggering.
+          await setModelDownloadStopped(false); // explicit per-file Download = Resume
           if (msg.fileId) {
             modelDownloadGaveUp.delete(msg.fileId);
             modelDownloadErrors.delete(msg.fileId);
@@ -9885,6 +9948,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           // files start. No groups means everything missing, as before.
           const { started, skippedGaveUp } = await downloadAllMissingModels('manual', msg.groups);
           sendResponse({ ok: true, started, skippedGaveUp });
+          break;
+        }
+        case MSG.STOP_MODEL_DOWNLOAD: {
+          // Guide Stop button: persist the stop FIRST (auto paths gate
+          // on it), then abort the in-flight fetches in the ML host.
+          // Partial chunks stay in IDB for Range resume; no manifest is
+          // written for a stopped file, so it never reads as complete.
+          await setModelDownloadStopped(true);
+          clearModelWatchdog();
+          let stopped = 0;
+          try {
+            const r = await callMl({ type: MSG.ML_DOWNLOAD_STOP });
+            stopped = (r && r.stopped) || 0;
+          } catch { /* host down: nothing in flight there; flag still gates restarts */ }
+          diagPush('Model download stopped by user (' + stopped + ' in flight)');
+          sendResponse({ ok: true, stopped });
           break;
         }
         case MSG.DELETE_MODEL: {

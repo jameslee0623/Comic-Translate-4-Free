@@ -713,12 +713,6 @@
   "welcome_quota_body": {
     "message": "Traducerea automată și pre-traducerea sunt gratuite pentru 40 de imagini diferite pe zi. Traducerea manuală este întotdeauna gratuită și nu se numără niciodată. Pro elimină limita zilnică."
   },
-  "welcome_lang_title": {
-    "message": "Limbi"
-  },
-  "welcome_lang_body": {
-    "message": "Citește japoneză, engleză și chineză simplificată/tradițională. Traduce în 114 limbi — alege-o pe a ta în fereastra pop-up sau în Setări."
-  },
   "welcome_engine_title": {
     "message": "Motor de traducere"
   },
@@ -733,6 +727,30 @@
   },
   "welcome_settings_body": {
     "message": "În Setări: limba țintă, text vertical în bule înalte, sunet de final, site-uri permise și motoare."
+  },
+  "welcome_stop_download": {
+    "message": "⏹ Oprește descărcarea"
+  },
+  "welcome_resume_download": {
+    "message": "▶ Reia descărcarea"
+  },
+  "welcome_download_stopped": {
+    "message": "Descărcare oprită. Traducerea are nevoie de modele — reia oricând, continuă de unde s-a oprit."
+  },
+  "welcome_demo_site_title": {
+    "message": "Permite un site din fereastra popup"
+  },
+  "welcome_demo_site_steps": {
+    "message": "1. Faceți clic pe pictograma extensiei din bara de instrumente. 2. Faceți clic pe „Permite acest site”."
+  },
+  "welcome_demo_master_title": {
+    "message": "Comutatorul principal în popup"
+  },
+  "welcome_demo_master_steps": {
+    "message": "Comutatorul de lângă nume pornește sau oprește totul."
+  },
+  "welcome_lang_guide_body": {
+    "message": "Citește japoneză, engleză și chineză simplificată/tradițională. Alegeți aici limba sursă și țintă — aceeași setare ca în popup și Setări."
   },
   "show_guide_page": {
     "message": "📖 Arată pagina de ghid"

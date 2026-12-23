@@ -713,12 +713,6 @@
   "welcome_quota_body": {
     "message": "La traduction auto et la pré-traduction sont gratuites pour 40 images différentes par jour. Traduire à la main est toujours gratuit et ne compte jamais. Pro supprime la limite quotidienne."
   },
-  "welcome_lang_title": {
-    "message": "Langues"
-  },
-  "welcome_lang_body": {
-    "message": "Lit le japonais, l'anglais et le chinois simplifié/traditionnel. Traduit en 114 langues — choisissez la vôtre dans la fenêtre contextuelle ou les Réglages."
-  },
   "welcome_engine_title": {
     "message": "Moteur de traduction"
   },
@@ -733,6 +727,30 @@
   },
   "welcome_settings_body": {
     "message": "Dans les Réglages : langue cible, texte vertical dans les bulles hautes, son de fin, sites autorisés et moteurs."
+  },
+  "welcome_stop_download": {
+    "message": "⏹ Arrêter le téléchargement"
+  },
+  "welcome_resume_download": {
+    "message": "▶ Reprendre le téléchargement"
+  },
+  "welcome_download_stopped": {
+    "message": "Téléchargement arrêté. La traduction a besoin des modèles — reprenez quand vous voulez, elle continue où elle s'était arrêtée."
+  },
+  "welcome_demo_site_title": {
+    "message": "Autoriser un site depuis la fenêtre"
+  },
+  "welcome_demo_site_steps": {
+    "message": "1. Cliquez sur l'icône de l'extension dans la barre d'outils. 2. Cliquez sur « Autoriser ce site »."
+  },
+  "welcome_demo_master_title": {
+    "message": "Interrupteur principal dans la fenêtre"
+  },
+  "welcome_demo_master_steps": {
+    "message": "L'interrupteur à côté du nom active ou désactive tout."
+  },
+  "welcome_lang_guide_body": {
+    "message": "Lit le japonais, l'anglais et le chinois simplifié/traditionnel. Choisissez ici les langues source et cible — le même réglage que la fenêtre et les Paramètres."
   },
   "show_guide_page": {
     "message": "📖 Afficher la page guide"

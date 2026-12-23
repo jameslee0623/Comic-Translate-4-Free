@@ -713,12 +713,6 @@
   "welcome_quota_body": {
     "message": "Terjemahan otomatis dan pra-terjemah gratis untuk 40 gambar berbeda per hari. Menerjemahkan manual selalu gratis dan tidak pernah dihitung. Pro menghapus batas harian."
   },
-  "welcome_lang_title": {
-    "message": "Bahasa"
-  },
-  "welcome_lang_body": {
-    "message": "Membaca bahasa Jepang, Inggris, dan Mandarin Sederhana/Tradisional. Menerjemahkan ke 114 bahasa — pilih bahasa Anda di popup atau Pengaturan."
-  },
   "welcome_engine_title": {
     "message": "Mesin penerjemah"
   },
@@ -733,6 +727,30 @@
   },
   "welcome_settings_body": {
     "message": "Di Pengaturan: bahasa tujuan, teks vertikal di balon tinggi, bunyi selesai, situs yang diizinkan, dan mesin."
+  },
+  "welcome_stop_download": {
+    "message": "⏹ Hentikan unduhan"
+  },
+  "welcome_resume_download": {
+    "message": "▶ Lanjutkan unduhan"
+  },
+  "welcome_download_stopped": {
+    "message": "Unduhan dihentikan. Terjemahan membutuhkan model — lanjutkan kapan saja, akan diteruskan dari tempat berhenti."
+  },
+  "welcome_demo_site_title": {
+    "message": "Izinkan satu situs dari popup"
+  },
+  "welcome_demo_site_steps": {
+    "message": "1. Klik ikon ekstensi di toolbar. 2. Klik “Izinkan situs ini”."
+  },
+  "welcome_demo_master_title": {
+    "message": "Sakelar utama di popup"
+  },
+  "welcome_demo_master_steps": {
+    "message": "Sakelar di samping nama menyalakan atau mematikan semuanya."
+  },
+  "welcome_lang_guide_body": {
+    "message": "Membaca bahasa Jepang, Inggris, dan Tionghoa Sederhana/Tradisional. Pilih bahasa sumber dan target di sini — pengaturan yang sama dengan popup dan Pengaturan."
   },
   "show_guide_page": {
     "message": "📖 Tampilkan halaman panduan"

@@ -713,12 +713,6 @@
   "welcome_quota_body": {
     "message": "自动翻译和预翻译每天可免费翻译 40 张不同的图片。手动翻译永远免费，永不计数。Pro 取消每日上限。"
   },
-  "welcome_lang_title": {
-    "message": "语言"
-  },
-  "welcome_lang_body": {
-    "message": "可读取日语、英语和简体/繁体中文。可翻译成 114 种语言 — 在弹出窗口或设置中选择你的语言。"
-  },
   "welcome_engine_title": {
     "message": "翻译引擎"
   },
@@ -733,6 +727,30 @@
   },
   "welcome_settings_body": {
     "message": "在设置中：目标语言、高气泡中的竖排文字、完成提示音、允许的网站和引擎。"
+  },
+  "welcome_stop_download": {
+    "message": "⏹ 停止下载"
+  },
+  "welcome_resume_download": {
+    "message": "▶ 继续下载"
+  },
+  "welcome_download_stopped": {
+    "message": "下载已停止。翻译需要模型——随时继续，会从停止处接着下载。"
+  },
+  "welcome_demo_site_title": {
+    "message": "在弹出窗口中允许单个网站"
+  },
+  "welcome_demo_site_steps": {
+    "message": "1. 点击工具栏中的扩展图标。2. 点击“允许此网站”。"
+  },
+  "welcome_demo_master_title": {
+    "message": "弹出窗口中的总开关"
+  },
+  "welcome_demo_master_steps": {
+    "message": "名称旁边的开关可开启或关闭全部功能。"
+  },
+  "welcome_lang_guide_body": {
+    "message": "可读取日语、英语和简体/繁体中文。在这里选择源语言和目标语言——与弹出窗口和设置中的是同一设置。"
   },
   "show_guide_page": {
     "message": "📖 显示指南页"

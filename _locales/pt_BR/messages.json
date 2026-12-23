@@ -713,12 +713,6 @@
   "welcome_quota_body": {
     "message": "Tradução automática e pré-tradução são grátis para 40 imagens diferentes por dia. Traduzir manualmente é sempre grátis e nunca conta. O Pro remove o limite diário."
   },
-  "welcome_lang_title": {
-    "message": "Idiomas"
-  },
-  "welcome_lang_body": {
-    "message": "Lê japonês, inglês e chinês simplificado/tradicional. Traduz para 114 idiomas — escolha o seu no popup ou nas Configurações."
-  },
   "welcome_engine_title": {
     "message": "Mecanismo de tradução"
   },
@@ -733,6 +727,30 @@
   },
   "welcome_settings_body": {
     "message": "Nas Configurações: idioma de destino, texto vertical em balões altos, som de conclusão, sites permitidos e mecanismos."
+  },
+  "welcome_stop_download": {
+    "message": "⏹ Parar download"
+  },
+  "welcome_resume_download": {
+    "message": "▶ Retomar download"
+  },
+  "welcome_download_stopped": {
+    "message": "Download parado. A tradução precisa dos modelos — retome quando quiser, continua de onde parou."
+  },
+  "welcome_demo_site_title": {
+    "message": "Permitir um site pelo popup"
+  },
+  "welcome_demo_site_steps": {
+    "message": "1. Clique no ícone da extensão na barra de ferramentas. 2. Clique em “Permitir este site”."
+  },
+  "welcome_demo_master_title": {
+    "message": "Interruptor principal no popup"
+  },
+  "welcome_demo_master_steps": {
+    "message": "O interruptor ao lado do nome liga ou desliga tudo."
+  },
+  "welcome_lang_guide_body": {
+    "message": "Lê japonês, inglês e chinês simplificado/tradicional. Escolha aqui o idioma de origem e de destino — a mesma configuração do popup e das Configurações."
   },
   "show_guide_page": {
     "message": "📖 Mostrar página de guia"

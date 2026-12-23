@@ -983,7 +983,12 @@ function dlDoneCheck() {
 chrome.runtime.onMessage.addListener(msg => {
   if (!msg || msg.type !== 'ct/model-progress' || !msg.fileId) return;
   const el = fileToGroup[msg.fileId] && $('model-status-' + fileToGroup[msg.fileId]);
-  if (msg.error) {
+  if (msg.stopped) {
+    // Guide Stop button: not a failure — clear in-flight, show truth.
+    delete dlErrors[msg.fileId];
+    dlInFlight.delete(msg.fileId);
+    dlDoneCheck();
+  } else if (msg.error) {
     dlErrors[msg.fileId] = msg.error;
     dlInFlight.delete(msg.fileId);
     if (el) el.innerHTML = `<span style="color:#f85149">${escapeHtml(ctMsg('download_failed', [plainModelError(msg.error)])) || escapeHtml('✗ download failed: ' + plainModelError(msg.error))}</span>`;

@@ -552,6 +552,28 @@ const DOWNLOAD_MIN_RATE_WAIT_MS = 3 * 60 * 1000;
 const DOWNLOAD_MAX_RETRY_WAIT_MS = 5 * 60 * 1000;
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+// Guide Stop button (James, 2026-12-22): a user stop is not a failure.
+// The error text is the contract the SW/UI match on to suppress the
+// failure/give-up paths; partial chunks stay in IDB, so Resume continues
+// with the existing Range resume and no manifest is ever written for a
+// stopped file (it can never read as complete).
+export const MODEL_DOWNLOAD_STOPPED = 'download stopped by user';
+export function isModelDownloadStoppedError(text) {
+  return typeof text === 'string' && text.includes(MODEL_DOWNLOAD_STOPPED);
+}
+const stoppedError = (fileId) => new Error(`${MODEL_DOWNLOAD_STOPPED} for ${fileId}`);
+// Retry waits (429/5xx floor, network back-off) must not hold a stopped
+// download hostage for minutes: reject at once when the stop signal fires.
+function sleepAbortable(ms, signal) {
+  if (!signal) return sleep(ms);
+  if (signal.aborted) return Promise.reject(new Error(MODEL_DOWNLOAD_STOPPED));
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => { cleanup(); resolve(); }, ms);
+    const onAbort = () => { cleanup(); reject(new Error(MODEL_DOWNLOAD_STOPPED)); };
+    const cleanup = () => { clearTimeout(t); signal.removeEventListener('abort', onAbort); };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 // Wait before retrying a 429/5xx, in ms, from the response headers:
 // Retry-After first (seconds, or an HTTP-date), else the RateLimit
@@ -690,12 +712,13 @@ export async function verifyBufferHash(buffer, expectedHash) {
 // pinned SHA-256 (spec.sha256) is verified against the reassembled
 // bytes before the manifest is written. The SW-level unbounded retries
 // are NOT touched here — they are a follow-up (see the audit fix report).
-export async function downloadFileToIdb(fileId, url, onProgress) {
+export async function downloadFileToIdb(fileId, url, onProgress, signal) {
   const spec = ALL_FILES.find(f => f.id === fileId);
   // L16: an unknown fileId has no spec — no expected size, no pinned
   // hash — so every size/integrity check below would silently skip and
   // unbounded bytes would stream into IDB under an unowned id. Refuse.
   if (!spec) throw new Error(`unknown model file "${fileId}" — the extension may need an update`);
+  if (signal && signal.aborted) throw stoppedError(fileId);
   const db = await openDb();
   // L16 delete-during-download: snapshot the delete tombstone now; if
   // it changes before we write the manifest, the user deleted this
@@ -843,6 +866,7 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
   let trustedBytes = 0;
 
   for (let attempt = 1; attempt <= DOWNLOAD_MAX_ATTEMPTS; attempt++) {
+    if (signal && signal.aborted) throw stoppedError(fileId);
     // Resume point: the contiguous chunks already stored. A restart
     // requested by the expired-link path deletes them first.
     if (restartFromZero) {
@@ -891,6 +915,13 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
     if (resumeFrom > 0) onProgress && onProgress(resumeFrom, progressTotal);
     // Per-attempt controller: a previous attempt may have aborted its own.
     const ctrl = new AbortController();
+    // User stop aborts this attempt's fetch/stream at once (the
+    // inactivity timer aborts the same controller; the catch sites
+    // tell them apart by checking signal.aborted first).
+    if (signal) {
+      if (signal.aborted) ctrl.abort();
+      else signal.addEventListener('abort', () => { try { ctrl.abort(); } catch {} }, { once: true });
+    }
     let inactivityTimer = null;
     const armInactivity = () => {
       if (inactivityTimer) clearTimeout(inactivityTimer);
@@ -920,6 +951,7 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
           : { signal: ctrl.signal });
       } catch (e) {
         stopInactivity();
+        if (signal && signal.aborted) throw stoppedError(fileId);
         if (e && e.name === 'AbortError') {
           fetchNetworkError = false;
           lastError = new Error(`download timed out (no data for ${DOWNLOAD_INACTIVITY_MS / 1000}s) for ${fileId}`);
@@ -981,7 +1013,7 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
       // 2.4.30 (A-D2): a network/CORS failure retries immediately into
       // the same dead network — back off before the next attempt (10s,
       // then 20s), instead of burning all 3 attempts back-to-back.
-      if (fetchNetworkError) await sleep(DOWNLOAD_NETWORK_BACKOFF_MS * attempt);
+      if (fetchNetworkError) await sleepAbortable(DOWNLOAD_NETWORK_BACKOFF_MS * attempt, signal).catch(e => { if (signal && signal.aborted) throw stoppedError(fileId); throw e; });
       continue;
     }
     logRateLimit(fileId, resp.headers);
@@ -1005,7 +1037,7 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
         // Wait out the server's asked-for delay (or the 3-minute floor)
         // BEFORE the next attempt — restarting immediately would retry
         // straight into the same limit.
-        await sleep(waitMs);
+        await sleepAbortable(waitMs, signal).catch(e => { if (signal && signal.aborted) throw stoppedError(fileId); throw e; });
         continue;
       }
       // Any other 4xx: permanent, same as before, with the status kept.
@@ -1074,6 +1106,7 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
         readResult = await reader.read();
       } catch (e) {
         stopInactivity();
+        if (signal && signal.aborted) throw stoppedError(fileId);
         if (e && e.name === 'AbortError') {
           streamError = new Error(`download timed out (no data for ${DOWNLOAD_INACTIVITY_MS / 1000}s) for ${fileId}`);
         } else {
@@ -1216,6 +1249,7 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
     // resurrect it with this manifest put. Check before AND after the
     // put: a delete landing between check and put deletes the chunks,
     // and the second check then removes the orphaned manifest.
+    if (signal && signal.aborted) throw stoppedError(fileId);
     await assertNotDeleted();
     await idbPut(db, manifest);
     await assertNotDeleted();

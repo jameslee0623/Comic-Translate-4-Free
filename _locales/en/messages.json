@@ -713,12 +713,6 @@
   "welcome_quota_body": {
     "message": "Auto-translate and pre-translate are free for 40 different pictures a day. Translating by hand is always free and never counts. Pro removes the daily limit."
   },
-  "welcome_lang_title": {
-    "message": "Languages"
-  },
-  "welcome_lang_body": {
-    "message": "Reads Japanese, English, and Simplified/Traditional Chinese. Translates into 114 languages — pick yours in the popup or Settings."
-  },
   "welcome_engine_title": {
     "message": "Translating engine"
   },
@@ -733,6 +727,30 @@
   },
   "welcome_settings_body": {
     "message": "In Settings: target language, vertical text in tall bubbles, finish chime, allowed sites, and engines."
+  },
+  "welcome_stop_download": {
+    "message": "⏹ Stop download"
+  },
+  "welcome_resume_download": {
+    "message": "▶ Resume download"
+  },
+  "welcome_download_stopped": {
+    "message": "Download stopped. Translation needs the models — resume anytime, it continues where it left off."
+  },
+  "welcome_demo_site_title": {
+    "message": "Allow one site from the popup"
+  },
+  "welcome_demo_site_steps": {
+    "message": "1. Click the extension icon in the toolbar. 2. Click “Allow this site”."
+  },
+  "welcome_demo_master_title": {
+    "message": "Master switch in the popup"
+  },
+  "welcome_demo_master_steps": {
+    "message": "The switch next to the name turns everything on or off."
+  },
+  "welcome_lang_guide_body": {
+    "message": "Reads Japanese, English, and Simplified/Traditional Chinese. Pick the source and target language here — the same setting as the popup and Settings."
   },
   "show_guide_page": {
     "message": "📖 Show guide page"

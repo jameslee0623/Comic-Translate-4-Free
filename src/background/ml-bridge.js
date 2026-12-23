@@ -296,6 +296,7 @@ const ML_TIMEOUT_MS = {
   // MB-12: a cancel that never replies (worker wedged) must not block
   // the caller for the 90 s default — 10 s, like ML_DIAG.
   [MSG.ML_CANCEL]: 10 * 1000,
+  [MSG.ML_DOWNLOAD_STOP]: 10 * 1000, // guide Stop: must not block on a wedged host
   // 2.2.12: downloads are not compute — a 206 MB model on a slow
   // connection takes far longer than the 90s default, and the old default
   // made the manual download path report a spurious failure for a download

@@ -4,7 +4,7 @@
 // Verified: ort 1.30 threaded WASM runs here with numThreads=1 and no COOP/COEP
 // (chrome-extension: pages get SharedArrayBuffer without crossOriginIsolated).
 import { MSG, openDb, idbGet, idbPut } from '../shared/contracts.js';
-import { ALL_FILES, downloadFileToIdb, readChunked, verifyBufferHash, ocrEngineForLang, BABERU_VOCAB_ASSET, DISTIL_VOCAB_ASSET } from '../shared/model-specs.js';
+import { ALL_FILES, downloadFileToIdb, isModelDownloadStoppedError, readChunked, verifyBufferHash, ocrEngineForLang, BABERU_VOCAB_ASSET, DISTIL_VOCAB_ASSET } from '../shared/model-specs.js';
 import { Detector } from './ml/detector.js';
 import { BaberuOCR } from './ml/baberu.js';
 import { DistilOCR } from './ml/distil.js';
@@ -1089,6 +1089,21 @@ function uniformBackgroundFill(rgba, mask, w, h) {
   return out;
 }
 
+// Guide Stop button: AbortControllers of in-flight model downloads,
+// by fileId (a Set — a superseded zombie attempt can overlap the live
+// one). ML_DOWNLOAD_STOP aborts them all; partial chunks stay for resume.
+const downloadControllers = new Map(); // fileId -> Set<AbortController>
+function registerDownloadController(fileId) {
+  const ctrl = new AbortController();
+  if (!downloadControllers.has(fileId)) downloadControllers.set(fileId, new Set());
+  downloadControllers.get(fileId).add(ctrl);
+  return ctrl;
+}
+function unregisterDownloadController(fileId, ctrl) {
+  const set = downloadControllers.get(fileId);
+  if (set) { set.delete(ctrl); if (!set.size) downloadControllers.delete(fileId); }
+}
+
 const handlers = {
   [MSG.ML_PING]() {
     return { ok: true, loaded: { detector: detector.loaded, baberu: baberu.loaded, distil: distil.loaded, inpaint: inpainter.loaded } };
@@ -1140,6 +1155,7 @@ const handlers = {
       return chrome.runtime.sendMessage(
         { type: MSG.MODEL_PROGRESS, fileId, ...payload }).catch(() => {});
     };
+    const dlCtrl = registerDownloadController(fileId);
     try {
       const total = await downloadFileToIdb(spec.id, spec.url, (loaded, totalBytes) => {
         // (M3-F1, see the note above the handler.) Best-effort: a hook
@@ -1151,7 +1167,7 @@ const handlers = {
           type: MSG.MODEL_PROGRESS, id: spec.group, fileId: spec.id,
           loaded, total: totalBytes,
         }).catch(() => {});
-      });
+      }, dlCtrl.signal);
       // 2.2.12: mark the group stale instead of resetting it here. The
       // old unconditional resetGroup disposed a live run's session when
       // a download completed mid-run, killing its inference. The next
@@ -1169,11 +1185,28 @@ const handlers = {
       announce({ done: true });
       return { ok: true, bytes: total };
     } catch (e) {
-      console.error('[ct-dl] download failed for', fileId + ':',
-        String((e && e.message) || e).slice(0, 200));
-      announce({ error: String((e && e.message) || e) });
+      if (isModelDownloadStoppedError(String((e && e.message) || e))) {
+        announce({ stopped: true }); // user stop is not a failure
+      } else {
+        console.error('[ct-dl] download failed for', fileId + ':',
+          String((e && e.message) || e).slice(0, 200));
+        announce({ error: String((e && e.message) || e) });
+      }
       throw e;
+    } finally {
+      unregisterDownloadController(fileId, dlCtrl);
     }
+  },
+
+  // Guide Stop button: abort every in-flight model download fetch.
+  // Not compute-queue work (like ML_DOWNLOAD), so it runs at once even
+  // while inference is queued. Idempotent: nothing in flight = stopped 0.
+  [MSG.ML_DOWNLOAD_STOP]() {
+    let stopped = 0;
+    for (const set of downloadControllers.values()) {
+      for (const ctrl of set) { try { ctrl.abort(); stopped++; } catch {} }
+    }
+    return { ok: true, stopped };
   },
 
   // ML_RESET {group} — drop loaded sessions for a model group (used after

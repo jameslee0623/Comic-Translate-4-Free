@@ -10,6 +10,7 @@ export const MSG = {
   GET_MODELS: 'ct/get-models',           // {} -> {ok, models:[{id,label,labelKey,required,downloaded,sizeMismatch,files:[{id,file,bytes,expectedBytes,downloaded,bytesOk,verified,strayChunks}]}], errors} (getModelStatus shape, model-specs.js)
   DOWNLOAD_MODEL: 'ct/download-model',   // {fileId} -> {ok} (progress via MODEL_PROGRESS)
   DOWNLOAD_ALL_MODELS: 'ct/download-all-models', // {groups?} -> {ok, started:[fileId], skippedGaveUp:[{id, reason}]} (progress via MODEL_PROGRESS; groups scopes it to those model groups — the per-file Download button)
+  STOP_MODEL_DOWNLOAD: 'ct/stop-model-download', // {} -> {ok, stopped} (guide Stop button: abort in-flight model downloads + persist user-stopped flag so auto paths do not restart them; explicit download clears it)
   DELETE_MODEL: 'ct/delete-model',       // {id} -> {ok}
   CHECK_LMSTUDIO: 'ct/check-lmstudio',   // {} -> {ok, detail} | {ok:false, error}
   CHECK_GEMINI: 'ct/check-gemini',       // {} -> {ok, detail} | {ok:false, error}
@@ -29,6 +30,7 @@ export const MSG = {
   ML_OCR: 'ml/ocr',                      // {crops:[{id,key,width,height}], sourceLang, runId, useDistil} -> {ok, results:[{id,text,chars,chunks,hitCeiling}], ms, engine}
   ML_INPAINT: 'ml/inpaint',              // {patches:[{id,key,maskKey,width,height}], runId, attempt?} -> {ok, results:[{id,key,width,height}], ms}
   ML_DOWNLOAD: 'ml/download',            // {fileId} -> {ok, bytes} (progress via MODEL_PROGRESS)
+  ML_DOWNLOAD_STOP: 'ml/download-stop',  // {} -> {ok, stopped} (abort every in-flight model download fetch; partial chunks stay for resume)
   ML_RESET: 'ml/reset',                  // {group} -> {ok} (drop loaded sessions)
   ML_CANCEL: 'ml/cancel',                // {runId} -> {ok} (abort in-flight ML work for a run)
   ML_TRANSLATE: 'ml/translate',          // reserved: no sender/handler yet — listed so offscreen.js ML_COMPUTE_TYPES

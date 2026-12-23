@@ -713,12 +713,6 @@
   "welcome_quota_body": {
     "message": "Otomatik çeviri ve ön çeviri, günde 40 farklı resim için ücretsizdir. Elle çevirmek her zaman ücretsizdir ve asla sayılmaz. Pro günlük sınırı kaldırır."
   },
-  "welcome_lang_title": {
-    "message": "Diller"
-  },
-  "welcome_lang_body": {
-    "message": "Japonca, İngilizce ve Basitleştirilmiş/Geleneksel Çince okur. 114 dile çevirir — dilinizi açılır pencereden veya Ayarlar'dan seçin."
-  },
   "welcome_engine_title": {
     "message": "Çeviri motoru"
   },
@@ -733,6 +727,30 @@
   },
   "welcome_settings_body": {
     "message": "Ayarlar'da: hedef dil, yüksek balonlarda dikey metin, bitiş sesi, izin verilen siteler ve motorlar."
+  },
+  "welcome_stop_download": {
+    "message": "⏹ İndirmeyi durdur"
+  },
+  "welcome_resume_download": {
+    "message": "▶ İndirmeye devam et"
+  },
+  "welcome_download_stopped": {
+    "message": "İndirme durduruldu. Çeviri için modeller gerekli — istediğinizde devam edin, kaldığı yerden sürer."
+  },
+  "welcome_demo_site_title": {
+    "message": "Açılır pencereden bir siteye izin ver"
+  },
+  "welcome_demo_site_steps": {
+    "message": "1. Araç çubuğundaki uzantı simgesine tıklayın. 2. “Bu siteye izin ver”e tıklayın."
+  },
+  "welcome_demo_master_title": {
+    "message": "Açılır pencerede ana anahtar"
+  },
+  "welcome_demo_master_steps": {
+    "message": "Adın yanındaki anahtar her şeyi açar veya kapatır."
+  },
+  "welcome_lang_guide_body": {
+    "message": "Japonca, İngilizce ve Basitleştirilmiş/Geleneksel Çince okur. Kaynak ve hedef dili buradan seçin — açılır pencere ve Ayarlar ile aynı ayar."
   },
   "show_guide_page": {
     "message": "📖 Kılavuz sayfasını göster"

@@ -713,12 +713,6 @@
   "welcome_quota_body": {
     "message": "Tłumaczenie automatyczne i wstępne jest darmowe dla 40 różnych obrazów dziennie. Tłumaczenie ręczne jest zawsze darmowe i nigdy się nie liczy. Pro usuwa dzienny limit."
   },
-  "welcome_lang_title": {
-    "message": "Języki"
-  },
-  "welcome_lang_body": {
-    "message": "Czyta japoński, angielski oraz chiński uproszczony/tradycyjny. Tłumaczy na 114 języków — wybierz swój w okienku lub Ustawieniach."
-  },
   "welcome_engine_title": {
     "message": "Silnik tłumaczenia"
   },
@@ -733,6 +727,30 @@
   },
   "welcome_settings_body": {
     "message": "W Ustawieniach: język docelowy, tekst pionowy w wysokich dymkach, dźwięk zakończenia, dozwolone witryny i silniki."
+  },
+  "welcome_stop_download": {
+    "message": "⏹ Zatrzymaj pobieranie"
+  },
+  "welcome_resume_download": {
+    "message": "▶ Wznów pobieranie"
+  },
+  "welcome_download_stopped": {
+    "message": "Pobieranie zatrzymane. Tłumaczenie potrzebuje modeli — wznów w dowolnej chwili, kontynuuje od miejsca zatrzymania."
+  },
+  "welcome_demo_site_title": {
+    "message": "Zezwól na jedną witrynę z wyskakującego okna"
+  },
+  "welcome_demo_site_steps": {
+    "message": "1. Kliknij ikonę rozszerzenia na pasku narzędzi. 2. Kliknij „Zezwól na tę witrynę”."
+  },
+  "welcome_demo_master_title": {
+    "message": "Główny przełącznik we wyskakującym oknie"
+  },
+  "welcome_demo_master_steps": {
+    "message": "Przełącznik obok nazwy włącza lub wyłącza wszystko."
+  },
+  "welcome_lang_guide_body": {
+    "message": "Czyta japoński, angielski oraz chiński uproszczony/tradycyjny. Wybierz tutaj język źródłowy i docelowy — to samo ustawienie co we wyskakującym oknie i Ustawieniach."
   },
   "show_guide_page": {
     "message": "📖 Pokaż stronę przewodnika"

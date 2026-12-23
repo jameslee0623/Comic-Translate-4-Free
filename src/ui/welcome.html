@@ -6,6 +6,7 @@
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; } /* button display:inline-flex would override UA hidden */
   body { margin: 0; font: 15px/1.55 system-ui, sans-serif; background: #141417; color: #e8e8ea; }
   .wrap { max-width: 880px; margin: 0 auto; padding: 32px 20px 56px; }
   /* Hero: current branding only — dark UI + popup blue (#1a73e8) + the
@@ -57,12 +58,110 @@
   .footer { text-align: center; margin-top: 38px; }
   .footer .actions { justify-content: center; }
   #error { color: #ff7b72; font-size: 14px; margin-top: 10px; white-space: pre-wrap; }
+  button.danger { background: #8c2f2f; border-color: #8c2f2f; color: #fff; }
+  button.danger:hover:not(:disabled) { background: #a33838; }
+  /* Languages section — same layout as Settings .langfields. */
+  .langfields { display: flex; gap: 14px; margin-top: 14px; }
+  .langfield { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+  .langfield label { color: #c9c9ce; font-size: 14px; }
+  select { width: 100%; box-sizing: border-box; min-height: 46px; padding: 9px; border-radius: 10px;
+    border: 1px solid #3a3a40; background: #232327; color: #e8e8ea; font-size: 15px; }
+  #verticalTextRow { margin-top: 16px; }
+  #langSaved { color: #7ee787; opacity: 0; transition: opacity .3s; min-height: 20px; }
+  /* Animated popup demos (James, 2026-12-22): a mock browser toolbar +
+     popup faithful to popup.html (header master switch, site box with
+     Allow button, Languages, Translate button), labels via the real
+     i18n keys. Pure CSS loop; reduced-motion shows the end state. */
+  .demo { margin: 16px auto 4px; max-width: 440px; }
+  .demo figcaption { text-align: center; color: #c9c9ce; font-size: 14px; margin-top: 10px; }
+  .demo figcaption b { color: #fff; display: block; margin-bottom: 2px; }
+  .stage { position: relative; height: 330px; border: 1px solid #2e2e33; border-radius: 14px;
+    background: linear-gradient(180deg, #202027, #17171b); overflow: hidden; }
+  .browserbar { display: flex; align-items: center; gap: 8px; padding: 10px 12px;
+    background: #26262c; border-bottom: 1px solid #33333a; position: relative; }
+  .browserbar .dot { width: 10px; height: 10px; border-radius: 50%; background: #3a3a40; flex: none; }
+  .browserbar .addr { flex: 1; background: #1b1b1f; color: #9a9aa0; border-radius: 12px;
+    padding: 4px 12px; font-size: 12px; white-space: nowrap; overflow: hidden; }
+  .browserbar .exticon { width: 24px; height: 24px; border-radius: 6px; flex: none; }
+  .ring { position: absolute; border: 3px solid #f0b429; border-radius: 10px; opacity: 0; pointer-events: none; }
+  .ring-icon { right: 6px; top: 5px; width: 34px; height: 34px; }
+  .mockpopup { position: absolute; right: 14px; top: 58px; width: min(300px, calc(100% - 28px));
+    background: #141417; border: 1px solid #3a3a40; border-radius: 12px; padding: 14px;
+    box-shadow: 0 14px 36px rgba(0,0,0,.55); font-size: 13px; }
+  .mp-head { display: flex; align-items: center; gap: 8px; color: #fff; font-weight: 700; font-size: 14px; position: relative; }
+  .mp-head .mp-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mp-settings { margin-left: auto; color: #8ab4f8; font-size: 12px; white-space: nowrap; }
+  .mp-switch { position: relative; width: 40px; height: 22px; border-radius: 11px; background: #1a73e8; flex: none; }
+  .mp-switch i { position: absolute; top: 2px; left: 20px; width: 18px; height: 18px; border-radius: 50%; background: #fff; }
+  .ring-switch { left: -5px; top: -5px; width: 48px; height: 30px; }
+  .mp-body { transition: opacity .3s; }
+  .mp-site { border: 1px solid #2e2e33; border-radius: 8px; background: #1b1b1f; padding: 8px; margin-top: 12px; }
+  .mp-host { color: #b9b9bf; font-size: 12px; margin-bottom: 8px; }
+  .mp-allow { position: relative; text-align: center; background: #232327; border: 1px solid #3a3a40;
+    border-radius: 8px; padding: 10px; color: #e8e8ea; font-weight: 600; }
+  .mp-check { color: #7ee787; opacity: 0; margin-left: 6px; }
+  .ring-allow { inset: -5px; }
+  .mp-lang { color: #9a9aa0; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; margin: 12px 0 6px; }
+  .mp-selects { display: flex; gap: 8px; }
+  .mp-selects span { flex: 1; height: 34px; border: 1px solid #3a3a40; border-radius: 8px; background: #232327; }
+  .mp-translate { margin-top: 12px; text-align: center; background: #1a73e8; color: #fff;
+    border-radius: 8px; padding: 11px; font-weight: 600; }
+  .cursor { position: absolute; width: 22px; height: 22px; z-index: 3; pointer-events: none;
+    filter: drop-shadow(0 2px 3px rgba(0,0,0,.6)); }
+  /* Scene A: toolbar icon -> popup -> Allow this site. 7s loop. */
+  .pop-a { animation: popA 7s ease-in-out infinite; }
+  @keyframes popA { 0%,16% { opacity: 0; transform: translateY(-10px) scale(.97); }
+    26%,90% { opacity: 1; transform: none; } 98%,100% { opacity: 0; } }
+  .ring-icon { animation: ringIcon 7s ease-in-out infinite; }
+  @keyframes ringIcon { 0%,6% { opacity: 0; transform: scale(1.25); } 12%,20% { opacity: 1; transform: scale(1); }
+    27%,100% { opacity: 0; } }
+  .ring-allow { animation: ringAllow 7s ease-in-out infinite; }
+  @keyframes ringAllow { 0%,44% { opacity: 0; transform: scale(1.04); } 52%,84% { opacity: 1; transform: scale(1); }
+    92%,100% { opacity: 0; } }
+  .mp-check { animation: checkA 7s ease-in-out infinite; }
+  @keyframes checkA { 0%,54% { opacity: 0; } 60%,90% { opacity: 1; } 97%,100% { opacity: 0; } }
+  .cursor-a { animation: cursorA 7s ease-in-out infinite; }
+  @keyframes cursorA { 0% { left: 46%; top: 72%; opacity: 0; } 6% { opacity: 1; }
+    15% { left: calc(100% - 34px); top: 24px; transform: scale(1); }
+    19% { left: calc(100% - 34px); top: 24px; transform: scale(.78); }
+    24% { left: calc(100% - 34px); top: 24px; transform: scale(1); }
+    46% { left: 62%; top: 148px; transform: scale(1); }
+    52% { left: 62%; top: 148px; transform: scale(.78); }
+    57% { left: 62%; top: 148px; transform: scale(1); opacity: 1; }
+    86% { left: 62%; top: 148px; opacity: 1; } 94%,100% { left: 62%; top: 148px; opacity: 0; } }
+  /* Scene B: master switch in the popup header. 6s loop. */
+  .ring-switch { animation: ringSwitch 6s ease-in-out infinite; }
+  @keyframes ringSwitch { 0%,18% { opacity: 0; transform: scale(1.12); } 26%,88% { opacity: 1; transform: scale(1); }
+    96%,100% { opacity: 0; } }
+  .mp-switch-b { animation: switchTrack 6s ease-in-out infinite; }
+  @keyframes switchTrack { 0%,38% { background: #1a73e8; } 46%,72% { background: #3a3a40; } 80%,100% { background: #1a73e8; } }
+  .mp-switch-b i { animation: switchKnob 6s ease-in-out infinite; }
+  @keyframes switchKnob { 0%,38% { left: 20px; } 46%,72% { left: 2px; } 80%,100% { left: 20px; } }
+  .mp-body-b { animation: bodyDim 6s ease-in-out infinite; }
+  @keyframes bodyDim { 0%,38% { opacity: 1; } 46%,72% { opacity: .35; } 80%,100% { opacity: 1; } }
+  .cursor-b { animation: cursorB 6s ease-in-out infinite; }
+  @keyframes cursorB { 0% { left: 52%; top: 76%; opacity: 0; } 8% { opacity: 1; }
+    30% { left: 70%; top: 76px; transform: scale(1); }
+    38% { left: 70%; top: 76px; transform: scale(.78); }
+    44% { left: 70%; top: 76px; transform: scale(1); }
+    66% { left: 70%; top: 76px; transform: scale(1); }
+    74% { left: 70%; top: 76px; transform: scale(.78); }
+    80% { left: 70%; top: 76px; transform: scale(1); opacity: 1; }
+    92%,100% { left: 70%; top: 76px; opacity: 0; } }
+  @media (prefers-reduced-motion: reduce) {
+    .pop-a, .ring-icon, .ring-allow, .mp-check, .cursor-a,
+    .ring-switch, .mp-switch-b, .mp-switch-b i, .mp-body-b, .cursor-b { animation: none; }
+    .pop-a { opacity: 1; } .mp-check { opacity: 1; }
+    .ring-allow, .ring-switch { opacity: 1; }
+    .cursor { display: none; }
+  }
   @media (max-width: 600px) {
     .wrap { padding: 18px 14px 44px; }
     .hero { padding: 28px 18px 24px; }
     .hero h1 { font-size: 25px; }
     .step { gap: 12px; }
     .actions button, .actions a.btn { flex: 1; }
+    .langfields { flex-direction: column; }
   }
 </style>
 </head>
@@ -84,6 +183,11 @@
         <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="modelBarWrap"><div id="modelBar"></div></div>
         <div id="modelSummary">…</div>
         <div id="modelList"></div>
+        <div class="actions">
+          <button id="stopDownloadBtn" class="danger" data-i18n="welcome_stop_download" hidden>⏹ Stop download</button>
+          <button id="resumeDownloadBtn" class="primary" data-i18n="welcome_resume_download" hidden>▶ Resume download</button>
+        </div>
+        <p class="note" id="downloadStoppedNote" data-i18n="welcome_download_stopped" hidden>Download stopped. Translation needs the models — resume anytime, it continues where it left off.</p>
       </div>
     </section>
 
@@ -96,17 +200,71 @@
           <button id="allowAllBtn" class="primary" data-i18n="welcome_allow_all_btn" disabled>Allow all sites</button>
         </div>
         <div id="siteStatus"></div>
+        <figure class="demo">
+          <div class="stage" aria-hidden="true">
+            <div class="browserbar"><span class="dot"></span><span class="dot"></span><span class="addr">example.com</span><img class="exticon" src="../../icons/icon128.png" alt=""><span class="ring ring-icon"></span></div>
+            <div class="mockpopup pop-a">
+              <div class="mp-head"><span class="mp-name" data-i18n="appName">Comic Translate 4 Free</span><span class="mp-switch"><i></i></span><span class="mp-settings" data-i18n="options_settings">⚙️ Settings</span></div>
+              <div class="mp-body">
+                <div class="mp-site"><div class="mp-host">example.com</div>
+                  <div class="mp-allow"><span data-i18n="whitelist_add">Allow this site</span><span class="mp-check">✓</span><span class="ring ring-allow"></span></div></div>
+                <div class="mp-lang" data-i18n="languages">Languages</div>
+                <div class="mp-selects"><span></span><span></span></div>
+                <div class="mp-translate" data-i18n="translate_page">Translate this page</div>
+              </div>
+            </div>
+            <svg class="cursor cursor-a" viewBox="0 0 24 24"><path d="M5 3 L19 12 L12.5 13.5 L15.5 20 L12.8 21.4 L9.8 15 L5.5 18.5 Z" fill="#fff" stroke="#111" stroke-width="1.4"/></svg>
+          </div>
+          <figcaption><b data-i18n="welcome_demo_site_title">Allow one site from the popup</b><span data-i18n="welcome_demo_site_steps">1. Click the extension icon in the toolbar. 2. Click “Allow this site”.</span></figcaption>
+        </figure>
       </div>
     </section>
 
     <section class="card step">
       <div class="num">3</div>
-      <div class="body switchrow">
-        <div>
-          <h3 data-i18n="welcome_master_title">Master switch</h3>
-          <p data-i18n="welcome_master_body">Off stops everything — auto, pre-translate, and manual. The same switch is in the popup.</p>
+      <div class="body">
+        <div class="switchrow">
+          <div>
+            <h3 data-i18n="welcome_master_title">Master switch</h3>
+            <p data-i18n="welcome_master_body">Off stops everything — auto, pre-translate, and manual. The same switch is in the popup.</p>
+          </div>
+          <label class="switch" data-i18n-title="extension_toggle_title" title="Turn extension on/off"><input type="checkbox" id="masterSwitch" disabled data-i18n-aria="extension_toggle_title" aria-label="Turn extension on/off"><span class="slider"></span></label>
         </div>
-        <label class="switch" data-i18n-title="extension_toggle_title" title="Turn extension on/off"><input type="checkbox" id="masterSwitch" disabled data-i18n-aria="extension_toggle_title" aria-label="Turn extension on/off"><span class="slider"></span></label>
+        <figure class="demo">
+          <div class="stage" aria-hidden="true">
+            <div class="browserbar"><span class="dot"></span><span class="dot"></span><span class="addr">example.com</span><img class="exticon" src="../../icons/icon128.png" alt=""></div>
+            <div class="mockpopup">
+              <div class="mp-head"><span class="mp-name" data-i18n="appName">Comic Translate 4 Free</span><span class="mp-switch mp-switch-b"><i></i><span class="ring ring-switch"></span></span><span class="mp-settings" data-i18n="options_settings">⚙️ Settings</span></div>
+              <div class="mp-body mp-body-b">
+                <div class="mp-site"><div class="mp-host">example.com</div>
+                  <div class="mp-allow"><span data-i18n="whitelist_add">Allow this site</span></div></div>
+                <div class="mp-lang" data-i18n="languages">Languages</div>
+                <div class="mp-selects"><span></span><span></span></div>
+                <div class="mp-translate" data-i18n="translate_page">Translate this page</div>
+              </div>
+            </div>
+            <svg class="cursor cursor-b" viewBox="0 0 24 24"><path d="M5 3 L19 12 L12.5 13.5 L15.5 20 L12.8 21.4 L9.8 15 L5.5 18.5 Z" fill="#fff" stroke="#111" stroke-width="1.4"/></svg>
+          </div>
+          <figcaption><b data-i18n="welcome_demo_master_title">Master switch in the popup</b><span data-i18n="welcome_demo_master_steps">The switch next to the name turns everything on or off.</span></figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section class="card step">
+      <div class="num">4</div>
+      <div class="body">
+        <h3>🗣️ <span data-i18n="languages">Languages</span></h3>
+        <p data-i18n="welcome_lang_guide_body">Reads Japanese, English, and Simplified/Traditional Chinese. Pick the source and target language here — the same setting as the popup and Settings.</p>
+        <div class="langfields">
+          <div class="langfield"><label for="sourceLang" data-i18n="source_lang">Source language</label><select id="sourceLang" disabled></select></div>
+          <div class="langfield"><label for="targetLang" data-i18n="target_lang">Target language</label><select id="targetLang" disabled></select></div>
+        </div>
+        <div class="switchrow" id="verticalTextRow">
+          <label for="verticalText" data-i18n="vertical_text">Vertical text in tall bubbles</label>
+          <label class="switch"><input type="checkbox" id="verticalText" disabled><span class="slider"></span></label>
+        </div>
+        <p class="note" id="verticalTextHint" data-i18n="vertical_text_hint">When on, Chinese, Japanese, Korean translations in tall bubbles are written vertically. Default off for Korean, on for other languages.</p>
+        <div id="langSaved" data-i18n="saved">Saved ✓</div>
       </div>
     </section>
   </div>
@@ -134,11 +292,6 @@
       <div class="ico">🎁</div>
       <h3 data-i18n="welcome_quota_title">Free every day</h3>
       <p data-i18n="welcome_quota_body">Auto-translate and pre-translate are free for 40 different pictures a day. Translating by hand is always free and never counts. Pro removes the daily limit.</p>
-    </section>
-    <section class="card">
-      <div class="ico">🗣️</div>
-      <h3 data-i18n="welcome_lang_title">Languages</h3>
-      <p data-i18n="welcome_lang_body">Reads Japanese, English, and Simplified/Traditional Chinese. Translates into 114 languages — pick yours in the popup or Settings.</p>
     </section>
     <section class="card">
       <div class="ico">🔄</div>

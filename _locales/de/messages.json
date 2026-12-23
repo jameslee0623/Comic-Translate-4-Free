@@ -713,12 +713,6 @@
   "welcome_quota_body": {
     "message": "Auto- und Vorab-Übersetzung sind für 40 verschiedene Bilder pro Tag kostenlos. Von Hand übersetzen ist immer kostenlos und zählt nie. Pro hebt das Tageslimit auf."
   },
-  "welcome_lang_title": {
-    "message": "Sprachen"
-  },
-  "welcome_lang_body": {
-    "message": "Liest Japanisch, Englisch und vereinfachtes/traditionelles Chinesisch. Übersetzt in 114 Sprachen — wähle deine im Popup oder in den Einstellungen."
-  },
   "welcome_engine_title": {
     "message": "Übersetzungs-Engine"
   },
@@ -733,6 +727,30 @@
   },
   "welcome_settings_body": {
     "message": "In den Einstellungen: Zielsprache, vertikaler Text in hohen Sprechblasen, Fertig-Ton, erlaubte Sites und Engines."
+  },
+  "welcome_stop_download": {
+    "message": "⏹ Download stoppen"
+  },
+  "welcome_resume_download": {
+    "message": "▶ Download fortsetzen"
+  },
+  "welcome_download_stopped": {
+    "message": "Download gestoppt. Die Übersetzung braucht die Modelle — jederzeit fortsetzen, es geht dort weiter, wo es aufgehört hat."
+  },
+  "welcome_demo_site_title": {
+    "message": "Eine Website über das Popup erlauben"
+  },
+  "welcome_demo_site_steps": {
+    "message": "1. Klicken Sie auf das Erweiterungssymbol in der Symbolleiste. 2. Klicken Sie auf „Diese Website erlauben“."
+  },
+  "welcome_demo_master_title": {
+    "message": "Hauptschalter im Popup"
+  },
+  "welcome_demo_master_steps": {
+    "message": "Der Schalter neben dem Namen schaltet alles ein oder aus."
+  },
+  "welcome_lang_guide_body": {
+    "message": "Liest Japanisch, Englisch und vereinfachtes/traditionelles Chinesisch. Wählen Sie hier Ausgangs- und Zielsprache — dieselbe Einstellung wie im Popup und in den Einstellungen."
   },
   "show_guide_page": {
     "message": "📖 Anleitungsseite zeigen"

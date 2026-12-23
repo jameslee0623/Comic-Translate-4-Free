@@ -713,12 +713,6 @@
   "welcome_quota_body": {
     "message": "Dịch tự động và dịch trước miễn phí cho 40 hình khác nhau mỗi ngày. Dịch thủ công luôn miễn phí và không bao giờ bị tính. Pro bỏ giới hạn hằng ngày."
   },
-  "welcome_lang_title": {
-    "message": "Ngôn ngữ"
-  },
-  "welcome_lang_body": {
-    "message": "Đọc tiếng Nhật, tiếng Anh và tiếng Trung Giản thể/Phồn thể. Dịch sang 114 ngôn ngữ — chọn ngôn ngữ của bạn trong cửa sổ bật lên hoặc Cài đặt."
-  },
   "welcome_engine_title": {
     "message": "Công cụ dịch"
   },
@@ -733,6 +727,30 @@
   },
   "welcome_settings_body": {
     "message": "Trong Cài đặt: ngôn ngữ đích, chữ dọc trong bong bóng cao, âm thanh kết thúc, trang được phép và công cụ."
+  },
+  "welcome_stop_download": {
+    "message": "⏹ Dừng tải xuống"
+  },
+  "welcome_resume_download": {
+    "message": "▶ Tiếp tục tải xuống"
+  },
+  "welcome_download_stopped": {
+    "message": "Đã dừng tải xuống. Bản dịch cần các mô hình — tiếp tục bất cứ lúc nào, sẽ tải tiếp từ chỗ đã dừng."
+  },
+  "welcome_demo_site_title": {
+    "message": "Cho phép một trang web từ cửa sổ bật lên"
+  },
+  "welcome_demo_site_steps": {
+    "message": "1. Nhấp vào biểu tượng tiện ích trên thanh công cụ. 2. Nhấp vào “Cho phép trang này”."
+  },
+  "welcome_demo_master_title": {
+    "message": "Công tắc chính trong cửa sổ bật lên"
+  },
+  "welcome_demo_master_steps": {
+    "message": "Công tắc cạnh tên bật hoặc tắt mọi thứ."
+  },
+  "welcome_lang_guide_body": {
+    "message": "Đọc tiếng Nhật, tiếng Anh và tiếng Trung Giản thể/Phồn thể. Chọn ngôn ngữ nguồn và đích tại đây — cùng cài đặt với cửa sổ bật lên và Cài đặt."
   },
   "show_guide_page": {
     "message": "📖 Hiện trang hướng dẫn"

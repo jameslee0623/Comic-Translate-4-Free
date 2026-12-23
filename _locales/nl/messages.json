@@ -713,12 +713,6 @@
   "welcome_quota_body": {
     "message": "Automatisch en vooraf vertalen zijn gratis voor 40 verschillende afbeeldingen per dag. Handmatig vertalen is altijd gratis en telt nooit mee. Pro heft de daglimiet op."
   },
-  "welcome_lang_title": {
-    "message": "Talen"
-  },
-  "welcome_lang_body": {
-    "message": "Leest Japans, Engels en vereenvoudigd/traditioneel Chinees. Vertaalt naar 114 talen — kies de jouwe in de popup of Instellingen."
-  },
   "welcome_engine_title": {
     "message": "Vertaalmotor"
   },
@@ -733,6 +727,30 @@
   },
   "welcome_settings_body": {
     "message": "In Instellingen: doeltaal, verticale tekst in hoge tekstballonnen, voltooiingsgeluid, toegestane sites en motoren."
+  },
+  "welcome_stop_download": {
+    "message": "⏹ Download stoppen"
+  },
+  "welcome_resume_download": {
+    "message": "▶ Download hervatten"
+  },
+  "welcome_download_stopped": {
+    "message": "Download gestopt. Vertaling heeft de modellen nodig — hervat wanneer je wilt, het gaat verder waar het stopte."
+  },
+  "welcome_demo_site_title": {
+    "message": "Eén site toestaan via de popup"
+  },
+  "welcome_demo_site_steps": {
+    "message": "1. Klik op het extensiepictogram in de werkbalk. 2. Klik op “Deze site toestaan”."
+  },
+  "welcome_demo_master_title": {
+    "message": "Hoofdschakelaar in de popup"
+  },
+  "welcome_demo_master_steps": {
+    "message": "De schakelaar naast de naam zet alles aan of uit."
+  },
+  "welcome_lang_guide_body": {
+    "message": "Leest Japans, Engels en vereenvoudigd/traditioneel Chinees. Kies hier bron- en doeltaal — dezelfde instelling als in de popup en Instellingen."
   },
   "show_guide_page": {
     "message": "📖 Gidspagina tonen"

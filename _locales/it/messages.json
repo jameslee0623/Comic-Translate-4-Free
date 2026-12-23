@@ -713,12 +713,6 @@
   "welcome_quota_body": {
     "message": "Traduzione automatica e pre-traduzione sono gratis per 40 immagini diverse al giorno. Tradurre a mano è sempre gratis e non conta mai. Pro rimuove il limite giornaliero."
   },
-  "welcome_lang_title": {
-    "message": "Lingue"
-  },
-  "welcome_lang_body": {
-    "message": "Legge giapponese, inglese e cinese semplificato/tradizionale. Traduce in 114 lingue: scegli la tua nel popup o nelle Impostazioni."
-  },
   "welcome_engine_title": {
     "message": "Motore di traduzione"
   },
@@ -733,6 +727,30 @@
   },
   "welcome_settings_body": {
     "message": "Nelle Impostazioni: lingua di destinazione, testo verticale nei fumetti alti, suono di fine, siti consentiti e motori."
+  },
+  "welcome_stop_download": {
+    "message": "⏹ Ferma download"
+  },
+  "welcome_resume_download": {
+    "message": "▶ Riprendi download"
+  },
+  "welcome_download_stopped": {
+    "message": "Download fermato. La traduzione ha bisogno dei modelli — riprendi quando vuoi, continua da dove si era fermato."
+  },
+  "welcome_demo_site_title": {
+    "message": "Consenti un sito dal popup"
+  },
+  "welcome_demo_site_steps": {
+    "message": "1. Fai clic sull'icona dell'estensione nella barra degli strumenti. 2. Fai clic su «Consenti questo sito»."
+  },
+  "welcome_demo_master_title": {
+    "message": "Interruttore principale nel popup"
+  },
+  "welcome_demo_master_steps": {
+    "message": "L'interruttore accanto al nome accende o spegne tutto."
+  },
+  "welcome_lang_guide_body": {
+    "message": "Legge giapponese, inglese e cinese semplificato/tradizionale. Scegli qui lingua di origine e di destinazione — la stessa impostazione del popup e delle Impostazioni."
   },
   "show_guide_page": {
     "message": "📖 Mostra pagina guida"
