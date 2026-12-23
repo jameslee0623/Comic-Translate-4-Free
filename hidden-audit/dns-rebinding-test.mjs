@@ -1,6 +1,7 @@
-// Headless proof (re-audit round 5): DNS rebinding — a public
+// Headless proof (re-audit rounds 5-6): DNS rebinding — a public
 // hostname resolving to 127.0.0.1 — cannot make the extension
-// request the local service, on any path:
+// request the local service cross-host, on any path, while an
+// intended split-DNS LAN hostname works for its exact host:
 // - worker fetch (fetchWithRedirectGuard): targetAddressSpace
 //   'public' on every hop; browser refuses private resolved IP
 //   pre-send. Control plain fetch DOES hit (proves the harness
@@ -74,22 +75,37 @@ const { fetchWithRedirectGuard, hasChromiumLocalNetworkGuard } =
     inits.map(i => i.targetAddressSpace), ['public', 'public']);
   const privInits = [];
   await fetchWithRedirectGuard('http://127.0.0.1:1234/x', {},
-    { allowPrivate: true, fetchImpl: async (u, i) => { privInits.push(i);
+    { sourceHost: '127.0.0.1', fetchImpl: async (u, i) => { privInits.push(i);
       return { status: 200, type: 'basic', headers: { get: () => null } }; } });
-  eq('private page fetch carries no address-space pin',
+  eq('same-host private fetch carries no address-space pin',
     privInits.map(i => i.targetAddressSpace || null), [null]);
+  // private page, cross-host public target: pinned (no blanket)
+  const crossInits = [];
+  await fetchWithRedirectGuard('http://cdn.example.com/x', {},
+    { sourceHost: '192.168.1.10', fetchImpl: async (u, i) => { crossInits.push(i);
+      return { status: 200, type: 'basic', headers: { get: () => null } }; } });
+  eq('private page cross-host fetch pinned public',
+    crossInits.map(i => i.targetAddressSpace || null), ['public']);
 }
 eq('tab gate closed without Chromium LNA (node: no Request/navigator)',
   hasChromiumLocalNetworkGuard(), false);
 // wiring: content fetches spread the option, SW gate consulted
 const contentSrc = readFileSync(new URL('../src/content/content.js', import.meta.url), 'utf8');
-eq('content image+next fetches spread pageFetchAddressSpace',
-  (contentSrc.match(/\.\.\.pageFetchAddressSpace\(\)/g) || []).length, 2);
+eq('content image+next fetches use pageFetchGuarded',
+  (contentSrc.match(/pageFetchGuarded\(/g) || []).length >= 3, true);
+eq('content guard pins cross-host only',
+  /sameHost \? \{\} : \{ targetAddressSpace: 'public' \}/.test(contentSrc), true);
+eq('no allowPrivate blanket anywhere in src',
+  /allowPrivate/.test(contentSrc), false);
 const swSrc = readFileSync(new URL('../src/background/service-worker.js', import.meta.url), 'utf8');
 eq('openGuardedTab consults Chromium LNA gate',
   /openGuardedTab[\s\S]{0,400}hasChromiumLocalNetworkGuard\(\)/.test(swSrc), true);
 eq('pre-translate next fetch uses the guard',
   /fetchWithRedirectGuard\(nextUrl/.test(swSrc), true);
+eq('no allowPrivate/pagePrivate blanket in worker',
+  /allowPrivate|pagePrivate/.test(swSrc), false);
+eq('worker guard call sites pass sourceHost',
+  (swSrc.match(/sourceHost/g) || []).length >= 10, true);
 
 // --- live Chrome: rebinding name mapped to 127.0.0.1 ---
 rmSync(PROFILE, { recursive: true, force: true });
@@ -97,7 +113,7 @@ const chrome = spawn(CHROME, [
   '--headless=new', '--no-sandbox', '--no-proxy-server', '--disable-gpu', '--disable-dev-shm-usage',
   `--user-data-dir=${PROFILE}`, '--remote-debugging-port=19227',
   `--load-extension=${EXT}`, '--no-first-run', '--no-default-browser-check',
-  '--host-resolver-rules=MAP rebind.example.com 127.0.0.1',
+  '--host-resolver-rules=MAP rebind.example.com 127.0.0.1, MAP lan.example.com 127.0.0.1, MAP other.example.com 127.0.0.1',
   ...policyFlags,
 ], { stdio: 'ignore', env: { ...process.env, http_proxy: '', https_proxy: '', HTTP_PROXY: '', HTTPS_PROXY: '', all_proxy: '', ALL_PROXY: '' } });
 const getJson = p => new Promise((res, rej) => {
@@ -147,7 +163,12 @@ try {
   const guard = (path, what) => extEval(
     `import(chrome.runtime.getURL('src/shared/site-access.js'))
        .then(m => m.fetchWithRedirectGuard('http://rebind.example.com:${PORT}${path}', {},
-         { what: ${JSON.stringify(what)} }))
+         { what: ${JSON.stringify(what)}, sourceHost: 'manga.example.com' }))
+       .then(r => 'status ' + r.status).catch(e => 'ERR ' + e.message)`);
+  const guardUrl = (url, sourceHost) => extEval(
+    `import(chrome.runtime.getURL('src/shared/site-access.js'))
+       .then(m => m.fetchWithRedirectGuard(${JSON.stringify(url)}, {},
+         { what: 'image download', sourceHost: ${JSON.stringify(sourceHost)} }))
        .then(r => 'status ' + r.status).catch(e => 'ERR ' + e.message)`);
   hits = [];
   console.log('control plain SW fetch:', await evaluate(
@@ -163,6 +184,21 @@ try {
   hits = [];
   console.log('pre-translate next guard:', await guard('/next', 'next page fetch'), JSON.stringify(hits));
   eq('pre-translate next rebinding hits = 0', hits.length, 0);
+  // round 6: intended split-DNS LAN hostname, exact host works
+  hits = [];
+  console.log('same-host LAN hostname:', await guardUrl(`http://lan.example.com:${PORT}/img.png`, 'lan.example.com'), JSON.stringify(hits));
+  eq('same-host LAN hostname hits = 1 (works)', hits.length, 1);
+  // LAN source, cross-host rebinding target: pinned, 0 hits
+  hits = [];
+  console.log('LAN source cross rebinding:', await guardUrl(`http://other.example.com:${PORT}/img.png`, 'lan.example.com'), JSON.stringify(hits));
+  eq('LAN source cross-host rebinding hits = 0', hits.length, 0);
+  // private source, same host works; cross private blocked
+  hits = [];
+  console.log('private same-host:', await guardUrl(`http://127.0.0.1:${PORT}/img.png`, '127.0.0.1'), JSON.stringify(hits));
+  eq('private same-host hits = 1 (works)', hits.length, 1);
+  hits = [];
+  console.log('private cross private:', await guardUrl(`http://localhost:${PORT}/img.png`, '127.0.0.1'), JSON.stringify(hits));
+  eq('private page cross-host private hits = 0', hits.length, 0);
   // page-context fetch mechanism (page served from loopback so it
   // can load; the option is what the content script spreads in
   // for a public page)
@@ -178,7 +214,44 @@ try {
     `fetch('http://rebind.example.com:${PORT}/q',{targetAddressSpace:'public',redirect:'follow'})
        .then(r => 'status ' + r.status).catch(e => 'ERR ' + e.message)`), JSON.stringify(hits));
   eq('page fetch rebinding hits = 0', hits.length, 0);
+  // Same-host page fetch mechanism: the harness tab to a local
+  // server lands on an error page (see guarded-tab test), so the
+  // unpinned manual fetch is exercised from the extension page;
+  // content wiring to pageFetchGuarded is source-asserted above.
+  hits = [];
+  console.log('same-host unpinned manual fetch:', await extEval(
+    `fetch('http://lan.example.com:${PORT}/q',{redirect:'manual'})
+       .then(r => 'status ' + r.status).catch(e => 'ERR ' + e.message)`), JSON.stringify(hits));
+  eq('same-host unpinned fetch hits = 1 (works)', hits.length, 1);
   pc.ws.close();
+  // DNR: exact-host allow (priority 2) beats private block for
+  // the source host only; cross-host private stays blocked.
+  {
+    const { privateHostDnrRegexFilters, sameHostDnrAllowRegexFilter, privateBlockResourceTypeLists } =
+      await import('../src/shared/site-access.js');
+    const filters = privateHostDnrRegexFilters();
+    const allow = sameHostDnrAllowRegexFilter('127.0.0.1');
+    const rt = privateBlockResourceTypeLists()[1]; // chrome list
+    const base = 220000000 + Math.floor(Math.random() * 1000000);
+    const rules = filters.map((regexFilter, i) => ({ id: base + i, priority: 1,
+      action: { type: 'block' },
+      condition: { regexFilter, isUrlFilterCaseSensitive: false, tabIds: [-1], resourceTypes: rt } }));
+    rules.push({ id: base + filters.length, priority: 2, action: { type: 'allow' },
+      condition: { regexFilter: allow, isUrlFilterCaseSensitive: false, tabIds: [-1], resourceTypes: rt } });
+    await evaluate(`chrome.declarativeNetRequest.updateSessionRules({addRules:${JSON.stringify(rules)}}).then(()=>'ok')`);
+    try {
+      hits = [];
+      console.log('DNR same-host allow fetch:', await evaluate(
+        `fetch('http://127.0.0.1:${PORT}/img.png').then(r=>'status '+r.status).catch(e=>'ERR')`), JSON.stringify(hits));
+      eq('DNR exact-host allow hits = 1', hits.length, 1);
+      hits = [];
+      console.log('DNR cross private fetch:', await evaluate(
+        `fetch('http://localhost:${PORT}/img.png').then(r=>'status '+r.status).catch(e=>'ERR')`), JSON.stringify(hits));
+      eq('DNR cross-host private hits = 0', hits.length, 0);
+    } finally {
+      await evaluate(`chrome.declarativeNetRequest.updateSessionRules({removeRuleIds:${JSON.stringify(rules.map(r => r.id))}}).then(()=>'ok')`);
+    }
+  }
   // guarded-tab navigation itself: LNA blocks it pre-send
   hits = [];
   await evaluate(`chrome.tabs.create({url:'http://rebind.example.com:${PORT}/tabnav',active:false}).then(t=>t.id)`);

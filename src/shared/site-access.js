@@ -391,8 +391,12 @@ export function hostOf(url) {
  * localhost for LM Studio; that grant must not let a public page
  * make the worker fetch local-network image URLs (SSRF-ish: the
  * response is decoded as a picture, but the request itself hits
- * local services). Image fetches to such hosts are allowed only
- * when the page itself is on a private host.
+ * local services). A private target is allowed only when it is
+ * the exact host of the source page the user navigated to and
+ * granted (same-host rule, re-audit round 6): a LAN page does not
+ * blanket-allow other LAN devices, and an intended LAN hostname
+ * served by split DNS (public-looking name, private resolved
+ * address) keeps working for its own host only.
  */
 function isPrivateIPv4(a, b) {
   return a === 127 || a === 10 || a === 0 ||
@@ -466,6 +470,18 @@ export function isPrivateHost(host) {
   return false;
 }
 
+/**
+ * Exact-host comparison for the same-host private rule. Hostnames
+ * only: port and scheme do not matter (the user navigated to and
+ * granted this host), subdomains do NOT count (img.lan.example is
+ * a different host from lan.example), and an empty side never
+ * matches (fail closed when the source is unknown).
+ */
+export function isSameHost(a, b) {
+  const x = normalizeHost(a), y = normalizeHost(b);
+  return !!x && !!y && x === y;
+}
+
 export function privateHostBlockedError(what) {
   return Object.assign(
     new Error(what + ' blocked: private/localhost host from a public page (HTTP 403)'),
@@ -473,36 +489,37 @@ export function privateHostBlockedError(what) {
 }
 
 /**
- * fetch() with redirects followed one hop at a time, refusing any
- * hop whose host is private/localhost when allowPrivate is false
- * (the page itself is public). A plain fetch follows redirects
- * unchecked, so a public image URL could 302 into
- * http://127.0.0.1/... and the worker — which holds a localhost
- * grant for LM Studio — would request the local service.
+ * fetch() with redirects followed one hop at a time under the
+ * same-host private rule (re-audit round 6):
+ * - A hop to the exact source-page host (opts.sourceHost, the
+ *   run/job's immutable start page) is allowed even when that
+ *   host is private by name or resolves private by split DNS —
+ *   the user navigated to and granted that host. No address-space
+ *   pin on such hops, or an intended LAN hostname would break.
+ * - Every cross-host hop is pinned targetAddressSpace:'public',
+ *   so the browser verifies the RESOLVED address is public and
+ *   refuses pre-send otherwise (DNS rebinding: a public name
+ *   resolving to 127.0.0.1 passes hostname checks). A cross-host
+ *   private hostname is refused before the hop is requested.
+ *   This holds whatever the source page is: a private page gets
+ *   no blanket allowPrivate for other LAN devices.
+ * - No sourceHost = every hop cross-host (fail closed).
  *
  * Chrome answers a manual-redirect fetch with an opaque response
  * (type 'opaqueredirect', status 0, no Location header), so the
  * hop target cannot be checked there. That fails closed with a
- * 403 the caller can route to the background-tab read, whose final
- * tab URL is checked the same way; it never follows blindly.
- * When allowPrivate (page itself private), redirects are the
- * page's own business and fetch follows them as before.
+ * 403 the caller can route to the background-tab read; it never
+ * follows blindly. Direct (non-redirecting) same-host LAN
+ * fetches — the split-DNS case — need no hop check and succeed.
  *
- * Hostname checks cannot see DNS rebinding: a public name that
- * resolves to 127.0.0.1 / a LAN address passes isPrivateHost.
- * targetAddressSpace:'public' makes the browser verify the
- * RESOLVED address is public and refuse before the request is
- * sent (Chrome 142+ Local Network Access; verified headless —
- * plain fetch to a rebinding name hit the local server, the same
- * fetch with targetAddressSpace:'public' failed with 0 hits).
- * Firefox parses the option in recent versions and has its own
- * LNA blocking; where the option is unknown it is ignored and
- * the hostname/redirect checks above remain (residual on old
- * browsers, documented in hidden-audit/dns-rebinding-test.mjs).
+ * Firefox parses targetAddressSpace in recent versions and has
+ * its own LNA blocking; where the option is unknown it is
+ * ignored and the hostname/redirect checks above remain
+ * (residual on old browsers, documented in
+ * hidden-audit/dns-rebinding-test.mjs).
  */
 export async function fetchWithRedirectGuard(url, init, opts = {}) {
   const doFetch = opts.fetchImpl || ((u, i) => fetch(u, i));
-  if (opts.allowPrivate) return doFetch(url, { ...init, redirect: 'follow' });
   // 20 is the fetch spec's own redirect limit — the same cap a
   // following fetch would apply, so no legitimate chain breaks.
   const maxRedirects = opts.maxRedirects ?? 20;
@@ -510,9 +527,11 @@ export async function fetchWithRedirectGuard(url, init, opts = {}) {
   for (let hop = 0; ; hop++) {
     const host = hostOf(current);
     if (!host) throw new Error('blocked: not an http(s) URL: ' + current.slice(0, 80));
-    if (isPrivateHost(host)) throw privateHostBlockedError(opts.what || 'download');
+    const sameHost = isSameHost(host, opts.sourceHost);
+    if (!sameHost && isPrivateHost(host)) throw privateHostBlockedError(opts.what || 'download');
     const res = await doFetch(current,
-      { ...init, redirect: 'manual', targetAddressSpace: 'public' });
+      { ...init, redirect: 'manual',
+        ...(sameHost ? {} : { targetAddressSpace: 'public' }) });
     if (res && res.type === 'opaqueredirect') {
       throw Object.assign(
         new Error((opts.what || 'download') + ' blocked: redirect target could not be verified (HTTP 403)'),
@@ -549,6 +568,27 @@ export function hasChromiumLocalNetworkGuard() {
   } catch { return false; }
 }
 
+
+/**
+ * DNR allow-rule regex for the exact source host, installed at
+ * higher priority than the private-block rules in a guarded tab:
+ * the tab may load/redirect within the host the user navigated
+ * to and granted (private name or split-DNS LAN hostname), while
+ * every cross-host private request stays blocked. Exact host
+ * only — the end anchor (port/path/query/fragment/end) keeps
+ * subdomains and lookalikes (lan.example.evil.com,
+ * evil-lan.example) out, and userinfo cannot smuggle another
+ * host past it (http://lan.example@127.0.0.1/ does not match:
+ * after the exact host the next char must be port/path/end,
+ * not '@').
+ */
+export function sameHostDnrAllowRegexFilter(host) {
+  const h = normalizeHost(host);
+  if (!h) return null;
+  const esc = h.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const hostPat = h.includes(':') ? '\\[' + esc + '\\]' : esc + '\\.?';
+  return '^[^:]+://(?:[^/@]*@)?' + hostPat + '(?::[0-9]+)?(?:[/?#]|$)';
+}
 
 /**
  * RE2 regexFilters matching a URL (any scheme: http/https/ws/wss/…) whose HOST is private —

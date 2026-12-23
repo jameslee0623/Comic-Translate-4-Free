@@ -22,7 +22,7 @@ import {
   pageCacheGet, pageCachePut,
   pageCacheStats, clearPageCache,
 } from '../shared/page-cache.js';
-import { baseDomain, displayHost, fetchWithRedirectGuard, hasChromiumLocalNetworkGuard, hostOf, isPrivateHost, privateHostBlockedError, privateHostDnrRegexFilters, privateBlockResourceTypeLists, isSiteAllowed, isPublicSuffix, imageHostOrigins, originAccessPatterns, recordGrantOwners } from '../shared/site-access.js';
+import { baseDomain, displayHost, fetchWithRedirectGuard, hasChromiumLocalNetworkGuard, hostOf, isPrivateHost, isSameHost, privateHostBlockedError, privateHostDnrRegexFilters, sameHostDnrAllowRegexFilter, privateBlockResourceTypeLists, isSiteAllowed, isPublicSuffix, imageHostOrigins, originAccessPatterns, recordGrantOwners } from '../shared/site-access.js';
 import { urlShape, applyPattern, patternNumber, observeRules, observeLinkRules, observePicLinkRules, activeRuleFor, activeLinkTexts, activePicLinkRule, noteLearnResult } from '../shared/next-page-learn.js';
 
 // Skip-inpaint is a Debug setting now (settings.bypassInpaint), not a
@@ -1458,10 +1458,13 @@ async function imageHttpError(res) {
 // scoped to that one tab block every private-host request before it
 // is sent, and only then is the tab navigated. Rules are removed
 // when the tab closes. Fail closed: no DNR API (or the rule install
-// fails) means no tab read from a public page — an unguarded tab is
-// exactly the hole this closes. A page itself on a private host
-// needs no rules (its own network is its business, same rule as
-// fetchWithRedirectGuard's allowPrivate).
+// fails) means no tab read — an unguarded tab is exactly the hole
+// this closes. Same-host rule (re-audit round 6): the tab may
+// load/redirect within the exact source-page host (private name
+// or split-DNS LAN hostname) via a higher-priority DNR allow
+// rule for that host only; every cross-host private request
+// stays blocked, whatever the source page is — a private page
+// gets no blanket pass to other LAN devices.
 //
 // Permission shape (James 2026-12-23): plain declarativeNetRequest
 // shows the install warning "Block content on any page" and cannot
@@ -1481,20 +1484,26 @@ async function imageHttpError(res) {
 // and pre-translate backs off. Security does not depend on the
 // warning permission.
 //
-// DNS rebinding (re-audit round 5): DNR matches hostnames, not
-// resolved IPs, so a public name resolving to 127.0.0.1 passes
-// every rule. Fetch paths carry targetAddressSpace:'public'
-// (fetchWithRedirectGuard + content page fetches), which makes
-// the browser refuse a private resolved address pre-send. A tab
-// navigation cannot carry that option, so the guarded tab for a
-// public page additionally requires Chromium Local Network
-// Access (hasChromiumLocalNetworkGuard), which blocks/prompts
-// the navigation itself on a private resolved address —
+// DNS rebinding (re-audit rounds 5-6): DNR matches hostnames,
+// not resolved IPs, so a public name resolving to 127.0.0.1
+// passes every rule. Cross-host fetch hops carry
+// targetAddressSpace:'public' (fetchWithRedirectGuard + content
+// page fetches), which makes the browser refuse a private
+// resolved address pre-send; same-host hops carry no pin, or an
+// intended split-DNS LAN hostname would break. A tab navigation
+// cannot carry that option, so the guarded tab additionally
+// requires Chromium Local Network Access
+// (hasChromiumLocalNetworkGuard), which blocks/prompts a
+// cross-host navigation on a private resolved address —
 // verified headless, 0 hits. Without it (Firefox, old Chromium)
-// no tab opens for a public page: fail soft / page-context
-// fetch, whose targetAddressSpace + LNA cover the resolved IP.
+// no tab opens at all: fail soft / page-context fetch, whose
+// same-host rule + targetAddressSpace cover the resolved IP.
+// The LNA + allow-all gates apply to same-host tabs too: DNR
+// cross-host coverage needs host access to the private target.
+// A same-host split-DNS tab navigation may itself be LNA-
+// blocked — fail soft; direct same-host fetches still work.
 let privateBlockRuleSeq = 0;
-async function installPrivateBlockRules(tabId) {
+async function installPrivateBlockRules(tabId, sourceHost = '') {
   const dnr = chrome.declarativeNetRequest;
   if (!dnr || typeof dnr.updateSessionRules !== 'function') {
     throw Object.assign(
@@ -1506,6 +1515,7 @@ async function installPrivateBlockRules(tabId) {
   // rules die with the browser, so a leaked id only wastes a slot.
   const base = 100000000 + ((Date.now() % 1000000) * 100) + (privateBlockRuleSeq++ % 100);
   const filters = privateHostDnrRegexFilters();
+  const allowFilter = sameHostDnrAllowRegexFilter(sourceHost);
   // resourceTypes: complete per-browser lists, tried most-complete
   // first (see privateBlockResourceTypeLists). One unknown enum value
   // rejects the whole atomic install, so a rejected attempt installed
@@ -1525,6 +1535,17 @@ async function installPrivateBlockRules(tabId) {
         resourceTypes,
       },
     }));
+    if (allowFilter) addRules.push({
+      id: base + filters.length,
+      priority: 2, // exact source host wins over the block rules
+      action: { type: 'allow' },
+      condition: {
+        regexFilter: allowFilter,
+        isUrlFilterCaseSensitive: false,
+        tabIds: [tabId],
+        resourceTypes,
+      },
+    });
     try {
       await dnr.updateSessionRules({ addRules });
       return addRules.map(r => r.id);
@@ -1549,13 +1570,17 @@ async function hasAllUrlsGrant() {
   try { return !!(await chrome.permissions.contains({ origins: ['<all_urls>'] })); }
   catch { return false; }
 }
-async function openGuardedTab(url, { incognito = false, pagePrivate = false, beforeNavigate = null } = {}) {
-  if (!pagePrivate && !hasChromiumLocalNetworkGuard()) {
+async function openGuardedTab(url, { incognito = false, sourceHost = '', beforeNavigate = null } = {}) {
+  // Cross-host private target never opens, even in a guarded tab.
+  if (isPrivateHost(hostOf(url) || '') && !isSameHost(hostOf(url), sourceHost)) {
+    throw privateHostBlockedError('background tab read');
+  }
+  if (!hasChromiumLocalNetworkGuard()) {
     throw Object.assign(
       new Error('background tab read refused: redirect target could not be verified without Chromium local-network checks (HTTP 403)'),
       { status: 403, redirectUnverifiable: true, guardUnavailable: true });
   }
-  if (!pagePrivate && !(await hasAllUrlsGrant())) {
+  if (!(await hasAllUrlsGrant())) {
     throw Object.assign(
       new Error('background tab read refused: redirect target could not be verified without the allow-all-sites grant (HTTP 403)'),
       { status: 403, redirectUnverifiable: true, guardUnavailable: true });
@@ -1570,7 +1595,7 @@ async function openGuardedTab(url, { incognito = false, pagePrivate = false, bef
       try { const t = await chrome.tabs.get(tabId); createdIncognito = !!(t && t.incognito); } catch { createdIncognito = false; }
       if (!createdIncognito) throw new Error('could not open an incognito background tab for an incognito picture');
     }
-    if (!pagePrivate) ruleIds = await installPrivateBlockRules(tabId);
+    ruleIds = await installPrivateBlockRules(tabId, sourceHost);
     // The blank tab is already status 'complete': a load waiter
     // registered after navigation can resolve on that stale state
     // before the real page loads. Callers register their waiter
@@ -1597,7 +1622,7 @@ async function closeGuardedTab(tabId, ruleIds) {
 // error-page error for non-http(s) finals, timeout, or cancel.
 // A 'complete' only counts after a 'loading' was seen: the blank
 // tab the guard starts from is complete before navigation begins.
-function tabLoadWaiter(tabId, { pagePrivate = false, timeoutMs = CAPTURE_TAB_TIMEOUT_MS, signal = null, what = 'background tab read' } = {}) {
+function tabLoadWaiter(tabId, { sourceHost = '', timeoutMs = CAPTURE_TAB_TIMEOUT_MS, signal = null, what = 'background tab read' } = {}) {
   let settle;
   const promise = new Promise((resolve, reject) => {
     let done = false;
@@ -1626,7 +1651,7 @@ function tabLoadWaiter(tabId, { pagePrivate = false, timeoutMs = CAPTURE_TAB_TIM
       if (!t || t.status !== 'complete') return;
       const u = t.url || '';
       if (/^https?:\/\//i.test(u)) {
-        if (!pagePrivate && isPrivateHost(hostOf(u) || '')) {
+        if (isPrivateHost(hostOf(u) || '') && !isSameHost(hostOf(u), sourceHost)) {
           finish(reject, privateHostBlockedError(what));
           return;
         }
@@ -1674,10 +1699,14 @@ async function fetchImagePixels(url, referrer, opts = {}) {
   // via the image Accept header and referrer strategy, just without cookies.
   const imgHost = hostOf(url) || '';
   const pageHost = hostOf(referrer) || '';
-  // Private/localhost image from a public page: blocked. The
-  // localhost host permission exists for LM Studio, not for page
-  // pictures. A page itself on a private host may use its own.
-  if (isPrivateHost(imgHost) && !isPrivateHost(pageHost)) {
+  // Same-host rule: the source host is the run/job's immutable
+  // start page (opts.sourceUrl), never the referrer/html base —
+  // a redirect target must not grant itself private trust. A
+  // private picture is allowed only on that exact host; the
+  // localhost host permission exists for LM Studio, not for
+  // cross-host page pictures.
+  const sourceHost = hostOf(opts.sourceUrl) || '';
+  if (isPrivateHost(imgHost) && !isSameHost(imgHost, sourceHost)) {
     throw privateHostBlockedError('image download');
   }
   const sameSite = !!imgHost && !!pageHost &&
@@ -1763,7 +1792,7 @@ async function fetchImagePixels(url, referrer, opts = {}) {
         // check on every hop (public page): a plain fetch would
         // follow a 302 into localhost unchecked.
         const res = await fetchWithRedirectGuard(url, { ...init, signal: ctrl.signal },
-          { allowPrivate: isPrivateHost(pageHost), what: 'image download' });
+          { sourceHost, what: 'image download' });
 
         if (!res.ok) {
           lastErr = await imageHttpError(res);
@@ -2309,7 +2338,7 @@ async function loadPipelineImagePixels(tabId, info, settings, tabUrl, opts = {})
     attempts.push({ tier: 'worker-fetch', ms: 0, ok: false, error: 'download skipped (overall capture budget exhausted)' });
   } else {
   try {
-    const { rgba, w, h, bytes } = await fetchImagePixels(info.src, tabUrl, { signal: runSignal, budgetMs: LOAD_IMAGE_OVERALL_CAP_MS, deadline: Date.now() + Math.max(0, LOAD_IMAGE_OVERALL_CAP_MS - (performance.now() - capStart)) });
+    const { rgba, w, h, bytes } = await fetchImagePixels(info.src, tabUrl, { sourceUrl: tabUrl, signal: runSignal, budgetMs: LOAD_IMAGE_OVERALL_CAP_MS, deadline: Date.now() + Math.max(0, LOAD_IMAGE_OVERALL_CAP_MS - (performance.now() - capStart)) });
     const mismatch = decodedSizeMismatch(w, h, info);
     if (mismatch) {
       failures.push('download: ' + mismatch);
@@ -2406,7 +2435,7 @@ async function loadPipelineImagePixels(tabId, info, settings, tabUrl, opts = {})
   // (the tab would hit the same rate limit).
   const workerTimedOut = /download: image download timed out after 11s/.test(failText);
   const workerServerError = /download: image download failed: HTTP 5\d\d/.test(failText);
-  if ((serverRefused || workerTimedOut || workerServerError) && !/private\/localhost/.test(failText) && info.src && !(isPrivateHost(hostOf(info.src) || '') && !isPrivateHost(hostOf(tabUrl) || ''))) err.fallbackUrl = info.src;
+  if ((serverRefused || workerTimedOut || workerServerError) && !/private\/localhost/.test(failText) && info.src && !(isPrivateHost(hostOf(info.src) || '') && !isSameHost(hostOf(info.src), hostOf(tabUrl)))) err.fallbackUrl = info.src;
   throw err;
 }
 
@@ -5546,7 +5575,8 @@ async function recoverPretranslateJob() {
 // grant fails as redirectUnverifiable, which is NOT scored as a
 // learned-rule miss (the prediction may be right, we just cannot
 // read the page). Returns {html, finalUrl}.
-async function fetchNextPageHtmlViaTab(nextUrl, sourceTabId, { pagePrivate = false, signal = null, sourceUrl = '' } = {}) {
+async function fetchNextPageHtmlViaTab(nextUrl, sourceTabId, { signal = null, sourceUrl = '' } = {}) {
+  const sourceHost = hostOf(sourceUrl) || '';
   let sourceIncognito = false;
   try {
     const srcTab = await chrome.tabs.get(sourceTabId);
@@ -5561,19 +5591,19 @@ async function fetchNextPageHtmlViaTab(nextUrl, sourceTabId, { pagePrivate = fal
   let tabId, ruleIds;
   try {
     ({ tabId, ruleIds } = await openGuardedTab(nextUrl, {
-      incognito: sourceIncognito, pagePrivate,
+      incognito: sourceIncognito, sourceHost,
       beforeNavigate: (id) => {
-        waiter = tabLoadWaiter(id, { pagePrivate, timeoutMs: 15000, signal, what: 'next page fetch' });
+        waiter = tabLoadWaiter(id, { sourceHost, timeoutMs: 15000, signal, what: 'next page fetch' });
       },
     }));
   } catch (e) {
     if (waiter) waiter.cancel();
-    // No guarded tab without the allow-all grant: read the next page
-    // from the source page context instead (same-origin only;
-    // Chromium PNA blocks a private redirect hop, Firefox manual
-    // mode fails closed in the content script). A failure here is
-    // redirectUnverifiable — never a learned-rule miss.
-    if (e && e.guardUnavailable && !pagePrivate) {
+    // No guarded tab (no allow-all grant / no Chromium LNA): read
+    // the next page from the source page context instead
+    // (same-origin only; the content script applies the same-host
+    // rule per hop). A failure here is redirectUnverifiable —
+    // never a learned-rule miss.
+    if (e && e.guardUnavailable) {
       try {
         const r = await withTimeout(
           chrome.tabs.sendMessage(sourceTabId, { type: 'ct/fetch-next-page-html', url: nextUrl, sourceUrl }),
@@ -5581,7 +5611,7 @@ async function fetchNextPageHtmlViaTab(nextUrl, sourceTabId, { pagePrivate = fal
         if (!r || !r.ok || typeof r.html !== 'string') {
           throw new Error((r && r.error) || 'next page content fetch failed');
         }
-        if (isPrivateHost(hostOf(r.finalUrl || '') || '')) throw privateHostBlockedError('next page fetch');
+        if (isPrivateHost(hostOf(r.finalUrl || '') || '') && !isSameHost(hostOf(r.finalUrl), sourceHost)) throw privateHostBlockedError('next page fetch');
         return { html: r.html, finalUrl: r.finalUrl || nextUrl };
       } catch (e2) {
         if (e2 && e2.privateBlocked) throw e2;
@@ -5656,7 +5686,7 @@ async function runPretranslate(job, sourceTabId, settings) {
       // be refused before the hop is requested (public source page).
       const res = await fetchWithRedirectGuard(nextUrl,
         { credentials: 'include', signal: ctrl.signal, headers: { Accept: 'text/html,*/*' } },
-        { allowPrivate: isPrivateHost(hostOf(job.sourceUrl) || ''), what: 'next page fetch' });
+        { sourceHost: hostOf(job.sourceUrl) || '', what: 'next page fetch' });
       if (!res.ok) {
         // 429: read Retry-After and score the learned rule as a miss
         // WITHOUT retrying immediately — the catch below scores the miss;
@@ -5703,7 +5733,6 @@ async function runPretranslate(job, sourceTabId, settings) {
       if (e && e.redirectUnverifiable) {
         diagPush('Pre-translate: next page redirects (target unverifiable by fetch) — reading it in a guarded background tab: ' + nextUrl.slice(0, 80));
         const viaTab = await fetchNextPageHtmlViaTab(nextUrl, sourceTabId, {
-          pagePrivate: isPrivateHost(hostOf(job.sourceUrl) || ''),
           signal: runSignal, sourceUrl: job.sourceUrl || '',
         });
         html = viaTab.html;
@@ -5730,7 +5759,7 @@ async function runPretranslate(job, sourceTabId, settings) {
   // (cap 8) until 2 qualify — then there is no single picture.
   const minSize = settings.minImageSize ?? 460;
   const withSize = await resolvePretranslateSizes(candidates, minSize, async (url) => {
-    const px = await fetchImagePixels(url, htmlBaseUrl, { signal: runs.get(runId)?.abortController?.signal });
+    const px = await fetchImagePixels(url, htmlBaseUrl, { sourceUrl: job.sourceUrl || '', signal: runs.get(runId)?.abortController?.signal });
     checkCancelled(runId);
     return px;
   });
@@ -5834,7 +5863,7 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
       // Reuse the size probe's pixels (SW-B L5): the chosen picture
       // was already downloaded once to learn its size.
       if (probedPixels && probedPixels.rgba) ({ rgba, w, h } = probedPixels);
-      else ({ rgba, w, h } = await fetchImagePixels(imageUrl, pageUrl, { signal: runs.get(runId)?.abortController?.signal }));
+      else ({ rgba, w, h } = await fetchImagePixels(imageUrl, pageUrl, { sourceUrl: job.sourceUrl || '', signal: runs.get(runId)?.abortController?.signal }));
     } catch (e) {
       if (e && e.cancelled) throw e;
       // A dead link (404) or a rate-limited host (429) must not open a
@@ -9574,11 +9603,14 @@ async function checkImageHostPermissions(images, pageUrl) {
     } catch { /* unparsable src — skip it, the run fails open on it */ }
   }
   const missing = [];
-  const pagePrivate = isPrivateHost(hostOf(pageUrl) || '');
+  const sourceHost = hostOf(pageUrl) || '';
   for (const h of hosts) {
-    // Private image host from a public page counts as missing even
-    // though the manifest localhost grant would pass contains().
-    if (isPrivateHost(h) && !pagePrivate) { missing.push(h); continue; }
+    // Cross-host private picture: blocked by the same-host rule
+    // whatever grant the user gives, so do not prompt for one
+    // (the manifest localhost grant would pass contains() anyway).
+    // Same-host private/split-DNS pictures go through the normal
+    // grant check below.
+    if (isPrivateHost(h) && !isSameHost(h, sourceHost)) continue;
     let has = false;
     try {
       for (const p of originAccessPatterns(h)) {
@@ -9590,11 +9622,11 @@ async function checkImageHostPermissions(images, pageUrl) {
   return missing;
 }
 
-// sourceUrl is the run/job's immutable start page: pagePrivate is
-// derived from it, never from the live tab — a tab that navigated to
-// a private page mid-run must not disable the guard for a picture
-// from the public page the run started on. No sourceUrl = public
-// (fail closed).
+// sourceUrl is the run/job's immutable start page: the same-host
+// trust is derived from it, never from the live tab — a tab that
+// navigated to a private page mid-run must not lend that host's
+// trust to a picture from the page the run started on. No
+// sourceUrl = no same-host trust (fail closed).
 async function fallbackCaptureViaTab(origTabId, imageUrl, quiet, sourceUrl = '') {
   // 2.4.5 fix 1: time the whole background-tab read (open tab, load the
   // picture, read its pixels, close the tab) and carry it on the returned
@@ -9629,14 +9661,14 @@ async function fallbackCaptureViaTab(origTabId, imageUrl, quiet, sourceUrl = '')
     diagPush('Background tab read refused: could not inspect the source tab (tabs.get failed) — refusing to open the image in a normal tab in case the source is incognito: ' + String((e && e.message) || e).slice(0, 120));
     throw new Error('could not inspect the source tab — refusing the background-tab read in case the source is incognito');
   }
-  // A private/localhost picture from a public page never opens in a
-  // tab either (the worker-fetch guard's tab twin). Redirects into
-  // a private host are blocked before the request by the DNR rules
-  // openGuardedTab installs; the load checks below only classify
-  // the failure.
-  const pagePrivate = isPrivateHost(hostOf(sourceUrl) || '');
-  if (isPrivateHost(hostOf(imageUrl) || '') && !pagePrivate) {
-    diagPush('Background tab read refused: private/localhost picture from a public page: ' + imageUrl.slice(0, 80));
+  // A cross-host private/localhost picture never opens in a tab
+  // either (the worker-fetch guard's tab twin). Redirects into a
+  // cross-host private host are blocked before the request by
+  // the DNR rules openGuardedTab installs (exact source host
+  // allowed); the load checks below only classify the failure.
+  const sourceHost = hostOf(sourceUrl) || '';
+  if (isPrivateHost(hostOf(imageUrl) || '') && !isSameHost(hostOf(imageUrl), sourceHost)) {
+    diagPush('Background tab read refused: cross-host private/localhost picture: ' + imageUrl.slice(0, 80));
     throw privateHostBlockedError('background tab read');
   }
   const notice = (text, sticky) =>
@@ -9685,8 +9717,8 @@ async function fallbackCaptureViaTab(origTabId, imageUrl, quiet, sourceUrl = '')
       let waiter = null;
       try {
         ({ tabId: newTabId, ruleIds } = await openGuardedTab(imageUrl, {
-          incognito: sourceIncognito, pagePrivate,
-          beforeNavigate: (id) => { waiter = tabLoadWaiter(id, { pagePrivate }); },
+          incognito: sourceIncognito, sourceHost,
+          beforeNavigate: (id) => { waiter = tabLoadWaiter(id, { sourceHost }); },
         }));
       } catch (e) {
         if (waiter) waiter.cancel();
@@ -9707,7 +9739,7 @@ async function fallbackCaptureViaTab(origTabId, imageUrl, quiet, sourceUrl = '')
       // picture on the page — so only a non-http(s) tab URL fails here.
       let tabUrl = '';
       try { const t = await chrome.tabs.get(newTabId); tabUrl = (t && t.url) || ''; } catch {}
-      if (tabUrl && !pagePrivate && isPrivateHost(hostOf(tabUrl) || '')) {
+      if (tabUrl && isPrivateHost(hostOf(tabUrl) || '') && !isSameHost(hostOf(tabUrl), sourceHost)) {
         throw privateHostBlockedError('background tab read');
       }
       if (tabUrl && !/^https?:\/\//i.test(tabUrl)) {

@@ -1,7 +1,7 @@
 // Regression: private/localhost block must not be bypassable by a
 // redirect hop or by an exotic host spelling (re-audit round 2 HIGH).
 // Run: node hidden-audit/private-redirect-test.mjs
-import { isPrivateHost, fetchWithRedirectGuard, privateHostDnrRegexFilters, privateBlockResourceTypeLists } from '../src/shared/site-access.js';
+import { isPrivateHost, isSameHost, fetchWithRedirectGuard, privateHostDnrRegexFilters, sameHostDnrAllowRegexFilter, privateBlockResourceTypeLists } from '../src/shared/site-access.js';
 
 let fail = 0;
 const eq = (name, got, want) => {
@@ -37,17 +37,19 @@ const resp = (status, location) => ({
 });
 async function run(name, routes, opts = {}) {
   const calls = [];
+  const inits = [];
   const fetchImpl = async (u, init) => {
     calls.push(u);
-    eq(name + ' manual mode', init.redirect, opts.allowPrivate ? 'follow' : 'manual');
+    inits.push(init);
+    eq(name + ' manual mode', init.redirect, 'manual');
     const r = routes[u];
     if (!r) throw new Error('unexpected fetch ' + u);
     return r;
   };
   try {
     const res = await fetchWithRedirectGuard(opts.start, {}, { fetchImpl, ...opts });
-    return { res, calls };
-  } catch (e) { return { err: e, calls }; }
+    return { res, calls, inits };
+  } catch (e) { return { err: e, calls, inits }; }
 }
 
 { // public -> private hop refused BEFORE requesting it
@@ -81,11 +83,60 @@ async function run(name, routes, opts = {}) {
   }, { start: 'https://cdn.example.com/a.jpg' });
   eq('opaque unverifiable', !!(err && err.redirectUnverifiable), true);
 }
-{ // private page: follow as before, private hops allowed
-  const { res } = await run('private-page', {
+{ // same-host rule (round 6): private page, same host allowed, no pin
+  const { res, inits } = await run('same-host-private', {
     'http://192.168.1.10/a.jpg': resp(200, null),
-  }, { start: 'http://192.168.1.10/a.jpg', allowPrivate: true });
-  eq('private-page status', res && res.status, 200);
+  }, { start: 'http://192.168.1.10/a.jpg', sourceHost: '192.168.1.10' });
+  eq('same-host-private status', res && res.status, 200);
+  eq('same-host-private no pin', inits[0].targetAddressSpace || null, null);
+}
+{ // private page, cross-host private blocked (no blanket allow)
+  const { err, calls } = await run('private-cross-private', {
+    'http://192.168.1.10/a.jpg': resp(302, 'http://192.168.1.1/admin'),
+  }, { start: 'http://192.168.1.10/a.jpg', sourceHost: '192.168.1.10' });
+  eq('private-cross-private blocked', !!(err && err.privateBlocked), true);
+  eq('private-cross-private not requested', calls.length, 1);
+}
+{ // split-DNS LAN hostname: same host no pin, cross hop pinned
+  const { res, inits } = await run('split-dns', {
+    'http://lan.example.com/ch1': resp(302, 'http://lan.example.com/ch2'),
+    'http://lan.example.com/ch2': resp(302, 'https://cdn.example.net/i.jpg'),
+    'https://cdn.example.net/i.jpg': resp(200, null),
+  }, { start: 'http://lan.example.com/ch1', sourceHost: 'lan.example.com' });
+  eq('split-dns status', res && res.status, 200);
+  eq('split-dns pins same,same,cross',
+    JSON.stringify(inits.map(i => i.targetAddressSpace || null)),
+    JSON.stringify([null, null, 'public']));
+}
+{ // split-DNS source redirecting cross-host private: blocked
+  const { err, calls } = await run('split-dns-cross-private', {
+    'http://lan.example.com/a.jpg': resp(302, 'http://10.0.0.5/admin'),
+  }, { start: 'http://lan.example.com/a.jpg', sourceHost: 'lan.example.com' });
+  eq('split-dns-cross-private blocked', !!(err && err.privateBlocked), true);
+  eq('split-dns-cross-private not requested', calls.length, 1);
+}
+{ // subdomain is cross-host: private subdomain + pin applies
+  const { err, calls } = await run('subdomain-cross', {
+    'http://img.lan.example.com/a.jpg': resp(200, null),
+  }, { start: 'http://img.lan.example.com/a.jpg', sourceHost: 'lan.example.com' });
+  eq('subdomain-cross not private-blocked (public name)', !err, true);
+  eq('subdomain-cross requested pinned', calls.length, 1);
+}
+eq('isSameHost exact', isSameHost('lan.example.com.', 'LAN.example.com'), true);
+eq('isSameHost subdomain no', isSameHost('img.lan.example.com', 'lan.example.com'), false);
+eq('isSameHost empty no', isSameHost('', ''), false);
+// DNR same-host allow regex: exact host only.
+{
+  const re = new RegExp(sameHostDnrAllowRegexFilter('lan.example.com'), 'i');
+  for (const u of ['http://lan.example.com/x', 'https://lan.example.com:8443/x',
+    'http://user@lan.example.com/x', 'http://lan.example.com./x'])
+    eq('dnr-allow ' + u, re.test(u), true);
+  for (const u of ['http://sub.lan.example.com/x', 'http://lan.example.com.evil.com/x',
+    'http://lan.example.com@127.0.0.1/x', 'http://127.0.0.1/x', 'http://evillan.example.com/x'])
+    eq('dnr-allow-no ' + u, re.test(u), false);
+  const re6 = new RegExp(sameHostDnrAllowRegexFilter('::1'), 'i');
+  eq('dnr-allow v6', re6.test('http://[::1]:8080/x'), true);
+  eq('dnr-allow v6 cross no', re6.test('http://[::2]/x'), false);
 }
 { // redirect loop capped
   const routes = {};

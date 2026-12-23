@@ -2089,28 +2089,104 @@
       return a === 0 || a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) ||
         (a === 192 && b === 168) || (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127);
     }
-    if (h.includes(':')) return !/^[23][0-9a-f]{3}:/.test(h.replace(/^\[|\]$/g, ''));
+    if (h.includes(':')) {
+      // IPv6: mapped/compatible and 6to4/Teredo embed an IPv4 to
+      // judge; everything outside global unicast 2000::/3 is
+      // private (worker isPrivateHost twin, compact form).
+      let t = h.replace(/^\[|\]$/g, '').split('%')[0];
+      const v4 = /(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(t);
+      if (v4) {
+        const o = v4.slice(1).map(Number);
+        t = t.slice(0, v4.index) + ((o[0] << 8) | o[1]).toString(16) +
+          ':' + ((o[2] << 8) | o[3]).toString(16);
+      }
+      const halves = t.split('::');
+      if (halves.length > 2) return true;
+      const part = x => (x === '' ? [] : x.split(':'));
+      let groups;
+      if (halves.length === 2) {
+        const l = part(halves[0]), r = part(halves[1]);
+        if (l.length + r.length > 7) return true;
+        groups = [...l, ...Array(8 - l.length - r.length).fill('0'), ...r];
+      } else {
+        groups = part(t);
+        if (groups.length !== 8) return true;
+      }
+      const g = groups.map(x => (/^[0-9a-f]{1,4}$/.test(x) ? parseInt(x, 16) : NaN));
+      if (g.some(Number.isNaN)) return true;
+      const priv4 = (a, b) => a === 127 || a === 10 || a === 0 ||
+        (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) ||
+        (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127);
+      if (g.slice(0, 5).every(n => n === 0) && (g[5] === 0xffff || g[5] === 0)) {
+        return priv4(g[6] >> 8, g[6] & 0xff);
+      }
+      if (g[0] === 0x2002) return priv4(g[1] >> 8, g[1] & 0xff);
+      if (g[0] === 0x2001 && g[1] === 0) return priv4(g[2] >> 8, g[2] & 0xff);
+      return (g[0] & 0xe000) !== 0x2000;
+    }
     return false;
   }
-  // Redirect policy for page-context fetches: Chromium enforces
-  // Local Network Access on a public page's fetch, and
-  // targetAddressSpace:'public' (below) makes the browser verify
-  // the RESOLVED address of the initial URL and every redirect
-  // hop is public, refusing pre-send otherwise — that is what
-  // stops DNS rebinding (public name resolving to 127.0.0.1),
-  // which hostname checks cannot see. Firefox parses the option
-  // in recent versions and has its own LNA blocking; its fetch
-  // stays manual so an opaque redirect fails closed there (the
-  // worker tiers take over). Where the option is unknown it is
-  // ignored and the hostname checks remain (old-browser residual).
-  function pageFetchRedirectMode() {
-    if (isPrivateHostName(location.hostname)) return 'follow';
-    const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
-    return /Firefox\//.test(ua) ? 'manual' : 'follow';
+  // Same-host rule for page-context fetches (re-audit round 6),
+  // twin of the worker's fetchWithRedirectGuard: a hop to the
+  // exact source-page host (this page, origin-asserted by the
+  // caller) is allowed even when private by name or resolving
+  // private by split DNS — the user navigated to and granted
+  // that host, so no address-space pin. Every cross-host hop is
+  // pinned targetAddressSpace:'public' (browser verifies the
+  // RESOLVED address, refusing DNS rebinding pre-send) and a
+  // cross-host private hostname is refused before requesting.
+  // A private page gets no blanket pass to other LAN devices.
+  // Same-host hops go manual one at a time so a redirect off
+  // the host is re-judged; Chrome answers manual opaque, which
+  // fails closed to the worker/tab tiers (direct same-host
+  // fetches, the split-DNS case, need no hop check). Cross-host
+  // hops follow in Chromium (pin covers every hop) and go
+  // manual in Firefox, where an opaque redirect fails closed.
+  function isSamePageHost(hostname) {
+    const norm = h => String(h || '').toLowerCase().replace(/\.$/, '');
+    const a = norm(hostname), b = norm(location.hostname);
+    return !!a && !!b && a === b;
   }
-  function pageFetchAddressSpace() {
-    return isPrivateHostName(location.hostname)
-      ? {} : { targetAddressSpace: 'public' };
+  async function pageFetchGuarded(url, init, what) {
+    let current = new URL(url, location.href).href;
+    for (let hop = 0; ; hop++) {
+      const u = new URL(current);
+      if (!/^https?:$/.test(u.protocol)) {
+        throw new Error(what + ' blocked: not an http(s) URL (HTTP 403)');
+      }
+      const sameHost = isSamePageHost(u.hostname);
+      if (!sameHost && isPrivateHostName(u.hostname)) {
+        throw new Error(what + ' blocked: private/localhost host from a public page (HTTP 403)');
+      }
+      const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
+      const manual = sameHost || /Firefox\//.test(ua);
+      const res = await fetch(current, {
+        ...init,
+        redirect: manual ? 'manual' : 'follow',
+        ...(sameHost ? {} : { targetAddressSpace: 'public' }),
+      });
+      if (res.type === 'opaqueredirect') {
+        throw new Error(what + ' blocked: redirect target could not be verified (HTTP 403)');
+      }
+      if (!manual) {
+        // Followed chain: final URL must not be cross-host
+        // private (defense where the pin is ignored, old browser).
+        try {
+          const f = new URL(res.url || current);
+          if (!isSamePageHost(f.hostname) && isPrivateHostName(f.hostname)) {
+            throw new Error(what + ' blocked: private/localhost host from a public page (HTTP 403)');
+          }
+        } catch (e) {
+          if (e && /private\/localhost/.test(String(e.message || ''))) throw e;
+        }
+        return res;
+      }
+      const location_ = res.headers && typeof res.headers.get === 'function'
+        ? res.headers.get('location') : null;
+      if (![301, 302, 303, 307, 308].includes(res.status) || !location_) return res;
+      if (hop >= 20) throw new Error('too many redirects (HTTP ' + res.status + ')');
+      current = new URL(location_, current).href;
+    }
   }
 
   // The run/job's immutable source page must still be this page's
@@ -2128,12 +2204,12 @@
   }
   async function pageFetchImageDataUrl(srcUrl, sourceUrl) {
     assertSourceOrigin(sourceUrl);
-    // A private/localhost picture from a public page is never fetched
-    // here either (worker twin); the page's own <img> load is the
-    // page's business, an extension-caused fetch is not.
+    // A cross-host private/localhost picture is never fetched
+    // here either (worker twin); same-host is the page's own
+    // host the user navigated to and granted.
     try {
       const u = new URL(srcUrl, location.href);
-      if (isPrivateHostName(u.hostname) && !isPrivateHostName(location.hostname)) {
+      if (isPrivateHostName(u.hostname) && !isSamePageHost(u.hostname)) {
         throw new Error('image download blocked: private/localhost host from a public page (HTTP 403)');
       }
     } catch (e) {
@@ -2150,10 +2226,8 @@
       try {
         // credentials:'include' — send the page's cookies like its
         // own <img> does. Cookie-gated image hosts 403 without them.
-        const res = await fetch(srcUrl, { credentials: 'include', signal: ctrl.signal, redirect: pageFetchRedirectMode(), ...pageFetchAddressSpace() });
-        if (res.type === 'opaqueredirect') {
-          throw new Error('image download blocked: redirect target could not be verified (HTTP 403)');
-        }
+        const res = await pageFetchGuarded(srcUrl,
+          { credentials: 'include', signal: ctrl.signal }, 'image download');
         if (!res.ok) throw new Error(pageFetchHttpMessage(res.status));
         // Content-Type before decode: an HTML/JSON error page served
         // as 200 fails here, not at decode, with its real type named.
@@ -3847,9 +3921,9 @@
     if (msg.type === 'ct/fetch-next-page-html') {
       // Pre-translate next-page HTML from the source page context, used
       // when the guarded background tab is unavailable (no allow-all
-      // grant). Same-origin only: the next link stays on site, cookies
-      // ride along, and the redirect policy above applies (Chromium
-      // PNA blocks a private hop; Firefox manual fails closed).
+      // grant / no Chromium LNA). Same-origin only: the next link
+      // stays on site, cookies ride along, and pageFetchGuarded
+      // applies the same-host rule per redirect hop.
       (async () => {
         try {
           assertSourceOrigin(msg.sourceUrl);
@@ -3858,9 +3932,9 @@
           const ctrl = new AbortController();
           const timer = setTimeout(() => { try { ctrl.abort(); } catch {} }, 15000);
           try {
-            const res = await fetch(u.href, { credentials: 'include', signal: ctrl.signal,
-              redirect: pageFetchRedirectMode(), ...pageFetchAddressSpace(), headers: { Accept: 'text/html,*/*' } });
-            if (res.type === 'opaqueredirect') throw new Error('next page redirect target could not be verified (HTTP 403)');
+            const res = await pageFetchGuarded(u.href,
+              { credentials: 'include', signal: ctrl.signal,
+                headers: { Accept: 'text/html,*/*' } }, 'next page fetch');
             if (!res.ok) throw new Error('next page fetch failed: HTTP ' + res.status);
             const ctype = (res.headers.get('content-type') || '').toLowerCase();
             if (ctype && !ctype.includes('text/html')) throw new Error('next page returned ' + ctype.split(';')[0].trim() + ', not HTML');
