@@ -1462,6 +1462,23 @@ async function imageHttpError(res) {
 // exactly the hole this closes. A page itself on a private host
 // needs no rules (its own network is its business, same rule as
 // fetchWithRedirectGuard's allowPrivate).
+//
+// Permission shape (James 2026-12-23): plain declarativeNetRequest
+// shows the install warning "Block content on any page" and cannot
+// be optional. declarativeNetRequestWithHostAccess shows NO install
+// warning (verified with getPermissionWarningsByManifest), but its
+// rules only act when the extension has host access to the request
+// URL (and initiator, except navigations). Verified headless: with
+// the manifest localhost/127.0.0.1 grants it blocks a redirect into
+// loopback, but NOT into router.local or a LAN IP (no host pattern
+// can name private IP ranges — "http://192.168.*/*" is an invalid
+// match pattern). So the guarded tab is only opened when the user
+// has granted <all_urls> (allow-all-sites): then host access covers
+// every private target and the rules are fully effective. Without
+// that grant, no tab is opened for an unverified redirect — the
+// foreground picture falls back to a screenshot crop of the element
+// already on screen (no network request at all), and pre-translate
+// fails soft. Security does not depend on the warning permission.
 let privateBlockRuleSeq = 0;
 async function installPrivateBlockRules(tabId) {
   const dnr = chrome.declarativeNetRequest;
@@ -1504,7 +1521,16 @@ async function removePrivateBlockRules(ruleIds) {
 // BEFORE navigation. Returns {tabId, ruleIds}; caller closes the tab
 // and removes the rules in its finally. Incognito is verified on the
 // blank tab, before the URL is ever requested in it.
+async function hasAllUrlsGrant() {
+  try { return !!(await chrome.permissions.contains({ origins: ['<all_urls>'] })); }
+  catch { return false; }
+}
 async function openGuardedTab(url, { incognito = false, pagePrivate = false, beforeNavigate = null } = {}) {
+  if (!pagePrivate && !(await hasAllUrlsGrant())) {
+    throw Object.assign(
+      new Error('background tab read refused: redirect target could not be verified without the allow-all-sites grant (HTTP 403)'),
+      { status: 403, redirectUnverifiable: true, guardUnavailable: true });
+  }
   const tab = await chrome.tabs.create({ url: 'about:blank', active: false, ...(incognito ? { incognito: true } : {}) });
   if (!tab || tab.id == null) throw new Error('could not open background tab');
   const tabId = tab.id;
@@ -5513,6 +5539,28 @@ async function fetchNextPageHtmlViaTab(nextUrl, sourceTabId, { pagePrivate = fal
     }));
   } catch (e) {
     if (waiter) waiter.cancel();
+    // No guarded tab without the allow-all grant: read the next page
+    // from the source page context instead (same-origin only;
+    // Chromium PNA blocks a private redirect hop, Firefox manual
+    // mode fails closed in the content script). A failure here is
+    // redirectUnverifiable — never a learned-rule miss.
+    if (e && e.guardUnavailable && !pagePrivate) {
+      try {
+        const r = await withTimeout(
+          chrome.tabs.sendMessage(sourceTabId, { type: 'ct/fetch-next-page-html', url: nextUrl }),
+          20000, 'next page content fetch');
+        if (!r || !r.ok || typeof r.html !== 'string') {
+          throw new Error((r && r.error) || 'next page content fetch failed');
+        }
+        if (isPrivateHost(hostOf(r.finalUrl || '') || '')) throw privateHostBlockedError('next page fetch');
+        return { html: r.html, finalUrl: r.finalUrl || nextUrl };
+      } catch (e2) {
+        if (e2 && e2.privateBlocked) throw e2;
+        throw Object.assign(
+          new Error('next page redirect could not be verified: ' + String((e2 && e2.message) || e2).slice(0, 120)),
+          { status: 403, redirectUnverifiable: true });
+      }
+    }
     throw e;
   }
   try {
@@ -9509,6 +9557,78 @@ async function checkImageHostPermissions(images, pageUrl) {
   }
   return missing;
 }
+
+// Screenshot crop fallback (no network request at all): when the
+// guarded background tab is unavailable (no allow-all grant, so the
+// DNR-with-host-access rules cannot cover every private target),
+// read the picture element already on screen via captureVisibleTab
+// segments. Needs the tab active in its window and capture
+// permission (<all_urls> grant or a live activeTab invocation —
+// manual send / popup click); otherwise it fails soft and the
+// original capture error stands. Displayed resolution, not natural:
+// a fallback, not a tier.
+async function screenshotCapturePicture(origTabId, imageUrl) {
+  const tab = await chrome.tabs.get(origTabId);
+  if (!tab || !tab.active || tab.windowId == null) {
+    throw new Error('screenshot fallback needs the picture tab active');
+  }
+  const prep = await withTimeout(
+    chrome.tabs.sendMessage(origTabId, { type: 'ct/screenshot-prepare', srcUrl: imageUrl }),
+    MSG_TIMEOUT_MS, 'screenshot-prepare');
+  if (!prep || !prep.ok) throw new Error((prep && prep.error) || 'screenshot prepare failed');
+  try {
+    const dpr = prep.dpr || 1;
+    const outW = Math.max(1, Math.round(prep.w * dpr));
+    const outH = Math.max(1, Math.round(prep.h * dpr));
+    if (outW * outH > CAPTURE_MAX_PIXELS * 4) throw new Error('picture too large for screenshot fallback');
+    const canvas = makeCanvas(outW, outH);
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, outW, outH);
+    // Segment scroll positions covering the element, clamped to the
+    // scrollable range; each shot crops the element/viewport overlap.
+    const segYs = [];
+    for (let y = prep.docY; y < prep.docY + prep.h; y += Math.max(1, prep.viewportH - 8)) {
+      segYs.push(Math.min(y, prep.maxScrollY));
+      if (segYs.length > 40) throw new Error('picture too tall for screenshot fallback');
+    }
+    if (!segYs.length) segYs.push(Math.min(prep.docY, prep.maxScrollY));
+    let lastCapture = 0;
+    for (const segY of [...new Set(segYs)]) {
+      const sc = await withTimeout(
+        chrome.tabs.sendMessage(origTabId, { type: 'ct/screenshot-scroll', x: Math.min(prep.docX, prep.maxScrollX), y: segY }),
+        MSG_TIMEOUT_MS, 'screenshot-scroll');
+      if (!sc || !sc.ok) throw new Error('screenshot scroll failed');
+      await new Promise(r => setTimeout(r, 150)); // settle paint/lazy layout
+      // captureVisibleTab quota: 2 calls/second.
+      const waitMs = 550 - (Date.now() - lastCapture);
+      if (lastCapture && waitMs > 0) await new Promise(r => setTimeout(r, waitMs));
+      lastCapture = Date.now();
+      const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
+      const blob = await (await fetch(dataUrl)).blob();
+      const bmp = await createImageBitmap(blob);
+      try {
+        // Element rect in viewport CSS px at this scroll position.
+        const vx = prep.docX - sc.scrollX, vy = prep.docY - sc.scrollY;
+        const ix = Math.max(0, vx), iy = Math.max(0, vy);
+        const iw = Math.min(prep.viewportW, vx + prep.w) - ix;
+        const ih = Math.min(prep.viewportH, vy + prep.h) - iy;
+        if (iw > 0 && ih > 0) {
+          ctx.drawImage(bmp,
+            ix * dpr, iy * dpr, iw * dpr, ih * dpr,
+            (ix - vx) * dpr, (iy - vy) * dpr, iw * dpr, ih * dpr);
+        }
+      } finally { bmp.close(); }
+    }
+    const img = ctx.getImageData(0, 0, outW, outH);
+    if (isBlankCapture(img.data)) throw new Error('screenshot fallback captured blank pixels');
+    diagPush('Screenshot fallback captured the on-screen picture (' + outW + 'x' + outH + ', no network request).');
+    return { rgba: img.data, w: outW, h: outH };
+  } finally {
+    await chrome.tabs.sendMessage(origTabId, { type: 'ct/screenshot-restore' }).catch(() => {});
+  }
+}
+
 async function fallbackCaptureViaTab(origTabId, imageUrl, quiet) {
   // 2.4.5 fix 1: time the whole background-tab read (open tab, load the
   // picture, read its pixels, close the tab) and carry it on the returned
@@ -9664,6 +9784,16 @@ async function fallbackCaptureViaTab(origTabId, imageUrl, quiet) {
     // tab fails identically, so skip the retry (and its wasted tab + 1s).
     if (isMissingHost(e1)) throw e1;
     if (e1 && e1.privateBlocked) throw e1;
+    // No guarded tab without the allow-all grant (DNR-with-host-access
+    // rules cannot cover every private target): read the on-screen
+    // element by screenshot instead — no network request, so no
+    // private GET is possible. Pre-translate (quiet) has no element
+    // on screen; it fails soft here.
+    if (e1 && e1.guardUnavailable && !quiet) {
+      const shot = await screenshotCapturePicture(origTabId, imageUrl);
+      shot.captureMs = Math.round(performance.now() - fbT0);
+      return shot;
+    }
     // ... and a run cancelled while the first attempt failed must not
     // retry either. No runId rides along here, so derive it: on the
     // quiet pre-translate path the caller is the singleton job; on the

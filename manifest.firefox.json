@@ -60,7 +60,7 @@
     "tabs",
     "unlimitedStorage",
     "contextMenus",
-    "declarativeNetRequest"
+    "declarativeNetRequestWithHostAccess"
   ],
   "version": "1.8.78",
   "default_locale": "en",

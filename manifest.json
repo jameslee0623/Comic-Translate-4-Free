@@ -45,7 +45,7 @@
     "offscreen",
     "alarms",
     "contextMenus",
-    "declarativeNetRequest"
+    "declarativeNetRequestWithHostAccess"
   ],
   "version": "2.4.78",
   "default_locale": "en",
