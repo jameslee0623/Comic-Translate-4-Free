@@ -605,7 +605,7 @@
     "description": "Promo banner title for one sale; $1 = discount percent."
   },
   "gemini_setup_step1": {
-    "message": "Google AI Studio খুলুন এবং একটি API কী তৈরি করুন।"
+    "message": "Google AI Studio API কী পৃষ্ঠা খুলুন। নতুন ব্যবহারকারীদের জন্য Google একটি ডিফল্ট কী তৈরি করে দেয়।"
   },
   "gemini_setup_step2": {
     "message": "কীটি কপি করুন।"
@@ -795,7 +795,7 @@
     "description": "Guide Gemini section intro: Google free default, Gemini recommended, LM Studio local optional, Google failover."
   },
   "welcome_gemini_step2": {
-    "message": "জিজ্ঞাসা করা হলে Google Cloud প্রকল্প বেছে নিন বা তৈরি করুন, তারপর কী কপি করুন।",
+    "message": "“Default Gemini API Key” সারিতে কপি আইকনে ক্লিক করুন।",
     "description": "Guide Gemini setup step 2: pick or create a Google Cloud project if asked, copy the key."
   },
   "welcome_gemini_step3": {
@@ -807,11 +807,11 @@
     "description": "Guide animation caption title: copy Gemini key in Google AI Studio"
   },
   "welcome_demo_gemini_copy_step1": {
-    "message": "1. জিজ্ঞাসা করা হলে Google Cloud প্রকল্প বেছে নিন বা তৈরি করুন।",
+    "message": "1. নতুন ব্যবহারকারীদের জন্য Google একটি ডিফল্ট কী তৈরি করে।",
     "description": "Guide animation caption: pick or create Google Cloud project"
   },
   "welcome_demo_gemini_copy_step2": {
-    "message": "2. কী কপি করুন।",
+    "message": "2. কপি করতে কপি আইকনে ক্লিক করুন।",
     "description": "Guide animation caption: copy the key"
   },
   "welcome_demo_gemini_paste_title": {

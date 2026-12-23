@@ -605,7 +605,7 @@
     "description": "Promo banner title for one sale; $1 = discount percent."
   },
   "gemini_setup_step1": {
-    "message": "Google AI Studio を開いて API キーを作成します。"
+    "message": "Google AI Studio の API キーページを開きます。新規ユーザーには、Google がデフォルトキーを作成します。"
   },
   "gemini_setup_step2": {
     "message": "キーをコピーします。"
@@ -795,7 +795,7 @@
     "description": "Guide Gemini section intro: Google free default, Gemini recommended, LM Studio local optional, Google failover."
   },
   "welcome_gemini_step2": {
-    "message": "求められたらGoogle Cloudプロジェクトを選択または作成し、キーをコピーします。",
+    "message": "「Default Gemini API Key」の行のコピーアイコンをクリックします。",
     "description": "Guide Gemini setup step 2: pick or create a Google Cloud project if asked, copy the key."
   },
   "welcome_gemini_step3": {
@@ -807,11 +807,11 @@
     "description": "Guide animation caption title: copy Gemini key in Google AI Studio"
   },
   "welcome_demo_gemini_copy_step1": {
-    "message": "1. 求められたらGoogle Cloudプロジェクトを選択または作成します。",
+    "message": "1. Google が新規ユーザーにデフォルトキーを作成します。",
     "description": "Guide animation caption: pick or create Google Cloud project"
   },
   "welcome_demo_gemini_copy_step2": {
-    "message": "2. キーをコピーします。",
+    "message": "2. コピーアイコンをクリックしてコピーします。",
     "description": "Guide animation caption: copy the key"
   },
   "welcome_demo_gemini_paste_title": {

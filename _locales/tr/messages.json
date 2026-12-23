@@ -605,7 +605,7 @@
     "description": "Promo banner title for one sale; $1 = discount percent."
   },
   "gemini_setup_step1": {
-    "message": "Google AI Studio'yu açın ve bir API anahtarı oluşturun."
+    "message": "Google AI Studio API anahtarları sayfasını açın. Yeni kullanıcılar için Google varsayılan bir anahtar oluşturur."
   },
   "gemini_setup_step2": {
     "message": "Anahtarı kopyalayın."
@@ -795,7 +795,7 @@
     "description": "Guide Gemini section intro: Google free default, Gemini recommended, LM Studio local optional, Google failover."
   },
   "welcome_gemini_step2": {
-    "message": "Sorulursa bir Google Cloud projesi seçin veya oluşturun, sonra anahtarı kopyalayın.",
+    "message": "“Default Gemini API Key” satırındaki kopyalama simgesine tıklayın.",
     "description": "Guide Gemini setup step 2: pick or create a Google Cloud project if asked, copy the key."
   },
   "welcome_gemini_step3": {
@@ -807,11 +807,11 @@
     "description": "Guide animation caption title: copy Gemini key in Google AI Studio"
   },
   "welcome_demo_gemini_copy_step1": {
-    "message": "1. Sorulursa bir Google Cloud projesi seçin veya oluşturun.",
+    "message": "1. Google, yeni kullanıcılar için varsayılan bir anahtar oluşturur.",
     "description": "Guide animation caption: pick or create Google Cloud project"
   },
   "welcome_demo_gemini_copy_step2": {
-    "message": "2. Anahtarı kopyalayın.",
+    "message": "2. Kopyalamak için kopyalama simgesine tıklayın.",
     "description": "Guide animation caption: copy the key"
   },
   "welcome_demo_gemini_paste_title": {

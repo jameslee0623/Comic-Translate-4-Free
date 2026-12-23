@@ -605,7 +605,7 @@
     "description": "Promo banner title for one sale; $1 = discount percent."
   },
   "gemini_setup_step1": {
-    "message": "Buka Google AI Studio dan buat kunci API."
+    "message": "Buka halaman kunci API Google AI Studio. Untuk pengguna baru, Google membuatkan kunci default untuk Anda."
   },
   "gemini_setup_step2": {
     "message": "Salin kunci tersebut."
@@ -795,7 +795,7 @@
     "description": "Guide Gemini section intro: Google free default, Gemini recommended, LM Studio local optional, Google failover."
   },
   "welcome_gemini_step2": {
-    "message": "Pilih atau buat proyek Google Cloud jika diminta, lalu salin kuncinya.",
+    "message": "Klik ikon salin pada baris “Default Gemini API Key”.",
     "description": "Guide Gemini setup step 2: pick or create a Google Cloud project if asked, copy the key."
   },
   "welcome_gemini_step3": {
@@ -807,11 +807,11 @@
     "description": "Guide animation caption title: copy Gemini key in Google AI Studio"
   },
   "welcome_demo_gemini_copy_step1": {
-    "message": "1. Pilih atau buat proyek Google Cloud jika diminta.",
+    "message": "1. Google membuat kunci default untuk pengguna baru.",
     "description": "Guide animation caption: pick or create Google Cloud project"
   },
   "welcome_demo_gemini_copy_step2": {
-    "message": "2. Salin kuncinya.",
+    "message": "2. Klik ikon salin untuk menyalinnya.",
     "description": "Guide animation caption: copy the key"
   },
   "welcome_demo_gemini_paste_title": {

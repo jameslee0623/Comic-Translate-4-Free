@@ -605,7 +605,7 @@
     "description": "Promo banner title for one sale; $1 = discount percent."
   },
   "gemini_setup_step1": {
-    "message": "打开 Google AI Studio 并创建一个 API 密钥。"
+    "message": "打开 Google AI Studio API 密钥页面。新用户 Google 会为你创建一个默认密钥。"
   },
   "gemini_setup_step2": {
     "message": "复制该密钥。"
@@ -795,7 +795,7 @@
     "description": "Guide Gemini section intro: Google free default, Gemini recommended, LM Studio local optional, Google failover."
   },
   "welcome_gemini_step2": {
-    "message": "如有提示，选择或创建 Google Cloud 项目，然后复制密钥。",
+    "message": "点击“Default Gemini API Key”行上的复制图标。",
     "description": "Guide Gemini setup step 2: pick or create a Google Cloud project if asked, copy the key."
   },
   "welcome_gemini_step3": {
@@ -807,11 +807,11 @@
     "description": "Guide animation caption title: copy Gemini key in Google AI Studio"
   },
   "welcome_demo_gemini_copy_step1": {
-    "message": "1. 如有提示，选择或创建 Google Cloud 项目。",
+    "message": "1. Google 会为新用户创建默认密钥。",
     "description": "Guide animation caption: pick or create Google Cloud project"
   },
   "welcome_demo_gemini_copy_step2": {
-    "message": "2. 复制密钥。",
+    "message": "2. 点击复制图标复制它。",
     "description": "Guide animation caption: copy the key"
   },
   "welcome_demo_gemini_paste_title": {

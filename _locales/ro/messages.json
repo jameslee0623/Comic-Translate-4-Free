@@ -605,7 +605,7 @@
     "description": "Promo banner title for one sale; $1 = discount percent."
   },
   "gemini_setup_step1": {
-    "message": "Deschide Google AI Studio și creează o cheie API."
+    "message": "Deschide pagina de chei API Google AI Studio. Pentru utilizatorii noi, Google creează o cheie implicită."
   },
   "gemini_setup_step2": {
     "message": "Copiază cheia."
@@ -795,7 +795,7 @@
     "description": "Guide Gemini section intro: Google free default, Gemini recommended, LM Studio local optional, Google failover."
   },
   "welcome_gemini_step2": {
-    "message": "Alege sau creează un proiect Google Cloud dacă ți se cere, apoi copiază cheia.",
+    "message": "Apasă pictograma de copiere din rândul „Default Gemini API Key”.",
     "description": "Guide Gemini setup step 2: pick or create a Google Cloud project if asked, copy the key."
   },
   "welcome_gemini_step3": {
@@ -807,11 +807,11 @@
     "description": "Guide animation caption title: copy Gemini key in Google AI Studio"
   },
   "welcome_demo_gemini_copy_step1": {
-    "message": "1. Alege sau creează un proiect Google Cloud dacă ți se cere.",
+    "message": "1. Google creează o cheie implicită pentru utilizatorii noi.",
     "description": "Guide animation caption: pick or create Google Cloud project"
   },
   "welcome_demo_gemini_copy_step2": {
-    "message": "2. Copiază cheia.",
+    "message": "2. Apasă pictograma de copiere pentru a o copia.",
     "description": "Guide animation caption: copy the key"
   },
   "welcome_demo_gemini_paste_title": {

@@ -605,7 +605,7 @@
     "description": "Promo banner title for one sale; $1 = discount percent."
   },
   "gemini_setup_step1": {
-    "message": "Google AI Studio를 열고 API 키를 만드세요."
+    "message": "Google AI Studio API 키 페이지를 여세요. 신규 사용자는 Google이 기본 키를 만들어 줍니다."
   },
   "gemini_setup_step2": {
     "message": "키를 복사하세요."
@@ -795,7 +795,7 @@
     "description": "Guide Gemini section intro: Google free default, Gemini recommended, LM Studio local optional, Google failover."
   },
   "welcome_gemini_step2": {
-    "message": "요청받으면 Google Cloud 프로젝트를 선택하거나 만들고 키를 복사하세요.",
+    "message": "“Default Gemini API Key” 행의 복사 아이콘을 클릭하세요.",
     "description": "Guide Gemini setup step 2: pick or create a Google Cloud project if asked, copy the key."
   },
   "welcome_gemini_step3": {
@@ -807,11 +807,11 @@
     "description": "Guide animation caption title: copy Gemini key in Google AI Studio"
   },
   "welcome_demo_gemini_copy_step1": {
-    "message": "1. 요청받으면 Google Cloud 프로젝트를 선택하거나 만드세요.",
+    "message": "1. Google이 신규 사용자에게 기본 키를 만들어 줍니다.",
     "description": "Guide animation caption: pick or create Google Cloud project"
   },
   "welcome_demo_gemini_copy_step2": {
-    "message": "2. 키를 복사하세요.",
+    "message": "2. 복사 아이콘을 클릭해 복사하세요.",
     "description": "Guide animation caption: copy the key"
   },
   "welcome_demo_gemini_paste_title": {

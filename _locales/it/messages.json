@@ -605,7 +605,7 @@
     "description": "Promo banner title for one sale; $1 = discount percent."
   },
   "gemini_setup_step1": {
-    "message": "Apri Google AI Studio e crea una chiave API."
+    "message": "Apri la pagina delle chiavi API di Google AI Studio. Per i nuovi utenti, Google crea una chiave predefinita."
   },
   "gemini_setup_step2": {
     "message": "Copia la chiave."
@@ -795,7 +795,7 @@
     "description": "Guide Gemini section intro: Google free default, Gemini recommended, LM Studio local optional, Google failover."
   },
   "welcome_gemini_step2": {
-    "message": "Scegli o crea un progetto Google Cloud se richiesto, poi copia la chiave.",
+    "message": "Fai clic sull’icona di copia nella riga “Default Gemini API Key”.",
     "description": "Guide Gemini setup step 2: pick or create a Google Cloud project if asked, copy the key."
   },
   "welcome_gemini_step3": {
@@ -807,11 +807,11 @@
     "description": "Guide animation caption title: copy Gemini key in Google AI Studio"
   },
   "welcome_demo_gemini_copy_step1": {
-    "message": "1. Scegli o crea un progetto Google Cloud se richiesto.",
+    "message": "1. Google crea una chiave predefinita per i nuovi utenti.",
     "description": "Guide animation caption: pick or create Google Cloud project"
   },
   "welcome_demo_gemini_copy_step2": {
-    "message": "2. Copia la chiave.",
+    "message": "2. Fai clic sull’icona di copia per copiarla.",
     "description": "Guide animation caption: copy the key"
   },
   "welcome_demo_gemini_paste_title": {

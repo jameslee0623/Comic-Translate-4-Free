@@ -605,7 +605,7 @@
     "description": "Promo banner title for one sale; $1 = discount percent."
   },
   "gemini_setup_step1": {
-    "message": "Mở Google AI Studio và tạo khóa API."
+    "message": "Mở trang khóa API của Google AI Studio. Với người dùng mới, Google tạo sẵn một khóa mặc định cho bạn."
   },
   "gemini_setup_step2": {
     "message": "Sao chép khóa."
@@ -795,7 +795,7 @@
     "description": "Guide Gemini section intro: Google free default, Gemini recommended, LM Studio local optional, Google failover."
   },
   "welcome_gemini_step2": {
-    "message": "Chọn hoặc tạo dự án Google Cloud nếu được hỏi, rồi sao chép khóa.",
+    "message": "Nhấp vào biểu tượng sao chép ở hàng “Default Gemini API Key”.",
     "description": "Guide Gemini setup step 2: pick or create a Google Cloud project if asked, copy the key."
   },
   "welcome_gemini_step3": {
@@ -807,11 +807,11 @@
     "description": "Guide animation caption title: copy Gemini key in Google AI Studio"
   },
   "welcome_demo_gemini_copy_step1": {
-    "message": "1. Chọn hoặc tạo dự án Google Cloud nếu được hỏi.",
+    "message": "1. Google tạo khóa mặc định cho người dùng mới.",
     "description": "Guide animation caption: pick or create Google Cloud project"
   },
   "welcome_demo_gemini_copy_step2": {
-    "message": "2. Sao chép khóa.",
+    "message": "2. Nhấp vào biểu tượng sao chép để sao chép.",
     "description": "Guide animation caption: copy the key"
   },
   "welcome_demo_gemini_paste_title": {
