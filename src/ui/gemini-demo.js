@@ -63,7 +63,7 @@ document.querySelectorAll('[data-gemini-demo]').forEach(el => {
             <span data-i18n="support_title">About this project</span>
           </div>
           <div class="set-main">
-            <div class="set-h1"><b><span data-i18n="appName">Comic Translate 4 Free</span> — <span data-i18n="options_title">Settings</span> <span class="set-saved" data-i18n="saved">Saved ✓</span></b><span class="ver">2.4.72</span></div>
+            <div class="set-h1"><b><span data-i18n="appName">Comic Translate 4 Free</span> — <span data-i18n="options_title">Settings</span> <span class="set-saved" data-i18n="saved">Saved ✓</span></b></div>
             <div class="set-h2" data-i18n="translation_backend">Translating engine</div>
             <div class="set-row"><label data-i18n="backend">Translating engine</label><span class="set-ctl"><span class="engine-google" data-i18n="backend_google_opt">Google Translate (no key)</span><span class="engine-gemini" data-i18n="backend_gemini_opt">Gemini (key required, recommended)</span><span class="chev">▾</span><span class="ring ring-engine"></span></span></div>
             <p class="set-hint" data-i18n="backend_google_note">Google Translate needs no key and no setup.</p>
