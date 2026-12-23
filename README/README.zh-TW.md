@@ -47,11 +47,11 @@ Comic Translate 4 Free 會在你瀏覽時自動翻譯漫畫和連環畫頁面。
 - 手動翻譯始終免費 — 點擊 Translate、在圖片上按右鍵，或在手機上長按圖片。手動翻譯從不計入每日上限，無論是否有 Pro。
 - 頁面上的每張圖片 — 自動翻譯會處理頁面上的所有圖片（每次最多 50 張），而不只是主圖。
 - 預先翻譯下一頁 (Pro) — 在您閱讀目前頁面時，下一頁的圖片會在背景翻譯好，打開時即可直接查看（僅限一幅圖片；預設開啟，可在設定中關閉）。每天免費 40 張圖片；Pro 無限量。
-- 引擎故障轉移 — 如果所選翻譯引擎失敗，或傳回了錯誤語言的文字，擴充功能會自動退回 Google Translator，並保留已經翻譯正確的氣泡。免費，始終開啟。
+- 引擎故障轉移 — 如果所選翻譯引擎失敗，或傳回了錯誤語言的文字，擴充功能會自動退回 Google Translate，並保留已經翻譯正確的氣泡。免費，始終開啟。
 - OCR（測試版）— 一個用於日語頁面的快速測試版 OCR 引擎。在設定中的 Debug 下開啟。在手機上快得多。
 - 一次只翻譯一個分頁 — 當一個分頁正在翻譯時，另一個分頁的 Translate 會變灰。Cancel 上顯示 "Cancel other tab"。
 - 在任意圖片上按右鍵 — 選擇「傳送到 Comic Translate 4 Free」來翻譯特定圖片，即使它小於最小尺寸也可以。在手機上，長按圖片並點按出現的氣泡。
-- 透過 Google Translator、Gemini 或你自己的本機 LM Studio 伺服器，支援 114 種目標語言。
+- 透過 Google Translate、Gemini 或你自己的本機 LM Studio 伺服器，支援 114 種目標語言。
 - 來源語言自動偵測 — 根據 OCR 辨識的文字自動辨識日語、英語、簡體/繁體中文。
 - 長條 / 網路漫畫支援 — 高頁面按重疊分段處理，文字保持清晰。
 - 22 種介面語言 — 擴充功能介面遵循瀏覽器的語言設定。
@@ -108,7 +108,7 @@ Firefox:
   ![Vertical or horizontal text in tall bubbles](../docs/images/guide-vertical-text.gif)
 
 - 如果網站封鎖下載（HTTP 403），擴充功能會自動透過背景分頁重試。
-- 在設定中選擇你的翻譯引擎：Google Translator（不需金鑰）、Gemini（需要金鑰，建議使用——漫畫翻譯效果更好）或 LM Studio（本機伺服器）。
+- 在設定中選擇你的翻譯引擎：Google Translate（不需金鑰）、Gemini（需要金鑰，建議使用——漫畫翻譯效果更好）或 LM Studio（本機伺服器）。
 
 ---
 
@@ -143,7 +143,7 @@ Gemini 的漫畫翻譯效果最好。要將其用作翻譯引擎：
 - 大型工作階段 — 在一次工作階段翻譯數十張圖片，可能會在背景重新啟動擴充功能。若發生這種情況，執行會自動從中止處繼續。
 - Firefox — 模型在背景頁面中執行（沒有離屏文件），與其他所有內容共用記憶體。如果看到「no available backend found」，請重新啟動瀏覽器。
 - Firefox 比 Chrome 慢 — Firefox 擴充功能無法使用共享記憶體進行多執行緒處理（SharedArrayBuffer），因此模型只在一個 CPU 執行緒上執行。這是 Firefox 平台的限制，不是擴充功能的錯誤。([Mozilla 錯誤 1673477](https://bugzilla.mozilla.org/show_bug.cgi?id=1673477))
-- Google Translator 使用非官方免費端點，可能會受到速率限制。
+- Google Translate 使用非官方免費端點，可能會受到速率限制。
 
 ---
 

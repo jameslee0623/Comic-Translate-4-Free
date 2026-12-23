@@ -8,9 +8,9 @@ Comic Translate 4 Free traduit automatiquement les pages de manga et de BD penda
 ⏺ La traduction manuelle est toujours gratuite — cliquez sur Traduire, faites un clic droit sur une image, ou appuyez longuement dessus sur un téléphone. La traduction manuelle ne compte jamais dans la limite quotidienne, avec ou sans Pro.
 ⏺ Chaque image sur la page — la traduction automatique gère toutes les images d'une page (jusqu'à 50 par exécution), pas seulement l'image principale.
 ⏺ Prétraduire la page suivante (Pro) — pendant que vous lisez la page actuelle, l'image de la page suivante est traduite en arrière-plan, elle est donc prête dès que vous l'ouvrez (une seule image ; activé par défaut, désactivable dans les Réglages). Gratuit pour 40 images par jour ; illimité avec Pro.
-⏺ Bascule de moteur — si le moteur de traduction sélectionné échoue, ou renvoie du texte dans la mauvaise langue, l'extension bascule automatiquement vers Google Translator, en gardant les bulles déjà traduites correctement. Gratuit, toujours activé.
+⏺ Bascule de moteur — si le moteur de traduction sélectionné échoue, ou renvoie du texte dans la mauvaise langue, l'extension bascule automatiquement vers Google Translate, en gardant les bulles déjà traduites correctement. Gratuit, toujours activé.
 ⏺ Clic droit sur n'importe quelle image — choisissez « Envoyer vers Comic Translate 4 Free » pour traduire une image précise, même si elle est plus petite que la taille minimale. Sur un téléphone, appuyez longuement sur l'image et touchez la pastille qui apparaît.
-⏺ 114 langues cibles via Google Translator, Gemini ou votre propre serveur local LM Studio.
+⏺ 114 langues cibles via Google Translate, Gemini ou votre propre serveur local LM Studio.
 ⏺ Détection automatique de la langue source — le japonais, l'anglais, le chinois simplifié/traditionnel sont identifiés automatiquement à partir du texte lu par OCR.
 ⏺ Prise en charge des longues bandes / webtoons — les pages hautes sont traitées en segments qui se chevauchent pour que le texte reste net.
 ⏺ 22 langues d'interface — l'interface de l'extension suit le réglage de langue de votre navigateur.
@@ -20,16 +20,10 @@ Comic Translate 4 Free traduit automatiquement les pages de manga et de BD penda
 🔒 Confidentialité
 
 ⏺ L'IA tourne sur votre machine. La détection des bulles, l'OCR et l'inpainting tournent tous localement dans votre navigateur. La détection et l'OCR tournent via WebAssembly. L'inpainting tourne sur GPU dans Chrome (avec repli WebAssembly), et via WebAssembly dans Firefox. Vos pages ne quittent jamais votre appareil.
-⏺ Seul le texte traduit est envoyé — seules les chaînes extraites vont vers le service de traduction que vous choisissez (Google / Gemini / votre LM Studio local).
+⏺ Seul le texte traduit est envoyé — seules les chaînes extraites vont vers le service de traduction que vous choisissez (Google Translate / Gemini / votre LM Studio local).
 ⏺ Aucun compte, aucun suivi, aucune télémétrie. Tous les réglages et modèles en cache restent dans le stockage local de votre navigateur.
 
 🚀 Installation
-
-Chrome / Edge / Brave :
-
-Installer depuis le Chrome Web Store — en un clic, avec mises à jour automatiques.
-
-Firefox :
 
 Installer depuis Firefox Add-ons — en un clic, mises à jour automatiques.
 
@@ -46,7 +40,7 @@ Conseils :
 ⏺ Clic droit sur n'importe quelle image → Envoyer vers Comic Translate 4 Free pour traduire juste cette image.
 
 ⏺ Si un site bloque les téléchargements (HTTP 403), l'extension réessaie automatiquement via un onglet en arrière-plan.
-⏺ Choisissez votre moteur de traduction dans Paramètres : Google Translator (sans clé), Gemini (clé requise, recommandé — meilleure traduction de mangas), ou LM Studio (serveur local).
+⏺ Choisissez votre moteur de traduction dans Paramètres : Google Translate (sans clé), Gemini (clé requise, recommandé — meilleure traduction de mangas), ou LM Studio (serveur local).
 
 🔑 Obtenir une clé API Gemini
 
@@ -71,6 +65,6 @@ La traduction automatique et la prétraduction sont des fonctionnalités Pro —
 ⏺ Grosses sessions — traduire des dizaines d'images en une session peut redémarrer l'extension en arrière-plan. Si cela arrive, l'exécution reprend automatiquement là où elle s'était arrêtée.
 ⏺ Firefox — les modèles tournent dans la page d'arrière-plan (sans documents offscreen), en partageant la mémoire avec tout le reste. Redémarrez le navigateur si vous voyez « no available backend found ».
 ⏺ Firefox est plus lent que Chrome — les extensions Firefox ne peuvent pas utiliser la mémoire partagée pour le multithreading (SharedArrayBuffer), donc le modèle tourne sur un seul thread CPU. C'est une limite de la plateforme Firefox, pas un bug de l'extension. (Bug Mozilla 1673477 (https://bugzilla.mozilla.org/show_bug.cgi?id=1673477)).
-⏺ Google Translator utilise le point de terminaison gratuit non officiel et peut être limité en débit.
+⏺ Google Translate utilise le point de terminaison gratuit non officiel et peut être limité en débit.
 
 PolyForm Noncommercial License 1.0.0 — voir LICENSE.

@@ -8,9 +8,9 @@ Comic Translate 4 Free übersetzt Manga- und Comicseiten automatisch beim Surfen
 ⏺ Manuelle Übersetzung ist immer kostenlos — klicke auf Translate, mache einen Rechtsklick auf ein Bild oder halte es auf dem Handy lange gedrückt. Manuelle Übersetzung zählt nie zum Tageslimit, mit oder ohne Pro.
 ⏺ Jedes Bild auf der Seite — die automatische Übersetzung verarbeitet alle Bilder einer Seite (bis zu 50 pro Durchlauf), nicht nur das Hauptbild.
 ⏺ Nächste Seite vorab übersetzen (Pro) — während du die aktuelle Seite liest, wird das Bild der nächsten Seite im Hintergrund übersetzt und ist bereit, sobald du sie öffnest (nur ein Bild; standardmäßig an, in den Einstellungen abschaltbar). Kostenlos für 40 Bilder pro Tag; unbegrenzt mit Pro.
-⏺ Engine-Failover — wenn die gewählte Übersetzungs-Engine fehlschlägt oder Text in der falschen Sprache liefert, wechselt die Erweiterung automatisch zu Google Translator, wobei die bereits korrekt übersetzten Sprechblasen erhalten bleiben. Kostenlos, immer an.
+⏺ Engine-Failover — wenn die gewählte Übersetzungs-Engine fehlschlägt oder Text in der falschen Sprache liefert, wechselt die Erweiterung automatisch zu Google Translate, wobei die bereits korrekt übersetzten Sprechblasen erhalten bleiben. Kostenlos, immer an.
 ⏺ Rechtsklick auf ein beliebiges Bild — wähle „An Comic Translate 4 Free senden“, um ein bestimmtes Bild zu übersetzen, auch wenn es kleiner als die Mindestgröße ist. Auf dem Handy hältst du das Bild lange gedrückt und tippst auf die Pille, die erscheint.
-⏺ 114 Zielsprachen über Google Translator, Gemini oder deinen eigenen lokalen LM-Studio-Server.
+⏺ 114 Zielsprachen über Google Translate, Gemini oder deinen eigenen lokalen LM-Studio-Server.
 ⏺ Automatische Quellspracherkennung — Japanisch, Englisch, Vereinfachtes/Traditionelles Chinesisch werden automatisch aus dem per OCR gelesenen Text erkannt.
 ⏺ Unterstützung für lange Strips / Webtoons — hohe Seiten werden in überlappenden Abschnitten verarbeitet, damit der Text scharf bleibt.
 ⏺ 22 UI-Sprachen — die Oberfläche der Erweiterung folgt der Spracheinstellung deines Browsers.
@@ -20,7 +20,7 @@ Comic Translate 4 Free übersetzt Manga- und Comicseiten automatisch beim Surfen
 🔒 Datenschutz
 
 ⏺ Die KI läuft auf deinem Rechner. Blasenerkennung, OCR und Inpainting laufen alle lokal in deinem Browser. Erkennung und OCR laufen über WebAssembly. Inpainting läuft in Chrome auf der GPU (mit WebAssembly-Fallback) und in Firefox über WebAssembly. Deine Seiten verlassen dein Gerät nie.
-⏺ Nur übersetzter Text wird nach außen gesendet — nur die extrahierten Zeichenketten gehen an den Übersetzungsdienst deiner Wahl (Google / Gemini / dein lokales LM Studio).
+⏺ Nur übersetzter Text wird nach außen gesendet — nur die extrahierten Zeichenketten gehen an den Übersetzungsdienst deiner Wahl (Google Translate / Gemini / dein lokales LM Studio).
 ⏺ Kein Konto, kein Tracking, keine Telemetrie. Alle Einstellungen und zwischengespeicherten Modelle bleiben im lokalen Speicher deines Browsers.
 
 🚀 Installation
@@ -40,7 +40,7 @@ Tipps:
 ⏺ Rechtsklick auf ein beliebiges Bild → An Comic Translate 4 Free senden, um nur dieses Bild zu übersetzen.
 
 ⏺ Wenn eine Website Downloads blockiert (HTTP 403), versucht es die Erweiterung automatisch über einen Hintergrund-Tab erneut.
-⏺ Wähle deine Übersetzungs-Engine in den Einstellungen: Google Translator (kostenlos, kein Schlüssel), Gemini (Schlüssel erforderlich, empfohlen — bessere Manga-Übersetzung) oder LM Studio (lokaler Server).
+⏺ Wähle deine Übersetzungs-Engine in den Einstellungen: Google Translate (kostenlos, kein Schlüssel), Gemini (Schlüssel erforderlich, empfohlen — bessere Manga-Übersetzung) oder LM Studio (lokaler Server).
 
 🔑 Gemini-API-Schlüssel erhalten
 
@@ -65,6 +65,6 @@ Automatisches Übersetzen und Vorab-Übersetzen sind Pro-Funktionen — kostenlo
 ⏺ Große Sitzungen — das Übersetzen von Dutzenden Bildern in einer Sitzung kann die Erweiterung im Hintergrund neu starten. Wenn das passiert, wird der Lauf automatisch von dort fortgesetzt, wo er aufgehört hat.
 ⏺ Firefox — die Modelle laufen auf der Hintergrundseite (ohne Offscreen-Dokumente) und teilen sich den Speicher mit allem anderen. Starte den Browser neu, wenn du „no available backend found“ siehst.
 ⏺ Firefox ist langsamer als Chrome — Firefox-Erweiterungen können keinen gemeinsamen Speicher für Multithreading (SharedArrayBuffer) verwenden, daher läuft das Modell auf einem einzigen CPU-Thread. Das ist eine Grenze der Firefox-Plattform, kein Fehler der Erweiterung. (Mozilla-Bug 1673477 (https://bugzilla.mozilla.org/show_bug.cgi?id=1673477)).
-⏺ Google Translator nutzt den inoffiziellen kostenlosen Endpunkt und kann ratenbegrenzt sein.
+⏺ Google Translate nutzt den inoffiziellen kostenlosen Endpunkt und kann ratenbegrenzt sein.
 
 PolyForm Noncommercial License 1.0.0 — siehe LICENSE.

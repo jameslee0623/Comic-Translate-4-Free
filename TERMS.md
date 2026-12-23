@@ -1,6 +1,6 @@
 # Terms and Conditions — Comic Translate 4 Free
 
-Last updated: November 25, 2026
+Last updated: December 23, 2026
 
 These terms cover the Comic Translate 4 Free browser extension and the
 optional Pro subscription. By installing or using the extension, you agree
@@ -16,25 +16,26 @@ it as part of a commercial service.
 
 ## Free use
 
-The core translation tool is free. Manual translation is free and unlimited
-when all Pro features are turned off in Settings.
+The core translation tool is free. Manual translation is always free and
+unlimited. It never counts toward the daily limit, with or without Pro.
 
 Auto-translate and pre-translate are Pro features. They
-are free for 50 images a day. After 50 images in a day, those features stop
+are free for 40 images a day. After 40 images in a day, those features stop
 until the next day, unless you have an active Pro subscription. Engine
-failover is free, not a Pro feature — it always works. One image
-counts as one, whatever its height. Re-translating the same image
-does not count again.
+failover is free, not a Pro feature — it always works. Only finished
+auto-translated and pre-translated images count, one per image whatever
+its height. Re-translating the same image on the same day does not count
+again.
 
 ## Pro subscription
 
 Pro unlocks unlimited auto-translate and pre-translate.
 
-- Price: $3/month or $30/year.
+- The current price is shown at checkout before you pay.
 - You buy a license key through the checkout link in the extension's
   Settings (Pro section), paste the key into the License key field, and
   click Activate Pro.
-- One license key works on 2 browser installations.
+- One license key works on up to 5 browser installations.
 - Your Pro access follows your subscription status. If the subscription
   ends or is cancelled, the key stops unlocking Pro.
 - Do not share your license key. Keys found shared or abused may be
