@@ -756,17 +756,25 @@
     "message": "画像を右クリック",
     "description": "Guide animation caption title: right-click a picture"
   },
-  "welcome_demo_ctx_steps": {
-    "message": "1. 画像を右クリック。2.「Comic Translate 4 Free に送信」を選択。",
-    "description": "Guide animation caption steps: right-click, choose the Send to menu item"
+  "welcome_demo_ctx_step1": {
+    "message": "1. 画像を右クリック。",
+    "description": "Guide animation caption steps: right-click, choose the Send to menu item (step1)"
+  },
+  "welcome_demo_ctx_step2": {
+    "message": "2. 「Comic Translate 4 Free に送信」を選択。",
+    "description": "Guide animation caption steps: right-click, choose the Send to menu item (step2)"
   },
   "welcome_demo_phone_title": {
     "message": "スマホで長押し",
     "description": "Guide animation caption title: long-press on phone"
   },
-  "welcome_demo_phone_steps": {
-    "message": "1. 画像を長押し。2.「この画像を翻訳」をタップ。",
-    "description": "Guide animation caption steps: long-press, tap the translate pill"
+  "welcome_demo_phone_step1": {
+    "message": "1. 画像を長押し。",
+    "description": "Guide animation caption steps: long-press, tap the translate pill (step1)"
+  },
+  "welcome_demo_phone_step2": {
+    "message": "2. 「この画像を翻訳」をタップ。",
+    "description": "Guide animation caption steps: long-press, tap the translate pill (step2)"
   },
   "welcome_demo_vertical_title": {
     "message": "縦長の吹き出しで縦書き・横書き",

@@ -756,17 +756,25 @@
     "message": "Clic droit sur une image",
     "description": "Guide animation caption title: right-click a picture"
   },
-  "welcome_demo_ctx_steps": {
-    "message": "1. Faites un clic droit sur l'image. 2. Choisissez « Send to Comic Translate 4 Free ».",
-    "description": "Guide animation caption steps: right-click, choose the Send to menu item"
+  "welcome_demo_ctx_step1": {
+    "message": "1. Faites un clic droit sur l'image.",
+    "description": "Guide animation caption steps: right-click, choose the Send to menu item (step1)"
+  },
+  "welcome_demo_ctx_step2": {
+    "message": "2. Choisissez « Send to Comic Translate 4 Free ».",
+    "description": "Guide animation caption steps: right-click, choose the Send to menu item (step2)"
   },
   "welcome_demo_phone_title": {
     "message": "Appui long sur votre téléphone",
     "description": "Guide animation caption title: long-press on phone"
   },
-  "welcome_demo_phone_steps": {
-    "message": "1. Appuyez longuement sur l'image. 2. Touchez « Translate this image ».",
-    "description": "Guide animation caption steps: long-press, tap the translate pill"
+  "welcome_demo_phone_step1": {
+    "message": "1. Appuyez longuement sur l'image.",
+    "description": "Guide animation caption steps: long-press, tap the translate pill (step1)"
+  },
+  "welcome_demo_phone_step2": {
+    "message": "2. Touchez « Translate this image ».",
+    "description": "Guide animation caption steps: long-press, tap the translate pill (step2)"
   },
   "welcome_demo_vertical_title": {
     "message": "Vertical ou horizontal dans les bulles hautes",

@@ -756,17 +756,25 @@
     "message": "ছবিতে ডান-ক্লিক করুন",
     "description": "Guide animation caption title: right-click a picture"
   },
-  "welcome_demo_ctx_steps": {
-    "message": "1. ছবিতে ডান-ক্লিক করুন। 2. “Send to Comic Translate 4 Free” বেছে নিন।",
-    "description": "Guide animation caption steps: right-click, choose the Send to menu item"
+  "welcome_demo_ctx_step1": {
+    "message": "1. ছবিতে ডান-ক্লিক করুন।",
+    "description": "Guide animation caption steps: right-click, choose the Send to menu item (step1)"
+  },
+  "welcome_demo_ctx_step2": {
+    "message": "2. “Send to Comic Translate 4 Free” বেছে নিন।",
+    "description": "Guide animation caption steps: right-click, choose the Send to menu item (step2)"
   },
   "welcome_demo_phone_title": {
     "message": "ফোনে লং-প্রেস করুন",
     "description": "Guide animation caption title: long-press on phone"
   },
-  "welcome_demo_phone_steps": {
-    "message": "1. ছবিতে লং-প্রেস করুন। 2. “Translate this image” ট্যাপ করুন।",
-    "description": "Guide animation caption steps: long-press, tap the translate pill"
+  "welcome_demo_phone_step1": {
+    "message": "1. ছবিতে লং-প্রেস করুন।",
+    "description": "Guide animation caption steps: long-press, tap the translate pill (step1)"
+  },
+  "welcome_demo_phone_step2": {
+    "message": "2. “Translate this image” ট্যাপ করুন।",
+    "description": "Guide animation caption steps: long-press, tap the translate pill (step2)"
   },
   "welcome_demo_vertical_title": {
     "message": "লম্বা বাবলে উল্লম্ব বা অনুভূমিক",

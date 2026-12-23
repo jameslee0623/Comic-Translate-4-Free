@@ -756,17 +756,25 @@
     "message": "तस्वीर पर राइट-क्लिक करें",
     "description": "Guide animation caption title: right-click a picture"
   },
-  "welcome_demo_ctx_steps": {
-    "message": "1. तस्वीर पर राइट-क्लिक करें। 2. “Send to Comic Translate 4 Free” चुनें।",
-    "description": "Guide animation caption steps: right-click, choose the Send to menu item"
+  "welcome_demo_ctx_step1": {
+    "message": "1. तस्वीर पर राइट-क्लिक करें।",
+    "description": "Guide animation caption steps: right-click, choose the Send to menu item (step1)"
+  },
+  "welcome_demo_ctx_step2": {
+    "message": "2. “Send to Comic Translate 4 Free” चुनें।",
+    "description": "Guide animation caption steps: right-click, choose the Send to menu item (step2)"
   },
   "welcome_demo_phone_title": {
     "message": "फ़ोन पर लॉन्ग-प्रेस करें",
     "description": "Guide animation caption title: long-press on phone"
   },
-  "welcome_demo_phone_steps": {
-    "message": "1. तस्वीर को लॉन्ग-प्रेस करें। 2. “Translate this image” टैप करें।",
-    "description": "Guide animation caption steps: long-press, tap the translate pill"
+  "welcome_demo_phone_step1": {
+    "message": "1. तस्वीर को लॉन्ग-प्रेस करें।",
+    "description": "Guide animation caption steps: long-press, tap the translate pill (step1)"
+  },
+  "welcome_demo_phone_step2": {
+    "message": "2. “Translate this image” टैप करें।",
+    "description": "Guide animation caption steps: long-press, tap the translate pill (step2)"
   },
   "welcome_demo_vertical_title": {
     "message": "लंबे बबल में खड़ा या आड़ा",
