@@ -9447,6 +9447,17 @@ chrome.storage.onChanged.addListener((changes, area) => {
       if (nv.ocrDistilTest && !ov.ocrDistilTest) {
         downloadAllMissingModels('distil-enabled').catch(() => {});
       }
+      // Master switch OFF stops everything already running, not just
+      // new starts: the gates only block starts, so a foreground run
+      // on another tab and the background pre-translate job kept
+      // going after the flip. Predicate is unconditional on purpose
+      // — it must include the pre-translate entry, whose tabId is
+      // null (cancelRunsForOtherTabs skips null by design).
+      if (nv.extensionEnabled === false && ov.extensionEnabled !== false) {
+        cancelRunsWhere(() => true).then((n) => {
+          if (n) diagPush('Extension off — cancelled ' + n + ' running job' + (n === 1 ? '' : 's') + '.');
+        }).catch(() => {});
+      }
       // Backend/language fix clears the pre-translate soft-failure
       // backoff so the next trigger retries the next page at once.
       maybeClearPretranslateBackoff(nv, ov);
