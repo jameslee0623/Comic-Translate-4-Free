@@ -80,7 +80,7 @@ EOF
   for f in src/background/ml-bridge.js src/background/background.html src/background/background-ff.js src/shared/pixel-bus.js; do
     test -f "$outdir/$f" || { echo "MISSING $browser/$f"; exit 1; }
   done
-  for f in src/background/service-worker.js src/background/translators.js src/background/ml-bridge.js src/background/ml-worker.js src/content/content.js src/ui/options.js src/ui/popup.js src/offscreen/offscreen.js src/offscreen/offscreen-progress.js src/shared/page-cache.js; do
+  for f in src/background/service-worker.js src/background/translators.js src/background/ml-bridge.js src/background/ml-worker.js src/content/content.js src/ui/options.js src/ui/popup.js src/ui/welcome.js src/offscreen/offscreen.js src/offscreen/offscreen-progress.js src/shared/page-cache.js; do
     node --check "$outdir/$f" >/dev/null || { echo "SYNTAX FAIL $browser/$f"; exit 1; }
   done
   echo "files OK ($browser)"

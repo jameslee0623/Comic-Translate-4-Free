@@ -661,5 +661,80 @@
   },
   "vertical_text_hint": {
     "message": "Açıkken, uzun balonlardaki Çince, Japonca, Korece çevirileri dikey yazılır. Korece için varsayılan kapalı, diğer diller için açık."
+  },
+  "welcome_title": {
+    "message": "Hoş geldiniz!"
+  },
+  "welcome_hero_sub": {
+    "message": "Manga ve çizgi romanlar, doğrudan sayfada çevrilir — sizin dilinizde."
+  },
+  "welcome_setup_title": {
+    "message": "Hızlı başlangıç"
+  },
+  "welcome_models_title": {
+    "message": "Tek seferlik model indirme"
+  },
+  "welcome_models_note": {
+    "message": "Okuma modelleri bir kez indirilir ve tarayıcınızda kalır. Bitene kadar aşağıda okumaya devam edebilirsiniz."
+  },
+  "welcome_models_ready": {
+    "message": "Tüm modeller hazır — okumaya başlayabilirsiniz."
+  },
+  "welcome_site_title": {
+    "message": "Nerede çevirebileceğini seçin"
+  },
+  "welcome_site_body": {
+    "message": "Çeviri yalnızca izin verdiğiniz sitelerde çalışır. Burada tüm sitelere izin verin ya da o sitedeki açılır pencereden tek tek izin verin."
+  },
+  "welcome_allow_all_btn": {
+    "message": "Tüm sitelere izin ver"
+  },
+  "welcome_master_title": {
+    "message": "Ana anahtar"
+  },
+  "welcome_master_body": {
+    "message": "Kapatmak her şeyi durdurur — otomatik, ön çeviri ve manuel. Aynı anahtar açılır pencerede de var."
+  },
+  "welcome_how_title": {
+    "message": "Nasıl okunur"
+  },
+  "welcome_one_tab": {
+    "message": "Her seferinde bir sayfa çevrilir; diğer sekmeler sırasını bekler."
+  },
+  "welcome_manual_title": {
+    "message": "Elle çevir — her zaman ücretsiz"
+  },
+  "welcome_manual_body": {
+    "message": "İzin verilen bir sitede: açılır pencereyi açıp “Bu sayfayı çevir”e dokunun, bir resme sağ tıklayıp “Comic Translate 4 Free'ye gönder”i seçin ya da telefonda resme uzun basıp “Bu resmi çevir”e dokunun."
+  },
+  "welcome_quota_title": {
+    "message": "Her gün ücretsiz"
+  },
+  "welcome_quota_body": {
+    "message": "Otomatik çeviri ve ön çeviri, günde 40 farklı resim için ücretsizdir. Elle çevirmek her zaman ücretsizdir ve asla sayılmaz. Pro günlük sınırı kaldırır."
+  },
+  "welcome_lang_title": {
+    "message": "Diller"
+  },
+  "welcome_lang_body": {
+    "message": "Japonca, İngilizce ve Basitleştirilmiş/Geleneksel Çince okur. 114 dile çevirir — dilinizi açılır pencereden veya Ayarlar'dan seçin."
+  },
+  "welcome_engine_title": {
+    "message": "Çeviri motoru"
+  },
+  "welcome_engine_body": {
+    "message": "Google ücretsiz varsayılandır, anahtar gerekmez. Gemini (kendi anahtarınız) ve LM Studio (yerel) Ayarlar'da isteğe bağlıdır. Bir motor başarısız olursa Google otomatik devralır."
+  },
+  "welcome_defaults_note": {
+    "message": "Otomatik çeviri ve ön çeviri AÇIK başlar. Ayarlar'dan istediğiniz zaman kapatın."
+  },
+  "welcome_settings_title": {
+    "message": "Size göre yapın"
+  },
+  "welcome_settings_body": {
+    "message": "Ayarlar'da: hedef dil, yüksek balonlarda dikey metin, bitiş sesi, izin verilen siteler ve motorlar."
+  },
+  "show_guide_page": {
+    "message": "📖 Kılavuz sayfasını göster"
   }
 }

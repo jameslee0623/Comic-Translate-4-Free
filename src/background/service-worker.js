@@ -8027,6 +8027,17 @@ setUninstallFeedbackPage();
 chrome.runtime.onInstalled.addListener(details => {
   if (!details || (details.reason !== 'install' && details.reason !== 'update')) return;
   setUninstallFeedbackPage();
+  // First-run welcome page (James, 2026-12-22): fresh install ONLY —
+  // never on update, never on a service-worker restart (this listener
+  // is the only place it opens). Opened before the model check below
+  // so the page is up while the ~340 MB download runs; the page only
+  // observes progress, it starts no download of its own.
+  if (details.reason === 'install') {
+    try {
+      chrome.tabs.create({ url: chrome.runtime.getURL('src/ui/welcome.html') })
+        .catch(() => {});
+    } catch { /* a failed tab open must never break install */ }
+  }
   // Run before the early return below: a code-only update changes no
   // models, so the handler returns early for it — core detection must
   // still run on that first startup after the update.

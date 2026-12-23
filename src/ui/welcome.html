@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Comic Translate 4 Free</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.55 system-ui, sans-serif; background: #141417; color: #e8e8ea; }
+  .wrap { max-width: 880px; margin: 0 auto; padding: 32px 20px 56px; }
+  /* Hero: current branding only — dark UI + popup blue (#1a73e8) + the
+     shipped icon. No held redesign colors. */
+  .hero { text-align: center; padding: 36px 24px 30px; border: 1px solid #2e2e33; border-radius: 20px;
+    background: radial-gradient(560px 260px at 50% -60px, rgba(26,115,232,.38), rgba(26,115,232,0) 70%), #1b1b1f; }
+  .hero img { width: 84px; height: 84px; border-radius: 20px; }
+  .hero h1 { font-size: 30px; line-height: 1.2; margin: 16px 0 8px; color: #fff; }
+  .hero p { margin: 0 auto; max-width: 560px; color: #c9c9ce; font-size: 16px; }
+  h2 { font-size: 13px; color: #9a9aa0; text-transform: uppercase; letter-spacing: .07em; margin: 34px 0 12px; }
+  .card { border: 1px solid #2e2e33; border-radius: 16px; background: #1b1b1f; padding: 20px; }
+  .card h3 { margin: 0 0 6px; font-size: 17px; color: #fff; }
+  .card p { margin: 0; color: #c9c9ce; }
+  .setup { display: grid; gap: 14px; }
+  .step { display: flex; gap: 16px; align-items: flex-start; }
+  .step .num { flex: none; width: 34px; height: 34px; border-radius: 50%; background: #1a73e8; color: #fff;
+    font-weight: 700; display: flex; align-items: center; justify-content: center; margin-top: 2px; }
+  .step .body { flex: 1; min-width: 0; }
+  .bar { height: 10px; background: #2a2a2e; border-radius: 5px; overflow: hidden; margin: 14px 0 8px; }
+  .bar > div { height: 100%; width: 0%; background: #1a73e8; border-radius: 5px; transition: width .3s; }
+  #modelSummary { font-weight: 600; color: #fff; }
+  .modelrow { display: flex; justify-content: space-between; gap: 12px; padding: 7px 0; border-top: 1px solid #26262b; font-size: 14px; }
+  .modelrow .st { color: #9a9aa0; white-space: nowrap; }
+  .modelrow .st.ok { color: #7ee787; } .modelrow .st.warn { color: #f0b429; } .modelrow .st.err { color: #ff7b72; }
+  button, a.btn { display: inline-flex; align-items: center; justify-content: center; min-height: 46px; padding: 11px 20px;
+    border: 1px solid #3a3a40; border-radius: 10px; background: #232327; color: #e8e8ea; cursor: pointer;
+    font-size: 15px; font-weight: 600; text-decoration: none; }
+  button:hover:not(:disabled), a.btn:hover { background: #2c2c31; }
+  button.primary { background: #1a73e8; border-color: #1a73e8; color: #fff; }
+  button.primary:hover:not(:disabled) { background: #2b7de9; }
+  button:disabled { opacity: .55; cursor: default; }
+  .actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 14px; }
+  #siteStatus { margin-top: 10px; font-size: 14px; }
+  #siteStatus.ok { color: #7ee787; } #siteStatus.err { color: #ff7b72; }
+  /* Master switch — same style as popup/options. */
+  .switchrow { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
+  label.switch { position: relative; display: inline-block; width: 48px; height: 27px; flex: none; cursor: pointer; }
+  .switch input { position: absolute; opacity: 0; width: 100%; height: 100%; margin: 0; cursor: pointer; }
+  .switch .slider { position: absolute; inset: 0; border-radius: 14px; background: #3a3a40; transition: background .15s; }
+  .switch .slider::after { content: ''; position: absolute; top: 3px; left: 3px; width: 21px; height: 21px; border-radius: 50%; background: #fff; transition: left .15s; }
+  .switch input:checked + .slider { background: #1a73e8; }
+  .switch input:checked + .slider::after { left: 24px; }
+  .switch input:focus-visible + .slider { outline: 2px solid #8ab4f8; outline-offset: 2px; }
+  .switch input:disabled + .slider { opacity: .45; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 14px; }
+  .grid .card .ico { font-size: 26px; line-height: 1; margin-bottom: 10px; }
+  .note { color: #9a9aa0; font-size: 14px; margin-top: 14px; }
+  .card p.note { margin-top: 10px; }
+  .footer { text-align: center; margin-top: 38px; }
+  .footer .actions { justify-content: center; }
+  #error { color: #ff7b72; font-size: 14px; margin-top: 10px; white-space: pre-wrap; }
+  @media (max-width: 600px) {
+    .wrap { padding: 18px 14px 44px; }
+    .hero { padding: 28px 18px 24px; }
+    .hero h1 { font-size: 25px; }
+    .step { gap: 12px; }
+    .actions button, .actions a.btn { flex: 1; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="hero">
+    <img src="../../icons/icon128.png" alt="">
+    <h1><span data-i18n="welcome_title">Welcome!</span></h1>
+    <p data-i18n="welcome_hero_sub">Manga and comics, translated right on the page — in your language.</p>
+  </header>
+
+  <h2 data-i18n="welcome_setup_title">Quick start</h2>
+  <div class="setup">
+    <section class="card step">
+      <div class="num">1</div>
+      <div class="body">
+        <h3 data-i18n="welcome_models_title">One-time model download</h3>
+        <p data-i18n="welcome_models_note">The reading models download once and stay in your browser. You can keep reading below while they finish.</p>
+        <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="modelBarWrap"><div id="modelBar"></div></div>
+        <div id="modelSummary">…</div>
+        <div id="modelList"></div>
+      </div>
+    </section>
+
+    <section class="card step">
+      <div class="num">2</div>
+      <div class="body">
+        <h3 data-i18n="welcome_site_title">Choose where it can translate</h3>
+        <p data-i18n="welcome_site_body">Translation only runs on sites you allow. Allow every site here, or allow one site at a time from the popup on that site.</p>
+        <div class="actions">
+          <button id="allowAllBtn" class="primary" data-i18n="welcome_allow_all_btn" disabled>Allow all sites</button>
+        </div>
+        <div id="siteStatus"></div>
+      </div>
+    </section>
+
+    <section class="card step">
+      <div class="num">3</div>
+      <div class="body switchrow">
+        <div>
+          <h3 data-i18n="welcome_master_title">Master switch</h3>
+          <p data-i18n="welcome_master_body">Off stops everything — auto, pre-translate, and manual. The same switch is in the popup.</p>
+        </div>
+        <label class="switch" data-i18n-title="extension_toggle_title" title="Turn extension on/off"><input type="checkbox" id="masterSwitch" disabled data-i18n-aria="extension_toggle_title" aria-label="Turn extension on/off"><span class="slider"></span></label>
+      </div>
+    </section>
+  </div>
+  <div id="error"></div>
+
+  <h2 data-i18n="welcome_how_title">How to read</h2>
+  <div class="grid">
+    <section class="card">
+      <div class="ico">⚡</div>
+      <h3 data-i18n="auto_translate">Auto-translate on page load</h3>
+      <p data-i18n="auto_hint">When on, allowed pages start translating automatically as soon as they finish loading</p>
+      <p class="note" data-i18n="welcome_one_tab">One page translates at a time; other tabs wait their turn.</p>
+    </section>
+    <section class="card">
+      <div class="ico">⏭️</div>
+      <h3 data-i18n="pretranslate_next">Pre-translate the next page</h3>
+      <p data-i18n="pretranslate_next_hint">While you read this page, the next page is translated in the background, so it is ready when you open it.</p>
+    </section>
+    <section class="card">
+      <div class="ico">👆</div>
+      <h3 data-i18n="welcome_manual_title">Translate by hand — always free</h3>
+      <p data-i18n="welcome_manual_body">On an allowed site: open the popup and tap “Translate this page”, right-click a picture and choose “Send to Comic Translate 4 Free”, or long-press a picture on your phone and tap “Translate this image”.</p>
+    </section>
+    <section class="card">
+      <div class="ico">🎁</div>
+      <h3 data-i18n="welcome_quota_title">Free every day</h3>
+      <p data-i18n="welcome_quota_body">Auto-translate and pre-translate are free for 40 different pictures a day. Translating by hand is always free and never counts. Pro removes the daily limit.</p>
+    </section>
+    <section class="card">
+      <div class="ico">🗣️</div>
+      <h3 data-i18n="welcome_lang_title">Languages</h3>
+      <p data-i18n="welcome_lang_body">Reads Japanese, English, and Simplified/Traditional Chinese. Translates into 114 languages — pick yours in the popup or Settings.</p>
+    </section>
+    <section class="card">
+      <div class="ico">🔄</div>
+      <h3 data-i18n="welcome_engine_title">Translating engine</h3>
+      <p data-i18n="welcome_engine_body">Google is the free default, no key needed. Gemini (your own key) and LM Studio (local) are optional in Settings. If an engine fails, Google takes over automatically.</p>
+    </section>
+  </div>
+
+  <p class="note" data-i18n="welcome_defaults_note">Auto-translate and pre-translate start ON. Turn them off anytime in Settings.</p>
+
+  <section class="card" style="margin-top:14px">
+    <h3 data-i18n="welcome_settings_title">Make it yours</h3>
+    <p data-i18n="welcome_settings_body">In Settings: target language, vertical text in tall bubbles, finish chime, allowed sites, and engines.</p>
+    <div class="actions">
+      <button id="settingsBtn" class="primary" data-i18n="options_settings">⚙️ Settings</button>
+      <a class="btn" href="https://jameslee0623.github.io/Comic-Translate-4-Free/feedback.html" target="_blank" rel="noopener noreferrer" data-i18n="feedback_link">💬 Send feedback</a>
+    </div>
+  </section>
+</div>
+
+<script src="i18n.js"></script>
+<script type="module" src="welcome.js"></script>
+</body>
+</html>

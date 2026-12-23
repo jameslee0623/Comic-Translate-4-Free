@@ -661,5 +661,80 @@
   },
   "vertical_text_hint": {
     "message": "開啟後，高對話框中的中日韓譯文將直式顯示。韓語預設關閉，其他語言預設開啟。"
+  },
+  "welcome_title": {
+    "message": "歡迎！"
+  },
+  "welcome_hero_sub": {
+    "message": "漫畫和連環畫，直接在頁面上翻譯成你的語言。"
+  },
+  "welcome_setup_title": {
+    "message": "快速開始"
+  },
+  "welcome_models_title": {
+    "message": "模型只需下載一次"
+  },
+  "welcome_models_note": {
+    "message": "閱讀模型只下載一次，並保存在瀏覽器中。下載完成前，你可以繼續往下看。"
+  },
+  "welcome_models_ready": {
+    "message": "所有模型已就緒 — 可以開始閱讀了。"
+  },
+  "welcome_site_title": {
+    "message": "選擇它可以在哪裡翻譯"
+  },
+  "welcome_site_body": {
+    "message": "翻譯只在你允許的網站上執行。在這裡允許所有網站，或在該網站的彈出視窗中逐個允許。"
+  },
+  "welcome_allow_all_btn": {
+    "message": "允許所有網站"
+  },
+  "welcome_master_title": {
+    "message": "總開關"
+  },
+  "welcome_master_body": {
+    "message": "關閉後一切停止 — 自動、預翻譯和手動。彈出視窗裡也有同一個開關。"
+  },
+  "welcome_how_title": {
+    "message": "如何閱讀"
+  },
+  "welcome_one_tab": {
+    "message": "一次只翻譯一頁；其他分頁會排隊等待。"
+  },
+  "welcome_manual_title": {
+    "message": "手動翻譯 — 永遠免費"
+  },
+  "welcome_manual_body": {
+    "message": "在已允許的網站上：打開彈出視窗點「翻譯此頁」，右鍵點擊圖片選擇「傳送到 Comic Translate 4 Free」，或在手機上長按圖片點「翻譯此圖片」。"
+  },
+  "welcome_quota_title": {
+    "message": "每天免費"
+  },
+  "welcome_quota_body": {
+    "message": "自動翻譯和預翻譯每天可免費翻譯 40 張不同的圖片。手動翻譯永遠免費，永不計數。Pro 取消每日上限。"
+  },
+  "welcome_lang_title": {
+    "message": "語言"
+  },
+  "welcome_lang_body": {
+    "message": "可讀取日語、英語和簡體/繁體中文。可翻譯成 114 種語言 — 在彈出視窗或設定中選擇你的語言。"
+  },
+  "welcome_engine_title": {
+    "message": "翻譯引擎"
+  },
+  "welcome_engine_body": {
+    "message": "Google 是免費預設引擎，無需金鑰。Gemini（你自己的金鑰）和 LM Studio（本機）可在設定中選用。引擎失敗時，Google 會自動接手。"
+  },
+  "welcome_defaults_note": {
+    "message": "自動翻譯和預翻譯預設開啟。可隨時在設定中關閉。"
+  },
+  "welcome_settings_title": {
+    "message": "依你的喜好設定"
+  },
+  "welcome_settings_body": {
+    "message": "在設定中：目標語言、高氣泡中的直排文字、完成提示音、允許的網站和引擎。"
+  },
+  "show_guide_page": {
+    "message": "📖 顯示指南頁"
   }
 }

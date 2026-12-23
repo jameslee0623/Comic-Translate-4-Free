@@ -661,5 +661,80 @@
   },
   "vertical_text_hint": {
     "message": "Jika aktif, terjemahan Cina, Jepang, Korea di balon tinggi ditulis vertikal. Default mati untuk Korea, aktif untuk bahasa lain."
+  },
+  "welcome_title": {
+    "message": "Selamat datang!"
+  },
+  "welcome_hero_sub": {
+    "message": "Manga dan komik, diterjemahkan langsung di halaman — dalam bahasa Anda."
+  },
+  "welcome_setup_title": {
+    "message": "Mulai cepat"
+  },
+  "welcome_models_title": {
+    "message": "Unduhan model sekali saja"
+  },
+  "welcome_models_note": {
+    "message": "Model baca diunduh sekali dan tetap di browser Anda. Anda dapat terus membaca di bawah selagi selesai."
+  },
+  "welcome_models_ready": {
+    "message": "Semua model siap — Anda dapat mulai membaca."
+  },
+  "welcome_site_title": {
+    "message": "Pilih tempatnya menerjemahkan"
+  },
+  "welcome_site_body": {
+    "message": "Terjemahan hanya berjalan di situs yang Anda izinkan. Izinkan semua situs di sini, atau satu situs setiap kali dari popup di situs itu."
+  },
+  "welcome_allow_all_btn": {
+    "message": "Izinkan semua situs"
+  },
+  "welcome_master_title": {
+    "message": "Sakelar utama"
+  },
+  "welcome_master_body": {
+    "message": "Mematikannya menghentikan semuanya — otomatis, pra-terjemah, dan manual. Sakelar yang sama ada di popup."
+  },
+  "welcome_how_title": {
+    "message": "Cara membaca"
+  },
+  "welcome_one_tab": {
+    "message": "Satu halaman diterjemahkan setiap kali; tab lain menunggu gilirannya."
+  },
+  "welcome_manual_title": {
+    "message": "Terjemahkan manual — selalu gratis"
+  },
+  "welcome_manual_body": {
+    "message": "Di situs yang diizinkan: buka popup dan ketuk “Terjemahkan halaman ini”, klik kanan gambar dan pilih “Kirim ke Comic Translate 4 Free”, atau tekan lama gambar di ponsel dan ketuk “Terjemahkan gambar ini”."
+  },
+  "welcome_quota_title": {
+    "message": "Gratis setiap hari"
+  },
+  "welcome_quota_body": {
+    "message": "Terjemahan otomatis dan pra-terjemah gratis untuk 40 gambar berbeda per hari. Menerjemahkan manual selalu gratis dan tidak pernah dihitung. Pro menghapus batas harian."
+  },
+  "welcome_lang_title": {
+    "message": "Bahasa"
+  },
+  "welcome_lang_body": {
+    "message": "Membaca bahasa Jepang, Inggris, dan Mandarin Sederhana/Tradisional. Menerjemahkan ke 114 bahasa — pilih bahasa Anda di popup atau Pengaturan."
+  },
+  "welcome_engine_title": {
+    "message": "Mesin penerjemah"
+  },
+  "welcome_engine_body": {
+    "message": "Google adalah bawaan gratis, tanpa kunci. Gemini (kunci Anda sendiri) dan LM Studio (lokal) opsional di Pengaturan. Jika mesin gagal, Google mengambil alih otomatis."
+  },
+  "welcome_defaults_note": {
+    "message": "Terjemahan otomatis dan pra-terjemah mulai AKTIF. Matikan kapan saja di Pengaturan."
+  },
+  "welcome_settings_title": {
+    "message": "Sesuaikan dengan Anda"
+  },
+  "welcome_settings_body": {
+    "message": "Di Pengaturan: bahasa tujuan, teks vertikal di balon tinggi, bunyi selesai, situs yang diizinkan, dan mesin."
+  },
+  "show_guide_page": {
+    "message": "📖 Tampilkan halaman panduan"
   }
 }

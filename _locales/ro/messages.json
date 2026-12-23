@@ -661,5 +661,80 @@
   },
   "vertical_text_hint": {
     "message": "Activat: traducerile chineză, japoneză, coreeană din bulele înalte sunt scrise vertical. Implicit dezactivat pentru coreeană, activat pentru alte limbi."
+  },
+  "welcome_title": {
+    "message": "Bine ai venit!"
+  },
+  "welcome_hero_sub": {
+    "message": "Manga și benzi desenate, traduse direct pe pagină — în limba ta."
+  },
+  "welcome_setup_title": {
+    "message": "Pornire rapidă"
+  },
+  "welcome_models_title": {
+    "message": "Descărcare unică a modelelor"
+  },
+  "welcome_models_note": {
+    "message": "Modelele de citire se descarcă o dată și rămân în browser. Poți continua să citești mai jos cât timp se termină."
+  },
+  "welcome_models_ready": {
+    "message": "Toate modelele sunt gata — poți începe să citești."
+  },
+  "welcome_site_title": {
+    "message": "Alege unde poate traduce"
+  },
+  "welcome_site_body": {
+    "message": "Traducerea funcționează doar pe site-urile pe care le permiți. Permite toate site-urile aici sau câte un site din fereastra pop-up de pe acel site."
+  },
+  "welcome_allow_all_btn": {
+    "message": "Permite toate site-urile"
+  },
+  "welcome_master_title": {
+    "message": "Comutator principal"
+  },
+  "welcome_master_body": {
+    "message": "Oprirea lui oprește totul — automat, pre-traducere și manual. Același comutator este în fereastra pop-up."
+  },
+  "welcome_how_title": {
+    "message": "Cum citești"
+  },
+  "welcome_one_tab": {
+    "message": "Se traduce câte o pagină; celelalte file își așteaptă rândul."
+  },
+  "welcome_manual_title": {
+    "message": "Tradu manual — întotdeauna gratuit"
+  },
+  "welcome_manual_body": {
+    "message": "Pe un site permis: deschide fereastra pop-up și atinge „Tradu această pagină”, fă clic dreapta pe o imagine și alege „Trimite la Comic Translate 4 Free” sau apasă lung pe o imagine pe telefon și atinge „Tradu această imagine”."
+  },
+  "welcome_quota_title": {
+    "message": "Gratuit în fiecare zi"
+  },
+  "welcome_quota_body": {
+    "message": "Traducerea automată și pre-traducerea sunt gratuite pentru 40 de imagini diferite pe zi. Traducerea manuală este întotdeauna gratuită și nu se numără niciodată. Pro elimină limita zilnică."
+  },
+  "welcome_lang_title": {
+    "message": "Limbi"
+  },
+  "welcome_lang_body": {
+    "message": "Citește japoneză, engleză și chineză simplificată/tradițională. Traduce în 114 limbi — alege-o pe a ta în fereastra pop-up sau în Setări."
+  },
+  "welcome_engine_title": {
+    "message": "Motor de traducere"
+  },
+  "welcome_engine_body": {
+    "message": "Google este implicitul gratuit, fără cheie. Gemini (cheia ta) și LM Studio (local) sunt opționale în Setări. Dacă un motor eșuează, Google preia automat."
+  },
+  "welcome_defaults_note": {
+    "message": "Traducerea automată și pre-traducerea pornesc ACTIVATE. Oprește-le oricând în Setări."
+  },
+  "welcome_settings_title": {
+    "message": "Fă-l al tău"
+  },
+  "welcome_settings_body": {
+    "message": "În Setări: limba țintă, text vertical în bule înalte, sunet de final, site-uri permise și motoare."
+  },
+  "show_guide_page": {
+    "message": "📖 Arată pagina de ghid"
   }
 }

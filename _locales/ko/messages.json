@@ -661,5 +661,80 @@
   },
   "vertical_text_hint": {
     "message": "켜면 세로로 긴 말풍선 안의 한·중·일 번역이 세로 쓰기로 표시됩니다. 한국어는 기본 꺼짐, 다른 언어는 기본 켜짐입니다."
+  },
+  "welcome_title": {
+    "message": "환영합니다!"
+  },
+  "welcome_hero_sub": {
+    "message": "만화와 코믹을 페이지에서 바로 당신의 언어로 번역합니다."
+  },
+  "welcome_setup_title": {
+    "message": "빠른 시작"
+  },
+  "welcome_models_title": {
+    "message": "모델은 한 번만 다운로드"
+  },
+  "welcome_models_note": {
+    "message": "읽기 모델은 한 번 다운로드되어 브라우저에 남습니다. 완료되는 동안 아래를 계속 읽을 수 있습니다."
+  },
+  "welcome_models_ready": {
+    "message": "모든 모델 준비 완료 — 읽기를 시작할 수 있습니다."
+  },
+  "welcome_site_title": {
+    "message": "번역할 수 있는 곳 선택"
+  },
+  "welcome_site_body": {
+    "message": "번역은 허용한 사이트에서만 실행됩니다. 여기서 모든 사이트를 허용하거나, 해당 사이트의 팝업에서 하나씩 허용하세요."
+  },
+  "welcome_allow_all_btn": {
+    "message": "모든 사이트 허용"
+  },
+  "welcome_master_title": {
+    "message": "마스터 스위치"
+  },
+  "welcome_master_body": {
+    "message": "끄면 자동, 미리 번역, 수동이 모두 멈춥니다. 같은 스위치가 팝업에도 있습니다."
+  },
+  "welcome_how_title": {
+    "message": "읽는 방법"
+  },
+  "welcome_one_tab": {
+    "message": "한 번에 한 페이지만 번역됩니다. 다른 탭은 차례를 기다립니다."
+  },
+  "welcome_manual_title": {
+    "message": "수동 번역 — 항상 무료"
+  },
+  "welcome_manual_body": {
+    "message": "허용한 사이트에서: 팝업을 열어 “이 페이지 번역”을 누르거나, 그림을 마우스 오른쪽 버튼으로 클릭해 “Comic Translate 4 Free로 보내기”를 선택하거나, 휴대폰에서 그림을 길게 눌러 “이 그림 번역”을 누르세요."
+  },
+  "welcome_quota_title": {
+    "message": "매일 무료"
+  },
+  "welcome_quota_body": {
+    "message": "자동 번역과 미리 번역은 하루 서로 다른 그림 40개까지 무료입니다. 수동 번역은 항상 무료이며 절대 세지 않습니다. Pro는 일일 제한을 없앱니다."
+  },
+  "welcome_lang_title": {
+    "message": "언어"
+  },
+  "welcome_lang_body": {
+    "message": "일본어, 영어, 중국어 간체/번체를 읽습니다. 114개 언어로 번역합니다 — 팝업이나 설정에서 선택하세요."
+  },
+  "welcome_engine_title": {
+    "message": "번역 엔진"
+  },
+  "welcome_engine_body": {
+    "message": "Google이 무료 기본값이며 키가 필요 없습니다. Gemini(본인 키)와 LM Studio(로컬)는 설정에서 선택할 수 있습니다. 엔진이 실패하면 Google이 자동으로 이어받습니다."
+  },
+  "welcome_defaults_note": {
+    "message": "자동 번역과 미리 번역은 켜진 상태로 시작합니다. 설정에서 언제든 끌 수 있습니다."
+  },
+  "welcome_settings_title": {
+    "message": "내 취향대로"
+  },
+  "welcome_settings_body": {
+    "message": "설정에서: 대상 언어, 높은 말풍선의 세로 텍스트, 완료 소리, 허용 사이트, 엔진."
+  },
+  "show_guide_page": {
+    "message": "📖 가이드 페이지 보기"
   }
 }

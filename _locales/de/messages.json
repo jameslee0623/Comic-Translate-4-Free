@@ -661,5 +661,80 @@
   },
   "vertical_text_hint": {
     "message": "Wenn aktiviert, werden Chinesisch, Japanisch, Koreanisch-Übersetzungen in hohen Sprechblasen vertikal geschrieben. Standard: aus für Koreanisch, an für andere Sprachen."
+  },
+  "welcome_title": {
+    "message": "Willkommen!"
+  },
+  "welcome_hero_sub": {
+    "message": "Manga und Comics, direkt auf der Seite übersetzt — in deiner Sprache."
+  },
+  "welcome_setup_title": {
+    "message": "Schnellstart"
+  },
+  "welcome_models_title": {
+    "message": "Einmaliger Modell-Download"
+  },
+  "welcome_models_note": {
+    "message": "Die Lesemodelle werden einmal heruntergeladen und bleiben in deinem Browser. Du kannst unten weiterlesen, während sie fertig werden."
+  },
+  "welcome_models_ready": {
+    "message": "Alle Modelle bereit — du kannst loslesen."
+  },
+  "welcome_site_title": {
+    "message": "Wähle, wo übersetzt werden darf"
+  },
+  "welcome_site_body": {
+    "message": "Übersetzung läuft nur auf Sites, die du erlaubst. Erlaube hier alle Sites oder jeweils eine Site über das Popup auf dieser Site."
+  },
+  "welcome_allow_all_btn": {
+    "message": "Alle Sites erlauben"
+  },
+  "welcome_master_title": {
+    "message": "Hauptschalter"
+  },
+  "welcome_master_body": {
+    "message": "Aus stoppt alles — Auto, Vorab-Übersetzung und manuell. Derselbe Schalter ist im Popup."
+  },
+  "welcome_how_title": {
+    "message": "So liest du"
+  },
+  "welcome_one_tab": {
+    "message": "Es wird jeweils eine Seite übersetzt; andere Tabs warten, bis sie dran sind."
+  },
+  "welcome_manual_title": {
+    "message": "Von Hand übersetzen — immer kostenlos"
+  },
+  "welcome_manual_body": {
+    "message": "Auf einer erlaubten Site: Öffne das Popup und tippe auf „Diese Seite übersetzen“, klicke mit der rechten Maustaste auf ein Bild und wähle „An Comic Translate 4 Free senden“ oder drücke auf dem Handy lange auf ein Bild und tippe auf „Dieses Bild übersetzen“."
+  },
+  "welcome_quota_title": {
+    "message": "Jeden Tag kostenlos"
+  },
+  "welcome_quota_body": {
+    "message": "Auto- und Vorab-Übersetzung sind für 40 verschiedene Bilder pro Tag kostenlos. Von Hand übersetzen ist immer kostenlos und zählt nie. Pro hebt das Tageslimit auf."
+  },
+  "welcome_lang_title": {
+    "message": "Sprachen"
+  },
+  "welcome_lang_body": {
+    "message": "Liest Japanisch, Englisch und vereinfachtes/traditionelles Chinesisch. Übersetzt in 114 Sprachen — wähle deine im Popup oder in den Einstellungen."
+  },
+  "welcome_engine_title": {
+    "message": "Übersetzungs-Engine"
+  },
+  "welcome_engine_body": {
+    "message": "Google ist der kostenlose Standard, kein Schlüssel nötig. Gemini (eigener Schlüssel) und LM Studio (lokal) sind in den Einstellungen optional. Fällt eine Engine aus, übernimmt Google automatisch."
+  },
+  "welcome_defaults_note": {
+    "message": "Auto- und Vorab-Übersetzung starten EIN. Schalte sie jederzeit in den Einstellungen aus."
+  },
+  "welcome_settings_title": {
+    "message": "Mach es zu deinem"
+  },
+  "welcome_settings_body": {
+    "message": "In den Einstellungen: Zielsprache, vertikaler Text in hohen Sprechblasen, Fertig-Ton, erlaubte Sites und Engines."
+  },
+  "show_guide_page": {
+    "message": "📖 Anleitungsseite zeigen"
   }
 }

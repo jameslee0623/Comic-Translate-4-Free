@@ -661,5 +661,80 @@
   },
   "vertical_text_hint": {
     "message": "Bật: bản dịch tiếng Trung, tiếng Nhật, tiếng Hàn trong bong bóng cao được viết dọc. Mặc định tắt cho tiếng Hàn, bật cho các ngôn ngữ khác."
+  },
+  "welcome_title": {
+    "message": "Chào mừng!"
+  },
+  "welcome_hero_sub": {
+    "message": "Manga và truyện tranh, dịch ngay trên trang — bằng ngôn ngữ của bạn."
+  },
+  "welcome_setup_title": {
+    "message": "Bắt đầu nhanh"
+  },
+  "welcome_models_title": {
+    "message": "Tải mô hình một lần"
+  },
+  "welcome_models_note": {
+    "message": "Các mô hình đọc tải một lần và ở lại trong trình duyệt. Bạn có thể đọc tiếp bên dưới trong lúc chúng hoàn tất."
+  },
+  "welcome_models_ready": {
+    "message": "Mọi mô hình đã sẵn sàng — bạn có thể bắt đầu đọc."
+  },
+  "welcome_site_title": {
+    "message": "Chọn nơi nó được dịch"
+  },
+  "welcome_site_body": {
+    "message": "Bản dịch chỉ chạy trên các trang bạn cho phép. Cho phép mọi trang tại đây, hoặc từng trang một từ cửa sổ bật lên trên trang đó."
+  },
+  "welcome_allow_all_btn": {
+    "message": "Cho phép mọi trang"
+  },
+  "welcome_master_title": {
+    "message": "Công tắc chính"
+  },
+  "welcome_master_body": {
+    "message": "Tắt nó sẽ dừng mọi thứ — tự động, dịch trước và thủ công. Công tắc tương tự có trong cửa sổ bật lên."
+  },
+  "welcome_how_title": {
+    "message": "Cách đọc"
+  },
+  "welcome_one_tab": {
+    "message": "Mỗi lần một trang được dịch; các thẻ khác chờ đến lượt."
+  },
+  "welcome_manual_title": {
+    "message": "Dịch thủ công — luôn miễn phí"
+  },
+  "welcome_manual_body": {
+    "message": "Trên trang được phép: mở cửa sổ bật lên và chạm “Dịch trang này”, nhấp chuột phải vào hình và chọn “Gửi tới Comic Translate 4 Free”, hoặc nhấn giữ hình trên điện thoại và chạm “Dịch hình này”."
+  },
+  "welcome_quota_title": {
+    "message": "Miễn phí mỗi ngày"
+  },
+  "welcome_quota_body": {
+    "message": "Dịch tự động và dịch trước miễn phí cho 40 hình khác nhau mỗi ngày. Dịch thủ công luôn miễn phí và không bao giờ bị tính. Pro bỏ giới hạn hằng ngày."
+  },
+  "welcome_lang_title": {
+    "message": "Ngôn ngữ"
+  },
+  "welcome_lang_body": {
+    "message": "Đọc tiếng Nhật, tiếng Anh và tiếng Trung Giản thể/Phồn thể. Dịch sang 114 ngôn ngữ — chọn ngôn ngữ của bạn trong cửa sổ bật lên hoặc Cài đặt."
+  },
+  "welcome_engine_title": {
+    "message": "Công cụ dịch"
+  },
+  "welcome_engine_body": {
+    "message": "Google là mặc định miễn phí, không cần khóa. Gemini (khóa của bạn) và LM Studio (cục bộ) là tùy chọn trong Cài đặt. Nếu một công cụ lỗi, Google tự động tiếp quản."
+  },
+  "welcome_defaults_note": {
+    "message": "Dịch tự động và dịch trước bắt đầu BẬT. Tắt bất cứ lúc nào trong Cài đặt."
+  },
+  "welcome_settings_title": {
+    "message": "Tùy chỉnh theo bạn"
+  },
+  "welcome_settings_body": {
+    "message": "Trong Cài đặt: ngôn ngữ đích, chữ dọc trong bong bóng cao, âm thanh kết thúc, trang được phép và công cụ."
+  },
+  "show_guide_page": {
+    "message": "📖 Hiện trang hướng dẫn"
   }
 }

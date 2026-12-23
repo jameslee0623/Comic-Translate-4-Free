@@ -661,5 +661,80 @@
   },
   "vertical_text_hint": {
     "message": "オンにすると、縦長の吹き出し内の中国語・日本語・韓国語翻訳を縦書きで表示します。韓国語はデフォルトでオフ、その他の言語はオンです。"
+  },
+  "welcome_title": {
+    "message": "ようこそ！"
+  },
+  "welcome_hero_sub": {
+    "message": "マンガやコミックを、ページ上でそのままあなたの言語に翻訳します。"
+  },
+  "welcome_setup_title": {
+    "message": "クイックスタート"
+  },
+  "welcome_models_title": {
+    "message": "モデルのダウンロードは一度だけ"
+  },
+  "welcome_models_note": {
+    "message": "読み取りモデルは一度ダウンロードされ、ブラウザに保存されます。完了する間も下を読み続けられます。"
+  },
+  "welcome_models_ready": {
+    "message": "すべてのモデルが準備できました — 読み始められます。"
+  },
+  "welcome_site_title": {
+    "message": "翻訳できる場所を選ぶ"
+  },
+  "welcome_site_body": {
+    "message": "翻訳は許可したサイトでのみ動きます。ここですべてのサイトを許可するか、そのサイトのポップアップから1つずつ許可してください。"
+  },
+  "welcome_allow_all_btn": {
+    "message": "すべてのサイトを許可"
+  },
+  "welcome_master_title": {
+    "message": "マスタースイッチ"
+  },
+  "welcome_master_body": {
+    "message": "オフにすると自動・先読み・手動のすべてが止まります。同じスイッチがポップアップにもあります。"
+  },
+  "welcome_how_title": {
+    "message": "読み方"
+  },
+  "welcome_one_tab": {
+    "message": "一度に翻訳されるのは1ページです。他のタブは順番を待ちます。"
+  },
+  "welcome_manual_title": {
+    "message": "手動翻訳 — いつでも無料"
+  },
+  "welcome_manual_body": {
+    "message": "許可したサイトで：ポップアップを開いて「このページを翻訳」をタップ、画像を右クリックして「Comic Translate 4 Free に送信」を選ぶ、またはスマホで画像を長押しして「この画像を翻訳」をタップしてください。"
+  },
+  "welcome_quota_title": {
+    "message": "毎日無料"
+  },
+  "welcome_quota_body": {
+    "message": "自動翻訳と先読み翻訳は、1日40枚の異なる画像まで無料です。手動翻訳はいつでも無料で、数えられることはありません。Pro で1日の上限がなくなります。"
+  },
+  "welcome_lang_title": {
+    "message": "言語"
+  },
+  "welcome_lang_body": {
+    "message": "日本語、英語、簡体字／繁体字中国語を読み取ります。114言語に翻訳します — ポップアップか設定で選んでください。"
+  },
+  "welcome_engine_title": {
+    "message": "翻訳エンジン"
+  },
+  "welcome_engine_body": {
+    "message": "Google が無料の既定で、キーは不要です。Gemini（自分のキー）と LM Studio（ローカル）は設定で任意に使えます。エンジンが失敗すると Google が自動で引き継ぎます。"
+  },
+  "welcome_defaults_note": {
+    "message": "自動翻訳と先読み翻訳はオンで始まります。設定でいつでもオフにできます。"
+  },
+  "welcome_settings_title": {
+    "message": "自分好みに"
+  },
+  "welcome_settings_body": {
+    "message": "設定では：翻訳先言語、背の高い吹き出しの縦書き、完了音、許可サイト、エンジン。"
+  },
+  "show_guide_page": {
+    "message": "📖 ガイドページを表示"
   }
 }

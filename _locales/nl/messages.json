@@ -661,5 +661,80 @@
   },
   "vertical_text_hint": {
     "message": "Aan: Chinees, Japans, Koreaans-vertalingen in hoge tekstballonnen worden verticaal geschreven. Standaard uit voor Koreaans, aan voor andere talen."
+  },
+  "welcome_title": {
+    "message": "Welkom!"
+  },
+  "welcome_hero_sub": {
+    "message": "Manga en strips, direct op de pagina vertaald — in jouw taal."
+  },
+  "welcome_setup_title": {
+    "message": "Snel starten"
+  },
+  "welcome_models_title": {
+    "message": "Eenmalige modeldownload"
+  },
+  "welcome_models_note": {
+    "message": "De leesmodellen worden één keer gedownload en blijven in je browser. Je kunt hieronder verder lezen terwijl ze klaar worden."
+  },
+  "welcome_models_ready": {
+    "message": "Alle modellen klaar — je kunt beginnen met lezen."
+  },
+  "welcome_site_title": {
+    "message": "Kies waar het mag vertalen"
+  },
+  "welcome_site_body": {
+    "message": "Vertaling werkt alleen op sites die je toestaat. Sta hier alle sites toe, of één site tegelijk via de popup op die site."
+  },
+  "welcome_allow_all_btn": {
+    "message": "Alle sites toestaan"
+  },
+  "welcome_master_title": {
+    "message": "Hoofdschakelaar"
+  },
+  "welcome_master_body": {
+    "message": "Uitzetten stopt alles — automatisch, vooraf vertalen en handmatig. Dezelfde schakelaar staat in de popup."
+  },
+  "welcome_how_title": {
+    "message": "Hoe te lezen"
+  },
+  "welcome_one_tab": {
+    "message": "Er wordt één pagina tegelijk vertaald; andere tabbladen wachten op hun beurt."
+  },
+  "welcome_manual_title": {
+    "message": "Handmatig vertalen — altijd gratis"
+  },
+  "welcome_manual_body": {
+    "message": "Op een toegestane site: open de popup en tik op “Deze pagina vertalen”, klik met de rechtermuisknop op een afbeelding en kies “Verzenden naar Comic Translate 4 Free”, of druk lang op een afbeelding op je telefoon en tik op “Deze afbeelding vertalen”."
+  },
+  "welcome_quota_title": {
+    "message": "Elke dag gratis"
+  },
+  "welcome_quota_body": {
+    "message": "Automatisch en vooraf vertalen zijn gratis voor 40 verschillende afbeeldingen per dag. Handmatig vertalen is altijd gratis en telt nooit mee. Pro heft de daglimiet op."
+  },
+  "welcome_lang_title": {
+    "message": "Talen"
+  },
+  "welcome_lang_body": {
+    "message": "Leest Japans, Engels en vereenvoudigd/traditioneel Chinees. Vertaalt naar 114 talen — kies de jouwe in de popup of Instellingen."
+  },
+  "welcome_engine_title": {
+    "message": "Vertaalmotor"
+  },
+  "welcome_engine_body": {
+    "message": "Google is de gratis standaard, geen sleutel nodig. Gemini (eigen sleutel) en LM Studio (lokaal) zijn optioneel in Instellingen. Als een motor faalt, neemt Google automatisch over."
+  },
+  "welcome_defaults_note": {
+    "message": "Automatisch en vooraf vertalen starten AAN. Zet ze op elk moment uit in Instellingen."
+  },
+  "welcome_settings_title": {
+    "message": "Maak het van jou"
+  },
+  "welcome_settings_body": {
+    "message": "In Instellingen: doeltaal, verticale tekst in hoge tekstballonnen, voltooiingsgeluid, toegestane sites en motoren."
+  },
+  "show_guide_page": {
+    "message": "📖 Gidspagina tonen"
   }
 }

@@ -661,5 +661,80 @@
   },
   "vertical_text_hint": {
     "message": "When on, Chinese, Japanese, Korean translations in tall bubbles are written vertically. Default off for Korean, on for other languages."
+  },
+  "welcome_title": {
+    "message": "Welcome!"
+  },
+  "welcome_hero_sub": {
+    "message": "Manga and comics, translated right on the page — in your language."
+  },
+  "welcome_setup_title": {
+    "message": "Quick start"
+  },
+  "welcome_models_title": {
+    "message": "One-time model download"
+  },
+  "welcome_models_note": {
+    "message": "The reading models download once and stay in your browser. You can keep reading below while they finish."
+  },
+  "welcome_models_ready": {
+    "message": "All models ready — you can start reading."
+  },
+  "welcome_site_title": {
+    "message": "Choose where it can translate"
+  },
+  "welcome_site_body": {
+    "message": "Translation only runs on sites you allow. Allow every site here, or allow one site at a time from the popup on that site."
+  },
+  "welcome_allow_all_btn": {
+    "message": "Allow all sites"
+  },
+  "welcome_master_title": {
+    "message": "Master switch"
+  },
+  "welcome_master_body": {
+    "message": "Off stops everything — auto, pre-translate, and manual. The same switch is in the popup."
+  },
+  "welcome_how_title": {
+    "message": "How to read"
+  },
+  "welcome_one_tab": {
+    "message": "One page translates at a time; other tabs wait their turn."
+  },
+  "welcome_manual_title": {
+    "message": "Translate by hand — always free"
+  },
+  "welcome_manual_body": {
+    "message": "On an allowed site: open the popup and tap “Translate this page”, right-click a picture and choose “Send to Comic Translate 4 Free”, or long-press a picture on your phone and tap “Translate this image”."
+  },
+  "welcome_quota_title": {
+    "message": "Free every day"
+  },
+  "welcome_quota_body": {
+    "message": "Auto-translate and pre-translate are free for 40 different pictures a day. Translating by hand is always free and never counts. Pro removes the daily limit."
+  },
+  "welcome_lang_title": {
+    "message": "Languages"
+  },
+  "welcome_lang_body": {
+    "message": "Reads Japanese, English, and Simplified/Traditional Chinese. Translates into 114 languages — pick yours in the popup or Settings."
+  },
+  "welcome_engine_title": {
+    "message": "Translating engine"
+  },
+  "welcome_engine_body": {
+    "message": "Google is the free default, no key needed. Gemini (your own key) and LM Studio (local) are optional in Settings. If an engine fails, Google takes over automatically."
+  },
+  "welcome_defaults_note": {
+    "message": "Auto-translate and pre-translate start ON. Turn them off anytime in Settings."
+  },
+  "welcome_settings_title": {
+    "message": "Make it yours"
+  },
+  "welcome_settings_body": {
+    "message": "In Settings: target language, vertical text in tall bubbles, finish chime, allowed sites, and engines."
+  },
+  "show_guide_page": {
+    "message": "📖 Show guide page"
   }
 }

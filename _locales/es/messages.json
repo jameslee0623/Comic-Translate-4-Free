@@ -661,5 +661,80 @@
   },
   "vertical_text_hint": {
     "message": "Si está activado, las traducciones chino, japonés, coreano en bocadillos altos se escriben en vertical. Por defecto desactivado para coreano y activado para otros idiomas."
+  },
+  "welcome_title": {
+    "message": "¡Bienvenido!"
+  },
+  "welcome_hero_sub": {
+    "message": "Manga y cómics, traducidos directamente en la página — en tu idioma."
+  },
+  "welcome_setup_title": {
+    "message": "Inicio rápido"
+  },
+  "welcome_models_title": {
+    "message": "Descarga única de modelos"
+  },
+  "welcome_models_note": {
+    "message": "Los modelos de lectura se descargan una vez y quedan en tu navegador. Puedes seguir leyendo abajo mientras terminan."
+  },
+  "welcome_models_ready": {
+    "message": "Todos los modelos listos — ya puedes leer."
+  },
+  "welcome_site_title": {
+    "message": "Elige dónde puede traducir"
+  },
+  "welcome_site_body": {
+    "message": "La traducción solo funciona en los sitios que permites. Permite todos los sitios aquí, o un sitio cada vez desde la ventana emergente en ese sitio."
+  },
+  "welcome_allow_all_btn": {
+    "message": "Permitir todos los sitios"
+  },
+  "welcome_master_title": {
+    "message": "Interruptor principal"
+  },
+  "welcome_master_body": {
+    "message": "Apagarlo detiene todo: automático, pretraducción y manual. El mismo interruptor está en la ventana emergente."
+  },
+  "welcome_how_title": {
+    "message": "Cómo leer"
+  },
+  "welcome_one_tab": {
+    "message": "Se traduce una página a la vez; las demás pestañas esperan su turno."
+  },
+  "welcome_manual_title": {
+    "message": "Traducir a mano — siempre gratis"
+  },
+  "welcome_manual_body": {
+    "message": "En un sitio permitido: abre la ventana emergente y toca «Traducir esta página», haz clic derecho en una imagen y elige «Enviar a Comic Translate 4 Free», o mantén pulsada una imagen en tu teléfono y toca «Traducir esta imagen»."
+  },
+  "welcome_quota_title": {
+    "message": "Gratis cada día"
+  },
+  "welcome_quota_body": {
+    "message": "La traducción automática y la pretraducción son gratis para 40 imágenes distintas al día. Traducir a mano es siempre gratis y nunca cuenta. Pro elimina el límite diario."
+  },
+  "welcome_lang_title": {
+    "message": "Idiomas"
+  },
+  "welcome_lang_body": {
+    "message": "Lee japonés, inglés y chino simplificado/tradicional. Traduce a 114 idiomas: elige el tuyo en la ventana emergente o en Ajustes."
+  },
+  "welcome_engine_title": {
+    "message": "Motor de traducción"
+  },
+  "welcome_engine_body": {
+    "message": "Google es el predeterminado gratuito, sin clave. Gemini (tu propia clave) y LM Studio (local) son opcionales en Ajustes. Si un motor falla, Google toma el relevo automáticamente."
+  },
+  "welcome_defaults_note": {
+    "message": "La traducción automática y la pretraducción empiezan ACTIVADAS. Desactívalas cuando quieras en Ajustes."
+  },
+  "welcome_settings_title": {
+    "message": "Hazlo tuyo"
+  },
+  "welcome_settings_body": {
+    "message": "En Ajustes: idioma de destino, texto vertical en globos altos, sonido al terminar, sitios permitidos y motores."
+  },
+  "show_guide_page": {
+    "message": "📖 Mostrar página de guía"
   }
 }

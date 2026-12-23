@@ -661,5 +661,80 @@
   },
   "vertical_text_hint": {
     "message": "Włączone: tłumaczenia chińskie, japońskie, koreańskie w wysokich dymkach są pisane pionowo. Domyślnie wyłączone dla koreańskiego, włączone dla innych języków."
+  },
+  "welcome_title": {
+    "message": "Witaj!"
+  },
+  "welcome_hero_sub": {
+    "message": "Manga i komiksy tłumaczone bezpośrednio na stronie — w Twoim języku."
+  },
+  "welcome_setup_title": {
+    "message": "Szybki start"
+  },
+  "welcome_models_title": {
+    "message": "Jednorazowe pobranie modeli"
+  },
+  "welcome_models_note": {
+    "message": "Modele czytania pobierają się raz i zostają w przeglądarce. Możesz czytać dalej poniżej, aż się zakończą."
+  },
+  "welcome_models_ready": {
+    "message": "Wszystkie modele gotowe — możesz zacząć czytać."
+  },
+  "welcome_site_title": {
+    "message": "Wybierz, gdzie może tłumaczyć"
+  },
+  "welcome_site_body": {
+    "message": "Tłumaczenie działa tylko na witrynach, które zezwolisz. Zezwól tutaj na wszystkie witryny albo po jednej z wyskakującego okienka na tej witrynie."
+  },
+  "welcome_allow_all_btn": {
+    "message": "Zezwól na wszystkie witryny"
+  },
+  "welcome_master_title": {
+    "message": "Przełącznik główny"
+  },
+  "welcome_master_body": {
+    "message": "Wyłączenie zatrzymuje wszystko — automatyczne, wstępne i ręczne. Ten sam przełącznik jest w okienku."
+  },
+  "welcome_how_title": {
+    "message": "Jak czytać"
+  },
+  "welcome_one_tab": {
+    "message": "Tłumaczona jest jedna strona naraz; inne karty czekają na swoją kolej."
+  },
+  "welcome_manual_title": {
+    "message": "Tłumacz ręcznie — zawsze za darmo"
+  },
+  "welcome_manual_body": {
+    "message": "Na dozwolonej witrynie: otwórz okienko i dotknij „Przetłumacz tę stronę”, kliknij obraz prawym przyciskiem i wybierz „Wyślij do Comic Translate 4 Free” albo przytrzymaj obraz na telefonie i dotknij „Przetłumacz ten obraz”."
+  },
+  "welcome_quota_title": {
+    "message": "Za darmo każdego dnia"
+  },
+  "welcome_quota_body": {
+    "message": "Tłumaczenie automatyczne i wstępne jest darmowe dla 40 różnych obrazów dziennie. Tłumaczenie ręczne jest zawsze darmowe i nigdy się nie liczy. Pro usuwa dzienny limit."
+  },
+  "welcome_lang_title": {
+    "message": "Języki"
+  },
+  "welcome_lang_body": {
+    "message": "Czyta japoński, angielski oraz chiński uproszczony/tradycyjny. Tłumaczy na 114 języków — wybierz swój w okienku lub Ustawieniach."
+  },
+  "welcome_engine_title": {
+    "message": "Silnik tłumaczenia"
+  },
+  "welcome_engine_body": {
+    "message": "Google to darmowy domyślny silnik, bez klucza. Gemini (własny klucz) i LM Studio (lokalny) są opcjonalne w Ustawieniach. Gdy silnik zawiedzie, Google przejmuje automatycznie."
+  },
+  "welcome_defaults_note": {
+    "message": "Tłumaczenie automatyczne i wstępne startują WŁĄCZONE. Wyłącz je w każdej chwili w Ustawieniach."
+  },
+  "welcome_settings_title": {
+    "message": "Dopasuj do siebie"
+  },
+  "welcome_settings_body": {
+    "message": "W Ustawieniach: język docelowy, tekst pionowy w wysokich dymkach, dźwięk zakończenia, dozwolone witryny i silniki."
+  },
+  "show_guide_page": {
+    "message": "📖 Pokaż stronę przewodnika"
   }
 }
