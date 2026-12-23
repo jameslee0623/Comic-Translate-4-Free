@@ -793,11 +793,16 @@ function hostMatchPatterns(host) {
   if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) {
     return h.split('.').every(o => Number(o) <= 255) ? [`*://${h}/*`] : [];
   }
-  // Hostname: dot-separated labels of letters/digits/hyphens, no label
-  // starting or ending with a hyphen. Anything else (spaces, slashes,
-  // a scheme or port typed into Settings, a wildcard) cannot form a
-  // match pattern and is skipped instead of poisoning the whole call.
-  if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/.test(h)) return [];
+  // Hostname: dot-separated labels of letters/digits/hyphens/
+  // underscores, no label starting or ending with a hyphen — the
+  // same label rule as isValidHost in shared/site-access.js, which
+  // accepts underscore labels (real intranet/CDN hostnames use
+  // them). Without the underscore here, a site-access-valid
+  // underscore host got a grant but no content-script registration
+  // or menu pattern. Anything else (spaces, slashes, a scheme or
+  // port typed into Settings, a wildcard) cannot form a match
+  // pattern and is skipped instead of poisoning the whole call.
+  if (!/^[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)*$/.test(h)) return [];
   // A bare public suffix (co.uk, github.io) or a single label
   // (localhost) gets the exact host only: a wildcard over a public
   // suffix would cover every site under it and exceeds any grant the
