@@ -130,7 +130,7 @@ Gemini liefert die besten Manga-Übersetzungen. Um es als Übersetzungs-Engine z
 
 Automatisches Übersetzen und Vorab-Übersetzen sind Pro-Funktionen — kostenlos für 40 Bilder pro Tag, unbegrenzt mit einem Pro-Abo. Nur fertig automatisch und vorab übersetzte Bilder zählen, eines pro Bild, egal wie hoch es ist. Manuelle Übersetzung ist immer kostenlos und unbegrenzt und zählt nie.
 
-- Kaufe einen Lizenzschlüssel, füge ihn in das Feld „License key" in den Einstellungen der Erweiterung ein und klicke auf „Activate Pro". Der Schlüssel funktioniert in 2 Browsern.
+- Kaufe einen Lizenzschlüssel, füge ihn in das Feld „License key" in den Einstellungen der Erweiterung ein und klicke auf „Activate Pro". Der Schlüssel funktioniert in 5 Browsern.
 - Wenn du das kostenlose Limit von 40 Bildern erreichst, erinnert dich ein Popup einmal am Tag daran. Nachdem du die Erweiterung bewertet hast, bietet dir Get Pro einen Rabattcode an — tippe darauf, um den Code zu kopieren und den Checkout zu öffnen.
 
 ---

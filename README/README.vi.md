@@ -130,7 +130,7 @@ Gemini cung cấp những bản dịch manga tốt nhất. Để sử dụng nó
 
 Dịch tự động và dịch trước là các tính năng Pro — miễn phí 40 hình ảnh mỗi ngày, không giới hạn với gói đăng ký Pro. Chỉ những hình ảnh dịch tự động và dịch trước đã hoàn thành mới được tính, mỗi hình tính là một dù cao bao nhiêu. Dịch thủ công luôn miễn phí và không giới hạn, và không bao giờ được tính.
 
-- Mua khóa bản quyền, dán nó vào trường License key trong Cài đặt của tiện ích mở rộng, rồi nhấp vào Activate Pro. Khóa dùng được trên 2 trình duyệt.
+- Mua khóa bản quyền, dán nó vào trường License key trong Cài đặt của tiện ích mở rộng, rồi nhấp vào Activate Pro. Khóa dùng được trên 5 trình duyệt.
 - Khi bạn chạm mức giới hạn miễn phí 40 hình ảnh, một cửa sổ bật lên sẽ nhắc bạn một lần mỗi ngày. Sau khi bạn đánh giá tiện ích mở rộng, Get Pro sẽ cung cấp cho bạn một mã giảm giá — chạm vào đó để sao chép mã và mở trang thanh toán.
 
 ---

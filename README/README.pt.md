@@ -130,7 +130,7 @@ O Gemini oferece as melhores traduções de mangá. Para usá-lo como mecanismo 
 
 A tradução automática e a pré-tradução são recursos Pro — grátis para 40 imagens por dia, ilimitadas com uma assinatura Pro. Apenas as imagens de tradução automática e pré-tradução concluídas contam, uma por imagem, seja qual for a sua altura. A tradução manual é sempre gratuita e ilimitada, e nunca conta.
 
-- Compre uma chave de licença, cole-a no campo Chave de licença nas Configurações da extensão e clique em Activate Pro. A chave funciona em 2 navegadores.
+- Compre uma chave de licença, cole-a no campo Chave de licença nas Configurações da extensão e clique em Activate Pro. A chave funciona em 5 navegadores.
 - Quando você atingir o limite gratuito de 40 imagens, um popup lembrará você uma vez por dia. Depois de avaliar a extensão, o botão Get Pro oferece um código de desconto — toque nele para copiar o código e abrir o checkout.
 
 ---

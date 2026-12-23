@@ -130,7 +130,7 @@ Gemini gives the best manga translations. To use it as the translation engine:
 
 Auto-translate and pre-translate are Pro features — free for 40 images a day, unlimited with a Pro subscription. Only finished auto-translated and pre-translated images count, one per image whatever its height. Manual translation is always free and unlimited, and never counts.
 
-- Buy a license key, paste it into the License key field in the extension's Settings, and click Activate Pro. The key works on 2 browsers.
+- Buy a license key, paste it into the License key field in the extension's Settings, and click Activate Pro. The key works on 5 browsers.
 - When you hit the 40-image free limit, a popup reminds you once a day. After you rate the extension, Get Pro offers you a discount code — tap it to copy the code and open checkout.
 
 ---

@@ -130,7 +130,7 @@ Gemini oferă cele mai bune traduceri de manga. Pentru a-l folosi ca motor de tr
 
 Traducerea automată și pretraducerea sunt funcții Pro — gratuite pentru 40 de imagini pe zi, nelimitate cu un abonament Pro. Contează doar imaginile traduse automat și pretraduse finalizate, câte una per imagine, indiferent de înălțimea ei. Traducerea manuală este întotdeauna gratuită și nelimitată și nu contează niciodată.
 
-- Cumpără o cheie de licență, lipește-o în câmpul Cheie de licență din Setările extensiei și apasă Activate Pro. Cheia funcționează pe 2 browsere.
+- Cumpără o cheie de licență, lipește-o în câmpul Cheie de licență din Setările extensiei și apasă Activate Pro. Cheia funcționează pe 5 browsere.
 - Când atingi limita gratuită de 40 de imagini, un popup îți amintește o dată pe zi. După ce evaluezi extensia, Get Pro îți oferă un cod de reducere — apasă-l pentru a copia codul și a deschide pagina de plată.
 
 ---
