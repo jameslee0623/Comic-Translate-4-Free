@@ -50,7 +50,11 @@ build_one() {
   # Allowlist packaging: only what the extension ships. Anything else in
   # the repo (README, store texts, .github, docs, build scripts, PRICING)
   # must never reach the zip. The zip-content assert below enforces this.
-  cp -Rp "$SRC/src" "$SRC/_locales" "$SRC/icons" "$outdir/"
+  # rsync (not cp -Rp): vendor files are root-owned on the build VM and
+  # preserving ownership fails; node_modules (untracked dev deps under
+  # src/offscreen/vendor) never ships — the ort runtime files beside it do.
+  rsync -a --no-owner --no-group --exclude 'node_modules' \
+    "$SRC/src" "$SRC/_locales" "$SRC/icons" "$outdir/"
   cp "$SRC/LICENSE" "$SRC/THIRD-PARTY-NOTICES.md" \
      "$SRC/PRIVACY.md" "$SRC/TERMS.md" "$outdir/"
   if [ "$browser" = "chrome" ]; then
@@ -102,7 +106,15 @@ required = {'manifest.json', 'LICENSE', 'THIRD-PARTY-NOTICES.md',
             'PRIVACY.md', 'TERMS.md', '_locales/en/messages.json',
             'icons/icon128.png', 'src/background/service-worker.js',
             'src/background/translators.js', 'src/content/content.js',
-            'src/ui/popup.html', 'src/ui/options.html'}
+            'src/ui/popup.html', 'src/ui/options.html', 'src/ui/welcome.html',
+            'src/ui/welcome.js', 'src/ui/gemini-demo.js',
+            'src/ui/gemini-demo.css', 'src/offscreen/offscreen.html',
+            'src/offscreen/vendor/ort.min.js',
+            'src/offscreen/vendor/ort.webgpu.min.js',
+            'src/offscreen/vendor/ort-wasm-simd-threaded.jsep.mjs',
+            'src/offscreen/vendor/ort-wasm-simd-threaded.jsep.wasm',
+            'src/offscreen/vendor/ort-wasm-simd-threaded.asyncify.mjs',
+            'src/offscreen/vendor/ort-wasm-simd-threaded.asyncify.wasm'}
 missing = required - set(names)
 assert not missing, f'zip missing required files: {sorted(missing)}'
 forbidden = ('.github/', 'README', 'store-', 'PRICING', 'build.sh',
