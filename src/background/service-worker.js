@@ -793,11 +793,16 @@ function hostMatchPatterns(host) {
   if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) {
     return h.split('.').every(o => Number(o) <= 255) ? [`*://${h}/*`] : [];
   }
-  // Hostname: dot-separated labels of letters/digits/hyphens, no label
-  // starting or ending with a hyphen. Anything else (spaces, slashes,
-  // a scheme or port typed into Settings, a wildcard) cannot form a
-  // match pattern and is skipped instead of poisoning the whole call.
-  if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/.test(h)) return [];
+  // Hostname: dot-separated labels of letters/digits/hyphens/
+  // underscores, no label starting or ending with a hyphen — the
+  // same label rule as isValidHost in shared/site-access.js, which
+  // accepts underscore labels (real intranet/CDN hostnames use
+  // them). Without the underscore here, a site-access-valid
+  // underscore host got a grant but no content-script registration
+  // or menu pattern. Anything else (spaces, slashes, a scheme or
+  // port typed into Settings, a wildcard) cannot form a match
+  // pattern and is skipped instead of poisoning the whole call.
+  if (!/^[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)*$/.test(h)) return [];
   // A bare public suffix (co.uk, github.io) or a single label
   // (localhost) gets the exact host only: a wildcard over a public
   // suffix would cover every site under it and exceeds any grant the
@@ -2892,6 +2897,17 @@ async function renderFromTier1(tabId, runId, tier1Entry, tier1Key, settings, tim
   const t0 = performance.now();
   // Blocks from Tier-1 have OCR text but no translations.
   const blocks = tier1Entry.blocks.map(b => ({ ...b }));
+  // All-empty OCR text (a Tier-1 entry written by a run whose OCR
+  // found nothing): nothing to translate, render, or count. Without
+  // this gate the empty blocks translated to empty strings,
+  // onWorkDone still recorded the quota entry, and the inpainted
+  // base rendered with no text over it. noText is the caller's
+  // not-translated/not-counted shape (same as the foreground
+  // no-blocks return).
+  if (!blocks.some(b => b && typeof b.text === 'string' && b.text.trim())) {
+    diagPush('  No text in this picture (cached OCR is empty) — not counting quota.');
+    return { runId, ok: true, noText: true };
+  }
   // Source language was resolved at Tier-1 write time — reuse it verbatim
   // instead of re-detecting (G10). Entries written before this field existed
   // fall back to detection.
@@ -2962,6 +2978,16 @@ async function renderFromTier1(tabId, runId, tier1Entry, tier1Key, settings, tim
     }
   } catch (e) {
     diagPush('Tier-2 cache write failed: ' + String((e && e.message) || e).slice(0, 120));
+  }
+  // All-empty translations are not a finished picture: no Tier-2
+  // entry was stored above, so onWorkDone must not record quota
+  // either (the pre-translate paths already refuse to count these),
+  // and rendering would paint the text-erased base with nothing
+  // over it. Leave the original picture; count nothing.
+  if (!Array.isArray(translated) || !translated.some(t => typeof t === 'string' && t.trim())) {
+    checkCancelled(runId);
+    diagPush('  All translations empty — not counting quota.');
+    return { runId, ok: true, noText: true };
   }
   if (typeof onWorkDone === 'function') onWorkDone();
   checkCancelled(runId);
@@ -6967,6 +6993,20 @@ async function runPipeline(tabId, opts = {}) {
       // after this point no longer discards the OCR work.
       if (tier1Key) stageSaved.ocr = await writeOcrCache(tier1Key, w, h, blocks, effSettings, settings, tabId, mode);
       } // end fresh detect/blocks/OCR (skipped on partial resume)
+      // Blocks exist but OCR read no text in any of them: same
+      // no-text outcome as zero blocks above. Return BEFORE
+      // translate/mask/inpaint — the old path ran all three on empty
+      // text, rendered the inpainted base, and noteWorkDone counted
+      // the picture toward the free quota for producing nothing
+      // (and again on every revisit, since writeOcrCache rightly
+      // refuses to cache all-empty OCR). A partial resume cannot
+      // reach this: lookupPageCache already rejects all-empty
+      // partials. The caller skips doneImgs/doneCountEntries on
+      // r.noText.
+      if (!blocks.some(b => b && typeof b.text === 'string' && b.text.trim())) {
+        diagPush('  No text in this picture (OCR found no text).');
+        return { ok: true, noText: true };
+      }
       // Failover is free, not a Pro feature (2026-11-26): never gated by
       // the daily limit, so a Gemini failure always falls over to Google.
 
@@ -7157,6 +7197,14 @@ async function runPipeline(tabId, opts = {}) {
           // skipped, so a missing navigator.gpu is visible, not silent.
           const callT0 = performance.now();
           if (directHandlers() && !gpuDowngradedThisRun && !(typeof navigator !== 'undefined' && navigator.gpu)) {
+            // The branch was empty: the comment above promised this
+            // line, so a Firefox without WebGPU silently took WASM
+            // with no trace in the log. Downgrade for the rest of
+            // the run too — navigator.gpu cannot appear mid-run, and
+            // the flag bounds this to one line per run instead of
+            // one per picture.
+            gpuDowngradedThisRun = true;
+            diagPush('  Inpaint skipped GPU (no WebGPU in this browser), using WASM.');
           }
           if (directHandlers() && !gpuDowngradedThisRun && gpuInpaintAllowed() && typeof navigator !== 'undefined' && navigator.gpu) {
             try {
@@ -9446,6 +9494,17 @@ chrome.storage.onChanged.addListener((changes, area) => {
       const ov = changes.settings.oldValue || {};
       if (nv.ocrDistilTest && !ov.ocrDistilTest) {
         downloadAllMissingModels('distil-enabled').catch(() => {});
+      }
+      // Master switch OFF stops everything already running, not just
+      // new starts: the gates only block starts, so a foreground run
+      // on another tab and the background pre-translate job kept
+      // going after the flip. Predicate is unconditional on purpose
+      // — it must include the pre-translate entry, whose tabId is
+      // null (cancelRunsForOtherTabs skips null by design).
+      if (nv.extensionEnabled === false && ov.extensionEnabled !== false) {
+        cancelRunsWhere(() => true).then((n) => {
+          if (n) diagPush('Extension off — cancelled ' + n + ' running job' + (n === 1 ? '' : 's') + '.');
+        }).catch(() => {});
       }
       // Backend/language fix clears the pre-translate soft-failure
       // backoff so the next trigger retries the next page at once.
