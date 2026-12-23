@@ -760,12 +760,18 @@ async function ensureModel(kind) {
     }
     // 2.0.13: apply a measured thread count before creating any session.
     await threadsReady();
-    // 2.3.8 (low-memory, iOS only): release the previous stage's session
-    // before loading the next model. A released model reloads on demand
-    // (ensureModel checks .loaded), so this only costs reload time.
+    // 2.3.8 (low-memory, iOS only): release every other session before
+    // loading this model, so at most one big model is resident. The old
+    // stage-pair list missed the LaMa preload: inpaint (206MB) stayed
+    // resident through detect, then Baberu (121MB) loaded beside it at
+    // OCR 38% — ~327MB of model bytes plus WASM heaps on iPhone 11,
+    // and the extension process died there (Settings alive, background
+    // unreachable). A released model reloads on demand (ensureModel
+    // checks .loaded), so this only costs reload time.
     if (isLowMemoryDevice()) {
-      if (kind === 'ocr-baberu' || kind === 'ocr-distil') await resetGroup('detector');
-      else if (kind === 'inpaint') { await resetGroup('ocr-baberu'); await resetGroup('ocr-distil'); }
+      for (const other of MODEL_KINDS) {
+        if (other !== kind) await resetGroup(other);
+      }
     }
     if (kind === 'detector' && !detector.loaded) {
       await detector.load(await modelBuffer('detector'), ['wasm']);

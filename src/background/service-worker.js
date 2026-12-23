@@ -6535,7 +6535,15 @@ async function runPipeline(tabId, opts = {}) {
       // (2.2.19: moved after the model gate — the preload is an ML call, and
       // no ML runs before the models are ready.)
       // Skip-inpaint (Debug setting): never load LaMa at all.
-      if (directHandlers() && !settings.bypassInpaint) {
+      // iOS (Orion) low-memory: never preload — ensureModel keeps only
+      // one model resident there, so a preloaded LaMa would be released
+      // at detect anyway; loading 206MB first only adds peak memory
+      // and time before OCR (the iPhone 11 OCR-38% death).
+      const lowMemoryUa = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
+      const lowMemoryDevice = /iPhone|iPad|iPod/.test(lowMemoryUa)
+        || (/Macintosh/.test(lowMemoryUa) && typeof navigator !== 'undefined'
+          && typeof navigator.maxTouchPoints === 'number' && navigator.maxTouchPoints > 1);
+      if (directHandlers() && !settings.bypassInpaint && !lowMemoryDevice) {
         persistDiagStage(runId, 'lama-preload');
         // 2.4.35 (T1-17): heartbeat — the 206MB LaMa preload is a long ML
         // call with no progress tick; queued behind another job's ML call
