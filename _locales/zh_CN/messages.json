@@ -696,7 +696,7 @@
     "message": "关闭后一切停止 — 自动、预翻译和手动。弹出窗口里也有同一个开关。"
   },
   "welcome_how_title": {
-    "message": "如何阅读"
+    "message": "功能"
   },
   "welcome_one_tab": {
     "message": "一次只翻译一页；其他标签页会排队等待。"

@@ -696,7 +696,7 @@
     "message": "關閉後一切停止 — 自動、預翻譯和手動。彈出視窗裡也有同一個開關。"
   },
   "welcome_how_title": {
-    "message": "如何閱讀"
+    "message": "功能"
   },
   "welcome_one_tab": {
     "message": "一次只翻譯一頁；其他分頁會排隊等待。"
