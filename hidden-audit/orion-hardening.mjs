@@ -38,6 +38,8 @@ ok('timeout no cancel poison', b.includes('timeoutOnly: true'));
 ok('worker recycle stage boundary', b.includes('ML worker recycled after'));
 ok('ready-wait excluded preflight', b.includes('Ready-wait excluded from the op timeout'));
 ok('OOM freed mark', b.includes('e.mlFreed = true'));
+ok('host-reset retry marks all sites', (b.match(/mlHostReset: true/g) || []).length >= 5 && b.includes('err.mlHostReset = true'));
+ok('ensure awaits restart', b.includes('await restartingPromise') && b.includes('ensureMlHost(runId, true)'));
 
 const o = src('src/offscreen/offscreen.js');
 ok('ensureModel diag', o.includes("mlDiagLine('ensureModel '"));
@@ -62,11 +64,13 @@ ok('persisted ML dispatch', sw.includes('mlType: msg.type, mlAt: Date.now()'));
 ok('fresh active recheck', sw.includes('tab no longer active'));
 ok('poll backoff', sw.includes('pollDelay = Math.min(2000'));
 ok('crop data debug only', sw.includes('data: settings.debugMode ? c.data : null'));
+ok('no-pics terminal idle', sw.includes("setProgress(runId, 'idle', 0)"));
 
 const c = src('src/content/content.js');
 ok('content early ping listener', c.includes('__ctEarlyPingListener') && c.includes('__ctContentLoading'));
 ok('force-load single-flight', c.includes('forceLoadInflight'));
 ok('force-load hidden partial', c.includes('hiddenPartial'));
+ok('idle quiet terminal', c.includes("st === 'idle'"));
 
 const opt = src('src/ui/options.js');
 ok('settings busy auto-retry', opt.includes('modelsBusyRetries'));

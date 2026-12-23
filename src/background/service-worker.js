@@ -3066,7 +3066,7 @@ function setProgress(runId, stage, progress, extra = {}) {
   // FIX1: persist stage changes only (not every progress tick, and never
   // 'done'/'cancelled' — the finally below clears the record anyway).
   // Fire-and-forget: never blocks progress updates.
-  if (stage !== 'done' && stage !== 'cancelled' && persistedStageByRun.get(runId) !== stage) {
+  if (stage !== 'done' && stage !== 'cancelled' && stage !== 'idle' && persistedStageByRun.get(runId) !== stage) {
     const t = runs.get(runId)?.tabId;
     if (t != null) persistRunRecord(runId, t, stage);
   }
@@ -8334,6 +8334,9 @@ async function runPipeline(tabId, opts = {}) {
     if (opts.auto && e && /no pictures found/i.test(String(e.message || ''))) {
       try { noPicsNegativeCache.set(tabId, { url: runPageUrl || runTabUrl, at: Date.now() }); } catch {}
       diagPush('Auto-translate: no pictures on this page — staying quiet (negative-cached 10 min).');
+      // Terminal quiet progress: without it the sticky capture pill and
+      // the tab keep-alive stay live forever on a picture-less page.
+      try { setProgress(runId, 'idle', 0); } catch {}
       result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], noPics: true };
       return result;
     }

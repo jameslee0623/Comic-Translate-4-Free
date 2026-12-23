@@ -100,7 +100,14 @@ let mlHostSlowStartExhaustions = 0;
 // see !alive and both call createDocument; the second throws "Only a single
 // offscreen document may be created". The loser waits for (or reaps) the winner's document.
 let creatingPromise = null;
-export async function ensureMlHost(runId) {
+let restartingPromise = null; // in-flight restartMlHost (declared here: ensureMlHost awaits it)
+export async function ensureMlHost(runId, fromRestart) {
+  // A restart (timeout/OOM recovery) closes + recreates the doc async;
+  // ensuring against the closing doc polls a dead host for the full 60s
+  // budget and the retry then times out. Wait the restart out first
+  // (restartMlHost's own ensure passes fromRestart — awaiting itself
+  // would deadlock).
+  if (!fromRestart && restartingPromise) { try { await restartingPromise; } catch {} }
   if (await mlHostAlive()) return;
   if (directHandlers()) return; // Firefox: the host is this page; handlers are ready.
   if (typeof chrome.offscreen === 'undefined') {
@@ -202,7 +209,7 @@ export async function ensureMlHost(runId) {
             // Recovery is done (wedged doc closed) — mark retryable
             // so callMlChecked retries once on a fresh doc instead of
             // failing the run for a host that is already fixed.
-            throw Object.assign(new Error('ML host failed to start'), { mlTimeout: true });
+            throw Object.assign(new Error('ML host failed to start'), { mlTimeout: true, mlHostReset: true }); // doc was closed above: retry recreates it
           }
         } else {
           blockedStreak = 0;
@@ -238,7 +245,7 @@ export async function ensureMlHost(runId) {
         // and left alive, an immediate retry would just burn another
         // full poll budget inside the same run.
         throw Object.assign(new Error('ML host is still starting'),
-          closedSlowDoc ? { mlTimeout: true } : {});
+          closedSlowDoc ? { mlTimeout: true, mlHostReset: true } : {}); // closed above: retry recreates it
       }
       throw new Error('ML host is busy (another run is using it)');
     })().finally(() => { creatingPromise = null; });
@@ -619,6 +626,7 @@ export function ensureMlWorker() {
             failMlPending((p) => {
               const err = new Error('ML worker crashed — the ML worker will be restarted automatically. Try again.');
               err.mlTimeout = true;
+              err.mlHostReset = true; // killMlWorker() below: retry gets a fresh worker
               if (p && p.type) err.mlType = p.type;
               return err;
             });
@@ -736,7 +744,6 @@ async function runMlViaWorker(msg) {
 // download would discard download progress. The deferred restart
 // fires from trackMlEnd / the download's own settle (see
 // maybeFireDeferredRestart below).
-let restartingPromise = null;
 export async function restartMlHost(runId) {
   if (directHandlers()) return;
   if (typeof chrome.offscreen === 'undefined') return;
@@ -758,7 +765,7 @@ export async function restartMlHost(runId) {
     restartingPromise = (async () => {
       try { await creatingPromise; } catch {}
       try { await chrome.offscreen.closeDocument(); } catch {}
-      try { await ensureMlHost(runId); } catch (e) {
+      try { await ensureMlHost(runId, true); } catch (e) {
         console.warn('[ct] ML host restart failed, next call will retry:', String((e && e.message) || e).slice(0, 120));
       }
     })().finally(() => { restartingPromise = null; });
@@ -1527,11 +1534,11 @@ async function callMlInner(msg) {
     // recreates the doc instead of failing the run for a host that
     // is already being replaced. Bounded by that single retry.
     throw Object.assign(new Error('ML host unreachable: ' + String(e).slice(0, 120)),
-      { mlTimeout: true, mlType: msg.type });
+      { mlTimeout: true, mlHostReset: true, mlType: msg.type }); // host gone: retry re-ensures
   }
   if (!res) {
     throw Object.assign(new Error('ML host did not respond'),
-      { mlTimeout: true, mlType: msg.type });
+      { mlTimeout: true, mlHostReset: true, mlType: msg.type });
   }
   if (res.ok === false) throw mlHostError(msg.type, res.error);
   return res;

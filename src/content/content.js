@@ -4022,15 +4022,15 @@
       // Track the latest run's outcome/activity for the bfcache
       // re-trigger and the stale-error rule below.
       if (msg.runId && msg.runId === latestRunId) {
-        if (st === 'error' || st === 'done' || st === 'cancelled') {
-          ctLastRunOutcome = st;
+        if (st === 'error' || st === 'done' || st === 'cancelled' || st === 'idle') {
+          ctLastRunOutcome = st === 'idle' ? 'done' : st; // idle = quiet terminal (no-pictures auto)
           ctLatestRunActive = false;
         } else if (st && st !== 'idle') {
           ctLatestRunActive = true;
         }
       }
       // FIX3: terminal progress ends the run — release the tab-held keep-alive.
-      if (st === 'error' || st === 'done' || st === 'cancelled') closeTabKeepAlive(msg.runId);
+      if (st === 'error' || st === 'done' || st === 'cancelled' || st === 'idle') closeTabKeepAlive(msg.runId);
       // 2.2.12: ignore progress from a stale run — a stale run's
       // done/error/cancelled used to overwrite the pill (and fire the
       // ding) after a newer run started. The keep-alive close above still
@@ -4054,6 +4054,7 @@
         msg.grantHost ? { host: msg.grantHost, label: msg.grantLabel } : null);
       else if (st === 'done') { showPill('Comic Translate 4 Free — ' + esc(stageLabel('done')) + ' ✓' + (msg.cached ? ' (from cache)' : msg.backendLabel ? ' (' + esc(msg.backendLabel) + ')' : '')); maybeDing(); }
       else if (st === 'cancelled') showPill('Comic Translate 4 Free — ' + esc(stageLabel('cancelled')));
+      else if (st === 'idle') { try { clearTimeout(pillTimer); if (pill) pill.style.display = 'none'; lastPillHtml = ''; lastPillSticky = false; } catch {} }
       else if (st && st !== 'idle') pillProgress(st, msg.progress);
       return false;
     }
