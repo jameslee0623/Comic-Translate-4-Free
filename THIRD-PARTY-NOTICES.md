@@ -91,7 +91,7 @@ but **not bundled** — the `localLlm()` backend throws ("removed from this
 build") and the UI maps a stored `local-llm` setting to Google Translate.
 No WebLLM code ships in the extension package.
 
-Translation backends (Google free translate endpoint, Azure Translator,
+Translation backends (Google Translate free endpoint, Gemini,
 LM Studio local server) are remote services or user-supplied models,
 not redistributed software.
 
