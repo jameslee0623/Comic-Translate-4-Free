@@ -1,0 +1,89 @@
+// Orion/iOS hardening headless tests (2.5.3/1.9.3).
+// Run: node hidden-audit/orion-hardening.mjs
+import { readFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+
+let failures = 0;
+const ok = (name, cond) => { console.log((cond ? 'PASS ' : 'FAIL ') + name); if (!cond) failures++; };
+const src = (p) => readFileSync(new URL('../' + p, import.meta.url), 'utf8');
+
+// --- streaming SHA-256 vs crypto, odd chunk splits + padding edges
+const specs = await import('../src/shared/model-specs.js');
+for (const n of [0, 1, 55, 56, 63, 64, 65, 119, 120, 1000, 100000]) {
+  const b = randomBytes(n);
+  const h = specs.createSha256();
+  for (let i = 0; i < n; i += 7) h.update(b.subarray(i, i + 7));
+  ok('sha256 streaming n=' + n, h.hex() === createHash('sha256').update(b).digest('hex'));
+}
+
+// --- low-memory detection + crop-scaled OCR timeout (bridge)
+Object.defineProperty(globalThis, 'navigator', {
+  value: { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X)', maxTouchPoints: 5 },
+  configurable: true,
+});
+const bridge = await import('../src/background/ml-bridge.js');
+ok('lowmem iPhone UA', bridge.isLowMemoryDevice() === true);
+const { MSG } = await import('../src/shared/contracts.js');
+ok('ocr timeout floor 120s', bridge.mlTimeoutFor({ type: MSG.ML_OCR, crops: [{}] }) === 120000);
+ok('ocr timeout scales', bridge.mlTimeoutFor({ type: MSG.ML_OCR, crops: Array(10).fill({}) }) === 180000);
+ok('ocr timeout cap 300s', bridge.mlTimeoutFor({ type: MSG.ML_OCR, crops: Array(100).fill({}) }) === 300000);
+ok('detect timeout unchanged', bridge.mlTimeoutFor({ type: MSG.ML_DETECT }) === 30000);
+
+// --- source-level behavior pins
+const b = src('src/background/ml-bridge.js');
+ok('lowmem no in-process fallback', b.includes('refusing in-process compute'));
+ok('alarm +60s grace', b.includes('+ 60000; // +60s grace'));
+ok('alarm failure diag', b.includes('ML alarm backup could not be armed'));
+ok('timeout no cancel poison', b.includes('timeoutOnly: true'));
+ok('worker recycle stage boundary', b.includes('ML worker recycled after'));
+ok('ready-wait excluded preflight', b.includes('Ready-wait excluded from the op timeout'));
+ok('OOM freed mark', b.includes('e.mlFreed = true'));
+
+const o = src('src/offscreen/offscreen.js');
+ok('ensureModel diag', o.includes("mlDiagLine('ensureModel '"));
+ok('arena off lowmem', o.includes('enableCpuMemArena: false'));
+ok('ML_DIAG realm/ua/touch/resident', o.includes('realm: context') && o.includes('resident: residentModels()'));
+ok('download serialize lowmem', o.includes('downloadQueue'));
+ok('OOM retry only freed', o.includes('nothing freed: retry would OOM identically'));
+ok('crop stddev debug only', o.includes('...(debug ? { stddev:'));
+
+const sw = src('src/background/service-worker.js');
+ok('retry only host reset', sw.includes('e.mlTimeout && e.mlHostReset'));
+ok('OOM retry only freed (SW)', sw.includes('e.mlFreed'));
+ok('skip-inpaint gate', sw.includes('includeInpaint: !settings.bypassInpaint'));
+ok('ensureContent single-flight', sw.includes('ensureContentInflight'));
+ok('ad popup gate allow-all only', sw.includes("cross-host popup tab (allow-all off)"));
+ok('no-pics negative cache', sw.includes('noPicsNegativeCache'));
+ok('cancel auto close/nav', (sw.match(/cancelRunsWhere\(r => r\.tabId === tabId && r\.auto\)/g) || []).length >= 2);
+ok('orphan ML-death cap1 degraded', sw.includes('const MAX_AUTO_RESUMES = mlDeath ? 1 : 2'));
+ok('alarm skip live', sw.includes('Alarm recovery skipped — run is still live'));
+ok('keepalive sweep', sw.includes('Keepalive sweep: cleared dead run alarm'));
+ok('persisted ML dispatch', sw.includes('mlType: msg.type, mlAt: Date.now()'));
+ok('fresh active recheck', sw.includes('tab no longer active'));
+ok('poll backoff', sw.includes('pollDelay = Math.min(2000'));
+ok('crop data debug only', sw.includes('data: settings.debugMode ? c.data : null'));
+
+const c = src('src/content/content.js');
+ok('content early ping listener', c.includes('__ctEarlyPingListener') && c.includes('__ctContentLoading'));
+ok('force-load single-flight', c.includes('forceLoadInflight'));
+ok('force-load hidden partial', c.includes('hiddenPartial'));
+
+const opt = src('src/ui/options.js');
+ok('settings busy auto-retry', opt.includes('modelsBusyRetries'));
+ok('settings focus refresh', opt.includes("addEventListener('focus'"));
+ok('settings iOS hint', opt.includes('models_ios_hint'));
+ok('runs format ml/resumes', opt.includes("' resumes='"));
+ok('1-image header', opt.includes("imageCount === 1 ? '' : 's'"));
+
+// --- locale parity for new keys
+import { readdirSync } from 'node:fs';
+const locales = readdirSync(new URL('../_locales', import.meta.url));
+ok('22 locales', locales.length === 22);
+for (const loc of locales) {
+  const d = JSON.parse(src('_locales/' + loc + '/messages.json'));
+  if (!d.models_retry || !d.models_ios_hint || !d.models_busy_retrying) ok('locale keys ' + loc, false);
+}
+ok('locale new keys all present', true);
+
+console.log(failures ? failures + ' FAILURES' : 'ALL PASS');
+process.exit(failures ? 1 : 0);

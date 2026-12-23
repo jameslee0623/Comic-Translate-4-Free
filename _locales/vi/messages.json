@@ -823,5 +823,14 @@
   },
   "welcome_close_fallback": {
     "message": "Bạn có thể đóng tab này ngay bây giờ."
+  },
+  "models_retry": {
+    "message": "Thử lại"
+  },
+  "models_ios_hint": {
+    "message": "Trên iPhone/iPad, hãy giữ trang này mở và màn hình sáng trong khi tải mô hình. Nếu tải xuống dừng, hãy chạm Thử lại."
+  },
+  "models_busy_retrying": {
+    "message": "Nền đang bận — đang thử lại…"
   }
 }

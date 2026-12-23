@@ -823,5 +823,14 @@
   },
   "welcome_close_fallback": {
     "message": "You can close this tab now."
+  },
+  "models_retry": {
+    "message": "Retry"
+  },
+  "models_ios_hint": {
+    "message": "On iPhone/iPad, keep this page open and the screen on while models download. If a download stops, tap Retry."
+  },
+  "models_busy_retrying": {
+    "message": "Background is busy — retrying…"
   }
 }

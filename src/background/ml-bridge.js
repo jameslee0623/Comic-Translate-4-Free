@@ -304,6 +304,17 @@ const ML_TIMEOUT_MS = {
   [MSG.ML_DOWNLOAD]: 15 * 60 * 1000,
 };
 const ML_TIMEOUT_DEFAULT_MS = 90 * 1000;
+// OCR timeout scales with crop count/area: Baberu is autoregressive and
+// a many-crop page on a phone legitimately exceeds a flat 120s, while a
+// 2-crop call hung for 120s is already dead. 30s base + 15s/crop, floor
+// the old 120s, cap 300s (alarm/stale bounds still cover it via beats).
+export function mlTimeoutFor(msg) {
+  if (msg && msg.type === MSG.ML_OCR && Array.isArray(msg.crops)) {
+    const scaled = 30 * 1000 + 15 * 1000 * msg.crops.length;
+    return Math.min(300 * 1000, Math.max(ML_TIMEOUT_MS[MSG.ML_OCR], scaled));
+  }
+  return (msg && ML_TIMEOUT_MS[msg.type]) || ML_TIMEOUT_DEFAULT_MS;
+}
 
 // Attempt tracking per (runId, type, key): if a callMl times out and the
 // caller retries the same ML op, the retry must not reuse the timed-out
@@ -384,6 +395,28 @@ function mlWorkerDiag(line) {
   if (mlWorkerDiagHook) { try { mlWorkerDiagHook(line); } catch {} }
   try { console.log('[ct] ' + line); } catch {}
 }
+// Robust low-memory detection (Orion/iOS hardening): iPhone/iPad/iPod UA,
+// iPadOS desktop UA (Macintosh + multi-touch), iOS platform strings, and
+// navigator.deviceMemory <= 2 (low-end Android) all count. Transitions are
+// logged once so a pasted log proves which mode the bridge ran in.
+let mlLowMemoryLast = null;
+export function isLowMemoryDevice() {
+  let low = false;
+  try {
+    const nav = (typeof navigator !== 'undefined') ? navigator : {};
+    const ua = nav.userAgent || '';
+    if (/iPhone|iPad|iPod/.test(ua)) low = true;
+    else if (/Macintosh/.test(ua) && typeof nav.maxTouchPoints === 'number' && nav.maxTouchPoints > 1) low = true;
+    else if (/iPhone|iPad|iPod/.test(nav.platform || '')) low = true;
+    else if (typeof nav.deviceMemory === 'number' && nav.deviceMemory > 0 && nav.deviceMemory <= 2) low = true;
+  } catch {}
+  if (mlLowMemoryLast !== low) {
+    const first = mlLowMemoryLast === null;
+    mlLowMemoryLast = low;
+    if (low || !first) mlWorkerDiag('ML low-memory mode ' + (low ? 'ON' : 'OFF') + ' (one model resident, no in-process compute fallback, worker recycled between stages)');
+  }
+  return low;
+}
 let mlCallSeq = 0;
 let mlAlarmSeq = 0; // alarm-name uniqueness (see callMl)
 const mlPending = new Map(); // callId -> {resolve, reject, runId}
@@ -463,6 +496,7 @@ function armMlWorkerEscalation() {
     failMlPending((p) => {
       const err = new Error('ML worker stopped responding — the ML worker was terminated automatically. Try again.');
       err.mlTimeout = true;
+      err.mlHostReset = true; // worker was terminated: retry is safe
       if (p && p.type) err.mlType = p.type;
       return err;
     });
@@ -495,6 +529,7 @@ function failMlPendingForRun(runId, errFactory) {
 function routeMlMessage(e) {
   const d = e.data;
   if (!d) return;
+  if (d.type === 'ml-diag-line') { mlWorkerDiag(String(d.line || '').slice(0, 240)); return; }
   if (d.type === 'inpaint-progress') {
     try { globalThis.__ctInpaintProgress?.(d.runId, d.frac); } catch {}
     return;
@@ -882,11 +917,14 @@ function requestMlHostRestart(runId) {
 // requestMlHostRestart restarts at once only when this run is the sole
 // caller, and defers until other runs' in-flight calls settle.
 function cancelMlRun(runId, timedOutCallId) {
+  // Returns true when the host was actually reset (worker killed or doc
+  // restart requested as sole caller) — callMlChecked retries only then.
+  let hostReset = false;
   // A runId-less timed-out call (ML_ENSURE preload, ML_RESET) still
   // has a pending entry to fail and a queued job to skip: it is
   // identified by its worker callId (mlCallIdByMsg). Without either
   // identifier there is nothing to cancel.
-  if (!runId && timedOutCallId == null) return;
+  if (!runId && timedOutCallId == null) return false;
   const isTimedOut = (callId, p) =>
     (runId && p.runId === runId) || (timedOutCallId != null && callId === timedOutCallId);
   // MB-1: always tell the worker to cancel this run, even when the
@@ -900,7 +938,9 @@ function cancelMlRun(runId, timedOutCallId) {
   // the ML_CANCEL flag above stops it at its next stage boundary.)
   if (mlWorker) {
     if (runId) {
-      try { mlWorker.postMessage({ type: MSG.ML_CANCEL, runId, callId: ++mlCallSeq }); } catch {}
+      // timeoutOnly: do NOT poison cancelledRuns — the retry reuses this
+      // runId and must not abort itself at its first stage check.
+      try { mlWorker.postMessage({ type: MSG.ML_CANCEL, runId, timeoutOnly: true, callId: ++mlCallSeq }); } catch {}
     }
     for (const [callId, p] of [...mlPending.entries()]) {
       if (isTimedOut(callId, p)) {
@@ -917,7 +957,7 @@ function cancelMlRun(runId, timedOutCallId) {
     // shared is left alive — the other runs' calls either complete or hit
     // their own timeouts.
     const onlyCaller = [...mlPending.entries()].every(([callId, p]) => isTimedOut(callId, p));
-    if (onlyCaller) killMlWorker();
+    if (onlyCaller) { killMlWorker(); hostReset = true; }
     for (const [callId, p] of [...mlPending.entries()]) {
       if (isTimedOut(callId, p)) {
         mlPending.delete(callId);
@@ -932,18 +972,20 @@ function cancelMlRun(runId, timedOutCallId) {
   }
   // T1-11: restart only when this run is the sole caller; otherwise the
   // restart is deferred until other runs' in-flight calls settle.
+  if (!directHandlers() && !otherRunsMlInFlight(runId)) hostReset = true;
   requestMlHostRestart(runId);
-  if (!runId) return;
+  if (!runId) return hostReset;
   try {
     const direct = directHandlers();
     if (direct && direct[MSG.ML_CANCEL]) {
-      direct[MSG.ML_CANCEL]({ runId });
-      return;
+      direct[MSG.ML_CANCEL]({ runId, timeoutOnly: true });
+      return hostReset;
     }
   } catch { /* fall through to messaging */ }
   try {
-    chrome.runtime.sendMessage({ type: MSG.ML_CANCEL, runId }).catch(() => {});
+    chrome.runtime.sendMessage({ type: MSG.ML_CANCEL, runId, timeoutOnly: true }).catch(() => {});
   } catch { /* host unreachable */ }
+  return hostReset;
 }
 
 // Cancel a run's in-flight ML work on user cancel (called from
@@ -1036,7 +1078,7 @@ let mlBridgeQueue = Promise.resolve();
 const mlBridgeQueueEntries = []; // {runId, timeoutMs, until} — until is
 // the call's enqueue-time promise, on the monotonic clock (see mlMonotonicNow).
 async function withMlBridgeSlot(msg, fn) {
-  const timeoutMs = ML_TIMEOUT_MS[msg.type] || ML_TIMEOUT_DEFAULT_MS;
+  const timeoutMs = mlTimeoutFor(msg);
   // 2.4.37 H2-LOW: per-call deadline — this call's enqueue-time
   // promise: now + 2x its own timeout + 2x every call ahead of it in
   // the queue. noteMlWaitDispatched consults the still-queued
@@ -1102,7 +1144,7 @@ export async function callMl(msg, opts = {}) {
 const mlWaitDeadlines = new Map(); // runId -> deadline ms (monotonic, see mlMonotonicNow)
 const mlWaitActive = new Map(); // runId -> count of entered, unsettled queued-compute callMl calls
 function mlWaitTimeoutFor(msg) {
-  return ML_TIMEOUT_MS[msg.type] || ML_TIMEOUT_DEFAULT_MS;
+  return mlTimeoutFor(msg);
 }
 function noteMlWaitStart(msg) {
   if (!msg.runId || !ML_BRIDGE_QUEUE_TYPES.has(msg.type)) return;
@@ -1175,7 +1217,7 @@ export function isMlWaitLive(runId) {
 }
 
 async function callMlDispatch(msg, opts = {}) {
-  const timeoutMs = ML_TIMEOUT_MS[msg.type] || ML_TIMEOUT_DEFAULT_MS;
+  const timeoutMs = mlTimeoutFor(msg);
   const attempt = nextAttempt(msg);
   const effMsg = attempt > 1 ? { ...msg, attempt } : msg;
   // Alarm backup, wherever chrome.alarms exists — both manifests now
@@ -1195,12 +1237,22 @@ async function callMlDispatch(msg, opts = {}) {
   // 2.2.12: a sequence counter suffixes the alarm name — two callMls for
   // the same run+type in the same millisecond used to share an alarm name
   // (and storage key), so the second overwrote the first's entry.
+  // Ready-wait excluded from the op timeout: warm/ensure the host BEFORE
+  // arming timer+alarm, so a slow worker/doc start (Orion cold start)
+  // never eats the compute budget. Best-effort: failure falls through to
+  // callMlInner, which reports it properly.
+  if (ML_BRIDGE_QUEUE_TYPES.has(msg.type)) {
+    try {
+      if (directHandlers()) await ensureMlWorker().catch(() => {});
+      else await ensureMlHost(msg.runId).catch(() => {});
+    } catch {}
+  }
   const alarmName = (typeof chrome !== 'undefined' && chrome.alarms && msg.runId && msg.type !== MSG.ML_CANCEL)
     ? `ct-ml:${msg.runId}:${msg.type}:${Date.now()}:${++mlAlarmSeq}`
     : null;
   const storageKey = alarmName ? `ct-ml-pending:${alarmName}` : null;
   if (alarmName) {
-    const deadline = Date.now() + Math.max(timeoutMs, 60000);
+    const deadline = Date.now() + Math.max(timeoutMs, 60000) + 60000; // +60s grace: alarm is a death backstop, never races a live call
     try {
       // Alarm first, entry second (and the reverse on settle below):
       // death between the two steps then leaves an alarm with no
@@ -1213,7 +1265,7 @@ async function callMlDispatch(msg, opts = {}) {
         runId: msg.runId, tabId: opts.tabId != null ? opts.tabId : null,
         type: msg.type, timeoutMs, deadline,
       } });
-    } catch { /* best-effort: the setTimeout still covers the awake case */ }
+    } catch (e) { mlWorkerDiag('ML alarm backup could not be armed for ' + msg.type + ': ' + String((e && e.message) || e).slice(0, 100)); }
   }
   let timer = null;
   // Wait — callMlInner's reply (worker postMessage / doc sendMessage). A plain
@@ -1227,11 +1279,12 @@ async function callMlDispatch(msg, opts = {}) {
       // DIAGNOSTIC (temporary): proves whether the timeout ever fired —
       // a silent stall with no timeout line means the timeout died too.
       console.error('[ct-diag] ML timeout fired type ' + msg.type + ' run ' + msg.runId + ' after ' + (timeoutMs / 1000) + 's');
-      cancelMlRun(msg.runId, mlCallIdByMsg.get(effMsg));
+      const hostReset = cancelMlRun(msg.runId, mlCallIdByMsg.get(effMsg));
       const group = ML_GROUP_FOR_TYPE[msg.type] || 'ML';
       const err = new Error(`ML host timed out during ${group} after ${timeoutMs / 1000}s — the ML thread will be restarted automatically. Try again.`);
       err.mlTimeout = true;
       err.mlType = msg.type;
+      err.mlHostReset = !!hostReset;
       reject(err);
     }, timeoutMs);
   });
@@ -1268,10 +1321,13 @@ async function callMlDispatch(msg, opts = {}) {
       if (e && e.mlWorkerOom) {
         if (mlWorker) {
           killMlWorker();
+          e.mlFreed = true; // heap actually released: one retry is safe
+          e.mlHostReset = true;
           failMlPending(() => new Error('ML worker stopped'));
         }
       } else {
         failMlPendingForRun(msg.runId, () => e);
+        if (!directHandlers() && !otherRunsMlInFlight(msg.runId)) e.mlFreed = true; // doc restart frees heap
       }
       // T1-11: same guard as the timeout path — do not restart the doc
       // out from under another run's in-flight call.
@@ -1285,9 +1341,26 @@ async function callMlDispatch(msg, opts = {}) {
       // between the two leaves an alarm with no entry (no-op on
       // fire), not a live alarm + entry pair that would run
       // recovery for this already-settled call.
-      try { await chrome.storage.local.remove(storageKey); } catch {}
-      try { await chrome.alarms.clear(alarmName); } catch {}
+      try { await chrome.storage.local.remove(storageKey); } catch (e) { mlWorkerDiag('ML alarm entry clear failed: ' + String((e && e.message) || e).slice(0, 80)); }
+      try { await chrome.alarms.clear(alarmName); } catch (e) { mlWorkerDiag('ML alarm clear failed: ' + String((e && e.message) || e).slice(0, 80)); }
     }
+    // Worker recycle between stages: low-memory always (heap fragmentation
+    // is the iOS killer; one model is resident anyway, so reload is the
+    // same cost), and after Baberu OCR when the caller flags it. Only
+    // when nothing else is pending/downloading — never under another run.
+    try {
+      const recycle = isLowMemoryDevice() && (msg.recycleAfter ||
+        msg.type === MSG.ML_DETECT || msg.type === MSG.ML_OCR || msg.type === MSG.ML_INPAINT);
+      if (recycle && !otherRunsMlInFlight(msg.runId) && mlDownloadsInFlight === 0) {
+        if (mlWorker && mlPending.size === 0) {
+          killMlWorker();
+          mlWorkerDiag('ML worker recycled after ' + msg.type + ' (low-memory/Baberu stage boundary)');
+        } else if (!directHandlers() && typeof chrome !== 'undefined' && chrome.offscreen) {
+          await chrome.offscreen.closeDocument().catch(() => {});
+          mlWorkerDiag('ML host document recycled after ' + msg.type + ' (low-memory stage boundary)');
+        }
+      }
+    } catch {}
     // T1-11: un-track last, so a restart deferred by this run's timeout
     // (or another run's) fires only once this call has fully settled.
     trackMlEnd(msg.runId);
@@ -1314,6 +1387,12 @@ if (typeof chrome !== 'undefined' && chrome.alarms && chrome.alarms.onAlarm) {
     let entry = null;
     try { entry = (await chrome.storage.local.get(key))[key] || null; } catch {}
     if (!entry) return;
+    // Grace: an alarm that fired before its deadline (clamped/early) must
+    // not fail a call that may still be live — re-arm for the remainder.
+    if (entry.deadline && Date.now() < entry.deadline - 5000) {
+      try { await chrome.alarms.create(alarm.name, { when: entry.deadline }); } catch (e) { mlWorkerDiag('ML alarm re-arm failed: ' + String((e && e.message) || e).slice(0, 80)); }
+      return;
+    }
     try { await chrome.storage.local.remove(key); } catch {}
     const group = ML_GROUP_FOR_TYPE[entry.type] || 'ML';
     const msg = `ML host timed out during ${group} after ${entry.timeoutMs / 1000}s — the ML thread will be restarted automatically. Try again.`;
@@ -1392,6 +1471,15 @@ async function callMlInner(msg) {
       if (res.ok === false) throw new Error('ML worker failed: ' + String((res && (res.error || res.message)) || 'unknown error').slice(0, 120));
       return res;
     } catch (e) {
+      if (e && e.mlWorkerFallback && isLowMemoryDevice() && ML_WORKER_TYPES.has(msg.type)) {
+        // Low-memory: NEVER compute in-process — the background page heap
+        // plus a model session is exactly what gets the process killed,
+        // and its timer cannot fire while WASM blocks it. Retryable fail:
+        // the caller retries once on a fresh worker.
+        mlWorkerDiag('ML worker unavailable on low-memory device — refusing in-process compute for ' + msg.type + ', failing retryable');
+        throw Object.assign(new Error('ML worker unavailable on this low-memory device — the ML worker will be restarted automatically. Try again.'),
+          { mlTimeout: true, mlHostReset: true, mlType: msg.type });
+      }
       if (e && e.mlWorkerFallback) {
         // Fall through to in-process handlers below.
       } else if (e && e.mlTimeout) {

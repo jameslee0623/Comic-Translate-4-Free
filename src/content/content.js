@@ -3,6 +3,22 @@
 // Classic script (no modules) — everything lives in this file.
 (function () {
   if (window.__ctContentLoaded) return;
+  // Early listener + loading flag: answer ct/ping from the first tick, so
+  // the worker can tell "script present, still loading" from "no script"
+  // and never injects blindly (Orion injection can hang forever).
+  window.__ctContentLoading = true;
+  try {
+    if (!window.__ctEarlyPingListener && typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
+      window.__ctEarlyPingListener = true;
+      chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+        if (msg && msg.type === 'ct/ping') {
+          sendResponse({ ok: true, loading: !window.__ctContentLoaded });
+          return false;
+        }
+        return false;
+      });
+    }
+  } catch {}
   // The loaded flag is set at the END of this IIFE, not here: setting
   // it before any setup succeeds meant a synchronous throw during
   // listener registration (e.g. chrome.runtime gone after an update)
@@ -1495,7 +1511,14 @@
   // { loaded, total, ms, steps, directTriggered, scrolled, filterSkipped }
   // — filterSkipped counts pictures the qualify-or-skip filter left
   // untriggered (provably too small, see skipForceLoad).
-  async function forceLoadAllImages() {
+  let forceLoadInflight = null;
+  function forceLoadAllImages() {
+    // Single-flight: overlapping force-loads share one scroll-through.
+    if (forceLoadInflight) return forceLoadInflight;
+    forceLoadInflight = forceLoadAllImagesInner().finally(() => { forceLoadInflight = null; });
+    return forceLoadInflight;
+  }
+  async function forceLoadAllImagesInner() {
     const t0 = Date.now();
     const BUDGET_MS = 15000; // whole force-load must fit in this
     const DIRECT_WAIT_MS = 5000; // longest to wait for direct triggers
@@ -1622,7 +1645,10 @@
       return false;
     };
     let containersScrolled = 0;
-    if (needsScroll()) {
+    // Hidden tab: no scroll-through (it would fight the user on return
+    // and observers may not fire) — direct triggers only, partial result.
+    const hiddenPartial = typeof document !== 'undefined' && document.hidden;
+    if (needsScroll() && !hiddenPartial) {
       scrolled = true;
       // The user may scroll during the scroll-through (it is visible
       // motion on their page). Their position wins: if scrollY is
@@ -1749,7 +1775,7 @@
       total++;
       if (im.complete && im.naturalWidth) loaded++;
     }
-    return { loaded, total, ms: Date.now() - t0, steps, directTriggered, scrolled, containersScrolled, filterSkipped };
+    return { loaded, total, ms: Date.now() - t0, steps, directTriggered, scrolled, containersScrolled, filterSkipped, partial: !!hiddenPartial };
   }
 
   // Diagnostic for the last inventory, read by the ct/list-images handler.
@@ -4378,4 +4404,5 @@
   // Setup completed: only now flag the page loaded (see the guard
   // at the top — a throw above leaves re-injection possible).
   window.__ctContentLoaded = true;
+  window.__ctContentLoading = false;
 })();

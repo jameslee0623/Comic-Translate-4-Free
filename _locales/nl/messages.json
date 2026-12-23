@@ -823,5 +823,14 @@
   },
   "welcome_close_fallback": {
     "message": "Je kunt dit tabblad nu sluiten."
+  },
+  "models_retry": {
+    "message": "Opnieuw proberen"
+  },
+  "models_ios_hint": {
+    "message": "Houd op iPhone/iPad deze pagina open en het scherm aan terwijl modellen downloaden. Als een download stopt, tik op Opnieuw proberen."
+  },
+  "models_busy_retrying": {
+    "message": "Achtergrond bezig — opnieuw proberen…"
   }
 }

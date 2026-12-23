@@ -823,5 +823,14 @@
   },
   "welcome_close_fallback": {
     "message": "你现在可以关闭此标签页了。"
+  },
+  "models_retry": {
+    "message": "重试"
+  },
+  "models_ios_hint": {
+    "message": "在 iPhone/iPad 上下载模型时，请保持此页面打开且屏幕常亮。如果下载停止，请点按“重试”。"
+  },
+  "models_busy_retrying": {
+    "message": "后台忙碌 — 正在重试…"
   }
 }

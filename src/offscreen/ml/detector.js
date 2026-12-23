@@ -38,13 +38,13 @@ function boxIoU(a, b) {
 export class Detector {
   constructor() { this.session = null; }
 
-  async load(modelBytes, executionProviders = ['wasm']) {
+  async load(modelBytes, executionProviders = ['wasm'], sessionOptions = {}) {
     if (this.session) return;
     // Bytes go straight to ORT — no Blob/object-URL round trip. (Blobs were
     // never revoked, leaking every model's bytes for the page's lifetime,
     // and the blob + ORT's blob-fetch doubled the transient peak.)
     const u8 = modelBytes instanceof Uint8Array ? modelBytes : new Uint8Array(modelBytes);
-    this.session = await ort.InferenceSession.create(u8, { executionProviders });
+    this.session = await ort.InferenceSession.create(u8, { executionProviders, ...sessionOptions });
   }
 
   get loaded() { return !!this.session; }

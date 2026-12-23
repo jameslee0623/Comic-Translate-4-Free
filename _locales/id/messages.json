@@ -823,5 +823,14 @@
   },
   "welcome_close_fallback": {
     "message": "Anda dapat menutup tab ini sekarang."
+  },
+  "models_retry": {
+    "message": "Coba lagi"
+  },
+  "models_ios_hint": {
+    "message": "Di iPhone/iPad, biarkan halaman ini terbuka dan layar menyala saat model diunduh. Jika unduhan berhenti, ketuk Coba lagi."
+  },
+  "models_busy_retrying": {
+    "message": "Latar belakang sibuk — mencoba lagi…"
   }
 }

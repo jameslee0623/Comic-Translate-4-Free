@@ -823,5 +823,14 @@
   },
   "welcome_close_fallback": {
     "message": "Você já pode fechar esta guia."
+  },
+  "models_retry": {
+    "message": "Tentar novamente"
+  },
+  "models_ios_hint": {
+    "message": "No iPhone/iPad, mantenha esta página aberta e a tela ligada enquanto os modelos baixam. Se um download parar, toque em Tentar novamente."
+  },
+  "models_busy_retrying": {
+    "message": "Segundo plano ocupado — tentando novamente…"
   }
 }

@@ -1778,22 +1778,22 @@ export class BaberuOCR {
   // One graph at a time: the caller fetches each buffer, we build its session,
   // and the buffer is releasable before the next fetch. Holding all three
   // (121MB) at once — plus their blobs, pre-fix — spiked the transient peak.
-  async loadVis(visBytes, executionProviders = ['wasm']) {
+  async loadVis(visBytes, executionProviders = ['wasm'], sessionOptions = {}) {
     if (this.vis) return;
     const u8 = visBytes instanceof Uint8Array ? visBytes : new Uint8Array(visBytes);
-    this.vis = await ort.InferenceSession.create(u8, { executionProviders });
+    this.vis = await ort.InferenceSession.create(u8, { executionProviders, ...sessionOptions });
   }
 
-  async loadPre(preBytes, executionProviders = ['wasm']) {
+  async loadPre(preBytes, executionProviders = ['wasm'], sessionOptions = {}) {
     if (this.pre) return;
     const u8 = preBytes instanceof Uint8Array ? preBytes : new Uint8Array(preBytes);
-    this.pre = await ort.InferenceSession.create(u8, { executionProviders });
+    this.pre = await ort.InferenceSession.create(u8, { executionProviders, ...sessionOptions });
   }
 
-  async loadStep(stepBytes, executionProviders = ['wasm']) {
+  async loadStep(stepBytes, executionProviders = ['wasm'], sessionOptions = {}) {
     if (this.stp) return;
     const u8 = stepBytes instanceof Uint8Array ? stepBytes : new Uint8Array(stepBytes);
-    this.stp = await ort.InferenceSession.create(u8, { executionProviders });
+    this.stp = await ort.InferenceSession.create(u8, { executionProviders, ...sessionOptions });
   }
 
   setVocab(vocabJson) {

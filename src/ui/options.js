@@ -1088,7 +1088,7 @@ async function onClearCacheClick() {
 // the background is dead. No sendMessage anywhere in this path.
 // totalLines: the full trace length, when trace is a slice (the latest-100
 // copy). Omitted when trace is the whole log, as the display path calls it.
-function formatDiagLog(trace, runs, totalLines) {
+function formatDiagLog(trace, runs, totalLines, imageCount) {
   const lines = [];
   const runIds = runs ? Object.keys(runs) : [];
   if (runIds.length) {
@@ -1097,7 +1097,11 @@ function formatDiagLog(trace, runs, totalLines) {
       const r = runs[id] || {};
       const started = r.startedAt ? new Date(r.startedAt).toISOString() : 'unknown';
       const updated = r.updatedAt ? new Date(r.updatedAt).toISOString() : 'unknown';
-      lines.push(id + ' stage ' + (r.stage || 'unknown') + ' started ' + started + ' updated ' + updated + (r.url ? ' ' + r.url : ''));
+      lines.push(id + ' stage ' + (r.stage || 'unknown') +
+        (r.mlType ? ' ml=' + r.mlType : '') +
+        ' resumes=' + (r.resumes || 0) + (r.degraded ? ' degraded' : '') +
+        (r.auto != null ? ' auto=' + !!r.auto : '') +
+        ' started ' + started + ' updated ' + updated + (r.url ? ' ' + r.url : ''));
     }
   } else {
     lines.push('--- no runs in storage ---');
@@ -1113,7 +1117,9 @@ function formatDiagLog(trace, runs, totalLines) {
     if (last && last.text === s) last.count++;
     else collapsed.push({ text: s, count: 1 });
   }
-  let header = '--- diagnostic log (' + traceLines.length + ' lines';
+  let header = '--- diagnostic log (' +
+    (imageCount != null ? 'latest ' + imageCount + ' image' + (imageCount === 1 ? '' : 's') + ', ' : '') +
+    traceLines.length + ' lines';
   if (totalLines != null && totalLines > traceLines.length) header += ', latest ' + traceLines.length + ' of ' + totalLines;
   if (collapsed.length !== traceLines.length) header += ', ' + collapsed.length + ' shown (repeats collapsed)';
   header += ') ---';
@@ -1175,7 +1181,7 @@ async function copyDiagLogImages(count, btn, idleLabel) {
   try {
     const saved = await chrome.storage.local.get(['diagTrace', 'ct-active-runs']);
     const trace = Array.isArray(saved['diagTrace']) ? saved['diagTrace'] : [];
-    text = formatDiagLog(diagLogLastImages(trace, count), saved['ct-active-runs'], trace.length);
+    text = formatDiagLog(diagLogLastImages(trace, count), saved['ct-active-runs'], trace.length, count);
   } catch {
     const shown = ($('diagLog') && $('diagLog').textContent) || '';
     text = diagLogLastImages(shown.split('\n'), count).join('\n');
@@ -1205,6 +1211,9 @@ async function copyDiagLogAll() {
 }
 
 let refreshModelsSeq = 0;
+let modelsBusyRetries = 0;
+const isIosDevice = /iPhone|iPad|iPod/.test(navigator.userAgent || '') ||
+  (/Macintosh/.test(navigator.userAgent || '') && navigator.maxTouchPoints > 1);
 async function refreshModels() {
   const seq = ++refreshModelsSeq;
   const r = await bgMessageTimeout({ type: 'ct/get-models' })
@@ -1214,9 +1223,21 @@ async function refreshModels() {
   box.innerHTML = '';
   const dlAll = $('downloadAll');
   if (!r || !r.ok || !Array.isArray(r.models)) {
+    // Busy (no answer / timeout) vs error (background answered with a
+    // failure): busy auto-retries a few times; a real error shows at once.
+    const isError = !!(r && r.error);
+    if (!isError && modelsBusyRetries < 5) {
+      modelsBusyRetries++;
+      box.innerHTML = `<span style="color:#9a9aa0">${escapeHtml(ctMsg('models_busy_retrying') || 'Background is busy — retrying…')}</span>`;
+      setTimeout(() => { refreshModels(); }, 2000 * modelsBusyRetries);
+      return;
+    }
+    modelsBusyRetries = 0;
     const detail = (r && r.error) ? ` — ${r.error}` : '';
     const bgMsg = ctMsg('bg_unreachable') || 'could not reach background service';
-    const bgHint = ctMsg('bg_unreachable_hint') || 'Try reloading the extension at about:debugging, then reopen this page.';
+    const bgHint = isIosDevice
+      ? (ctMsg('models_ios_hint') || 'Keep this page open and tap Retry.')
+      : (ctMsg('bg_unreachable_hint') || 'Try reloading the extension at about:debugging, then reopen this page.');
     box.innerHTML = `<span style="color:#f85149">${escapeHtml(bgMsg)}${escapeHtml(detail)}<br><span style="color:#9a9aa0;font-size:12px">${escapeHtml(bgHint)}</span></span>`;
     // Dead-button guard (UI-2): the button's handler is only assigned
     // below, after this early return — disable it and clear any stuck
@@ -1225,6 +1246,7 @@ async function refreshModels() {
     dlAll.disabled = true;
     return;
   }
+  modelsBusyRetries = 0;
   const missing = r.models.filter(g => !g.downloaded);
   for (const g of r.models) for (const f of g.files) fileToGroup[f.id] = g.id;
   // Download one or more groups; progress arrives via ct/model-progress.
@@ -1326,6 +1348,9 @@ async function refreshModels() {
         : `<span style="color:#f0b429">${escapeHtml(ctMsg('not_downloaded') || 'not downloaded')}</span>`;
     const dlErr = g.files.map(f => dlErrors[f.id]).filter(Boolean)[0];
     if (dlErr) status += `<br><span style="color:#f85149">✗ ${escapeHtml(plainModelError(dlErr))}</span>`;
+    if (isIosDevice && (!g.downloaded || dlErr)) {
+      status += `<br><span style="color:#9a9aa0">${escapeHtml(ctMsg('models_ios_hint') || '')}</span>`;
+    }
     const label = (g.labelKey && ctMsg(g.labelKey)) || g.label;
     // No "required" badge: all three model groups are required.
     div.innerHTML = `<div><b>${escapeHtml(label)}</b><div id="model-status-${g.id}" style="color:#9a9aa0;font-size:12px">${status}</div></div>`;
@@ -1339,7 +1364,9 @@ async function refreshModels() {
       const dl = document.createElement('button');
       dl.textContent = groupBusy
         ? (ctMsg('downloading_generic') || 'Downloading…')
-        : ctMsg(g.sizeMismatch ? 'redownload' : 'download') || (g.sizeMismatch ? 'Re-download' : 'Download');
+        : dlErr
+          ? (ctMsg('models_retry') || 'Retry')
+          : ctMsg(g.sizeMismatch ? 'redownload' : 'download') || (g.sizeMismatch ? 'Re-download' : 'Download');
       dl.disabled = groupBusy;
       dl.onclick = () => { downloadGroups([g]); refreshModels(); };
       btnBox.appendChild(dl);
@@ -1363,6 +1390,12 @@ async function refreshModels() {
 // old bare call rejected silently when storage was unavailable, so the
 // form never populated, formLoaded stayed false, and the Clear-cache
 // button (bound inside load()) did nothing.
+// Returning to Settings (focus/visible) refreshes model state — on iOS
+// the background may have died and revived while this page was hidden.
+try {
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshModels(); });
+  window.addEventListener('focus', () => { refreshModels(); });
+} catch {}
 load().then(() => focusGeminiKeyFromHash()).catch(e => {
   const err = document.getElementById('error');
   if (err) err.textContent = 'Could not load settings: ' + String((e && e.message) || e).slice(0, 120);

@@ -823,5 +823,14 @@
   },
   "welcome_close_fallback": {
     "message": "Możesz teraz zamknąć tę kartę."
+  },
+  "models_retry": {
+    "message": "Spróbuj ponownie"
+  },
+  "models_ios_hint": {
+    "message": "Na iPhone/iPad zostaw tę stronę otwartą i ekran włączony podczas pobierania modeli. Jeśli pobieranie się zatrzyma, dotknij Spróbuj ponownie."
+  },
+  "models_busy_retrying": {
+    "message": "Tło jest zajęte — ponowna próba…"
   }
 }

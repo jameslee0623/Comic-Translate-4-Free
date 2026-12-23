@@ -16,7 +16,7 @@ import { pixelPut, pixelTake, pixelDrop, pixelPruneRun } from '../shared/pixel-b
 import { generateMask, detectContentMaskInBbox } from '../shared/mask.js';
 import { translateBlocks, checkLmStudio, checkGemini, BACKEND_LABEL, BACKEND_SHORT_LABEL, setTranslateLogger } from './translators.js';
 import { detectPageLang } from '../shared/lang-detect.js';
-import { mlHostAlive, ensureMlHost, callMl, cancelMlForRun, runGpuInpaint, cancelGpuInpaint, runChromeGpuInpaint, cancelChromeGpuInpaint, notifyChromeGpuProgress, makeCanvas, canvasToBlob, directHandlers, isMlWaitLive, WEBP_TYPE, WEBP_QUALITY, setMlAlarmRecoveryHook, warmUpMlWorker, setMlWorkerDiagHook } from './ml-bridge.js';
+import { mlHostAlive, ensureMlHost, callMl, cancelMlForRun, isLowMemoryDevice, runGpuInpaint, cancelGpuInpaint, runChromeGpuInpaint, cancelChromeGpuInpaint, notifyChromeGpuProgress, makeCanvas, canvasToBlob, directHandlers, isMlWaitLive, WEBP_TYPE, WEBP_QUALITY, setMlAlarmRecoveryHook, warmUpMlWorker, setMlWorkerDiagHook } from './ml-bridge.js';
 import {
   initPageCache, buildCacheKey, buildCacheKeyTier1, buildCacheKeyTier2,
   pageCacheGet, pageCachePut,
@@ -746,6 +746,57 @@ async function hasPageHostAccess(host, pageUrl) {
   }
 }
 
+// ensureContent: single-flight injection. Ping first (ct/ping, answered
+// by the early listener even while the script is still loading); inject
+// ONLY on a no-receiver failure, never blindly (Orion injection can hang
+// forever). Scope gate: only allowed hosts (allow-all / whitelist) or
+// hosts with a real grant get injected. Outcome is logged.
+const ensureContentInflight = new Map(); // tabId -> Promise<boolean>
+function ensureContent(tabId, opts = {}) {
+  const existing = ensureContentInflight.get(tabId);
+  if (existing) return existing;
+  const p = (async () => {
+    try {
+      const pong = await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/ping' }), MSG_TIMEOUT_MS, 'content ping');
+      if (pong && pong.ok) {
+        if (opts.log !== false) diagPush('Content script already present on tab ' + tabId + (pong.loading ? ' (still loading)' : '') + ' — injection skipped.');
+        return true;
+      }
+    } catch (e) {
+      const m = String((e && e.message) || e);
+      if (!/receiving end|no receiver|could not establish|message port|timed out/i.test(m)) {
+        diagPush('Content ping failed (' + m.slice(0, 80) + ') — not injecting.');
+        return false;
+      }
+    }
+    // Scope gate before injection.
+    try {
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      const url = (tab && tab.url) || opts.url || '';
+      const host = hostOf(url);
+      if (host && /^https?:\/\//.test(url)) {
+        const settings = await getSettings().catch(() => null);
+        const allowed = settings && (settings.allowAllSites || isSiteAllowed(host, settings.siteWhitelist || []));
+        if (!allowed && !(await hasPageHostAccess(host, url))) {
+          diagPush('Content injection skipped — host not in scope: ' + host);
+          return false;
+        }
+      }
+    } catch {}
+    try {
+      await withTimeout(chrome.scripting.executeScript({ target: { tabId }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection');
+      diagPush('Content script injected on tab ' + tabId + '.');
+      return true;
+    } catch (e) {
+      diagPush('Content injection failed on tab ' + tabId + ': ' + String((e && e.message) || e).slice(0, 100));
+      if (opts.throwOnFail) throw e;
+      return false;
+    }
+  })().finally(() => { ensureContentInflight.delete(tabId); });
+  ensureContentInflight.set(tabId, p);
+  return p;
+}
+
 function hostAccessError(host) {
   return new Error(
     `"${host}" is allowed but the extension has no access to it, so nothing can be translated. ` +
@@ -1005,20 +1056,35 @@ globalThis.__ctInpaintProgress = (runId, frac) => {
 // the run was cancelled (ML_CANCEL), surface the quiet 'cancelled' shape
 // instead of a scary host error.
 async function callMlChecked(runId, msg) {
+  // Persisted heartbeat + ML dispatch info: if the process dies in this
+  // call, the run record names the exact ML op it died in.
+  try {
+    const t = runs.get(runId)?.tabId;
+    if (t != null) persistRunRecord(runId, t, persistedStageByRun.get(runId) || 'ml',
+      { mlType: msg.type, mlAt: Date.now() });
+  } catch {}
   try {
     // tabId rides along so the alarm backup (ml-bridge.js) can tell the
     // tab's pill the run failed even if this worker died mid-call.
     return await callMl(msg, { tabId: runs.get(runId)?.tabId });
   } catch (e) {
     checkCancelled(runId);
+    // OOM retry only when memory was actually freed (worker killed).
+    if (e && e.mlFreed && /out of memory/i.test(String(e.message || ''))) {
+      diagPush('ML out of memory (' + msg.type + ') — host freed, retrying once on a fresh host.');
+      try { return await callMl(msg, { tabId: runs.get(runId)?.tabId }); }
+      catch (e2) { checkCancelled(runId); throw e2; }
+    }
     // Retry once on an ML timeout: the host was restarted automatically,
     // so a transient stall (hung WASM session) can succeed on a second
     // attempt. The retry gets attempt 2, so its output keys are namespaced
     // and cannot clobber the timed-out call's late completion. Other
     // errors are not retried — they are likely persistent, and a retry
     // would only double the wait.
-    if (e && e.mlTimeout) {
-      diagPush(`ML call timed out (${msg.type}) — retrying once.`);
+    if (e && e.mlTimeout && e.mlHostReset) {
+      // Retry only when the host was actually reset — retrying into a
+      // still-hung shared host just queues behind the hung op.
+      diagPush(`ML call timed out (${msg.type}) — host reset, retrying once.`);
       try {
         return await callMl(msg, { tabId: runs.get(runId)?.tabId });
       } catch (e2) {
@@ -1067,9 +1133,18 @@ async function withLivenessBeat(tick, fn) {
 // permission prompt) or where no progress function is in scope. Same
 // masking rule as withLivenessBeat: only wrap known-bounded waits, so the
 // stamp can never hide a genuinely wedged run.
+const heartbeatPersistAt = new Map();
 function touchRun(runId) {
   const r = runs.get(runId);
-  if (r) r.lastProgressAt = Date.now();
+  if (!r) return;
+  r.lastProgressAt = Date.now();
+  // Persisted heartbeat (throttled 60s): orphan recovery can tell a run
+  // that died seconds ago from one dead for an hour.
+  const last = heartbeatPersistAt.get(runId) || 0;
+  if (r.tabId != null && Date.now() - last >= 60000) {
+    heartbeatPersistAt.set(runId, Date.now());
+    persistRunRecord(runId, r.tabId, persistedStageByRun.get(runId) || 'run');
+  }
 }
 
 // Shared abort sequence for a single run: mark cancelled, abort in-flight
@@ -2809,6 +2884,9 @@ async function persistRunRecord(runId, tabId, stage, extra) {
         url: (extra && extra.url) || (prev && prev.url) || '',
         auto: (extra && extra.auto != null) ? !!extra.auto : (prev && prev.auto != null ? !!prev.auto : undefined),
         pageUrl: (extra && extra.pageUrl) || (prev && prev.pageUrl) || '',
+        mlType: (extra && extra.mlType) || (prev && prev.mlType) || '',
+        mlAt: (extra && extra.mlAt) || (prev && prev.mlAt) || 0,
+        degraded: (extra && extra.degraded != null) ? !!extra.degraded : !!(prev && prev.degraded),
       };
       await chrome.storage.local.set({ [ACTIVE_RUNS_KEY]: all });
       persistedStageByRun.set(runId, stage);
@@ -4050,7 +4128,7 @@ async function includeDistilModels() {
 // the log proves it ran. A live download is never duplicated: a file
 // with a fresh mark is skipped. A file the watchdog gave up on, or one
 // with a permanent failure (404), is skipped too.
-async function downloadAllMissingModels(source, groupIds, includeDistil) {
+async function downloadAllMissingModels(source, groupIds, includeDistil, includeInpaint) {
   await loadModelDownloadStopped();
   if (modelDownloadStopped) {
     if (source === 'manual' || source === 'distil-enabled') {
@@ -4068,7 +4146,7 @@ async function downloadAllMissingModels(source, groupIds, includeDistil) {
   // flag must not flip mid-run. Callers outside a run (install,
   // watchdog, Settings) pass nothing and read it fresh, as before.
   const useDistil = (typeof includeDistil === 'boolean') ? includeDistil : await includeDistilModels();
-  try { state = await getModelDownloadState({ includeDistil: useDistil }); } catch { return { started: [], skippedGaveUp: [], stopped: false }; }
+  try { state = await getModelDownloadState({ includeDistil: useDistil, includeInpaint }); } catch { return { started: [], skippedGaveUp: [], stopped: false }; }
   // 2.4.31 (R5): a caller may scope the download to specific groups
   // (the per-file Download button in Settings) — only files in those
   // groups start. No groups (or an empty list) means all missing
@@ -4189,7 +4267,7 @@ async function downloadAllMissingModels(source, groupIds, includeDistil) {
 
 // Wait until all models are downloaded, showing progress in the pill.
 // Throws if the wait is cancelled, stalls, or hits the overall cap.
-async function waitForModels(runId, includeDistil) {
+async function waitForModels(runId, includeDistil, includeInpaint) {
   // 2.4.31 (R6): the Distil flag is snapshotted ONCE for the whole run
   // — the caller (runPipeline) passes its run-start snapshot in, so the
   // download-all below, this wait loop, and the post-wait re-check all
@@ -4199,7 +4277,7 @@ async function waitForModels(runId, includeDistil) {
   // attempted to load a missing Distil model after it was toggled off.
   // No snapshot passed (no other caller) reads it fresh once, here.
   const useDistil = (typeof includeDistil === 'boolean') ? includeDistil : await includeDistilModels();
-  await downloadAllMissingModels('run', undefined, useDistil);
+  await downloadAllMissingModels('run', undefined, useDistil, includeInpaint);
   const t0 = Date.now();
   // 2.2.12: stall is tracked PER FILE, not on the aggregate byte sum.
   // The old aggregate check false-fired on a healthy slow file (its own
@@ -4212,7 +4290,7 @@ async function waitForModels(runId, includeDistil) {
   for (;;) {
     if (isCancelled(runId)) throw Object.assign(new Error('cancelled'), { cancelled: true });
     let state;
-    try { state = await getModelDownloadState({ includeDistil: useDistil }); } catch (e) {
+    try { state = await getModelDownloadState({ includeDistil: useDistil, includeInpaint }); } catch (e) {
       throw new Error('could not check downloaded models: ' + String((e && e.message) || e).slice(0, 100));
     }
     // 2.4.41 M3-F1(b): the done-file sweep runs BEFORE the early return
@@ -6005,6 +6083,7 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
     if (crops.length) {
       const r = await callMlChecked(runId, {
         type: MSG.ML_OCR, runId, sourceLang: settings.sourceLang, useDistil: settings.ocrDistilTest,
+        debug: !!settings.debugMode, recycleAfter: !settings.ocrDistilTest,
         crops: crops.map(({ id, key, width, height }) => ({ id, key, width, height })),
       });
       for (const res of r.results) blocks[res.id].text = res.text;
@@ -6335,7 +6414,12 @@ async function runPipeline(tabId, opts = {}) {
   // stamps its own location when RUN_STARTED arrives, which is truth;
   // a stale worker-side URL would refuse honest renders.
   const runPageUrl = (typeof opts.pageUrl === 'string' && opts.pageUrl) ? opts.pageUrl : '';
-  runs.set(runId, { cancelled: false, tabId, abortController, startedAt: Date.now(), lastProgressAt: Date.now(), pageUrl: runPageUrl, seq: ++runSeq });
+  runs.set(runId, { cancelled: false, tabId, abortController, startedAt: Date.now(), lastProgressAt: Date.now(), pageUrl: runPageUrl, seq: ++runSeq, auto: !!opts.auto });
+  // Provisional pre-inventory claim preempt: a manual run supersedes a
+  // pending auto claim on this tab before it reaches inventory.
+  if (!opts.auto && typeof autoStartPending !== 'undefined') {
+    if (autoStartPending.delete(tabId)) diagPush('Manual run preempted a provisional auto-translate claim on this tab.');
+  }
   // A foreground run just started — gray out the right-click send item
   // (it is global, so it grays out on every tab until the run ends).
   refreshContextMenuEnabled();
@@ -6376,6 +6460,7 @@ async function runPipeline(tabId, opts = {}) {
   try { const t0 = await chrome.tabs.get(tabId).catch(() => null); runTabUrl = runPageUrl || (t0 && t0.url) || ''; } catch {}
   persistRunRecord(runId, tabId, 'capture', {
     resumes: opts.resume ? (opts.resumeCount || 0) + 1 : 0,
+    degraded: !!opts.degraded,
     url: runTabUrl,
     auto: !!opts.auto,
     pageUrl: runPageUrl,
@@ -6452,7 +6537,13 @@ async function runPipeline(tabId, opts = {}) {
     // use this one value, and the OCR engine choice
     // (settings.ocrDistilTest) is the same run-start snapshot, so
     // toggling the test mid-run cannot flip the gate.
-    const runUseDistil = !!settings.ocrDistilTest;
+    const runUseDistil = !!settings.ocrDistilTest && !opts.degraded;
+    if (opts.degraded) {
+      // Degraded resume after an ML death: skip inpaint + distil so the
+      // resumed run's peak memory is the smallest possible.
+      settings = { ...settings, bypassInpaint: true, ocrDistilTest: false };
+      diagPush('Degraded resume: inpaint and Distil test off for this run (low-memory safety).');
+    }
     // A run starting before the startup GPU-dead load landed would
     // retry a known-dead GPU (SW-A L1 remainder). The load is one
     // storage read, already in flight since worker start.
@@ -6506,14 +6597,14 @@ async function runPipeline(tabId, opts = {}) {
         // right-click Send, auto, resume. No ML call runs before it, so
         // a run can never reach "model not in local cache" mid-pipeline.
         persistDiagStage(runId, 'models-wait');
-        await waitForModels(runId, runUseDistil);
+        await waitForModels(runId, runUseDistil, !settings.bypassInpaint);
         // 2.2.19: never start ML with a model still missing — if the wait
         // ever returns early, fail here with a clear error instead of
         // hitting "model not in local cache" at detect/OCR/inpaint.
         // 2.4.31 (R6): the re-check uses the same run-start snapshot as
         // the wait — a fresh read here could disagree with the wait and
         // fail a run that already passed.
-        const st = await getModelDownloadState({ includeDistil: runUseDistil }).catch(() => null);
+        const st = await getModelDownloadState({ includeDistil: runUseDistil, includeInpaint: !settings.bypassInpaint }).catch(() => null);
         if (st && st.missing.length) {
           throw new Error('models are not ready (' + st.missing.map(f => f.id).join(', ') + ' still missing) — the download did not finish; open Settings → Models and tap "Download all models".');
         }
@@ -6538,10 +6629,7 @@ async function runPipeline(tabId, opts = {}) {
       // iOS (Orion) low-memory: never preload — ensureModel keeps only
       // one model resident there, so a preloaded LaMa would be released
       // at detect anyway; loading 206MB first only adds peak memory.
-      const lowMemoryUa = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
-      const lowMemoryDevice = /iPhone|iPad|iPod/.test(lowMemoryUa)
-        || (/Macintosh/.test(lowMemoryUa) && typeof navigator !== 'undefined'
-          && typeof navigator.maxTouchPoints === 'number' && navigator.maxTouchPoints > 1);
+      const lowMemoryDevice = isLowMemoryDevice();
       if (directHandlers() && !settings.bypassInpaint && !lowMemoryDevice) {
         persistDiagStage(runId, 'lama-preload');
         // 2.4.35 (T1-17): heartbeat — the 206MB LaMa preload is a long ML
@@ -6560,6 +6648,12 @@ async function runPipeline(tabId, opts = {}) {
         // LaMa preload above (ML_DIAG is 10s in ml-bridge, but queueing
         // behind another job's ML call can still push the silence out).
         const d = await withLivenessBeat(() => touchRun(runId), () => callMl({ type: MSG.ML_DIAG, runId }, { tabId }));
+        if (d) diagPush('ML_DIAG realm=' + (d.realm || d.context || '?') + ' lowmem=' + !!d.lowMemory +
+          ' touch=' + d.touch + ' SAB=' + !!d.sharedArrayBuffer + ' threads=' + d.numThreads +
+          ' cores=' + d.hardwareConcurrency + ' resident=[' + ((d.resident || []).join(',')) + ']' +
+          (d.jsHeapMB != null ? ' jsHeap=' + d.jsHeapMB + 'MB' : '') +
+          (d.deviceMemory != null ? ' deviceMemory=' + d.deviceMemory + 'GB' : '') +
+          ' ua=' + String(d.ua || '').slice(0, 100));
         // First-startup detection, ML-realm number: if onInstalled missed
         // it (or the SW number differed), this first run saves it. Only
         // saves when missing or changed, never blocks the run.
@@ -6575,7 +6669,7 @@ async function runPipeline(tabId, opts = {}) {
       // Placed after ML_DIAG, so the offscreen doc is proven alive and
       // listening. Firefox already preloads above (awaited, for heap
       // reasons), so this is Chrome-only.
-      if (!directHandlers()) {
+      if (!directHandlers() && !isLowMemoryDevice() && !settings.bypassInpaint) {
         try {
           const p = chrome.runtime.sendMessage({ type: MSG.ML_GPU_WARMUP, runId });
           if (p && p.catch) p.catch(() => {});
@@ -6626,12 +6720,8 @@ async function runPipeline(tabId, opts = {}) {
       }
     } catch { /* no content script yet — inject it below */ }
     if (!contentScriptReady) {
-      // Injection has no completion event beyond its own promise, and on
-      // Orion that promise can hang forever (neither resolve nor reject)
-      // — the 5s MSG_TIMEOUT_MS race is the only guard. The ping above
-      // already proved the script is absent, so waiting here is correct.
       try {
-        await withTimeout(chrome.scripting.executeScript({ target: { tabId }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection');
+        await ensureContent(tabId, { url: tabUrl, throwOnFail: true });
       } catch (e) {
         const msg = String((e && e.message) || e);
         if (/host permission/i.test(msg) && tabHost) throw hostAccessError(tabHost);
@@ -6770,6 +6860,7 @@ async function runPipeline(tabId, opts = {}) {
     // ~500ms. If force-load settles with nothing, the inventory below
     // throws the original error, exactly as before.
     if (isPipelined) {
+      let pollDelay = 500;
       for (;;) {
         checkCancelled(runId);
         let r = null;
@@ -6780,7 +6871,8 @@ async function runPipeline(tabId, opts = {}) {
         // chapter for minutes with no stage tick, and the run would look
         // wedged to the next trigger. Silent stamp each poll.
         touchRun(runId);
-        await new Promise(res => setTimeout(res, 500));
+        pollDelay = Math.min(2000, Math.round(pollDelay * 1.5));
+        await new Promise(res => setTimeout(res, pollDelay));
       }
     }
     // ---- 1. inventory: every qualifying picture on the page (multi-pic).
@@ -6809,6 +6901,7 @@ async function runPipeline(tabId, opts = {}) {
       // pictures arrive or force-load settles) when the queue is empty.
       // Ends when force-load has settled AND the queue is empty AND a
       // final poll finds nothing new.
+      let refillDelay = 500;
       refillPipelineQueue = async (waitForMore) => {
         for (;;) {
           checkCancelled(runId);
@@ -6829,7 +6922,8 @@ async function runPipeline(tabId, opts = {}) {
           // 2.4.35 (T1-17): heartbeat — same force-load wait as the
           // first-picture loop above (queue refill while pictures load).
           touchRun(runId);
-          await new Promise(res => setTimeout(res, 500));
+          refillDelay = Math.min(2000, Math.round(refillDelay * 1.5));
+          await new Promise(res => setTimeout(res, refillDelay));
         }
       };
     }
@@ -7328,7 +7422,7 @@ async function runPipeline(tabId, opts = {}) {
           const pxKey = `ocr:${runId}:${i}`;
           imgPxKeys.push(pxKey);
           await pixelPut(pxKey, c.data.buffer);
-          crops.push({ id: i, key: pxKey, data: c.data, width: c.w, height: c.h, x: c.x, y: c.y, bw: b.xyxy[2] - b.xyxy[0], bh: b.xyxy[3] - b.xyxy[1] });
+          crops.push({ id: i, key: pxKey, data: settings.debugMode ? c.data : null, width: c.w, height: c.h, x: c.x, y: c.y, bw: b.xyxy[2] - b.xyxy[0], bh: b.xyxy[3] - b.xyxy[1] }); // crop pixels kept only for debug thumbnails
         }
         const ocrPrepMs = Math.round(performance.now() - ocrPrepT0);
         let ocrEngineLabel = '', ocrCallMs = 0;
@@ -7349,6 +7443,7 @@ async function runPipeline(tabId, opts = {}) {
           // the 5-minute staleness bound.
           const r = await withLivenessBeat(() => imgSetProgress('ocr', 0.38), () => callMlChecked(runId, {
             type: MSG.ML_OCR, runId, sourceLang: settings.sourceLang, useDistil: settings.ocrDistilTest,
+            debug: !!settings.debugMode, recycleAfter: !settings.ocrDistilTest,
             crops: crops.map(({ id, key, width, height }) => ({ id, key, width, height })),
           }));
           ocrCallMs = Math.round(performance.now() - ocrCallT0);
@@ -8234,6 +8329,14 @@ async function runPipeline(tabId, opts = {}) {
     // countFinishedQuota). A partial run counts in the catch below.
     await countFinishedQuota();
   } catch (e) {
+    // No-pictures on an AUTO run is quiet (ad/landing pages) and
+    // negative-cached so triggers stop re-asking for 10 minutes.
+    if (opts.auto && e && /no pictures found/i.test(String(e.message || ''))) {
+      try { noPicsNegativeCache.set(tabId, { url: runPageUrl || runTabUrl, at: Date.now() }); } catch {}
+      diagPush('Auto-translate: no pictures on this page — staying quiet (negative-cached 10 min).');
+      result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], noPics: true };
+      return result;
+    }
     let msg;
     // A user-cancelled run stays 'cancelled' even if the in-flight work
     // later fails (e.g. ML times out after Cancel) — the user asked to
@@ -8513,7 +8616,23 @@ async function detectSliced(rgba, w, h, threshold, runId, pxKeys, onSlice) {
 // Fires the pipeline automatically when an allowed page finishes loading —
 // no button click needed. One run per page load; only for the active tab.
 const autoFired = new Map(); // tabId -> {url, at}
-chrome.tabs.onRemoved.addListener(tabId => { autoFired.delete(tabId); autoWatchLastByTab.delete(tabId); autoWatchLimitByTab.delete(tabId); lastTabUrl.delete(tabId); predictedNext.delete(tabId); lastLinkClick.delete(tabId); lastLongPressSrc.delete(tabId); pageNavLoops.delete(tabId); pageNavLastWant.delete(tabId); saveLastTabUrl(); });
+if (chrome.tabs.onCreated) chrome.tabs.onCreated.addListener(async (tab) => {
+  try {
+    if (!tab || tab.openerTabId == null || !tab.url) return;
+    const opener = await chrome.tabs.get(tab.openerTabId).catch(() => null);
+    const openerHost = opener ? hostOf(opener.url || '') : '';
+    const host = hostOf(tab.url || '');
+    if (host && openerHost && host !== openerHost) {
+      adPopupTabs.set(tab.id, { openerHost, at: Date.now() });
+      diagPush('Cross-host popup tab noted (' + openerHost + ' -> ' + host + ') — auto-translate gated unless allow-all is on.');
+    }
+  } catch {}
+});
+chrome.tabs.onRemoved.addListener(tabId => { adPopupTabs.delete(tabId); noPicsNegativeCache.delete(tabId);
+  // Cancel auto runs on tab close (manual runs die with the tab anyway,
+  // but their ML must stop now, not at the next stage boundary).
+  try { cancelRunsWhere(r => r.tabId === tabId && r.auto).catch(() => {}); } catch {}
+  autoFired.delete(tabId); autoWatchLastByTab.delete(tabId); autoWatchLimitByTab.delete(tabId); lastTabUrl.delete(tabId); predictedNext.delete(tabId); lastLinkClick.delete(tabId); lastLongPressSrc.delete(tabId); pageNavLoops.delete(tabId); pageNavLastWant.delete(tabId); saveLastTabUrl(); });
 
 // Auto-download on install (2.2.2): start fetching missing models in the
 // background right after install, so the first run usually finds them
@@ -8823,7 +8942,12 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   // even though the translation is already in the cache. A duplicate
   // 'complete' from a slow iframe never triggers a new 'loading', so the
   // dedupe still blocks double-fires for the same load.
-  if (changeInfo && changeInfo.status === 'loading') { autoFired.delete(tabId); pageNavLastWant.delete(tabId); }
+  if (changeInfo && changeInfo.status === 'loading') {
+    autoFired.delete(tabId); pageNavLastWant.delete(tabId);
+    // Cancel auto runs on navigation: the page they were translating is
+    // gone; ML must stop now, not render onto the new page.
+    try { cancelRunsWhere(r => r.tabId === tabId && r.auto).catch(() => {}); } catch {}
+  }
   // Learned next-page rules: watch URL changes (URL-only learning). Runs
   // on the 'loading' event, which carries changeInfo.url — the 'complete'
   // event below usually does not.
@@ -8978,6 +9102,8 @@ chrome.tabs.onActivated.addListener((activeInfo) => {
 // once set); the claim is keyed by tab+url, so a navigation to a different
 // URL on the same tab is never blocked by it.
 const autoStartPending = new Map(); // tabId -> {url, at}
+const noPicsNegativeCache = new Map(); // tabId -> {url, at} auto no-pictures quiet cache
+const adPopupTabs = new Map(); // tabId -> {openerHost, at} cross-host popup gate
 // Hosts whose "site not allowed" skip already logged this worker
 // lifetime. The line exists to name a silent bail (2.4.48), but every
 // tab switch to a disallowed site logged it again — normal browsing
@@ -9082,7 +9208,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
       // no-op — but awaiting it stalled the run start by up to 5s on a
       // busy tab, and a failed inject here never blocks auto-translate.
       if (injectFirst) {
-        withTimeout(chrome.scripting.executeScript({ target: { tabId }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection').catch(() => {});
+        ensureContent(tabId, { url: tab.url || '', log: false }).catch(() => {});
       }
       // AUTO DIAGNOSTIC (2.3.3): log every auto decision for an allowed
       // site — on Vivaldi a trigger may never arrive (the worker wakes
@@ -9096,6 +9222,24 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
       if (settings.extensionEnabled === false) { diagPush('Extension off — skipping ' + url.slice(0, 120) + srcTag); return { skipped: 'disabled' }; }
       if (!settings.autoTranslateOnLoad) { diagPush('Auto-translate off — skipping ' + url.slice(0, 120) + srcTag); return { skipped: 'off' }; }
       if (!tab || !tab.active) { diagPush('Auto-translate skipped — tab not active: ' + url.slice(0, 120) + srcTag); return { skipped: 'inactive' }; }
+      // Negative cache: this exact page already proved picture-less.
+      {
+        const neg = (typeof noPicsNegativeCache !== 'undefined') ? noPicsNegativeCache.get(tabId) : null;
+        if (neg && neg.url === url && Date.now() - neg.at < 600000) {
+          diagPush('Auto-translate skipped — no pictures here recently (negative cache): ' + url.slice(0, 120) + srcTag);
+          return { skipped: 'no-pics' };
+        }
+      }
+      // Ad-popup gate: a cross-host popup tab auto-translates only when
+      // allow-all is on (the user opted into every site). Whitelist-only
+      // users never asked for ad tabs to run ML.
+      {
+        const ad = (typeof adPopupTabs !== 'undefined') ? adPopupTabs.get(tabId) : null;
+        if (ad && !settings.allowAllSites) {
+          diagPush('Auto-translate skipped — cross-host popup tab (allow-all off): ' + url.slice(0, 120) + srcTag);
+          return { skipped: 'ad-popup' };
+        }
+      }
       const prev = autoFired.get(tabId);
       const now = Date.now();
       if (prev && prev.url === url && now - prev.at < 120000) { diagPush('Auto-translate skipped — same page within 2 minutes: ' + url.slice(0, 120) + srcTag); return { skipped: 'dedupe' }; } // same load, don't double-fire
@@ -9271,6 +9415,23 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
           const cur = autoFired.get(tabId);
           if (cur && cur.url === url && cur.at === ownAt) autoFired.delete(tabId);
           diagPush('Auto-translate skipped — page changed while starting: ' + url.slice(0, 120) + ' -> ' + liveNow.slice(0, 120) + srcTag);
+          return { skipped: 'navigated' };
+        }
+      }
+      // Fresh active/URL recheck immediately before start: the trigger's
+      // tab snapshot may be stale after the gate/cancel awaits.
+      {
+        const freshTab = await chrome.tabs.get(tabId).catch(() => null);
+        if (freshTab && !freshTab.active) {
+          const cur = autoFired.get(tabId);
+          if (cur && cur.url === url && cur.at === ownAt) autoFired.delete(tabId);
+          diagPush('Auto-translate skipped — tab no longer active: ' + url.slice(0, 120) + srcTag);
+          return { skipped: 'inactive' };
+        }
+        if (freshTab && freshTab.url && typeof navIdentityOf === 'function' && navIdentityOf(freshTab.url) !== url) {
+          const cur = autoFired.get(tabId);
+          if (cur && cur.url === url && cur.at === ownAt) autoFired.delete(tabId);
+          diagPush('Auto-translate skipped — tab URL changed while starting: ' + url.slice(0, 120) + srcTag);
           return { skipped: 'navigated' };
         }
       }
@@ -9927,7 +10088,9 @@ chrome.storage.onChanged.addListener((changes, area) => {
 });
 refreshContextMenu().catch(() => {});
 
+globalThis.__ctMlDiagLine = (line) => { try { diagPush(String(line).slice(0, 240)); } catch {} };
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg && msg.type === 'ct/ml-diag-line') { diagPush(String(msg.line || '').slice(0, 240)); return false; }
   // Learned next-page link text: remember the last link click per tab
   // (one-way, no reply). The click must match a navigation that follows
   // within 2s to teach anything — see observeNextPageChange.
@@ -10579,7 +10742,11 @@ async function recoverOrphanedRuns() {
         // on the SAME page. 2.4.13: resume even when 0 pictures finished —
         // a dead run that died at capture has nothing done yet, but
         // restarting it from scratch beats dropping it with an error.
-        const MAX_AUTO_RESUMES = 2;
+        // ML-death (died inside an ML op/stage): resume at most once and
+        // degraded — repeating the exact peak-memory path is how iOS
+        // kills the process again.
+        const mlDeath = !!(rec && (rec.mlType || /detect|ocr|inpaint|models-wait|lama-preload/i.test(rec.stage || '')));
+        const MAX_AUTO_RESUMES = mlDeath ? 1 : 2;
         const resumes = (rec && rec.resumes) || 0;
         if (resumes < MAX_AUTO_RESUMES && rec && rec.tabId != null && rec.url) {
           let resumed = false;
@@ -10743,7 +10910,7 @@ async function recoverOrphanedRuns() {
                   // re-stamped away. Records written before the flag
                   // existed have no auto field — those resume as auto,
                   // the pre-flag behaviour.
-                  runPipeline(rec.tabId, { resume: true, resumeCount: resumes, auto: rec.auto !== false, pageUrl: (typeof navIdentityOf === 'function') ? navIdentityOf(rec.pageUrl || rec.url) : (rec.pageUrl || rec.url) }).catch(() => {});
+                  runPipeline(rec.tabId, { resume: true, resumeCount: resumes, degraded: mlDeath || !!rec.degraded, auto: rec.auto !== false, pageUrl: (typeof navIdentityOf === 'function') ? navIdentityOf(rec.pageUrl || rec.url) : (rec.pageUrl || rec.url) }).catch(() => {});
                   resumed = true;
                 }
               }
@@ -10791,6 +10958,13 @@ async function recoverOrphanedRuns() {
 setMlWorkerDiagHook((line) => { try { diagPush(line); } catch {} });
 setMlAlarmRecoveryHook(async (entry, msg) => {
   try {
+    // Skip live: the run is still going in THIS background (alarm fired
+    // late/early) — never fail a live run, never prune its record.
+    const live = runs.get(entry.runId);
+    if (live && !live.cancelled && !isRunStale(live)) {
+      diagPush('Alarm recovery skipped — run is still live (' + entry.type + ').');
+      return;
+    }
     // 2.1.57: skip a run whose record is already gone — it was auto-resumed
     // (its pending ML alarms were cleared there) or already failed, so
     // failing it here would show a spurious error for a run that no longer
@@ -10818,4 +10992,23 @@ setMlAlarmRecoveryHook(async (entry, msg) => {
 // 1.4.0 (m4): runs on both browsers now (see the FIX1 comment above).
 // Fire-and-forget: never block background startup, never throw.
 recoverOrphanedRuns().catch(() => {});
+// Keepalive/alarm sweep: clear ct-keepalive alarms whose run record is
+// gone (dead run, nobody cleared it) — but never a live run's alarm, and
+// never prune a ct-ml pending entry for a live run.
+(async () => {
+  try {
+    if (!chrome.alarms || !chrome.alarms.getAll) return;
+    const alarms = await chrome.alarms.getAll();
+    const all = (await chrome.storage.local.get(ACTIVE_RUNS_KEY))[ACTIVE_RUNS_KEY] || {};
+    for (const a of alarms || []) {
+      if (!a || !a.name) continue;
+      if (a.name.startsWith('ct-keepalive:')) {
+        const rid = a.name.slice('ct-keepalive:'.length);
+        if (!runs.has(rid) && !all[rid]) {
+          try { await chrome.alarms.clear(a.name); diagPush('Keepalive sweep: cleared dead run alarm ' + rid); } catch (e) { diagPush('Keepalive sweep clear failed: ' + String((e && e.message) || e).slice(0, 80)); }
+        }
+      }
+    }
+  } catch (e) { diagPush('Keepalive sweep failed: ' + String((e && e.message) || e).slice(0, 80)); }
+})();
 recoverPretranslateJob().catch(() => {});

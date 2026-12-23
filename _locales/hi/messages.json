@@ -823,5 +823,14 @@
   },
   "welcome_close_fallback": {
     "message": "अब आप यह टैब बंद कर सकते हैं।"
+  },
+  "models_retry": {
+    "message": "फिर कोशिश करें"
+  },
+  "models_ios_hint": {
+    "message": "iPhone/iPad पर मॉडल डाउनलोड होते समय यह पेज खुला रखें और स्क्रीन चालू रखें। डाउनलोड रुके तो फिर कोशिश करें दबाएँ।"
+  },
+  "models_busy_retrying": {
+    "message": "बैकग्राउंड व्यस्त है — फिर कोशिश हो रही है…"
   }
 }

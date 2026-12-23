@@ -823,5 +823,14 @@
   },
   "welcome_close_fallback": {
     "message": "このタブを閉じてください。"
+  },
+  "models_retry": {
+    "message": "再試行"
+  },
+  "models_ios_hint": {
+    "message": "iPhone/iPad では、モデルのダウンロード中はこのページを開いたまま画面をオンにしてください。ダウンロードが止まったら「再試行」をタップしてください。"
+  },
+  "models_busy_retrying": {
+    "message": "バックグラウンドがビジーです — 再試行中…"
   }
 }

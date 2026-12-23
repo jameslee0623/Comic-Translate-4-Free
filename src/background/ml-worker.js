@@ -37,6 +37,9 @@ Promise.all([
   const MSG = contracts.MSG;
   // The inpaint handler reports progress through this hook — forward it
   // to the page (only inpaint reports progress; other handlers never call it).
+  globalThis.__ctMlDiagLine = (line) => {
+    try { self.postMessage({ type: 'ml-diag-line', line: String(line).slice(0, 240) }); } catch {}
+  };
   globalThis.__ctInpaintProgress = (runId, frac) => {
     try { self.postMessage({ type: 'inpaint-progress', runId, frac }); } catch {}
   };

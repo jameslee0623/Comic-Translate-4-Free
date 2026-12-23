@@ -823,5 +823,14 @@
   },
   "welcome_close_fallback": {
     "message": "Poți închide acum această filă."
+  },
+  "models_retry": {
+    "message": "Încearcă din nou"
+  },
+  "models_ios_hint": {
+    "message": "Pe iPhone/iPad, ține această pagină deschisă și ecranul pornit în timpul descărcării modelelor. Dacă o descărcare se oprește, atinge Încearcă din nou."
+  },
+  "models_busy_retrying": {
+    "message": "Fundalul este ocupat — se reîncearcă…"
   }
 }

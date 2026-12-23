@@ -823,5 +823,14 @@
   },
   "welcome_close_fallback": {
     "message": "Artık bu sekmeyi kapatabilirsiniz."
+  },
+  "models_retry": {
+    "message": "Tekrar dene"
+  },
+  "models_ios_hint": {
+    "message": "iPhone/iPad'de modeller indirilirken bu sayfayı açık ve ekranı açık tutun. İndirme durursa Tekrar dene'ye dokunun."
+  },
+  "models_busy_retrying": {
+    "message": "Arka plan meşgul — tekrar deneniyor…"
   }
 }

@@ -149,10 +149,10 @@ export class DistilOCR {
     this.chars = null; // vocab belongs to the load; never decode with a stale one
   }
 
-  async load(onnxBytes, executionProviders = ['wasm']) {
+  async load(onnxBytes, executionProviders = ['wasm'], sessionOptions = {}) {
     if (this.sess) return;
     const u8 = onnxBytes instanceof Uint8Array ? onnxBytes : new Uint8Array(onnxBytes);
-    this.sess = await ort.InferenceSession.create(u8, { executionProviders });
+    this.sess = await ort.InferenceSession.create(u8, { executionProviders, ...sessionOptions });
   }
 
   setVocab(vocabJson) {

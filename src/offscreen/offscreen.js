@@ -576,10 +576,14 @@ async function readStaleMarker(group) {
 // Drop loaded ORT sessions so the next inference re-reads model files from
 // IndexedDB. group: 'detector' | 'ocr-baberu' | 'ocr-distil' | 'inpaint' | '*'.
 async function resetGroup(group) {
-  if (group === 'detector' || group === '*') { await detector.reset(); delete sessionLoadedAt.detector; }
-  if (group === 'ocr-baberu' || group === '*') { await baberu.reset(); delete sessionLoadedAt['ocr-baberu']; }
-  if (group === 'ocr-distil' || group === '*') { await distil.reset(); delete sessionLoadedAt['ocr-distil']; }
-  if (group === 'inpaint' || group === '*') { await inpainter.reset(); delete sessionLoadedAt.inpaint; }
+  // Returns true only when a loaded session was actually released —
+  // OOM retry is allowed only when memory was really freed.
+  let freed = false;
+  if (group === 'detector' || group === '*') { if (detector.loaded) freed = true; await detector.reset(); delete sessionLoadedAt.detector; }
+  if (group === 'ocr-baberu' || group === '*') { if (baberu.loaded) freed = true; await baberu.reset(); delete sessionLoadedAt['ocr-baberu']; }
+  if (group === 'ocr-distil' || group === '*') { if (distil.loaded) freed = true; await distil.reset(); delete sessionLoadedAt['ocr-distil']; }
+  if (group === 'inpaint' || group === '*') { if (inpainter.loaded) freed = true; await inpainter.reset(); delete sessionLoadedAt.inpaint; }
+  return freed;
 }
 
 // WASM OOM signatures from ORT/Emscripten. Matches ml-bridge.js's OOM_RE.
@@ -685,12 +689,13 @@ async function loadBaberu(providers) {
   // Fetch + attach one graph at a time so the three buffers (121MB)
   // are never all resident at once. All three share providers, so
   // vision→prefill tensors never cross providers.
-  await baberu.loadVis(await modelBuffer('ocr-baberu-vision-v12'), providers);
-  await baberu.loadPre(await modelBuffer('ocr-baberu-prefill-v12'), providers);
-  await baberu.loadStep(await modelBuffer('ocr-baberu-step-v12'), providers);
+  const so = sessionOptionsFor();
+  await baberu.loadVis(await modelBuffer('ocr-baberu-vision-v12'), providers, so);
+  await baberu.loadPre(await modelBuffer('ocr-baberu-prefill-v12'), providers, so);
+  await baberu.loadStep(await modelBuffer('ocr-baberu-step-v12'), providers, so);
 }
 async function loadDistil(providers) {
-  await distil.load(await modelBuffer('ocr-distil-u8s8'), providers);
+  await distil.load(await modelBuffer('ocr-distil-u8s8'), providers, sessionOptionsFor());
 }
 async function loadWithWebgpuFallback(kind, loadFn) {
   // 1.4.0 (m2): NO in-worker WASM fallback. Try WebGPU alone; on
@@ -718,16 +723,59 @@ async function loadWithWebgpuFallback(kind, loadFn) {
 // session before loading the next, so at most one big model is resident.
 // Desktop is unaffected (sessions stay cached across stages and runs).
 // iPadOS reports a Mac UA, so touch points tell it apart from a real Mac.
+let lowMemoryLast = null;
 function isLowMemoryDevice() {
+  let low = false;
   try {
-    const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
-    if (/iPhone|iPad|iPod/.test(ua)) return true;
-    if (/Macintosh/.test(ua) && typeof navigator.maxTouchPoints === 'number' && navigator.maxTouchPoints > 1) return true;
+    const nav = (typeof navigator !== 'undefined') ? navigator : {};
+    const ua = nav.userAgent || '';
+    if (/iPhone|iPad|iPod/.test(ua)) low = true;
+    else if (/Macintosh/.test(ua) && typeof nav.maxTouchPoints === 'number' && nav.maxTouchPoints > 1) low = true;
+    else if (/iPhone|iPad|iPod/.test(nav.platform || '')) low = true;
+    else if (typeof nav.deviceMemory === 'number' && nav.deviceMemory > 0 && nav.deviceMemory <= 2) low = true;
   } catch {}
-  return false;
+  if (lowMemoryLast !== low) {
+    const first = lowMemoryLast === null;
+    lowMemoryLast = low;
+    if (low || !first) mlDiagLine('ML host low-memory mode ' + (low ? 'ON' : 'OFF') + ' realm=' + ((typeof document !== 'undefined') ? 'document' : 'worker'));
+  }
+  return low;
+}
+// Diag line from the ML realm to the SW panel log (best-effort, never
+// throws): worker realms post to the bridge, document realms message the
+// SW, in-process realms call the hook the SW registered.
+function mlDiagLine(line) {
+  try { console.log('[ct] ' + line); } catch {}
+  try {
+    if (typeof globalThis !== 'undefined' && typeof globalThis.__ctMlDiagLine === 'function') { globalThis.__ctMlDiagLine(line); return; }
+    if (typeof document === 'undefined' && typeof self !== 'undefined' && self.postMessage) { self.postMessage({ type: 'ml-diag-line', line }); return; }
+    if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
+      const p = chrome.runtime.sendMessage({ type: 'ct/ml-diag-line', line });
+      if (p && p.catch) p.catch(() => {});
+    }
+  } catch {}
+}
+function residentModels() {
+  const out = [];
+  try {
+    if (detector.loaded) out.push('detector');
+    if (baberu.loaded) out.push('ocr-baberu');
+    if (distil.loaded) out.push('ocr-distil');
+    if (inpainter.loaded) out.push('inpaint');
+  } catch {}
+  return out;
+}
+// ORT CPU arena off on low-memory: the arena holds freed blocks for reuse,
+// which is peak-RSS the iOS ceiling counts. Off = return memory between
+// runs; slight realloc cost, bounded and only on low-memory devices.
+function sessionOptionsFor() {
+  return isLowMemoryDevice()
+    ? { enableCpuMemArena: false, enableMemPattern: false }
+    : {};
 }
 
 const MODEL_KINDS = new Set(['detector', 'ocr-baberu', 'ocr-distil', 'inpaint']);
+let lastEnsureDiag = null;
 async function ensureModel(kind) {
   // Unknown kind used to resolve silently ({ok:true} from ML_ENSURE)
   // and surface later as 'session not loaded' far from the typo.
@@ -739,6 +787,8 @@ async function ensureModel(kind) {
   while (loading[kind]) {
     try { await loading[kind]; return; } catch { /* fall through and load ourselves */ }
   }
+  const ensureT0 = performance.now();
+  const loadedBefore = residentModels();
   const p = (async () => {
     // Stamp load START: a cross-realm re-download completing during
     // this load stamps its marker after loadStart, so the next
@@ -777,7 +827,7 @@ async function ensureModel(kind) {
       }
     }
     if (kind === 'detector' && !detector.loaded) {
-      await detector.load(await modelBuffer('detector'), ['wasm']);
+      await detector.load(await modelBuffer('detector'), ['wasm'], sessionOptionsFor());
       sessionLoadedAt[kind] = loadStartAt;
     } else if (kind === 'ocr-baberu' && !baberu.loaded) {
       const vocabJson = await assetText(BABERU_VOCAB_ASSET);
@@ -800,13 +850,23 @@ async function ensureModel(kind) {
       sessionLoadedAt[kind] = loadStartAt;
     } else if (kind === 'inpaint' && !inpainter.loaded) {
       await loadWithWebgpuFallback(kind, async (providers) => {
-        await inpainter.load(await modelBuffer('inpaint'), providers);
+        await inpainter.load(await modelBuffer('inpaint'), providers, sessionOptionsFor());
       });
       sessionLoadedAt[kind] = loadStartAt;
     }
   })();
   loading[kind] = p;
-  try { await p; } finally { delete loading[kind]; }
+  try {
+    await p;
+    const resident = residentModels();
+    const released = loadedBefore.filter(k => k !== kind && !resident.includes(k));
+    lastEnsureDiag = { kind, ms: Math.round(performance.now() - ensureT0),
+      lowMemory: isLowMemoryDevice(), resident, released,
+      arenaOff: isLowMemoryDevice() };
+    mlDiagLine('ensureModel ' + kind + ' ' + lastEnsureDiag.ms + 'ms resident=[' + resident.join(',') + ']' +
+      (released.length ? ' released=[' + released.join(',') + ']' : '') +
+      (lastEnsureDiag.lowMemory ? ' lowmem arena=off' : ''));
+  } finally { delete loading[kind]; }
 }
 
 // (pixel payloads now travel via the IDB pixel bus — see pixel-bus.js)
@@ -1102,6 +1162,7 @@ function uniformBackgroundFill(rgba, mask, w, h) {
 // by fileId (a Set — a superseded zombie attempt can overlap the live
 // one). ML_DOWNLOAD_STOP aborts them all; partial chunks stay for resume.
 const downloadControllers = new Map(); // fileId -> Set<AbortController>
+let downloadQueue = Promise.resolve(); // low-memory download serializer
 function registerDownloadController(fileId) {
   const ctrl = new AbortController();
   if (!downloadControllers.has(fileId)) downloadControllers.set(fileId, new Set());
@@ -1120,7 +1181,7 @@ const handlers = {
 
   async [MSG.ML_ENSURE]({ model }) {
     await ensureModel(model);
-    return { ok: true };
+    return { ok: true, diag: lastEnsureDiag };
   },
 
   // Downloads run here (not the SW) so a long 197MB fetch can't be killed
@@ -1140,7 +1201,18 @@ const handlers = {
   // (This note lives here, above the handler, so the download handler
   // still marks staleGroups within 3000 chars of its marker — see the
   // tier1-offscreen-reset source check, 2.2.12 preserved.)
-  async [MSG.ML_DOWNLOAD]({ fileId }) {
+  async [MSG.ML_DOWNLOAD](msg) {
+    // Low-memory: serialize downloads — parallel 100MB+ fetches + chunk
+    // buffers are peak memory the iOS ceiling counts. Desktop unchanged.
+    if (isLowMemoryDevice()) {
+      const run = () => handlers.__downloadOne(msg);
+      const p = downloadQueue.then(run, run);
+      downloadQueue = p.catch(() => {});
+      return p;
+    }
+    return handlers.__downloadOne(msg);
+  },
+  async __downloadOne({ fileId }) {
     const spec = ALL_FILES.find(f => f.id === fileId);
     if (!spec) throw new Error('unknown model file ' + fileId);
     // Broadcast completion one-way: the SW's request/response channel does
@@ -1232,7 +1304,7 @@ const handlers = {
   // detect/ocr/inpaint handlers check this flag between units of work and
   // throw, so a cancelled run stops burning CPU instead of finishing a page
   // the user already left.
-  [MSG.ML_CANCEL]({ runId, jobOnly, jobId }) {
+  [MSG.ML_CANCEL]({ runId, jobOnly, jobId, timeoutOnly }) {
     if (jobOnly) {
       // Queue-expiry rescue for ONE GPU job (see ml-bridge
       // fireQueueTimer): drop that job only. The run is NOT
@@ -1245,6 +1317,13 @@ const handlers = {
       }
       cancelChromeGpuJob(runId, new Error('GPU_SKIPPED: queued GPU job cancelled by queue bound, using WASM path'), jobId);
       return { ok: true };
+    }
+    if (runId && timeoutOnly) {
+      // Timeout cancel: the retry reuses this runId — poisoning
+      // cancelledRuns would abort the retry itself. Queued-job skip is
+      // handled by the bridge callId; a running op is host-killed or
+      // finishes into attempt-namespaced keys.
+      return { ok: true, timeoutOnly: true };
     }
     if (runId) {
       cancelledRuns.add(runId);
@@ -1407,8 +1486,8 @@ const handlers = {
       // small image — during model load or inference. Drop the heavy models
       // we don't need for detection and retry once; they reload on demand.
       if (!isOom(e)) throw e;
-      await resetGroup('ocr-baberu');
-      await resetGroup('inpaint');
+      const freedDetect = (await resetGroup('ocr-baberu')) || (await resetGroup('inpaint')) || (await resetGroup('ocr-distil'));
+      if (!freedDetect) throw e; // nothing freed: retry would OOM identically
       boxes = await runDetect();
     } finally {
       releaseRun(runId);
@@ -1417,7 +1496,7 @@ const handlers = {
     return { ok: true, boxes, ms: Math.round(performance.now() - t0), inputMean: +meanBrightness(buf).toFixed(4) };
   },
 
-  async [MSG.ML_OCR]({ crops, runId, sourceLang, useDistil }) {
+  async [MSG.ML_OCR]({ crops, runId, sourceLang, useDistil, debug }) {
     throwIfCancelled(runId);
     // Distil test (2026-11-25): when the test setting is on and the source
     // is Japanese (or auto — his manga pages are Japanese), OCR with the
@@ -1477,7 +1556,7 @@ const handlers = {
           // the result instead of indistinguishable from a detector
           // false positive (threshold itself unchanged — no faint-end
           // measurement exists yet to move it).
-          results.push({ id: c.id, text: '', chars: 0, chunks: 0, hitCeiling: false, stopped: 'eos', skipped: true, stddev: +stddev.toFixed(2), ms: Math.round(performance.now() - cT0) });
+          results.push({ id: c.id, text: '', chars: 0, chunks: 0, hitCeiling: false, stopped: 'eos', skipped: true, ...(debug ? { stddev: +stddev.toFixed(2) } : {}), ms: Math.round(performance.now() - cT0) });
           continue;
         }
         // Distil reads one box in a single forward pass (max 65 chars).
@@ -1500,7 +1579,7 @@ const handlers = {
               if (e && e.cancelled) throw e;
               throw new Error('ocr crop ' + c.id + ' (' + c.width + 'x' + c.height + '): ' + String((e && e.message) || e));
             }
-            await resetGroup('inpaint');
+            if (!(await resetGroup('inpaint'))) throw e; // OOM retry only when freed
             c._oomRetried = true;
             d = await distil.ocr(u8, c.width, c.height, {
               shouldAbort: () => cancelledRuns.has(runId),
@@ -1539,7 +1618,7 @@ const handlers = {
               if (e && e.cancelled) throw e;
               throw new Error('ocr crop ' + c.id + ' (' + c.width + 'x' + c.height + '): ' + String((e && e.message) || e));
             }
-            await resetGroup('inpaint');
+            if (!(await resetGroup('inpaint'))) throw e; // OOM retry only when freed
             c._oomRetried = true;
             r = await baberu.ocrChunked(u8, c.width, c.height, {
               lang: sourceLang || 'ja',
@@ -1578,7 +1657,14 @@ const handlers = {
     let hardwareConcurrency = null;
     try { hardwareConcurrency = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || null; } catch { hardwareConcurrency = null; }
     const context = (typeof document !== 'undefined') ? 'document' : 'worker';
-    return { ok: true, sharedArrayBuffer, crossOriginIsolated, hardwareConcurrency, numThreads, context };
+    let ua = '', touch = null, deviceMemory = null, jsHeapMB = null;
+    try { ua = (typeof navigator !== 'undefined' && navigator.userAgent) || ''; } catch {}
+    try { touch = (typeof navigator !== 'undefined' && typeof navigator.maxTouchPoints === 'number') ? navigator.maxTouchPoints : null; } catch {}
+    try { deviceMemory = (typeof navigator !== 'undefined' && typeof navigator.deviceMemory === 'number') ? navigator.deviceMemory : null; } catch {}
+    try { jsHeapMB = (typeof performance !== 'undefined' && performance.memory && performance.memory.usedJSHeapSize) ? Math.round(performance.memory.usedJSHeapSize / 1048576) : null; } catch {}
+    return { ok: true, sharedArrayBuffer, crossOriginIsolated, hardwareConcurrency, numThreads, context,
+      realm: context, ua: ua.slice(0, 160), touch, lowMemory: isLowMemoryDevice(),
+      resident: residentModels(), deviceMemory, jsHeapMB };
   },
 
   async [MSG.ML_INPAINT]({ patches, runId, attempt }) {
@@ -1696,8 +1782,8 @@ const handlers = {
             if (/cancel/i.test(msg)) throw e;
             if (providersFor('inpaint')[0] === 'webgpu' && globalThis.__ctGpuInpaintWorker) throw e;
             if (!isOom(e)) throw e;
-            await resetGroup('detector');
-            await resetGroup('ocr-baberu');
+            const freedInpaint = (await resetGroup('detector')) || (await resetGroup('ocr-baberu')) || (await resetGroup('ocr-distil'));
+            if (!freedInpaint) throw e; // nothing freed: no identical retry
             p._oomRetried = true;
             out = await inpainter.inpaintPatch(
               rgba, mask, p.width, p.height,

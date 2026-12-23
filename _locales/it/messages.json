@@ -823,5 +823,14 @@
   },
   "welcome_close_fallback": {
     "message": "Ora puoi chiudere questa scheda."
+  },
+  "models_retry": {
+    "message": "Riprova"
+  },
+  "models_ios_hint": {
+    "message": "Su iPhone/iPad, tieni questa pagina aperta e lo schermo acceso mentre i modelli si scaricano. Se un download si ferma, tocca Riprova."
+  },
+  "models_busy_retrying": {
+    "message": "Sfondo occupato — nuovo tentativo…"
   }
 }
