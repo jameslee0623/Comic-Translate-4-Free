@@ -258,6 +258,8 @@
   .gemini-steps { margin: 14px 0 0; padding-left: 22px; color: #c9c9ce; }
   .gemini-steps li { margin: 8px 0; }
   .gemini-steps a { color: #8ab4f8; }
+  /* Step 3 text sits below first animation, above Settings demo. */
+  .gemini-step3 { margin: 6px 0 0; }
   .stage-gemini { height: 360px; }
   /* --- AI Studio API Keys page, scaled --- */
   .ais { position: absolute; inset: 0; display: flex; background: #131314; color: #e3e3e3;
@@ -576,7 +578,6 @@
     <ol class="gemini-steps">
       <li><span data-i18n="gemini_setup_step1">Open the Google AI Studio API keys page. For new users, Google creates a default key for you.</span> <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">aistudio.google.com/apikey</a></li>
       <li data-i18n="welcome_gemini_step2">Click the copy icon on the “Default Gemini API Key” row.</li>
-      <li data-i18n="welcome_gemini_step3">Paste it into the Gemini API key field in Settings, click “Check Gemini connection”, then pick Gemini as the translating engine in Settings.</li>
     </ol>
     <div class="manual-demos gemini-demos">
       <figure class="demo">
@@ -613,6 +614,9 @@
         </div>
         <figcaption><b data-i18n="welcome_demo_gemini_copy_title">Copy the key in Google AI Studio</b><span class="caption-step" data-i18n="welcome_demo_gemini_copy_step1">1. Google creates a default key for new users.</span><span class="caption-step" data-i18n="welcome_demo_gemini_copy_step2">2. Click the copy icon to copy it.</span></figcaption>
       </figure>
+      <ol class="gemini-steps gemini-step3" start="3">
+        <li data-i18n="welcome_gemini_step3">Paste it into the Gemini API key field in Settings, click “Check Gemini connection”, then pick Gemini as the translating engine in Settings.</li>
+      </ol>
       <figure class="demo">
         <div class="stage stage-gemini" aria-hidden="true">
           <div class="setpage">
