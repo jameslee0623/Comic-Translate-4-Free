@@ -122,6 +122,11 @@ Gemini بہترین مانگا تراجم فراہم کرتا ہے۔ اسے تر
 4. اسے ایکسٹینشن کی ترتیبات میں Gemini API کی فیلڈ میں پیسٹ کریں، پھر "Gemini کنکشن چیک کریں" پر کلک کریں
 5. ترتیبات میں Gemini کو ترجمہ انجن کے طور پر منتخب کریں۔
 
+![Copy the key in Google AI Studio](../docs/images/guide-gemini-copy-key.gif)
+
+![Paste the key in Settings](../docs/images/guide-gemini-paste-key.gif)
+
+
 ---
 
 ## 💎 Pro

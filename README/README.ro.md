@@ -122,6 +122,11 @@ Gemini oferă cele mai bune traduceri de manga. Pentru a-l folosi ca motor de tr
 4. Lipește-o în câmpul Cheie API Gemini din Setările extensiei, apoi apasă „Verifică conexiunea Gemini”
 5. Alege Gemini ca motor de traducere în Setări
 
+![Copy the key in Google AI Studio](../docs/images/guide-gemini-copy-key.gif)
+
+![Paste the key in Settings](../docs/images/guide-gemini-paste-key.gif)
+
+
 ---
 
 ## 💎 Pro

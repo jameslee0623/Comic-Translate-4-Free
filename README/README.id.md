@@ -122,6 +122,11 @@ Gemini memberikan terjemahan manga terbaik. Untuk menggunakannya sebagai mesin t
 4. Tempelkan ke kolom 'Kunci API Gemini' di Pengaturan ekstensi, lalu klik 'Periksa koneksi Gemini'
 5. Pilih Gemini sebagai mesin terjemahan di Pengaturan
 
+![Copy the key in Google AI Studio](../docs/images/guide-gemini-copy-key.gif)
+
+![Paste the key in Settings](../docs/images/guide-gemini-paste-key.gif)
+
+
 ---
 
 ## 💎 Pro

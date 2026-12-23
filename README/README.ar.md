@@ -122,6 +122,11 @@ Firefox:
 4. الصقه في حقل مفتاح Gemini API في إعدادات الإضافة، ثم انقر على "اختبار اتصال Gemini"
 5. اختر Gemini كمحرك ترجمة في الإعدادات
 
+![Copy the key in Google AI Studio](../docs/images/guide-gemini-copy-key.gif)
+
+![Paste the key in Settings](../docs/images/guide-gemini-paste-key.gif)
+
+
 ---
 
 ## 💎 Pro

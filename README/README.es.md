@@ -122,6 +122,11 @@ Gemini ofrece las mejores traducciones de manga. Para usarlo como motor de tradu
 4. Pégala en el campo Clave de API de Gemini en los Ajustes de la extensión y haz clic en "Comprobar la conexión de Gemini"
 5. Elige Gemini como motor de traducción en Ajustes
 
+![Copy the key in Google AI Studio](../docs/images/guide-gemini-copy-key.gif)
+
+![Paste the key in Settings](../docs/images/guide-gemini-paste-key.gif)
+
+
 ---
 
 ## 💎 Pro

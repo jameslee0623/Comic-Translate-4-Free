@@ -122,6 +122,11 @@ Gemini даёт лучший перевод манги. Чтобы исполь�
 4. Вставьте его в поле Ключ API Gemini в настройках расширения и нажмите «Проверить соединение с Gemini»
 5. Выберите Gemini в качестве движка перевода в настройках
 
+![Copy the key in Google AI Studio](../docs/images/guide-gemini-copy-key.gif)
+
+![Paste the key in Settings](../docs/images/guide-gemini-paste-key.gif)
+
+
 ---
 
 ## 💎 Pro

@@ -122,6 +122,11 @@ Gemini cung cấp những bản dịch manga tốt nhất. Để sử dụng nó
 4. Dán nó vào trường Khóa API Gemini trong Cài đặt của tiện ích mở rộng, sau đó nhấp vào "Kiểm tra kết nối Gemini"
 5. Chọn Gemini làm công cụ dịch trong Cài đặt.
 
+![Copy the key in Google AI Studio](../docs/images/guide-gemini-copy-key.gif)
+
+![Paste the key in Settings](../docs/images/guide-gemini-paste-key.gif)
+
+
 ---
 
 ## 💎 Pro

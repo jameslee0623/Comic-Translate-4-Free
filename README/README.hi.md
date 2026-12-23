@@ -122,6 +122,11 @@ Gemini सबसे बेहतरीन मंगा अनुवाद दे
 4. इसे एक्सटेंशन की सेटिंग्स में 'Gemini API की' फ़ील्ड में पेस्ट करें, फिर 'Gemini कनेक्शन जांचें' पर क्लिक करें
 5. सेटिंग्स में अनुवाद इंजन के रूप में Gemini चुनें
 
+![Copy the key in Google AI Studio](../docs/images/guide-gemini-copy-key.gif)
+
+![Paste the key in Settings](../docs/images/guide-gemini-paste-key.gif)
+
+
 ---
 
 ## 💎 Pro

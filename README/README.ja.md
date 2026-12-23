@@ -122,6 +122,11 @@ Gemini は最高のマンガ翻訳を提供します。翻訳エンジンとし�
 4. 拡張機能の設定にある「Gemini APIキー」欄に貼り付け、「Gemini接続を確認」をクリックする
 5. 設定で Gemini を翻訳エンジンとして選択する
 
+![Copy the key in Google AI Studio](../docs/images/guide-gemini-copy-key.gif)
+
+![Paste the key in Settings](../docs/images/guide-gemini-paste-key.gif)
+
+
 ---
 
 ## 💎 Pro

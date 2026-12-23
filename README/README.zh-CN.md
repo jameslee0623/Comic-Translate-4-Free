@@ -122,6 +122,11 @@ Gemini 的漫画翻译效果最好。要将其用作翻译引擎：
 4. 把它粘贴到扩展设置里的 Gemini API 密钥字段，然后点击“检查 Gemini 连接”
 5. 在设置中选择 Gemini 作为翻译引擎。
 
+![Copy the key in Google AI Studio](../docs/images/guide-gemini-copy-key.gif)
+
+![Paste the key in Settings](../docs/images/guide-gemini-paste-key.gif)
+
+
 ---
 
 ## 💎 Pro

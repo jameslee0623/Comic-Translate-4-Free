@@ -122,6 +122,11 @@ O Gemini oferece as melhores traduções de mangá. Para usá-lo como mecanismo 
 4. Cole-a no campo Chave de API do Gemini nas Configurações da extensão e clique em "Testar conexão do Gemini"
 5. Escolha Gemini como mecanismo de tradução em Configurações
 
+![Copy the key in Google AI Studio](../docs/images/guide-gemini-copy-key.gif)
+
+![Paste the key in Settings](../docs/images/guide-gemini-paste-key.gif)
+
+
 ---
 
 ## 💎 Pro
