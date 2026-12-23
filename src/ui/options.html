@@ -214,11 +214,12 @@
 
   <!-- Empty-Gemini-key setup modal: same section as the guide
        (James, 2026-12-23) — shared markup/CSS via gemini-demo.js/.css,
-       animations stacked, each own line. Scrolls if taller than screen. -->
+       animations stacked, each own line. No intro paragraph in the
+       modal (James, 2026-12-23); guide section keeps it. Scrolls if
+       taller than screen. -->
   <div id="geminiSetupModal" role="dialog" aria-modal="true" aria-labelledby="geminiSetupTitle" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.65);z-index:100;align-items:center;justify-content:center;padding:16px;box-sizing:border-box">
     <div style="background:#1b1b1f;border:1px solid #3a3a40;border-radius:10px;max-width:720px;width:100%;max-height:100%;overflow-y:auto;padding:20px 22px;box-sizing:border-box">
       <h2 id="geminiSetupTitle" class="gemini-title" data-i18n="welcome_gemini_title" style="margin:0 0 8px">🔑 Get a Gemini Translating engine key (optional, recommended)</h2>
-      <p data-i18n="welcome_gemini_intro" style="color:#c9c9ce;margin:0">Google Translate is the free default, no key needed. Gemini with your own key is recommended for better translation. LM Studio (local) is also optional in Settings. If an engine fails, Google Translate takes over automatically.</p>
       <div data-gemini-demo></div>
       <div class="row" style="margin:16px 0 0;justify-content:flex-end">
         <button id="geminiSetupDismiss" data-i18n="gemini_setup_dismiss">Don't show again</button>
