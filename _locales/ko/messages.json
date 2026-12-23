@@ -506,13 +506,13 @@
     "message": "Pro — 자동 번역과 사전 번역 무제한"
   },
   "pro_key": {
-    "message": "License key"
+    "message": "라이선스 키"
   },
   "pro_key_ph": {
-    "message": "Paste your Pro license key"
+    "message": "Pro 라이선스 키를 붙여넣으세요"
   },
   "pro_activate": {
-    "message": "Activate Pro"
+    "message": "Pro 활성화"
   },
   "pro_activated": {
     "message": "Pro가 활성화되었습니다 — 지원해 주셔서 감사합니다!"
@@ -524,13 +524,13 @@
     "message": "활성화에 실패했습니다"
   },
   "pro_deactivate": {
-    "message": "Deactivate"
+    "message": "비활성화"
   },
   "pro_deactivated": {
     "message": "Pro가 비활성화되었습니다"
   },
   "pro_get_short": {
-    "message": "Get Pro"
+    "message": "Pro 받기"
   },
   "model_distil": {
     "message": "OCR (테스트 중)"
@@ -642,7 +642,7 @@
     "message": "세로로 긴 말풍선에서 세로 쓰기"
   },
   "vertical_text_hint": {
-    "message": "켜면 세로로 긴 말풍선 안의 한·중·일 번역이 세로 쓰기로 표시됩니다. 한국어는 기본 꺼짐, 다른 언어는 기본 켜짐입니다."
+    "message": "켜면 세로로 긴 말풍선 안의 한·중·일 번역이 세로 쓰기로 표시됩니다. 한국어는 기본 꺼짐, 다른 CJK 언어는 기본 켜짐입니다."
   },
   "welcome_title": {
     "message": "환영합니다!"

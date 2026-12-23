@@ -506,13 +506,13 @@
     "message": "Pro — 自動翻譯和預翻譯無限次使用"
   },
   "pro_key": {
-    "message": "License key"
+    "message": "授權金鑰"
   },
   "pro_key_ph": {
-    "message": "Paste your Pro license key"
+    "message": "貼上您的 Pro 授權金鑰"
   },
   "pro_activate": {
-    "message": "Activate Pro"
+    "message": "啟用 Pro"
   },
   "pro_activated": {
     "message": "Pro 已啟用 — 感謝您的支持！"
@@ -524,13 +524,13 @@
     "message": "啟用失敗"
   },
   "pro_deactivate": {
-    "message": "Deactivate"
+    "message": "停用"
   },
   "pro_deactivated": {
     "message": "Pro 已停用"
   },
   "pro_get_short": {
-    "message": "Get Pro"
+    "message": "取得 Pro"
   },
   "model_distil": {
     "message": "OCR（測試中）"
@@ -642,7 +642,7 @@
     "message": "高對話框中直式文字"
   },
   "vertical_text_hint": {
-    "message": "開啟後，高對話框中的中日韓譯文將直式顯示。韓語預設關閉，其他語言預設開啟。"
+    "message": "開啟後，高對話框中的中日韓譯文將直式顯示。韓語預設關閉，其他 CJK 語言預設開啟。"
   },
   "welcome_title": {
     "message": "歡迎！"

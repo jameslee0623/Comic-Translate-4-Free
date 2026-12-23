@@ -91,7 +91,6 @@ h2.gemini-title { font-size: 20px; color: #fff; text-transform: none; letter-spa
 .set-main { flex: 1; min-width: 0; padding: 16px 16px 16px 10px; }
 .set-h1 { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 4px; }
 .set-h1 b { color: #fff; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.set-h1 .ver { color: #8a8a90; font-size: 9px; white-space: nowrap; }
 .set-saved { color: #7ee787; font-weight: 400; opacity: 0; animation: setSaved 9s ease-in-out infinite; }
 @keyframes setSaved { 0%,80% { opacity: 0; } 86%,94% { opacity: 1; } 99%,100% { opacity: 0; } }
 .set-h2 { font-size: 9.5px; color: #9a9aa0; text-transform: uppercase; letter-spacing: .06em;

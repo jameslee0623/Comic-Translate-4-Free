@@ -107,9 +107,9 @@
     </select>
     <button id="clearCacheBtn" data-i18n="pagecache_clear">Clear cache</button>
   </div>
-  <div class="row"><span id="status"></span></div>
-  <div class="bar"><div id="progress"></div></div>
-  <div id="error"></div>
+  <div class="row"><span id="status" role="status" aria-live="polite"></span></div>
+  <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progressBar"><div id="progress"></div></div>
+  <div id="error" role="alert" aria-live="assertive"></div>
   <div class="actionrow">
     <button id="translateBtn" class="primary" data-i18n="translate_page" disabled>Translate this page</button>
     <button id="cancelBtn" class="danger" data-i18n="cancel" disabled>Cancel</button>

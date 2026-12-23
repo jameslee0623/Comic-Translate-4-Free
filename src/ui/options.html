@@ -33,6 +33,12 @@
   /* Amber = same "needs action" color as model not-downloaded (#f0b429). */
   @keyframes ctPulseAmber { 0%,100% { box-shadow: 0 0 0 rgba(240,180,41,0); } 50% { box-shadow: 0 0 16px rgba(240,180,41,.85); } }
   input.highlight { animation: ctPulseAmber 1.2s ease-in-out infinite; border-color: #f0b429; outline: 2px solid #f0b429; }
+  @media (prefers-reduced-motion: reduce) {
+    html { scroll-behavior: auto; }
+    button.pulse, input.highlight { animation: none; }
+    button.pulse { box-shadow: 0 0 12px rgba(26,115,232,.85); }
+    input.highlight { box-shadow: 0 0 12px rgba(240,180,41,.85); }
+  }
   #saved { color: #7ee787; margin-left: 10px; opacity: 0; transition: opacity .3s; }
   input[type=range] { width: 200px; accent-color: #1a73e8; }
   /* Toggle switches (not bare checkboxes): the input stays the real
@@ -134,7 +140,7 @@
     <div class="langfield"><label for="targetLang" data-i18n="target_lang">Target language</label><select id="targetLang"></select></div>
   </div>
   <div class="row" id="verticalTextRow"><label for="verticalText" data-i18n="vertical_text">Vertical text in tall bubbles</label><label class="switch"><input type="checkbox" id="verticalText"><span class="slider"></span></label></div>
-  <p class="hint" id="verticalTextHint" data-i18n="vertical_text_hint">When on, Chinese, Japanese, Korean translations in tall bubbles are written vertically. Default off for Korean, on for other languages.</p>
+  <p class="hint" id="verticalTextHint" data-i18n="vertical_text_hint">When on, Chinese, Japanese, Korean translations in tall bubbles are written vertically. Default off for Korean, on for other CJK languages.</p>
 
   <h2 data-i18n="translation_backend" id="engineSection">Translating engine</h2>
   <div class="row"><label for="backend" data-i18n="backend">Translating engine</label><select id="backend">
@@ -164,7 +170,7 @@
   <p class="hint" data-i18n="pretranslate_next_hint">While you read this page, the next page is translated in the background, so it is ready when you open it.</p>
 
   <h2 data-i18n="pro_title" id="proSection">Pro</h2>
-  <p style="color:#8a8a90;font-size:12px" data-i18n="pro_desc">Auto-translate and pre-translate lock after 40 images a day without a subscription. Manual translate is always free. Pro unlocks unlimited auto-translate and pre-translate.</p>
+  <p style="color:#8a8a90;font-size:12px" data-i18n="pro_desc">Translations count toward the free 40 images a day when any Pro feature is on. When all Pro features are off, translating is free. Pro unlocks unlimited use.</p>
   <div class="row" style="flex-direction:row"><span id="proStatus" style="color:#e8e8ea;font-size:13px"></span><a id="proGet" href="#" target="_blank" rel="noopener noreferrer" data-i18n="pro_get_short" style="font-size:13px;color:#8ab4f8">Get Pro</a></div>
   <div class="row"><label for="proKey" data-i18n="pro_key">License key</label><input type="text" id="proKey" autocomplete="off" data-i18n-ph="pro_key_ph" placeholder="Paste your Pro license key"></div>
   <div class="row"><label></label><button id="proActivate" data-i18n="pro_activate">Activate Pro</button><button id="proDeactivate" data-i18n="pro_deactivate" style="display:none">Deactivate</button><span id="proResult" class="check-result"></span></div>
@@ -190,7 +196,7 @@
   <!-- Debug section: English only. James is the only user of this section,
        so its text is not translated — do not add locale keys for new debug
        controls (the log copy buttons below stay hardcoded English on
-       purpose). All other UI must be translated into all 17 locales. -->
+       purpose). All other UI must be translated into all 22 locales. -->
   <div id="debugWrap" style="display:none">
   <h2 data-i18n="debug" id="debugSection">Debug</h2>
   <div class="row"><label for="debugMode" data-i18n="debug_mode">Debug mode (stage inspector)</label><label class="switch"><input type="checkbox" id="debugMode"><span class="slider"></span></label></div>

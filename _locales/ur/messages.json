@@ -87,7 +87,7 @@
   },
   "ctx_send_image": {
     "description": "Context menu item on images: send this image to the translation pipeline",
-    "message": "Send to Comic Translate 4 Free"
+    "message": "Comic Translate 4 Free پر بھیجیں"
   },
   "err_bypass_tip": {
     "message": "مشورہ: اس بلاک کو نظرانداز کرنے کے لیے تصویر پر دائیں کلک کریں اور \"$1\" منتخب کریں۔",
@@ -506,13 +506,13 @@
     "message": "Pro — لامحدود آٹو ٹرانسلیٹ اور پری ٹرانسلیٹ"
   },
   "pro_key": {
-    "message": "License key"
+    "message": "لائسنس کلید"
   },
   "pro_key_ph": {
-    "message": "Paste your Pro license key"
+    "message": "اپنی Pro لائسنس کلید چسپاں کریں"
   },
   "pro_activate": {
-    "message": "Activate Pro"
+    "message": "Pro فعال کریں"
   },
   "pro_activated": {
     "message": "Pro فعال ہو گیا — آپ کی حمایت کا شکریہ!"
@@ -524,13 +524,13 @@
     "message": "فعال کرنا ناکام رہا"
   },
   "pro_deactivate": {
-    "message": "Deactivate"
+    "message": "غیر فعال کریں"
   },
   "pro_deactivated": {
     "message": "Pro غیر فعال کر دیا گیا"
   },
   "pro_get_short": {
-    "message": "Get Pro"
+    "message": "Pro حاصل کریں"
   },
   "model_distil": {
     "message": "OCR (جانچ)"
@@ -642,7 +642,7 @@
     "message": "لمبے بلبلوں میں عمودی متن"
   },
   "vertical_text_hint": {
-    "message": "آن ہونے پر لمبے بلبلوں میں چینی، جاپانی، کوریائی ترجمے عمودی لکھے جاتے ہیں۔ کوریائی کے لیے ڈیفالٹ بند، دیگر زبانوں کے لیے آن۔"
+    "message": "آن ہونے پر لمبے بلبلوں میں چینی، جاپانی، کوریائی ترجمے عمودی لکھے جاتے ہیں۔ کوریائی کے لیے ڈیفالٹ بند، دیگر CJK زبانوں کے لیے آن۔"
   },
   "welcome_title": {
     "message": "خوش آمدید!"

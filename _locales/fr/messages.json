@@ -506,13 +506,13 @@
     "message": "Pro — traduction automatique et pré-traduction illimitées"
   },
   "pro_key": {
-    "message": "License key"
+    "message": "Clé de licence"
   },
   "pro_key_ph": {
-    "message": "Paste your Pro license key"
+    "message": "Collez votre clé de licence Pro"
   },
   "pro_activate": {
-    "message": "Activate Pro"
+    "message": "Activer Pro"
   },
   "pro_activated": {
     "message": "Pro activé — merci pour votre soutien !"
@@ -524,13 +524,13 @@
     "message": "l'activation a échoué"
   },
   "pro_deactivate": {
-    "message": "Deactivate"
+    "message": "Désactiver"
   },
   "pro_deactivated": {
     "message": "Pro désactivé"
   },
   "pro_get_short": {
-    "message": "Get Pro"
+    "message": "Obtenir Pro"
   },
   "model_distil": {
     "message": "OCR (test)"
@@ -642,7 +642,7 @@
     "message": "Texte vertical dans les bulles hautes"
   },
   "vertical_text_hint": {
-    "message": "Activé : les traductions chinois, japonais, coréen dans les bulles hautes s'écrivent verticalement. Par défaut désactivé pour le coréen, activé pour les autres langues."
+    "message": "Activé : les traductions chinois, japonais, coréen dans les bulles hautes s'écrivent verticalement. Par défaut désactivé pour le coréen, activé pour les autres langues CJK."
   },
   "welcome_title": {
     "message": "Bienvenue !"

@@ -30,7 +30,9 @@ function setStatus(s) {
 }
 
 function setProgress(p) {
-  $('progress').style.width = Math.round((p || 0) * 100) + '%';
+  const pct = Math.round((p || 0) * 100);
+  $('progress').style.width = pct + '%';
+  $('progressBar').setAttribute('aria-valuenow', String(pct));
 }
 
 // Two buttons: "Translate this page" starts a run, "Cancel" stops one.

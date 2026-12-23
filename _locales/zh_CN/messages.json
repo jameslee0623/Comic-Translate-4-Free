@@ -506,13 +506,13 @@
     "message": "Pro — 自动翻译和预翻译无限次使用"
   },
   "pro_key": {
-    "message": "License key"
+    "message": "许可证密钥"
   },
   "pro_key_ph": {
-    "message": "Paste your Pro license key"
+    "message": "粘贴您的 Pro 许可证密钥"
   },
   "pro_activate": {
-    "message": "Activate Pro"
+    "message": "激活 Pro"
   },
   "pro_activated": {
     "message": "Pro 已啟用 — 感謝您的支持！"
@@ -524,13 +524,13 @@
     "message": "啟用失敗"
   },
   "pro_deactivate": {
-    "message": "Deactivate"
+    "message": "停用"
   },
   "pro_deactivated": {
     "message": "Pro 已停用"
   },
   "pro_get_short": {
-    "message": "Get Pro"
+    "message": "获取 Pro"
   },
   "model_distil": {
     "message": "OCR（測試中）"
@@ -642,7 +642,7 @@
     "message": "高气泡中竖排文字"
   },
   "vertical_text_hint": {
-    "message": "开启后，高气泡中的中日韩译文将竖排显示。韩语默认关闭，其他语言默认开启。"
+    "message": "开启后，高气泡中的中日韩译文将竖排显示。韩语默认关闭，其他 CJK 语言默认开启。"
   },
   "welcome_title": {
     "message": "欢迎！"

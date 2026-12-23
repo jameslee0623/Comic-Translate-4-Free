@@ -6,6 +6,8 @@ import { parseManualHostInput, pageHostOrigins, originsToRevoke, recordGrantOwne
 import { PRO_FREE_DAILY_LIMIT, DODO_CHECKOUT_URL, DODO_PORTAL_URL, getProUsageCount, proIsActive, proCheckDue, canAutoOrPre, activateProLicense, validateProLicense, deactivateProLicense } from '../shared/pro.js';
 import { readBenchLog, clearBenchLog, formatBenchTable } from '../shared/bench.js';
 const $ = id => document.getElementById(id);
+// Reduced-motion: JS smooth scrolls jump instead (CSS covers the rest).
+const scrollBehavior = () => matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
 // Defaults live in shared/settings.js — single source of truth.
 const DEFAULTS = DEFAULT_SETTINGS;
 
@@ -784,6 +786,11 @@ function showGeminiSetupModal(force = false) {
   if (!m || m.style.display === 'flex') return;
   geminiModalReturnFocus = document.activeElement;
   m.style.display = 'flex';
+  // Background inert while the modal is open (audit D6): screen readers
+  // and Tab stay in the dialog; the keydown trap below is the backstop
+  // for engines without inert.
+  const layout = document.querySelector('.layout');
+  if (layout) layout.inert = true;
   // Start at the top (title + step 1), not scrolled to the Close button.
   if (m.firstElementChild) m.firstElementChild.scrollTop = 0;
   const close = $('geminiSetupClose');
@@ -793,6 +800,8 @@ function hideGeminiSetupModal() {
   const m = $('geminiSetupModal');
   if (!m || m.style.display === 'none') return;
   m.style.display = 'none';
+  const layout = document.querySelector('.layout');
+  if (layout) layout.inert = false; // before focus returns into it
   if (geminiModalReturnFocus && geminiModalReturnFocus.focus) geminiModalReturnFocus.focus();
   geminiModalReturnFocus = null;
 }
@@ -828,7 +837,7 @@ function highlightGeminiKeyAndShowSteps() {
   const field = $('geminiKey');
   if (!field) return;
   showEngineFields();
-  field.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  field.scrollIntoView({ behavior: scrollBehavior(), block: 'center' });
   field.classList.add('highlight');
   field.focus();
   const stop = () => field.classList.remove('highlight');
@@ -1381,7 +1390,7 @@ try {
 const jumpTo = $('jumpTo');
 if (jumpTo) jumpTo.addEventListener('change', e => {
   const t = e.target.value && document.getElementById(e.target.value);
-  if (t) t.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  if (t) t.scrollIntoView({ behavior: scrollBehavior(), block: 'start' });
   e.target.value = '';
 });
 // Deep link: #models or #models-download scrolls to the models section.

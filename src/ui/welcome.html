@@ -244,10 +244,10 @@
     .ctxmenu, .ctx-send, .ring-send, .cursor-c, .touch-phone, .lppill, .lp-check,
     .vt-label-v, .vt-label-h, .vt-track, .vt-track i,
     .tallbubble .vtext, .tallbubble .htext,
-    .ctxmenu, .lppill { opacity: 1; } .ctx-send { background: #1a73e8; color: #fff; }
+    .ctxmenu, .lppill { animation: none; opacity: 1; } .ctx-send { background: #1a73e8; color: #fff; }
     .ring-send { opacity: 1; } .lp-check { opacity: 1; }
     .touch { display: none; }
-    .vt-label-v { opacity: 1; color: #fff; } .tallbubble .htext { opacity: 0; }
+    .vt-label-v { opacity: 1; color: #fff; } .vt-label-h { opacity: .45; } .tallbubble .htext { opacity: 0; }
     .pop-a { opacity: 1; } .mp-check { opacity: 1; }
     .ring-allow, .ring-switch { opacity: 1; }
     .cursor { display: none; }
@@ -299,7 +299,7 @@
         </div>
         <div id="siteStatus"></div>
         <figure class="demo">
-          <div class="stage" aria-hidden="true">
+          <div class="stage" dir="ltr" aria-hidden="true">
             <div class="browserbar"><span class="dot"></span><span class="dot"></span><span class="addr">example.com</span><img class="exticon" src="../../icons/icon128.png" alt=""><span class="ring ring-icon"></span></div>
             <div class="mockpopup pop-a">
               <div class="mp-head"><span class="mp-name" data-i18n="appName">Comic Translate 4 Free</span><span class="mp-switch"><i></i></span><span class="mp-settings" data-i18n="options_settings">⚙️ Settings</span></div>
@@ -329,7 +329,7 @@
           <label class="switch" data-i18n-title="extension_toggle_title" title="Turn extension on/off"><input type="checkbox" id="masterSwitch" disabled data-i18n-aria="extension_toggle_title" aria-label="Turn extension on/off"><span class="slider"></span></label>
         </div>
         <figure class="demo">
-          <div class="stage" aria-hidden="true">
+          <div class="stage" dir="ltr" aria-hidden="true">
             <div class="browserbar"><span class="dot"></span><span class="dot"></span><span class="addr">example.com</span><img class="exticon" src="../../icons/icon128.png" alt=""></div>
             <div class="mockpopup">
               <div class="mp-head"><span class="mp-name" data-i18n="appName">Comic Translate 4 Free</span><span class="mp-switch mp-switch-b"><i></i><span class="ring ring-switch"></span></span><span class="mp-settings" data-i18n="options_settings">⚙️ Settings</span></div>
@@ -361,10 +361,10 @@
           <label for="verticalText" data-i18n="vertical_text">Vertical text in tall bubbles</label>
           <label class="switch"><input type="checkbox" id="verticalText" disabled><span class="slider"></span></label>
         </div>
-        <p class="note" id="verticalTextHint" data-i18n="vertical_text_hint">When on, Chinese, Japanese, Korean translations in tall bubbles are written vertically. Default off for Korean, on for other languages.</p>
+        <p class="note" id="verticalTextHint" data-i18n="vertical_text_hint">When on, Chinese, Japanese, Korean translations in tall bubbles are written vertically. Default off for Korean, on for other CJK languages.</p>
 
         <figure class="demo" id="verticalDemo" hidden>
-          <div class="stage stage-vertical" aria-hidden="true">
+          <div class="stage stage-vertical" dir="ltr" aria-hidden="true">
             <div class="vt-switchrow"><span class="vt-label vt-label-h" data-i18n="welcome_horizontal_word">Horizontal</span><span class="vt-track"><i></i></span><span class="vt-label vt-label-v" data-i18n="welcome_vertical_word">Vertical</span></div>
             <div class="tallbubble"><div class="vtext" id="verticalSampleV"></div><div class="htext" id="verticalSampleH"></div></div>
           </div>
@@ -381,7 +381,7 @@
         <p data-i18n="welcome_manual_body">On an allowed site: open the popup and tap “Translate this page”, right-click a picture and choose “Send to Comic Translate 4 Free”, or long-press a picture on your phone and tap “Translate this image”.</p>
         <div class="manual-demos">
           <figure class="demo">
-            <div class="stage stage-manual" aria-hidden="true">
+            <div class="stage stage-manual" dir="ltr" aria-hidden="true">
               <div class="mockpage"><div class="mockbubble"></div></div>
               <div class="ctxmenu">
                 <div class="ctxline"><i style="width:62%"></i></div>
@@ -394,7 +394,7 @@
             <figcaption><b data-i18n="welcome_demo_ctx_title">Right-click a picture</b><span class="caption-step" data-i18n="welcome_demo_ctx_step1">1. Right-click the picture.</span><span class="caption-step" data-i18n="welcome_demo_ctx_step2">2. Choose “Send to Comic Translate 4 Free”.</span></figcaption>
           </figure>
           <figure class="demo">
-            <div class="stage stage-manual" aria-hidden="true">
+            <div class="stage stage-manual" dir="ltr" aria-hidden="true">
               <div class="phone"><div class="mockpage"><div class="mockbubble"></div></div></div>
               <div class="lppill"><img src="../../icons/icon128.png" alt=""><span data-i18n="translate_this_image">Translate this image</span><span class="lp-check">✓</span></div>
               <div class="touch touch-phone"></div>

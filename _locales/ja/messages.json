@@ -506,13 +506,13 @@
     "message": "Pro — 自動翻訳と事前翻訳が無制限"
   },
   "pro_key": {
-    "message": "License key"
+    "message": "ライセンスキー"
   },
   "pro_key_ph": {
-    "message": "Paste your Pro license key"
+    "message": "Pro ライセンスキーを貼り付け"
   },
   "pro_activate": {
-    "message": "Activate Pro"
+    "message": "Pro を有効化"
   },
   "pro_activated": {
     "message": "Pro が有効になりました — ご支援ありがとうございます！"
@@ -524,13 +524,13 @@
     "message": "有効化に失敗しました"
   },
   "pro_deactivate": {
-    "message": "Deactivate"
+    "message": "無効化"
   },
   "pro_deactivated": {
     "message": "Pro が無効になりました"
   },
   "pro_get_short": {
-    "message": "Get Pro"
+    "message": "Pro を入手"
   },
   "model_distil": {
     "message": "OCR (テスト中)"
@@ -642,7 +642,7 @@
     "message": "縦長吹き出しで縦書き"
   },
   "vertical_text_hint": {
-    "message": "オンにすると、縦長の吹き出し内の中国語・日本語・韓国語翻訳を縦書きで表示します。韓国語はデフォルトでオフ、その他の言語はオンです。"
+    "message": "オンにすると、縦長の吹き出し内の中国語・日本語・韓国語翻訳を縦書きで表示します。韓国語はデフォルトでオフ、その他の CJK 言語はオンです。"
   },
   "welcome_title": {
     "message": "ようこそ！"

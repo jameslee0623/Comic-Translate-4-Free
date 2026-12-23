@@ -506,13 +506,13 @@
     "message": "Pro — dịch tự động và dịch trước không giới hạn"
   },
   "pro_key": {
-    "message": "License key"
+    "message": "Khóa cấp phép"
   },
   "pro_key_ph": {
-    "message": "Paste your Pro license key"
+    "message": "Dán khóa cấp phép Pro của bạn"
   },
   "pro_activate": {
-    "message": "Activate Pro"
+    "message": "Kích hoạt Pro"
   },
   "pro_activated": {
     "message": "Pro đã được kích hoạt — cảm ơn sự ủng hộ của bạn!"
@@ -524,13 +524,13 @@
     "message": "kích hoạt thất bại"
   },
   "pro_deactivate": {
-    "message": "Deactivate"
+    "message": "Hủy kích hoạt"
   },
   "pro_deactivated": {
     "message": "Pro đã bị vô hiệu hóa"
   },
   "pro_get_short": {
-    "message": "Get Pro"
+    "message": "Nhận Pro"
   },
   "model_distil": {
     "message": "OCR (thử nghiệm)"
@@ -642,7 +642,7 @@
     "message": "Chữ dọc trong bong bóng cao"
   },
   "vertical_text_hint": {
-    "message": "Bật: bản dịch tiếng Trung, tiếng Nhật, tiếng Hàn trong bong bóng cao được viết dọc. Mặc định tắt cho tiếng Hàn, bật cho các ngôn ngữ khác."
+    "message": "Bật: bản dịch tiếng Trung, tiếng Nhật, tiếng Hàn trong bong bóng cao được viết dọc. Mặc định tắt cho tiếng Hàn, bật cho các ngôn ngữ CJK khác."
   },
   "welcome_title": {
     "message": "Chào mừng!"

@@ -642,7 +642,7 @@
     "message": "Tekst pionowy w wysokich dymkach"
   },
   "vertical_text_hint": {
-    "message": "Włączone: tłumaczenia chińskie, japońskie, koreańskie w wysokich dymkach są pisane pionowo. Domyślnie wyłączone dla koreańskiego, włączone dla innych języków."
+    "message": "Włączone: tłumaczenia chińskie, japońskie, koreańskie w wysokich dymkach są pisane pionowo. Domyślnie wyłączone dla koreańskiego, włączone dla innych języków CJK."
   },
   "welcome_title": {
     "message": "Witaj!"
