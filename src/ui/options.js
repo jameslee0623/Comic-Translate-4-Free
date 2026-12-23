@@ -850,7 +850,14 @@ function highlightGeminiKeyAndShowSteps() {
 // hashchange (already-open Settings tab reused by the popup).
 function focusGeminiKeyFromHash() {
   if (location.hash !== '#gemini-key') return;
+  // Consume the deep link at once: a stale #gemini-key left in the
+  // URL re-applied on every reload/hashchange and re-saved Gemini
+  // over a later engine choice.
+  try { history.replaceState(null, '', location.pathname + location.search); } catch {}
   if (!$('geminiKey')) return;
+  // Only the empty-key case the popup deep-links for. With a key
+  // already set, never force the backend back to Gemini.
+  if (geminiKeySet()) return;
   // Popup already saved Gemini as backend; reflect it here too so
   // the key row is visible even if storage sync has not landed yet.
   if ($('backend')) $('backend').value = 'gemini';
