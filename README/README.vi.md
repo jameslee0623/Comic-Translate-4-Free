@@ -85,7 +85,6 @@ Sau khi cài đặt, các mô hình sẽ tự động tải xuống ở chế đ
 
 1. Cho phép trang web trước — nhấp vào biểu tượng tiện ích mở rộng và nhấn Cho phép trang này (hoặc bật Cho phép mọi trang web). Dịch chỉ chạy ở nơi bạn đã cấp quyền.
 
-   ![Cấp quyền cho trang web từ cửa sổ bật lên](../docs/images/popup.png)
 
    ![Allow one site from the popup](../docs/images/guide-allow-site.gif)
 
@@ -95,7 +94,6 @@ Sau khi cài đặt, các mô hình sẽ tự động tải xuống ở chế đ
 Mẹo:
 - Nhấp chuột phải vào bất kỳ hình ảnh nào → Gửi đến Comic Translate 4 Free để chỉ dịch hình ảnh đó.
 
-  ![Nhấp chuột phải để gửi một ảnh](../docs/images/right-click.png)
 
   ![Right-click a picture, choose Send to Comic Translate 4 Free](../docs/images/guide-right-click.gif)
 

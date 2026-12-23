@@ -85,7 +85,6 @@ Firefox:
 
 1. 먼저 사이트를 허용하세요 — 확장 프로그램 아이콘을 클릭하고 이 사이트 허용을 누르세요(또는 모든 사이트 허용을 활성화하세요). 번역은 권한을 부여한 곳에서만 실행됩니다.
 
-   ![팝업에서 사이트 허용](../docs/images/popup.png)
 
    ![Allow one site from the popup](../docs/images/guide-allow-site.gif)
 
@@ -95,7 +94,6 @@ Firefox:
 팁:
 - 모든 이미지를 마우스 오른쪽 버튼으로 클릭 → Comic Translate 4 Free로 보내기를 선택해 해당 이미지만 번역하세요.
 
-  ![이미지 우클릭으로 전송](../docs/images/right-click.png)
 
   ![Right-click a picture, choose Send to Comic Translate 4 Free](../docs/images/guide-right-click.gif)
 

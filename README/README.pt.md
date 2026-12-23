@@ -85,7 +85,6 @@ Após instalar, os modelos são baixados automaticamente em segundo plano (~350 
 
 1. Permita o site primeiro — clique no ícone da extensão e pressione Permitir este site (ou ative Permitir todos os sites). A tradução só roda onde você concedeu permissão.
 
-   ![Permitindo o site pelo popup](../docs/images/popup.png)
 
    ![Allow one site from the popup](../docs/images/guide-allow-site.gif)
 
@@ -95,7 +94,6 @@ Após instalar, os modelos são baixados automaticamente em segundo plano (~350 
 Dicas:
 - Clique com o botão direito em qualquer imagem → Enviar para Comic Translate 4 Free para traduzir só aquela imagem.
 
-  ![Clique com o botão direito para enviar uma imagem](../docs/images/right-click.png)
 
   ![Right-click a picture, choose Send to Comic Translate 4 Free](../docs/images/guide-right-click.gif)
 

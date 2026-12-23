@@ -85,7 +85,6 @@ Firefox:
 
 1. まずサイトを許可する — 拡張機能のアイコンをクリックし、このサイトを許可を押します（またはすべてのサイトを許可を有効にします）。翻訳は、許可を与えた場所でのみ動作します。
 
-   ![ポップアップからサイトを許可](../docs/images/popup.png)
 
    ![Allow one site from the popup](../docs/images/guide-allow-site.gif)
 
@@ -95,7 +94,6 @@ Firefox:
 ヒント：
 - 任意の画像を右クリック → Comic Translate 4 Free に送信で、その画像だけを翻訳します。
 
-  ![画像を右クリックして送信](../docs/images/right-click.png)
 
   ![Right-click a picture, choose Send to Comic Translate 4 Free](../docs/images/guide-right-click.gif)
 

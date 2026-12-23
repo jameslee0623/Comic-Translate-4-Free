@@ -85,7 +85,6 @@ Après l'installation, les modèles se téléchargent automatiquement en arrièr
 
 1. Autorisez d'abord le site — cliquez sur l'icône de l'extension et appuyez sur Autoriser ce site (ou activez Autoriser tous les sites). La traduction ne s'exécute que là où vous avez accordé l'autorisation.
 
-   ![Autoriser le site depuis la fenêtre popup](../docs/images/popup.png)
 
    ![Allow one site from the popup](../docs/images/guide-allow-site.gif)
 
@@ -95,7 +94,6 @@ Après l'installation, les modèles se téléchargent automatiquement en arrièr
 Conseils :
 - Clic droit sur n'importe quelle image → Envoyer vers Comic Translate 4 Free pour traduire juste cette image.
 
-  ![Clic droit pour envoyer une image](../docs/images/right-click.png)
 
   ![Right-click a picture, choose Send to Comic Translate 4 Free](../docs/images/guide-right-click.gif)
 

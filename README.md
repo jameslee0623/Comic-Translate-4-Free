@@ -85,7 +85,6 @@ After installing, the models download automatically in the background (~350 MB: 
 
 1. Allow the site first — click the extension icon and press Allow this site (or enable ALLOW ALL SITES). Translation only runs where you've granted permission.
 
-   ![Allow the site from the popup](docs/images/popup.png)
 
    ![Allow one site from the popup](docs/images/guide-allow-site.gif)
 
@@ -95,7 +94,6 @@ After installing, the models download automatically in the background (~350 MB: 
 Tips:
 - Right-click any image → Send to Comic Translate 4 Free to translate just that picture.
 
-  ![Right-click to send an image](docs/images/right-click.png)
 
   ![Right-click a picture, choose Send to Comic Translate 4 Free](docs/images/guide-right-click.gif)
 

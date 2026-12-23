@@ -85,7 +85,6 @@ Setelah menginstal, model diunduh secara otomatis di latar belakang (~350 MB: de
 
 1. Izinkan situsnya terlebih dahulu — klik ikon ekstensi dan tekan Izinkan situs ini (atau aktifkan Izinkan semua situs). Terjemahan hanya berjalan di tempat Anda memberikan izin.
 
-   ![Allow the site from the popup](../docs/images/popup.png)
 
    ![Allow one site from the popup](../docs/images/guide-allow-site.gif)
 
@@ -95,7 +94,6 @@ Setelah menginstal, model diunduh secara otomatis di latar belakang (~350 MB: de
 Kiat:
 - Klik kanan pada gambar apa pun → Kirim ke Comic Translate 4 Free untuk menerjemahkan hanya gambar itu.
 
-  ![Right-click to send an image](../docs/images/right-click.png)
 
   ![Right-click a picture, choose Send to Comic Translate 4 Free](../docs/images/guide-right-click.gif)
 

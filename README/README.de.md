@@ -85,7 +85,6 @@ Nach der Installation laden die Modelle automatisch im Hintergrund herunter (~35
 
 1. Erlaube zuerst die Website — klicke auf das Erweiterungssymbol und drücke Diese Website zulassen (oder aktiviere Alle Websites zulassen). Die Übersetzung läuft nur dort, wo du die Erlaubnis erteilt hast.
 
-   ![Die Website über das Popup freigeben](../docs/images/popup.png)
 
    ![Allow one site from the popup](../docs/images/guide-allow-site.gif)
 
@@ -95,7 +94,6 @@ Nach der Installation laden die Modelle automatisch im Hintergrund herunter (~35
 Tipps:
 - Rechtsklick auf ein beliebiges Bild → An Comic Translate 4 Free senden, um nur dieses Bild zu übersetzen.
 
-  ![Rechtsklick, um ein Bild zu senden](../docs/images/right-click.png)
 
   ![Right-click a picture, choose Send to Comic Translate 4 Free](../docs/images/guide-right-click.gif)
 

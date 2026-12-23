@@ -85,7 +85,6 @@ După instalare, modelele se descarcă automat în fundal (~350 MB: detector, OC
 
 1. Permite mai întâi site-ul — apasă pe pictograma extensiei și apasă Permite acest site (sau activează Permite toate site-urile). Traducerea rulează doar unde ai acordat permisiunea.
 
-   ![Allow the site from the popup](../docs/images/popup.png)
 
    ![Allow one site from the popup](../docs/images/guide-allow-site.gif)
 
@@ -95,7 +94,6 @@ După instalare, modelele se descarcă automat în fundal (~350 MB: detector, OC
 Sfaturi:
 - Clic dreapta pe orice imagine → Trimite la Comic Translate 4 Free pentru a traduce doar acea imagine.
 
-  ![Right-click to send an image](../docs/images/right-click.png)
 
   ![Right-click a picture, choose Send to Comic Translate 4 Free](../docs/images/guide-right-click.gif)
 

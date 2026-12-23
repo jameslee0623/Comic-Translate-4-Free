@@ -85,7 +85,6 @@ Después de instalar, los modelos se descargan automáticamente en segundo plano
 
 1. Permite primero el sitio — haz clic en el icono de la extensión y pulsa Permitir este sitio (o activa Permitir todos los sitios). La traducción solo se ejecuta donde hayas concedido permiso.
 
-   ![Permitir el sitio desde la ventana emergente](../docs/images/popup.png)
 
    ![Allow one site from the popup](../docs/images/guide-allow-site.gif)
 
@@ -95,7 +94,6 @@ Después de instalar, los modelos se descargan automáticamente en segundo plano
 Consejos:
 - Clic derecho en cualquier imagen → Enviar a Comic Translate 4 Free para traducir solo esa imagen.
 
-  ![Clic derecho para enviar una imagen](../docs/images/right-click.png)
 
   ![Right-click a picture, choose Send to Comic Translate 4 Free](../docs/images/guide-right-click.gif)
 

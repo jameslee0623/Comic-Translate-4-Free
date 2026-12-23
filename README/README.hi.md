@@ -85,7 +85,6 @@ Firefox:
 
 1. पहले साइट को अनुमति दें — एक्सटेंशन आइकन पर क्लिक करें और इस साइट को अनुमति दें दबाएँ (या सभी साइटों को अनुमति दें चालू करें)। अनुवाद केवल वहीं चलता है जहाँ आपने अनुमति दी है।
 
-   ![पॉपअप से साइट की अनुमति दें](../docs/images/popup.png)
 
    ![Allow one site from the popup](../docs/images/guide-allow-site.gif)
 
@@ -95,7 +94,6 @@ Firefox:
 सुझाव:
 - किसी भी छवि पर राइट-क्लिक करें → सिर्फ़ उस तस्वीर का अनुवाद करने के लिए Send to Comic Translate 4 Free।
 
-  ![तस्वीर भेजने के लिए राइट-क्लिक करें](../docs/images/right-click.png)
 
   ![Right-click a picture, choose Send to Comic Translate 4 Free](../docs/images/guide-right-click.gif)
 

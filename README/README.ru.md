@@ -85,7 +85,6 @@ Firefox:
 
 1. Сначала разрешите сайт — нажмите на значок расширения и нажмите Разрешить этот сайт (или включите Разрешить все сайты). Перевод работает только там, где вы дали разрешение.
 
-   ![Allow the site from the popup](../docs/images/popup.png)
 
    ![Allow one site from the popup](../docs/images/guide-allow-site.gif)
 
@@ -95,7 +94,6 @@ Firefox:
 Советы:
 - Щёлкните правой кнопкой мыши по любому изображению → Отправить в Comic Translate 4 Free, чтобы перевести только эту картинку.
 
-  ![Right-click to send an image](../docs/images/right-click.png)
 
   ![Right-click a picture, choose Send to Comic Translate 4 Free](../docs/images/guide-right-click.gif)
 

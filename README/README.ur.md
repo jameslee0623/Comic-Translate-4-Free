@@ -85,7 +85,6 @@ Firefox:
 
 1. پہلے سائٹ کو اجازت دیں — ایکسٹینشن آئیکن پر کلک کریں اور اس سائٹ کو اجازت دیں دبائیں (یا تمام سائٹس کو اجازت دیں فعال کریں)۔ ترجمہ صرف وہیں چلتا ہے جہاں آپ نے اجازت دی ہے۔
 
-   ![پاپ اپ سے سائٹ کو اجازت دیں](../docs/images/popup.png)
 
    ![Allow one site from the popup](../docs/images/guide-allow-site.gif)
 
@@ -95,7 +94,6 @@ Firefox:
 ٹپس:
 - کسی بھی تصویر پر رائٹ کلک کریں → صرف اس تصویر کا ترجمہ کرنے کے لیے Send to Comic Translate 4 Free۔
 
-  ![تصویر بھیجنے کے لیے رائٹ کلک کریں](../docs/images/right-click.png)
 
   ![Right-click a picture, choose Send to Comic Translate 4 Free](../docs/images/guide-right-click.gif)
 

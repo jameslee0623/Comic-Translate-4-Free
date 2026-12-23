@@ -85,7 +85,6 @@ Firefox:
 
 1. 先允许该网站 — 点击扩展图标，按允许此网站（或启用允许所有网站）。翻译只在你授予权限的地方运行。
 
-   ![在弹窗中授权站点](../docs/images/popup.png)
 
    ![Allow one site from the popup](../docs/images/guide-allow-site.gif)
 
@@ -95,7 +94,6 @@ Firefox:
 小贴士：
 - 右键点击任意图片 → 发送到 Comic Translate 4 Free，只翻译那张图片。
 
-  ![右键发送图片](../docs/images/right-click.png)
 
   ![Right-click a picture, choose Send to Comic Translate 4 Free](../docs/images/guide-right-click.gif)
 

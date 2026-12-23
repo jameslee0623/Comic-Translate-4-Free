@@ -85,7 +85,6 @@ Firefox:
 
 1. প্রথমে সাইটকে অনুমতি দিন — এক্সটেনশন আইকনে ক্লিক করুন এবং এই সাইটকে অনুমতি দিন চাপুন (অথবা সব সাইটকে অনুমতি দিন চালু করুন)। অনুবাদ শুধু সেখানেই চলে যেখানে আপনি অনুমতি দিয়েছেন।
 
-   ![পপআপ থেকে সাইটের অনুমতি দিন](../docs/images/popup.png)
 
    ![Allow one site from the popup](../docs/images/guide-allow-site.gif)
 
@@ -95,7 +94,6 @@ Firefox:
 টিপস:
 - যেকোনো ছবিতে রাইট-ক্লিক করুন → শুধু সেই ছবিটি অনুবাদ করতে Send to Comic Translate 4 Free।
 
-  ![ছবি পাঠাতে রাইট-ক্লিক করুন](../docs/images/right-click.png)
 
   ![Right-click a picture, choose Send to Comic Translate 4 Free](../docs/images/guide-right-click.gif)
 

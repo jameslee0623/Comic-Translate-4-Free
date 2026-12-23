@@ -85,7 +85,6 @@ Firefox:
 
 1. اسمح للموقع أولًا — انقر على أيقونة الإضافة واضغط السماح لهذا الموقع (أو فعّل السماح لكل المواقع). الترجمة تعمل فقط حيث منحت الإذن.
 
-   ![السماح للموقع من النافذة المنبثقة](../docs/images/popup.png)
 
    ![Allow one site from the popup](../docs/images/guide-allow-site.gif)
 
@@ -95,7 +94,6 @@ Firefox:
 نصائح:
 - انقر بزر الماوس الأيمن على أي صورة ← إرسال إلى Comic Translate 4 Free لترجمة تلك الصورة فقط.
 
-  ![النقر بزر الفأرة الأيمن لإرسال صورة](../docs/images/right-click.png)
 
   ![Right-click a picture, choose Send to Comic Translate 4 Free](../docs/images/guide-right-click.gif)
 

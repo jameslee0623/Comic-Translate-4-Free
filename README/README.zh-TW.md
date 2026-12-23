@@ -85,7 +85,6 @@ Firefox:
 
 1. 先允許該網站 — 點擊擴充功能圖示，按允許此網站（或啟用允許所有網站）。翻譯只在你授予權限的地方執行。
 
-   ![在彈出視窗中授權網站](../docs/images/popup.png)
 
    ![Allow one site from the popup](../docs/images/guide-allow-site.gif)
 
@@ -95,7 +94,6 @@ Firefox:
 小提示：
 - 在任意圖片上按右鍵 → 傳送到 Comic Translate 4 Free，只翻譯那張圖片。
 
-  ![按右鍵傳送圖片](../docs/images/right-click.png)
 
   ![Right-click a picture, choose Send to Comic Translate 4 Free](../docs/images/guide-right-click.gif)
 
