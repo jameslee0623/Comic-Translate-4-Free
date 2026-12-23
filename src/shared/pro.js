@@ -553,7 +553,7 @@ async function activateProLicenseInner(key) {
     // 500/502/503 on ACTIVATE: ambiguous, never auto-retried
     // (2026-12-14 audit M3). Dodo may have created the instance and
     // then failed to answer — the old blind retry created a SECOND
-    // instance and burned another of the 2 seats. Same handling as a
+    // instance and burned another seat. Same handling as a
     // lost response above. (Deactivate keeps its 5xx retry: freeing
     // a seat twice burns nothing. 429 keeps its retry: a rate-limited
     // request was not processed.)
@@ -655,7 +655,7 @@ async function activateProLicenseInner(key) {
         // saved locally, so Pro stays off here. Release the seat we
         // just created (2026-12-14 audit M3): the instance id is
         // known, and leaving it held meant "try again" burned a
-        // second seat — two such events exhaust the 2-device limit
+        // second seat — repeated such events exhaust the 5-browser limit
         // with no usable local license.
         dodoLog('activate could not save license: ' + String((e && e.message) || e).slice(0, 80));
         const released = await dodoReleaseSeat(licenseKey, String(instanceId));
@@ -692,7 +692,7 @@ async function activateProLicenseInner(key) {
     }
     if (res.status === 422) {
       if (err.code === 'LICENSE_KEY_LIMIT_REACHED' || !err.code) {
-        return { ok: false, error: 'This key is already active on 2 devices — deactivate it on another device first, then try again' };
+        return { ok: false, error: 'This key is already active on 5 browsers — deactivate it in another browser first, then try again' };
       }
       return { ok: false, error: 'activation failed (HTTP 422)' + (err.code ? ': ' + err.code : '') };
     }
@@ -847,12 +847,12 @@ export async function deactivateProLicense(settings) {
       } catch (e) {
         const timedOut = e && e.name === 'AbortError';
         dodoLog('deactivate ' + (timedOut ? 'timed out' : 'network error') + ': ' + String((e && e.message) || e).slice(0, 80));
-        warned = 'Deactivated here, but Dodo could not be reached — the activation may still count toward your 2-device limit';
+        warned = 'Deactivated here, but Dodo could not be reached — the activation may still count toward your 5-browser limit';
         break;
       }
       if (!dodoUrlOk(res)) {
         dodoLog('deactivate redirected to ' + String(res.url).slice(0, 120));
-        warned = 'Deactivated on this device — Dodo could not confirm the seat was freed (HTTP ' + res.status + '); if you hit the 2-device limit later, free it in the Dodo dashboard';
+        warned = 'Deactivated on this device — Dodo could not confirm the seat was freed (HTTP ' + res.status + '); if you hit the 5-browser limit later, free it in the Dodo dashboard';
         break;
       }
       if (res.status === 429) {
@@ -863,7 +863,7 @@ export async function deactivateProLicense(settings) {
           continue;
         }
         dodoLog('deactivate still 429 after retry');
-        warned = 'Deactivated on this device — Dodo could not confirm the seat was freed (HTTP 429); if you hit the 2-device limit later, free it in the Dodo dashboard';
+        warned = 'Deactivated on this device — Dodo could not confirm the seat was freed (HTTP 429); if you hit the 5-browser limit later, free it in the Dodo dashboard';
         break;
       }
       if (res.status === 500 || res.status === 502 || res.status === 503) {
@@ -874,7 +874,7 @@ export async function deactivateProLicense(settings) {
         }
         const err = await dodoReadError(res);
         dodoLog('deactivate HTTP ' + res.status + ' code ' + (err.code || '(none)') + ' after retry');
-        warned = 'Deactivated on this device — Dodo could not confirm the seat was freed (HTTP ' + res.status + '); if you hit the 2-device limit later, free it in the Dodo dashboard';
+        warned = 'Deactivated on this device — Dodo could not confirm the seat was freed (HTTP ' + res.status + '); if you hit the 5-browser limit later, free it in the Dodo dashboard';
         break;
       }
       if (res.status >= 200 && res.status < 300) break; // confirmed
@@ -883,7 +883,7 @@ export async function deactivateProLicense(settings) {
       // freed, but the local intent stands — clear locally with a warning.
       const err = await dodoReadError(res);
       dodoLog('deactivate HTTP ' + res.status + ' code ' + (err.code || '(none)'));
-      warned = 'Deactivated on this device — Dodo could not confirm the seat was freed (HTTP ' + res.status + '); if you hit the 2-device limit later, free it in the Dodo dashboard';
+      warned = 'Deactivated on this device — Dodo could not confirm the seat was freed (HTTP ' + res.status + '); if you hit the 5-browser limit later, free it in the Dodo dashboard';
       break;
     }
   }
