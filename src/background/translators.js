@@ -494,9 +494,20 @@ function applySourceLanguageGuard(out, texts, settings, backend) {
   // the output as-is instead of throwing. The bad text will be rendered
   // on the page.
   if (!dropUntranslated(settings)) {
+    // All-empty is not "untranslated text" to keep: there is no text.
+    // Returning it rendered the inpainted (erased) picture and counted
+    // quota for producing nothing. Throw so failover runs; if every
+    // backend is all-empty the page fails instead of erasing.
+    const srcIdx = texts.map((t, i) => i).filter(i => String(texts[i] || '').trim());
+    if (srcIdx.length && srcIdx.every(i => !String(out[i] || '').trim())) {
+      throw new Error(`${backend}: returned empty translations for every bubble, failing over`);
+    }
     const srcText = String(texts[hit.bad] || '').replace(/\s+/g, ' ').slice(0, 200);
     tlog(`  Guard off — kept untranslated text (${hit.why}) (source: ${srcText}).`);
-    return out;
+    // A partly-empty reply kept under guard-off: empty bubbles get
+    // their source back, so inpaint does not erase text with nothing
+    // rendered over it.
+    return out.map((t, i) => (String(t || '').trim() ? t : (texts[i] || t)));
   }
   const err = new Error(`${backend}: returned source-language text (${hit.why}), failing over`);
   // Guard-failure marker: lets the Gemini path tell a bad-content reply

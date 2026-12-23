@@ -7533,6 +7533,14 @@ async function runPipeline(tabId, opts = {}) {
       // completes counts once, its retry full-hits and counts zero,
       // and same-URL-per-day dedupe covers a counted-then-partial
       // retry. Heartbeat: IDB round trip with no bound of its own.
+      // All-empty translations (guard-off backends, cached partials):
+      // rendering would show the inpainted/erased picture with no text
+      // over it, and noteWorkDone would count quota for nothing.
+      // Same no-text outcome as all-empty OCR above.
+      if (!blocks.some(b => b && typeof b.translation === 'string' && b.translation.trim())) {
+        diagPush('  No translation in this picture (all translations empty) — not rendered, not counted.');
+        return { ok: true, noText: true, emptyTranslation: true };
+      }
       imgSetProgress('render', 0.96);
       const finalDataUrl = inpaintOut.finalDataUrl || await rgbaToDataURL(inpainted, w, h, Math.max(w, h));
       if (!stageSaved.inpaint || !stageSaved.translate) {
