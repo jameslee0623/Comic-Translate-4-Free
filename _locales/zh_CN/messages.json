@@ -642,7 +642,7 @@
     "message": "高气泡中竖排文字"
   },
   "vertical_text_hint": {
-    "message": "开启后，高气泡中的中日韩译文将竖排显示。韩语默认关闭，其他语言默认开启。"
+    "message": "开启后，高气泡中的中日韩译文将竖排显示。韩语默认关闭，其他 CJK 语言默认开启。"
   },
   "welcome_title": {
     "message": "欢迎！"

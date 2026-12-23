@@ -642,7 +642,7 @@
     "message": "Texto vertical em balões altos"
   },
   "vertical_text_hint": {
-    "message": "Ativado: traduções chinês, japonês, coreano em balões altos são escritas na vertical. Padrão desligado para coreano, ligado para outros idiomas."
+    "message": "Ativado: traduções chinês, japonês, coreano em balões altos são escritas na vertical. Padrão desligado para coreano, ligado para outros idiomas CJK."
   },
   "welcome_title": {
     "message": "Bem-vindo!"

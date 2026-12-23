@@ -642,7 +642,7 @@
     "message": "Texte vertical dans les bulles hautes"
   },
   "vertical_text_hint": {
-    "message": "Activé : les traductions chinois, japonais, coréen dans les bulles hautes s'écrivent verticalement. Par défaut désactivé pour le coréen, activé pour les autres langues."
+    "message": "Activé : les traductions chinois, japonais, coréen dans les bulles hautes s'écrivent verticalement. Par défaut désactivé pour le coréen, activé pour les autres langues CJK."
   },
   "welcome_title": {
     "message": "Bienvenue !"

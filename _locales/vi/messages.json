@@ -642,7 +642,7 @@
     "message": "Chữ dọc trong bong bóng cao"
   },
   "vertical_text_hint": {
-    "message": "Bật: bản dịch tiếng Trung, tiếng Nhật, tiếng Hàn trong bong bóng cao được viết dọc. Mặc định tắt cho tiếng Hàn, bật cho các ngôn ngữ khác."
+    "message": "Bật: bản dịch tiếng Trung, tiếng Nhật, tiếng Hàn trong bong bóng cao được viết dọc. Mặc định tắt cho tiếng Hàn, bật cho các ngôn ngữ CJK khác."
   },
   "welcome_title": {
     "message": "Chào mừng!"

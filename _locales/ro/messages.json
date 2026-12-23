@@ -642,7 +642,7 @@
     "message": "Text vertical în bule înalte"
   },
   "vertical_text_hint": {
-    "message": "Activat: traducerile chineză, japoneză, coreeană din bulele înalte sunt scrise vertical. Implicit dezactivat pentru coreeană, activat pentru alte limbi."
+    "message": "Activat: traducerile chineză, japoneză, coreeană din bulele înalte sunt scrise vertical. Implicit dezactivat pentru coreeană, activat pentru alte limbi CJK."
   },
   "welcome_title": {
     "message": "Bine ai venit!"
