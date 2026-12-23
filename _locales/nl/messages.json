@@ -752,6 +752,38 @@
   "welcome_lang_guide_body": {
     "message": "Leest Japans, Engels en vereenvoudigd/traditioneel Chinees. Kies hier bron- en doeltaal — dezelfde instelling als in de popup en Instellingen."
   },
+  "welcome_demo_ctx_title": {
+    "message": "Rechtsklik op een afbeelding",
+    "description": "Guide animation caption title: right-click a picture"
+  },
+  "welcome_demo_ctx_steps": {
+    "message": "1. Rechtsklik op de afbeelding. 2. Kies “Send to Comic Translate 4 Free”.",
+    "description": "Guide animation caption steps: right-click, choose the Send to menu item"
+  },
+  "welcome_demo_phone_title": {
+    "message": "Lang indrukken op je telefoon",
+    "description": "Guide animation caption title: long-press on phone"
+  },
+  "welcome_demo_phone_steps": {
+    "message": "1. Houd de afbeelding ingedrukt. 2. Tik op “Translate this image”.",
+    "description": "Guide animation caption steps: long-press, tap the translate pill"
+  },
+  "welcome_demo_vertical_title": {
+    "message": "Verticaal of horizontaal in hoge ballonnen",
+    "description": "Guide animation caption title: vertical vs horizontal in tall bubbles (CJK targets only)"
+  },
+  "welcome_demo_vertical_steps": {
+    "message": "Aan: tekst loopt in kolommen omlaag. Uit: normale horizontale regels.",
+    "description": "Guide animation caption: vertical switch on/off meaning"
+  },
+  "welcome_vertical_word": {
+    "message": "Verticaal",
+    "description": "Guide vertical demo label: vertical"
+  },
+  "welcome_horizontal_word": {
+    "message": "Horizontaal",
+    "description": "Guide vertical demo label: horizontal"
+  },
   "show_guide_page": {
     "message": "📖 Gidspagina tonen"
   }

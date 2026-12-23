@@ -752,6 +752,38 @@
   "welcome_lang_guide_body": {
     "message": "Membaca bahasa Jepang, Inggris, dan Tionghoa Sederhana/Tradisional. Pilih bahasa sumber dan target di sini — pengaturan yang sama dengan popup dan Pengaturan."
   },
+  "welcome_demo_ctx_title": {
+    "message": "Klik kanan gambar",
+    "description": "Guide animation caption title: right-click a picture"
+  },
+  "welcome_demo_ctx_steps": {
+    "message": "1. Klik kanan gambarnya. 2. Pilih “Send to Comic Translate 4 Free”.",
+    "description": "Guide animation caption steps: right-click, choose the Send to menu item"
+  },
+  "welcome_demo_phone_title": {
+    "message": "Tekan lama di ponsel",
+    "description": "Guide animation caption title: long-press on phone"
+  },
+  "welcome_demo_phone_steps": {
+    "message": "1. Tekan lama gambarnya. 2. Ketuk “Translate this image”.",
+    "description": "Guide animation caption steps: long-press, tap the translate pill"
+  },
+  "welcome_demo_vertical_title": {
+    "message": "Vertikal atau horizontal di balon tinggi",
+    "description": "Guide animation caption title: vertical vs horizontal in tall bubbles (CJK targets only)"
+  },
+  "welcome_demo_vertical_steps": {
+    "message": "Aktif: teks turun dalam kolom. Mati: baris horizontal biasa.",
+    "description": "Guide animation caption: vertical switch on/off meaning"
+  },
+  "welcome_vertical_word": {
+    "message": "Vertikal",
+    "description": "Guide vertical demo label: vertical"
+  },
+  "welcome_horizontal_word": {
+    "message": "Horizontal",
+    "description": "Guide vertical demo label: horizontal"
+  },
   "show_guide_page": {
     "message": "📖 Tampilkan halaman panduan"
   }

@@ -752,6 +752,38 @@
   "welcome_lang_guide_body": {
     "message": "可讀取日語、英語和簡體/繁體中文。在這裡選擇來源語言和目標語言——與彈出視窗和設定中的是同一設定。"
   },
+  "welcome_demo_ctx_title": {
+    "message": "右鍵點擊圖片",
+    "description": "Guide animation caption title: right-click a picture"
+  },
+  "welcome_demo_ctx_steps": {
+    "message": "1. 右鍵點擊圖片。2. 選擇「傳送到 Comic Translate 4 Free」。",
+    "description": "Guide animation caption steps: right-click, choose the Send to menu item"
+  },
+  "welcome_demo_phone_title": {
+    "message": "在手機上長按",
+    "description": "Guide animation caption title: long-press on phone"
+  },
+  "welcome_demo_phone_steps": {
+    "message": "1. 長按圖片。2. 點「翻譯這張圖片」。",
+    "description": "Guide animation caption steps: long-press, tap the translate pill"
+  },
+  "welcome_demo_vertical_title": {
+    "message": "高泡泡中的直式或橫式",
+    "description": "Guide animation caption title: vertical vs horizontal in tall bubbles (CJK targets only)"
+  },
+  "welcome_demo_vertical_steps": {
+    "message": "開：文字由上而下直式排列。關：普通橫式。",
+    "description": "Guide animation caption: vertical switch on/off meaning"
+  },
+  "welcome_vertical_word": {
+    "message": "直式",
+    "description": "Guide vertical demo label: vertical"
+  },
+  "welcome_horizontal_word": {
+    "message": "橫式",
+    "description": "Guide vertical demo label: horizontal"
+  },
   "show_guide_page": {
     "message": "📖 顯示指南頁"
   }

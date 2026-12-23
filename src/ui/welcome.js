@@ -233,6 +233,28 @@ let verticalTextTouched = false;
 let verticalTextTouchedValue = null;
 const verticalTextDefault = targetLang => targetLang !== 'ko';
 const CJK_TARGET_LANGS = new Set(['ja', 'ko', 'zh-CN', 'zh-TW', 'yue']);
+// Vertical-vs-horizontal tall-bubble demo (James, 2026-12-23): shown
+// ONLY for CJK targets — the same set that can render vertical — with
+// a sample sentence in the selected target language.
+const VERTICAL_SAMPLES = {
+  ja: '今日はいい天気ですね。散歩に行きましょう！',
+  ko: '오늘은 날씨가 좋네요. 산책하러 가요!',
+  'zh-CN': '今天天气真好，我们去散步吧！',
+  'zh-TW': '今天天氣真好，我們去散步吧！',
+  yue: '今日天氣真好，我哋去散步啦！',
+};
+function refreshVerticalDemo() {
+  const target = $('targetLang').value;
+  const demo = $('verticalDemo');
+  if (!demo) return;
+  const cjk = CJK_TARGET_LANGS.has(target);
+  demo.hidden = !cjk;
+  if (cjk) {
+    const sample = VERTICAL_SAMPLES[target] || VERTICAL_SAMPLES.ja;
+    $('verticalSampleV').textContent = sample;
+    $('verticalSampleH').textContent = sample;
+  }
+}
 function fillLangs(sel, list, val) {
   if (document.activeElement === sel) return; // don't collapse an open list
   sel.innerHTML = list.map(([c, n]) =>
@@ -249,6 +271,7 @@ function refreshVerticalTextEnabled() {
   else if (verticalTextTouched) $('verticalText').checked = verticalTextTouchedValue;
   else $('verticalText').checked = typeof lastSettings.verticalText === 'boolean'
     ? lastSettings.verticalText : verticalTextDefault($('targetLang').value);
+  refreshVerticalDemo(); // CJK target only; follows dropdown + storage sync
 }
 function applyLanguages(settings) {
   lastSettings = settings || {};

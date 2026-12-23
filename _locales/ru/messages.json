@@ -752,6 +752,38 @@
   "welcome_lang_guide_body": {
     "message": "Читает японский, английский и упрощённый/традиционный китайский. Выберите здесь исходный и целевой языки — та же настройка, что во всплывающем окне и в Настройках."
   },
+  "welcome_demo_ctx_title": {
+    "message": "Правый клик по картинке",
+    "description": "Guide animation caption title: right-click a picture"
+  },
+  "welcome_demo_ctx_steps": {
+    "message": "1. Кликните картинку правой кнопкой. 2. Выберите «Send to Comic Translate 4 Free».",
+    "description": "Guide animation caption steps: right-click, choose the Send to menu item"
+  },
+  "welcome_demo_phone_title": {
+    "message": "Долгое нажатие на телефоне",
+    "description": "Guide animation caption title: long-press on phone"
+  },
+  "welcome_demo_phone_steps": {
+    "message": "1. Нажмите и удерживайте картинку. 2. Нажмите «Translate this image».",
+    "description": "Guide animation caption steps: long-press, tap the translate pill"
+  },
+  "welcome_demo_vertical_title": {
+    "message": "Вертикально или горизонтально в высоких пузырях",
+    "description": "Guide animation caption title: vertical vs horizontal in tall bubbles (CJK targets only)"
+  },
+  "welcome_demo_vertical_steps": {
+    "message": "Вкл: текст идёт колонками сверху вниз. Выкл: обычные горизонтальные строки.",
+    "description": "Guide animation caption: vertical switch on/off meaning"
+  },
+  "welcome_vertical_word": {
+    "message": "Вертикально",
+    "description": "Guide vertical demo label: vertical"
+  },
+  "welcome_horizontal_word": {
+    "message": "Горизонтально",
+    "description": "Guide vertical demo label: horizontal"
+  },
   "show_guide_page": {
     "message": "📖 Показать страницу руководства"
   }

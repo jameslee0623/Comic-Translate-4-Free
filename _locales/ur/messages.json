@@ -752,6 +752,38 @@
   "welcome_lang_guide_body": {
     "message": "جاپانی، انگریزی اور سادہ/روایتی چینی پڑھتا ہے۔ یہاں ماخذ اور ہدف زبان منتخب کریں — پاپ اپ اور ترتیبات والی ہی ترتیب۔"
   },
+  "welcome_demo_ctx_title": {
+    "message": "تصویر پر دایاں کلک کریں",
+    "description": "Guide animation caption title: right-click a picture"
+  },
+  "welcome_demo_ctx_steps": {
+    "message": "1. تصویر پر دایاں کلک کریں۔ 2. “Send to Comic Translate 4 Free” منتخب کریں۔",
+    "description": "Guide animation caption steps: right-click, choose the Send to menu item"
+  },
+  "welcome_demo_phone_title": {
+    "message": "فون پر دیر تک دبائیں",
+    "description": "Guide animation caption title: long-press on phone"
+  },
+  "welcome_demo_phone_steps": {
+    "message": "1. تصویر کو دیر تک دبائیں۔ 2. “Translate this image” دبائیں۔",
+    "description": "Guide animation caption steps: long-press, tap the translate pill"
+  },
+  "welcome_demo_vertical_title": {
+    "message": "لمبے بلبلوں میں عمودی یا افقی",
+    "description": "Guide animation caption title: vertical vs horizontal in tall bubbles (CJK targets only)"
+  },
+  "welcome_demo_vertical_steps": {
+    "message": "آن: متن کالموں میں اوپر سے نیچے۔ آف: عام افقی سطریں۔",
+    "description": "Guide animation caption: vertical switch on/off meaning"
+  },
+  "welcome_vertical_word": {
+    "message": "عمودی",
+    "description": "Guide vertical demo label: vertical"
+  },
+  "welcome_horizontal_word": {
+    "message": "افقی",
+    "description": "Guide vertical demo label: horizontal"
+  },
   "show_guide_page": {
     "message": "📖 گائیڈ صفحہ دکھائیں"
   }

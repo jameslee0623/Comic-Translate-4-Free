@@ -752,6 +752,38 @@
   "welcome_lang_guide_body": {
     "message": "日本語、英語、簡体字／繁体字中国語を読み取ります。ここで原文と翻訳先の言語を選んでください。ポップアップや設定と同じ設定です。"
   },
+  "welcome_demo_ctx_title": {
+    "message": "画像を右クリック",
+    "description": "Guide animation caption title: right-click a picture"
+  },
+  "welcome_demo_ctx_steps": {
+    "message": "1. 画像を右クリック。2.「Comic Translate 4 Free に送信」を選択。",
+    "description": "Guide animation caption steps: right-click, choose the Send to menu item"
+  },
+  "welcome_demo_phone_title": {
+    "message": "スマホで長押し",
+    "description": "Guide animation caption title: long-press on phone"
+  },
+  "welcome_demo_phone_steps": {
+    "message": "1. 画像を長押し。2.「この画像を翻訳」をタップ。",
+    "description": "Guide animation caption steps: long-press, tap the translate pill"
+  },
+  "welcome_demo_vertical_title": {
+    "message": "縦長の吹き出しで縦書き・横書き",
+    "description": "Guide animation caption title: vertical vs horizontal in tall bubbles (CJK targets only)"
+  },
+  "welcome_demo_vertical_steps": {
+    "message": "オン：上から下へ縦の列。オフ：通常の横書き。",
+    "description": "Guide animation caption: vertical switch on/off meaning"
+  },
+  "welcome_vertical_word": {
+    "message": "縦書き",
+    "description": "Guide vertical demo label: vertical"
+  },
+  "welcome_horizontal_word": {
+    "message": "横書き",
+    "description": "Guide vertical demo label: horizontal"
+  },
   "show_guide_page": {
     "message": "📖 ガイドページを表示"
   }

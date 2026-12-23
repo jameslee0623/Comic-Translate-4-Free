@@ -752,6 +752,38 @@
   "welcome_lang_guide_body": {
     "message": "Citește japoneză, engleză și chineză simplificată/tradițională. Alegeți aici limba sursă și țintă — aceeași setare ca în popup și Setări."
   },
+  "welcome_demo_ctx_title": {
+    "message": "Clic dreapta pe o imagine",
+    "description": "Guide animation caption title: right-click a picture"
+  },
+  "welcome_demo_ctx_steps": {
+    "message": "1. Dă clic dreapta pe imagine. 2. Alege „Send to Comic Translate 4 Free”.",
+    "description": "Guide animation caption steps: right-click, choose the Send to menu item"
+  },
+  "welcome_demo_phone_title": {
+    "message": "Apăsare lungă pe telefon",
+    "description": "Guide animation caption title: long-press on phone"
+  },
+  "welcome_demo_phone_steps": {
+    "message": "1. Apasă lung pe imagine. 2. Atinge „Translate this image”.",
+    "description": "Guide animation caption steps: long-press, tap the translate pill"
+  },
+  "welcome_demo_vertical_title": {
+    "message": "Vertical sau orizontal în bule înalte",
+    "description": "Guide animation caption title: vertical vs horizontal in tall bubbles (CJK targets only)"
+  },
+  "welcome_demo_vertical_steps": {
+    "message": "Activat: textul coboară în coloane. Dezactivat: linii orizontale normale.",
+    "description": "Guide animation caption: vertical switch on/off meaning"
+  },
+  "welcome_vertical_word": {
+    "message": "Vertical",
+    "description": "Guide vertical demo label: vertical"
+  },
+  "welcome_horizontal_word": {
+    "message": "Orizontal",
+    "description": "Guide vertical demo label: horizontal"
+  },
   "show_guide_page": {
     "message": "📖 Arată pagina de ghid"
   }

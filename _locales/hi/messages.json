@@ -752,6 +752,38 @@
   "welcome_lang_guide_body": {
     "message": "जापानी, अंग्रेज़ी और सरलीकृत/पारंपरिक चीनी पढ़ता है। यहाँ स्रोत और लक्ष्य भाषा चुनें — पॉपअप और सेटिंग्स वाली ही सेटिंग।"
   },
+  "welcome_demo_ctx_title": {
+    "message": "तस्वीर पर राइट-क्लिक करें",
+    "description": "Guide animation caption title: right-click a picture"
+  },
+  "welcome_demo_ctx_steps": {
+    "message": "1. तस्वीर पर राइट-क्लिक करें। 2. “Send to Comic Translate 4 Free” चुनें।",
+    "description": "Guide animation caption steps: right-click, choose the Send to menu item"
+  },
+  "welcome_demo_phone_title": {
+    "message": "फ़ोन पर लॉन्ग-प्रेस करें",
+    "description": "Guide animation caption title: long-press on phone"
+  },
+  "welcome_demo_phone_steps": {
+    "message": "1. तस्वीर को लॉन्ग-प्रेस करें। 2. “Translate this image” टैप करें।",
+    "description": "Guide animation caption steps: long-press, tap the translate pill"
+  },
+  "welcome_demo_vertical_title": {
+    "message": "लंबे बबल में खड़ा या आड़ा",
+    "description": "Guide animation caption title: vertical vs horizontal in tall bubbles (CJK targets only)"
+  },
+  "welcome_demo_vertical_steps": {
+    "message": "चालू: टेक्स्ट कॉलम में ऊपर से नीचे। बंद: सामान्य आड़ी लाइनें।",
+    "description": "Guide animation caption: vertical switch on/off meaning"
+  },
+  "welcome_vertical_word": {
+    "message": "खड़ा",
+    "description": "Guide vertical demo label: vertical"
+  },
+  "welcome_horizontal_word": {
+    "message": "आड़ा",
+    "description": "Guide vertical demo label: horizontal"
+  },
   "show_guide_page": {
     "message": "📖 गाइड पृष्ठ दिखाएँ"
   }

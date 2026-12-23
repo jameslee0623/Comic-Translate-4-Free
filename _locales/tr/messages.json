@@ -752,6 +752,38 @@
   "welcome_lang_guide_body": {
     "message": "Japonca, İngilizce ve Basitleştirilmiş/Geleneksel Çince okur. Kaynak ve hedef dili buradan seçin — açılır pencere ve Ayarlar ile aynı ayar."
   },
+  "welcome_demo_ctx_title": {
+    "message": "Resme sağ tıklayın",
+    "description": "Guide animation caption title: right-click a picture"
+  },
+  "welcome_demo_ctx_steps": {
+    "message": "1. Resme sağ tıklayın. 2. “Send to Comic Translate 4 Free” seçin.",
+    "description": "Guide animation caption steps: right-click, choose the Send to menu item"
+  },
+  "welcome_demo_phone_title": {
+    "message": "Telefonda uzun basın",
+    "description": "Guide animation caption title: long-press on phone"
+  },
+  "welcome_demo_phone_steps": {
+    "message": "1. Resme uzun basın. 2. “Translate this image” öğesine dokunun.",
+    "description": "Guide animation caption steps: long-press, tap the translate pill"
+  },
+  "welcome_demo_vertical_title": {
+    "message": "Uzun balonlarda dikey veya yatay",
+    "description": "Guide animation caption title: vertical vs horizontal in tall bubbles (CJK targets only)"
+  },
+  "welcome_demo_vertical_steps": {
+    "message": "Açık: metin sütunlar hâlinde yukarıdan aşağı. Kapalı: normal yatay satırlar.",
+    "description": "Guide animation caption: vertical switch on/off meaning"
+  },
+  "welcome_vertical_word": {
+    "message": "Dikey",
+    "description": "Guide vertical demo label: vertical"
+  },
+  "welcome_horizontal_word": {
+    "message": "Yatay",
+    "description": "Guide vertical demo label: horizontal"
+  },
   "show_guide_page": {
     "message": "📖 Kılavuz sayfasını göster"
   }

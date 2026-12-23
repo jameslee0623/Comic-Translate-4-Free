@@ -752,6 +752,38 @@
   "welcome_lang_guide_body": {
     "message": "Lê japonês, inglês e chinês simplificado/tradicional. Escolha aqui o idioma de origem e de destino — a mesma configuração do popup e das Configurações."
   },
+  "welcome_demo_ctx_title": {
+    "message": "Clique com o botão direito numa imagem",
+    "description": "Guide animation caption title: right-click a picture"
+  },
+  "welcome_demo_ctx_steps": {
+    "message": "1. Clique com o botão direito na imagem. 2. Escolha “Send to Comic Translate 4 Free”.",
+    "description": "Guide animation caption steps: right-click, choose the Send to menu item"
+  },
+  "welcome_demo_phone_title": {
+    "message": "Pressione e segure no celular",
+    "description": "Guide animation caption title: long-press on phone"
+  },
+  "welcome_demo_phone_steps": {
+    "message": "1. Pressione e segure a imagem. 2. Toque em “Translate this image”.",
+    "description": "Guide animation caption steps: long-press, tap the translate pill"
+  },
+  "welcome_demo_vertical_title": {
+    "message": "Vertical ou horizontal em balões altos",
+    "description": "Guide animation caption title: vertical vs horizontal in tall bubbles (CJK targets only)"
+  },
+  "welcome_demo_vertical_steps": {
+    "message": "Ligado: texto desce em colunas. Desligado: linhas horizontais normais.",
+    "description": "Guide animation caption: vertical switch on/off meaning"
+  },
+  "welcome_vertical_word": {
+    "message": "Vertical",
+    "description": "Guide vertical demo label: vertical"
+  },
+  "welcome_horizontal_word": {
+    "message": "Horizontal",
+    "description": "Guide vertical demo label: horizontal"
+  },
   "show_guide_page": {
     "message": "📖 Mostrar página de guia"
   }

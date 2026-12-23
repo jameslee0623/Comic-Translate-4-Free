@@ -752,6 +752,38 @@
   "welcome_lang_guide_body": {
     "message": "يقرأ اليابانية والإنجليزية والصينية المبسطة/التقليدية. اختر لغة المصدر والهدف هنا — نفس الإعداد في النافذة المنبثقة والإعدادات."
   },
+  "welcome_demo_ctx_title": {
+    "message": "انقر بزر الماوس الأيمن على صورة",
+    "description": "Guide animation caption title: right-click a picture"
+  },
+  "welcome_demo_ctx_steps": {
+    "message": "1. انقر بزر الماوس الأيمن على الصورة. 2. اختر «Send to Comic Translate 4 Free».",
+    "description": "Guide animation caption steps: right-click, choose the Send to menu item"
+  },
+  "welcome_demo_phone_title": {
+    "message": "اضغط مطولاً على هاتفك",
+    "description": "Guide animation caption title: long-press on phone"
+  },
+  "welcome_demo_phone_steps": {
+    "message": "1. اضغط مطولاً على الصورة. 2. اضغط «Translate this image».",
+    "description": "Guide animation caption steps: long-press, tap the translate pill"
+  },
+  "welcome_demo_vertical_title": {
+    "message": "عمودي أو أفقي في الفقاعات الطويلة",
+    "description": "Guide animation caption title: vertical vs horizontal in tall bubbles (CJK targets only)"
+  },
+  "welcome_demo_vertical_steps": {
+    "message": "مفعّل: النص من الأعلى إلى الأسفل في أعمدة. معطّل: سطور أفقية عادية.",
+    "description": "Guide animation caption: vertical switch on/off meaning"
+  },
+  "welcome_vertical_word": {
+    "message": "عمودي",
+    "description": "Guide vertical demo label: vertical"
+  },
+  "welcome_horizontal_word": {
+    "message": "أفقي",
+    "description": "Guide vertical demo label: horizontal"
+  },
   "show_guide_page": {
     "message": "📖 إظهار صفحة الدليل"
   }

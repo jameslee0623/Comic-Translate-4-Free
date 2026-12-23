@@ -752,6 +752,38 @@
   "welcome_lang_guide_body": {
     "message": "일본어, 영어, 중국어 간체/번체를 읽습니다. 여기서 원본 언어와 대상 언어를 선택하세요. 팝업 및 설정과 같은 설정입니다."
   },
+  "welcome_demo_ctx_title": {
+    "message": "그림을 오른쪽 클릭",
+    "description": "Guide animation caption title: right-click a picture"
+  },
+  "welcome_demo_ctx_steps": {
+    "message": "1. 그림을 오른쪽 클릭하세요. 2. “Comic Translate 4 Free로 보내기”를 선택하세요.",
+    "description": "Guide animation caption steps: right-click, choose the Send to menu item"
+  },
+  "welcome_demo_phone_title": {
+    "message": "휴대폰에서 길게 누르기",
+    "description": "Guide animation caption title: long-press on phone"
+  },
+  "welcome_demo_phone_steps": {
+    "message": "1. 그림을 길게 누르세요. 2. “이 이미지 번역”을 누르세요.",
+    "description": "Guide animation caption steps: long-press, tap the translate pill"
+  },
+  "welcome_demo_vertical_title": {
+    "message": "세로로 긴 말풍선에서 세로/가로",
+    "description": "Guide animation caption title: vertical vs horizontal in tall bubbles (CJK targets only)"
+  },
+  "welcome_demo_vertical_steps": {
+    "message": "켜짐: 위에서 아래로 세로 열. 꺼짐: 일반 가로 줄.",
+    "description": "Guide animation caption: vertical switch on/off meaning"
+  },
+  "welcome_vertical_word": {
+    "message": "세로",
+    "description": "Guide vertical demo label: vertical"
+  },
+  "welcome_horizontal_word": {
+    "message": "가로",
+    "description": "Guide vertical demo label: horizontal"
+  },
   "show_guide_page": {
     "message": "📖 가이드 페이지 보기"
   }

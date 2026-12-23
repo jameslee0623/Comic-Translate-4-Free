@@ -752,6 +752,38 @@
   "welcome_lang_guide_body": {
     "message": "জাপানি, ইংরেজি এবং সরলীকৃত/ঐতিহ্যবাহী চীনা পড়ে। এখানে উৎস ও লক্ষ্য ভাষা বেছে নিন — পপআপ ও সেটিংসের একই সেটিং।"
   },
+  "welcome_demo_ctx_title": {
+    "message": "ছবিতে ডান-ক্লিক করুন",
+    "description": "Guide animation caption title: right-click a picture"
+  },
+  "welcome_demo_ctx_steps": {
+    "message": "1. ছবিতে ডান-ক্লিক করুন। 2. “Send to Comic Translate 4 Free” বেছে নিন।",
+    "description": "Guide animation caption steps: right-click, choose the Send to menu item"
+  },
+  "welcome_demo_phone_title": {
+    "message": "ফোনে লং-প্রেস করুন",
+    "description": "Guide animation caption title: long-press on phone"
+  },
+  "welcome_demo_phone_steps": {
+    "message": "1. ছবিতে লং-প্রেস করুন। 2. “Translate this image” ট্যাপ করুন।",
+    "description": "Guide animation caption steps: long-press, tap the translate pill"
+  },
+  "welcome_demo_vertical_title": {
+    "message": "লম্বা বাবলে উল্লম্ব বা অনুভূমিক",
+    "description": "Guide animation caption title: vertical vs horizontal in tall bubbles (CJK targets only)"
+  },
+  "welcome_demo_vertical_steps": {
+    "message": "চালু: লেখা কলামে উপর থেকে নিচে। বন্ধ: সাধারণ অনুভূমিক লাইন।",
+    "description": "Guide animation caption: vertical switch on/off meaning"
+  },
+  "welcome_vertical_word": {
+    "message": "উল্লম্ব",
+    "description": "Guide vertical demo label: vertical"
+  },
+  "welcome_horizontal_word": {
+    "message": "অনুভূমিক",
+    "description": "Guide vertical demo label: horizontal"
+  },
   "show_guide_page": {
     "message": "📖 গাইড পৃষ্ঠা দেখান"
   }

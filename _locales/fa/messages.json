@@ -752,6 +752,38 @@
   "welcome_lang_guide_body": {
     "message": "ژاپنی، انگلیسی و چینی ساده‌شده/سنتی را می‌خواند. زبان مبدأ و مقصد را اینجا انتخاب کنید — همان تنظیم پنجره بازشو و تنظیمات."
   },
+  "welcome_demo_ctx_title": {
+    "message": "روی تصویر راست‌کلیک کنید",
+    "description": "Guide animation caption title: right-click a picture"
+  },
+  "welcome_demo_ctx_steps": {
+    "message": "۱. روی تصویر راست‌کلیک کنید. ۲. «Send to Comic Translate 4 Free» را انتخاب کنید.",
+    "description": "Guide animation caption steps: right-click, choose the Send to menu item"
+  },
+  "welcome_demo_phone_title": {
+    "message": "در گوشی نگه دارید",
+    "description": "Guide animation caption title: long-press on phone"
+  },
+  "welcome_demo_phone_steps": {
+    "message": "۱. تصویر را نگه دارید. ۲. روی «Translate this image» بزنید.",
+    "description": "Guide animation caption steps: long-press, tap the translate pill"
+  },
+  "welcome_demo_vertical_title": {
+    "message": "عمودی یا افقی در حباب‌های بلند",
+    "description": "Guide animation caption title: vertical vs horizontal in tall bubbles (CJK targets only)"
+  },
+  "welcome_demo_vertical_steps": {
+    "message": "روشن: متن در ستون‌ها از بالا به پایین. خاموش: خطوط افقی معمولی.",
+    "description": "Guide animation caption: vertical switch on/off meaning"
+  },
+  "welcome_vertical_word": {
+    "message": "عمودی",
+    "description": "Guide vertical demo label: vertical"
+  },
+  "welcome_horizontal_word": {
+    "message": "افقی",
+    "description": "Guide vertical demo label: horizontal"
+  },
   "show_guide_page": {
     "message": "📖 نمایش صفحهٔ راهنما"
   }
