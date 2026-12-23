@@ -41,16 +41,18 @@ and manga page images. This policy explains what data the extension handles and
 where that data goes.</p>
 <h2>The short version</h2>
 <ul>
-<li>The developer collects <strong>no data</strong>. There are no analytics, no tracking, no
-  accounts, and no developer-run servers. Nothing you do with the extension is
-  reported back to anyone.</li>
+<li>The extension has no analytics, no tracking, and no accounts, and the
+  developer runs no servers that receive your translation activity. The one
+  exception is voluntary: if you submit the feedback or uninstall form, what
+  you type there is sent to the developer through Web3Forms (see below).</li>
 <li>All machine learning — text detection, OCR, and inpainting — runs <strong>locally
   in your browser</strong>. Comic images never leave your device for processing.</li>
-<li>The only data that ever leaves your browser is the <strong>recognized text</strong> sent
-  to the translation service <strong>you choose</strong> in settings, so it can be
-  translated.</li>
+<li>The only translation data that leaves your browser is the <strong>recognized
+  text</strong> sent to a translation service so it can be translated: the service
+  you choose in settings, or — if that service fails — the failover service
+  described below.</li>
 </ul>
-<h2>Data processed locally (never transmitted)</h2>
+<h2>Data processed and stored locally</h2>
 <ul>
 <li><strong>Comic page images.</strong> The extension reads the comic/manga image on the page
   you are viewing and processes it entirely on your device (detecting text
@@ -58,8 +60,11 @@ where that data goes.</p>
   translations).</li>
 <li><strong>Your settings.</strong> Source and target languages, translation backend and API
   keys, the allowed-sites list, model download state, and UI preferences are
-  stored locally in your browser (<code>chrome.storage</code>). They are never sent
-  anywhere.</li>
+  stored locally in your browser (<code>chrome.storage</code>). An API key is sent only
+  to its own service's endpoint to authenticate your requests — your Gemini
+  key only to Google's Gemini API, your LM Studio key (if you set one) only
+  to the LM Studio server URL you configured. Keys are never sent to any
+  other service, including a failover service.</li>
 <li><strong>Pro usage count.</strong> How many finished auto-translated and pre-translated
   images you translated today (for the free 40-images-a-day limit) is stored
   locally in your browser. Manual translation never counts. The count is
@@ -95,15 +100,31 @@ service you selected in settings:</p>
 <tr>
 <td>Gemini (key required, recommended)</td>
 <td>Same as above, plus your API key authenticates the request</td>
-<td>Subject to Google's privacy policy; key is stored locally</td>
+<td>Subject to Google's privacy policy; key is stored locally and sent only to Google's Gemini API endpoint</td>
 </tr>
 <tr>
 <td>LM Studio</td>
-<td>Same as above</td>
-<td>Sent to the server URL you configured — commonly your own local machine, in which case data never leaves your device</td>
+<td>Same as above, plus your LM Studio key if you set one</td>
+<td>Sent to the server URL you configured — commonly your own local machine, in which case data never leaves your device; the key is sent only to that server</td>
 </tr>
 </tbody>
 </table>
+<h3>Engine failover</h3>
+<p>Failover is always on. If your selected engine fails, the recognized text
+that still needs translating is sent to a different service than the one you
+selected:</p>
+<ul>
+<li>If <strong>Gemini</strong> or <strong>LM Studio</strong> is selected and fails, the text is retried
+  with <strong>Google Translate</strong>.</li>
+<li>If <strong>Google Translate</strong> is selected and fails, the text is retried with
+  <strong>Gemini</strong> if you have configured a Gemini API key, or otherwise with
+  <strong>LM Studio</strong> if you have configured it. If neither is configured, no
+  failover service receives the text.</li>
+</ul>
+<p>The same recognized text and language codes are sent as in the table above.
+Your API keys are never sent to a failover service that is not their own:
+for example, your Gemini key is not sent to Google Translate or LM Studio,
+and your LM Studio key is not sent to Google Translate or Gemini.</p>
 <h2>Pro subscriptions (Dodo Payments)</h2>
 <p>Pro is an optional paid subscription that unlocks
 unlimited auto-translate and pre-translate. The current price is shown at
@@ -115,6 +136,19 @@ payment history live with Dodo, under Dodo's privacy policy.</p>
 random per-browser installation id) to Dodo's license servers when you
 activate Pro, and re-checks once a day while Pro is active. Nothing else
 is sent to Dodo.</p>
+<h2>Feedback and uninstall forms (Web3Forms)</h2>
+<p>The feedback page and the uninstall page on this site have optional forms.
+Nothing is sent unless you fill in a form and press Send. When you do, the
+form contents are submitted through Web3Forms (a form-delivery service),
+which forwards them to the developer by email:</p>
+<ul>
+<li><strong>Feedback form:</strong> the type you pick, your feedback text, and — only if
+  you enter them — a page URL and your email address.</li>
+<li><strong>Uninstall form:</strong> your email address and your feedback text.</li>
+</ul>
+<p>Web3Forms processes the submission to deliver it, under its own privacy
+policy. Do not put anything in a form that you do not want the developer to
+read. If you never submit either form, Web3Forms receives nothing.</p>
 <p>Image downloads are ordinary web requests: when the extension reads the page's
 image from its host (or its CDN) or downloads models from Hugging Face, those
 servers see the same request metadata any browser fetch would reveal. No
@@ -126,13 +160,16 @@ and Firefox Add-ons listings. In particular, website content is accessed solely
 to find and translate the comic image on pages you allow; the site-access gate
 means translation never runs on sites you have not approved.</p>
 <h2>Data retention</h2>
-<p>The developer retains nothing because nothing is collected. Locally stored data
+<p>Apart from feedback you voluntarily submit (above) and the Pro license
+checks handled by Dodo Payments, the developer collects and retains nothing.
+Locally stored data
 (settings, cached models, session page cache) lives only in your browser: you
 can clear the page cache from the options page, remove downloaded models from
 the options page, and erase everything by removing the extension.</p>
 <h2>Children</h2>
 <p>The extension is a general-purpose translation tool and is not directed at
-children. Since no data is collected, there is nothing to delete on request —
+children. Since the extension collects no data about its users, there is
+nothing to delete on request —
 but a parent or guardian can remove the extension and its local data at any
 time via the browser.</p>
 <h2>Changes to this policy</h2>
