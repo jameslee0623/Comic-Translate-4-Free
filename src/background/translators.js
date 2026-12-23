@@ -541,33 +541,44 @@ function applySourceLanguageGuard(out, texts, settings, backend) {
 // deadlineAt (default 30s), with up to 3 retries on backoffs [1000, 2000,
 // 4000]ms, on network errors and 5xx only (4xx are not retried).
 
+// An LM Studio URL safe to put in an error/log line: userinfo
+// (user:pass@) and any query/fragment are stripped — the fetch itself
+// still uses the configured URL as-is, only the display copy is
+// cleaned. An unparseable URL is never echoed raw (it may still carry
+// credentials); a placeholder names it instead.
+export function lmSafeUrl(url) {
+  try {
+    const u = new URL(url);
+    return u.origin + u.pathname;
+  } catch { return 'the configured LM Studio URL'; }
+}
+
 // LM Studio host permission check. Manifest covers localhost/127.0.0.1
 // only — NOT [::1] (the manifests grant no IPv6 loopback). A [::1] URL
 // therefore needs an explicit grant like a LAN host; treating it as
 // covered made the fetch fail with a misleading "is the server running?"
 // while the grant button said no grant was needed.
+// Returns null when manifest-covered, the grant pattern otherwise.
+// An invalid URL (unparseable, non-http(s), or hostless) THROWS with
+// invalidUrl set: it used to return null — indistinguishable from
+// localhost-covered — so the fetch failed as a misleading
+// "cannot reach / is the server running?".
 export function lmStudioHostPattern(url) {
-  try {
-    const u = new URL(url);
-    const host = u.hostname.toLowerCase();
-    if (host === 'localhost' || host === '127.0.0.1') return null; // covered by manifest
-    // Ensure IPv6 literals are bracketed in the permission pattern.
-    // u.host is already bracketed for IPv6, but be explicit: an IPv6
-    // address has 2+ colons (IPv4:port has exactly one).
-    let h = u.host;
-    const colons = (h.match(/:/g) || []).length;
-    if (colons >= 2 && !h.startsWith('[')) {
-      // Unbracketed IPv6 (with or without port) — bracket the address.
-      const lastColon = h.lastIndexOf(':');
-      const afterLast = h.slice(lastColon + 1);
-      if (/^\d+$/.test(afterLast) && h.slice(0, lastColon).includes(':')) {
-        h = `[${h.slice(0, lastColon)}]:${afterLast}`; // addr:port
-      } else {
-        h = `[${h}]`; // bare address
-      }
-    }
-    return `${u.protocol}//${h}/*`;
-  } catch { return null; }
+  let u;
+  try { u = new URL(url); } catch { u = null; }
+  if (!u || (u.protocol !== 'http:' && u.protocol !== 'https:') || !u.hostname) {
+    const err = new Error('LM Studio: the server URL is not a valid http:// or https:// URL — check it in Settings (for example http://127.0.0.1:1234)');
+    err.invalidUrl = true;
+    throw err;
+  }
+  const host = u.hostname.toLowerCase();
+  if (host === 'localhost' || host === '127.0.0.1') return null; // covered by manifest
+  // Match patterns take no port: u.hostname is the bare host (no
+  // port, no userinfo, bracketed for IPv6 like [::1]), matching the
+  // pattern the Settings grant button requests. u.host kept ':1234',
+  // so permissions.contains never matched the granted pattern and a
+  // granted LAN/[::1] server still reported "no permission".
+  return `${u.protocol}//${u.hostname}/*`;
 }
 
 export async function ensureLmStudioHostAccess(url) {
@@ -578,7 +589,7 @@ export async function ensureLmStudioHostAccess(url) {
     has = await chrome.permissions.contains({ origins: [pattern] });
   } catch { /* assume not granted */ }
   if (!has) {
-    const host = (() => { try { return new URL(url).host; } catch { return url; } })();
+    const host = (() => { try { return new URL(url).host; } catch { return lmSafeUrl(url); } })();
     const err = new Error(`LM Studio: no permission to reach ${host}. Click "Grant host access" next to the server URL in Settings, then try again.`);
     err.needsHostGrant = true;
     err.hostPattern = pattern;
@@ -1439,7 +1450,12 @@ async function gemini(texts, settings, signal, deadlineAt, promptOverride = null
 // once on 429/5xx after ~1.5s. Returns { resp, bodyText } with the body
 // already read inside the same 10s bound. An AbortError is a timeout, not
 // "server down" — it throws a distinct timed-out error the caller surfaces.
-async function probeRequest(makeRequest) {
+// retry429=false for quota'd backends (Gemini): a 429 there means the
+// quota window is exhausted, so an immediate retry just burns another
+// request against it and discards the Retry-After the first answer
+// carried. 5xx/network still retry once. LM Studio (local, no quota)
+// keeps the 429 retry.
+async function probeRequest(makeRequest, { retry429 = true } = {}) {
   let lastErr = null;
   for (let attempt = 0; attempt <= 1; attempt++) {
     if (attempt > 0) await sleep(1500);
@@ -1448,7 +1464,7 @@ async function probeRequest(makeRequest) {
     const timer = setTimeout(() => { try { ctrl.abort(); } catch {} }, 10000);
     try {
       const resp = await makeRequest(ctrl.signal);
-      if (!resp.ok && attempt === 0 && (resp.status === 429 || resp.status >= 500)) {
+      if (!resp.ok && attempt === 0 && ((retry429 && resp.status === 429) || resp.status >= 500)) {
         lastErr = new Error('HTTP ' + resp.status);
         continue;
       }
@@ -1526,7 +1542,8 @@ export async function checkGemini(settings) {
         contents: [{ parts: [{ text: 'Say OK.' }] }],
         generationConfig: { temperature: 0 },
       }),
-    }));
+      // No 429 retry: quota exhausted, respect it (see probeRequest).
+    }), { retry429: false });
     if (!resp.ok) {
       const parsed = parseErrorBody(bodyText);
       if (resp.status === 429) {
@@ -1556,7 +1573,11 @@ export async function checkGemini(settings) {
 }
 
 function lmStudioBase(settings) {
-  return (settings.lmStudioUrl || 'http://127.0.0.1:1234').replace(/\/+$/, '');
+  // Trim, and a blank/whitespace-only value falls back to the default
+  // (same rule Settings saves with) instead of becoming an invalid
+  // relative URL now that invalid URLs error distinctly.
+  const raw = (settings.lmStudioUrl || '').trim();
+  return (raw || 'http://127.0.0.1:1234').replace(/\/+$/, '');
 }
 
 // Has the user ever actually configured LM Studio? (Tier 2, audit L7;
@@ -1647,9 +1668,9 @@ async function lmStudioDiscoverModel(ep, headers, signal, deadlineAt, prevModelI
     resp = await lmStudioFetch(ep.models, { headers }, signal, 'model discovery', deadlineAt);
   } catch (e) {
     if (e && e.cancelled) throw e;
-    throw new Error('LM Studio: cannot reach ' + ep.models + ' — is the server running?');
+    throw new Error('LM Studio: cannot reach ' + lmSafeUrl(ep.models) + ' — is the server running?');
   }
-  if (!resp.ok) throw new Error(`LM Studio: HTTP ${resp.status} from ${ep.models}`);
+  if (!resp.ok) throw new Error(`LM Studio: HTTP ${resp.status} from ${lmSafeUrl(ep.models)}`);
   // A garbled (non-JSON) models reply is not "no model loaded" — the
   // server answered, but its reply cannot be read.
   const modelsText = await lmReadBody(resp, deadlineAt, true);
@@ -1734,7 +1755,7 @@ async function lmStudio(texts, settings, signal, deadlineMs) {
     }, signal, 'chat', deadlineAt);
   } catch (e) {
     if (e && e.cancelled) throw e;
-    throw new Error('LM Studio: cannot reach ' + ep.chat + ' (' + ep.label + ') — is the server running? (' + String(e).slice(0, 100) + ')');
+    throw new Error('LM Studio: cannot reach ' + lmSafeUrl(ep.chat) + ' (' + ep.label + ') — is the server running? (' + String(e).split(ep.chat).join(lmSafeUrl(ep.chat)).slice(0, 100) + ')');
   }
   // Read as text, not res.json(): the reply is not reliably JSON, an error
   // status carries the real reason in its body, and json() consumes the stream
@@ -1753,7 +1774,7 @@ async function lmStudio(texts, settings, signal, deadlineMs) {
       bodyText = await lmReadBody(resp, deadlineAt, true);
     } catch (e) {
       if (e && e.cancelled) throw e;
-      throw new Error('LM Studio: cannot reach ' + ep.chat + ' (' + ep.label + ') — is the server running? (' + String(e).slice(0, 100) + ')');
+      throw new Error('LM Studio: cannot reach ' + lmSafeUrl(ep.chat) + ' (' + ep.label + ') — is the server running? (' + String(e).split(ep.chat).join(lmSafeUrl(ep.chat)).slice(0, 100) + ')');
     }
   }
   if (!resp.ok) {
@@ -1777,7 +1798,7 @@ async function lmStudioV1(texts, settings, ep, headers, signal, deadlineAt) {
       }, signal, 'v1 chat', deadlineAt);
     } catch (e) {
       if (e && e.cancelled) throw e;
-      throw new Error('LM Studio: cannot reach ' + ep.chat + ' — is the server running? (' + String(e).slice(0, 100) + ')');
+      throw new Error('LM Studio: cannot reach ' + lmSafeUrl(ep.chat) + ' — is the server running? (' + String(e).split(ep.chat).join(lmSafeUrl(ep.chat)).slice(0, 100) + ')');
     }
   };
   const fail = async (resp, bodyText) => {
@@ -2024,10 +2045,15 @@ export async function checkLmStudio(settings) {
     // the Settings button stuck on "checking…". 10s is an app-chosen
     // UX bound (a local-server probe should answer in well under a
     // second), not a server SLA.
-    ({ resp, bodyText } = await probeRequest((signal) => fetch(ep.models, { signal })));
+    // Same Authorization header the translate path sends (lmStudio()):
+    // a key-protected server used to pass/fail this check differently
+    // from real translation, which always sends the key.
+    const headers = {};
+    if ((settings.lmStudioKey || '').trim()) headers['Authorization'] = 'Bearer ' + settings.lmStudioKey.trim();
+    ({ resp, bodyText } = await probeRequest((signal) => fetch(ep.models, { signal, headers })));
   } catch (e) {
     if (e && e.probeTimeout) return { ok: false, error: e.message };
-    return { ok: false, error: 'cannot reach ' + ep.models + ' (' + ep.label + ') — start the LM Studio server first' };
+    return { ok: false, error: 'cannot reach ' + lmSafeUrl(ep.models) + ' (' + ep.label + ') — start the LM Studio server first' };
   }
   if (!resp.ok) {
     if (resp.status === 429) {
@@ -2035,23 +2061,36 @@ export async function checkLmStudio(settings) {
       return { ok: false, error: secs != null ? `Rate-limited — try again in ${secs}s` : 'Rate-limited — try again shortly' };
     }
     const mapped = mapHttpStatus(resp.status, 'LM Studio');
-    return { ok: false, error: `${mapped || `HTTP ${resp.status} from ${ep.models}`}${bodyText ? ' — ' + bodyText.slice(0, 120) : ''}` };
+    return { ok: false, error: `${mapped || `HTTP ${resp.status} from ${lmSafeUrl(ep.models)}`}${bodyText ? ' — ' + bodyText.slice(0, 120) : ''}` };
   }
   // A garbled (non-JSON) models reply is not "no model loaded".
   let data;
   try { data = JSON.parse(bodyText); } catch {
     return { ok: false, error: 'LM Studio: models reply was not JSON (server answered, but garbled)' };
   }
-  const models = (data && (data.data || data.models)) || [];
-  const names = models.map(m => m.key || m.id).filter(Boolean);
+  const rawModels = data && (data.data || data.models);
+  const models = Array.isArray(rawModels) ? rawModels : [];
+  let names = models.map(m => m && (m.key || m.id)).filter(Boolean);
   if (ep.flavor === 'lmstudio-v1') {
-    // Remember the loaded model now, so translations just send one POST.
-    const loaded = models.find(m => m && Array.isArray(m.loaded_instances) && m.loaded_instances.length > 0 && (m.key || m.id));
-    if (loaded) {
-      try {
-        await updateSettingsField('lmStudioModelId', loaded.key || loaded.id);
-      } catch { /* best-effort */ }
+    // The v1 models list includes DOWNLOADED models, not just loaded
+    // ones: ok only when loaded_instances is non-empty, matching what
+    // translation can actually use (lmStudioDiscoverModel). Counting
+    // every listed model reported "N models loaded" for a server with
+    // nothing loaded, and translation then failed.
+    const loadedModels = models.filter(m => m && Array.isArray(m.loaded_instances) && m.loaded_instances.length > 0 && (m.key || m.id));
+    if (!loadedModels.length) {
+      return {
+        ok: false,
+        error: names.length
+          ? `connected (${ep.label}) — but no model is loaded in LM Studio (${names.length} downloaded model${names.length > 1 ? 's' : ''} found; downloaded is not loaded) — load one in LM Studio, then check again`
+          : `connected (${ep.label}) — but no model is loaded in LM Studio — load one in LM Studio, then check again`,
+      };
     }
+    names = loadedModels.map(m => m.key || m.id);
+    // Remember the loaded model now, so translations just send one POST.
+    try {
+      await updateSettingsField('lmStudioModelId', names[0]);
+    } catch { /* best-effort */ }
   }
   if (!names.length) {
     return { ok: false, error: `connected (${ep.label}) — but no model is loaded in LM Studio` };
