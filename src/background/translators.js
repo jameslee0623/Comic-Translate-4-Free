@@ -541,23 +541,44 @@ function applySourceLanguageGuard(out, texts, settings, backend) {
 // deadlineAt (default 30s), with up to 3 retries on backoffs [1000, 2000,
 // 4000]ms, on network errors and 5xx only (4xx are not retried).
 
+// An LM Studio URL safe to put in an error/log line: userinfo
+// (user:pass@) and any query/fragment are stripped — the fetch itself
+// still uses the configured URL as-is, only the display copy is
+// cleaned. An unparseable URL is never echoed raw (it may still carry
+// credentials); a placeholder names it instead.
+export function lmSafeUrl(url) {
+  try {
+    const u = new URL(url);
+    return u.origin + u.pathname;
+  } catch { return 'the configured LM Studio URL'; }
+}
+
 // LM Studio host permission check. Manifest covers localhost/127.0.0.1
 // only — NOT [::1] (the manifests grant no IPv6 loopback). A [::1] URL
 // therefore needs an explicit grant like a LAN host; treating it as
 // covered made the fetch fail with a misleading "is the server running?"
 // while the grant button said no grant was needed.
+// Returns null when manifest-covered, the grant pattern otherwise.
+// An invalid URL (unparseable, non-http(s), or hostless) THROWS with
+// invalidUrl set: it used to return null — indistinguishable from
+// localhost-covered — so the fetch failed as a misleading
+// "cannot reach / is the server running?".
 export function lmStudioHostPattern(url) {
-  try {
-    const u = new URL(url);
-    const host = u.hostname.toLowerCase();
-    if (host === 'localhost' || host === '127.0.0.1') return null; // covered by manifest
-    // Match patterns take no port: u.hostname is the bare host (no
-    // port, no userinfo, bracketed for IPv6 like [::1]), matching the
-    // pattern the Settings grant button requests. u.host kept ':1234',
-    // so permissions.contains never matched the granted pattern and a
-    // granted LAN/[::1] server still reported "no permission".
-    return `${u.protocol}//${u.hostname}/*`;
-  } catch { return null; }
+  let u;
+  try { u = new URL(url); } catch { u = null; }
+  if (!u || (u.protocol !== 'http:' && u.protocol !== 'https:') || !u.hostname) {
+    const err = new Error('LM Studio: the server URL is not a valid http:// or https:// URL — check it in Settings (for example http://127.0.0.1:1234)');
+    err.invalidUrl = true;
+    throw err;
+  }
+  const host = u.hostname.toLowerCase();
+  if (host === 'localhost' || host === '127.0.0.1') return null; // covered by manifest
+  // Match patterns take no port: u.hostname is the bare host (no
+  // port, no userinfo, bracketed for IPv6 like [::1]), matching the
+  // pattern the Settings grant button requests. u.host kept ':1234',
+  // so permissions.contains never matched the granted pattern and a
+  // granted LAN/[::1] server still reported "no permission".
+  return `${u.protocol}//${u.hostname}/*`;
 }
 
 export async function ensureLmStudioHostAccess(url) {
@@ -568,7 +589,7 @@ export async function ensureLmStudioHostAccess(url) {
     has = await chrome.permissions.contains({ origins: [pattern] });
   } catch { /* assume not granted */ }
   if (!has) {
-    const host = (() => { try { return new URL(url).host; } catch { return url; } })();
+    const host = (() => { try { return new URL(url).host; } catch { return lmSafeUrl(url); } })();
     const err = new Error(`LM Studio: no permission to reach ${host}. Click "Grant host access" next to the server URL in Settings, then try again.`);
     err.needsHostGrant = true;
     err.hostPattern = pattern;
@@ -1546,7 +1567,11 @@ export async function checkGemini(settings) {
 }
 
 function lmStudioBase(settings) {
-  return (settings.lmStudioUrl || 'http://127.0.0.1:1234').replace(/\/+$/, '');
+  // Trim, and a blank/whitespace-only value falls back to the default
+  // (same rule Settings saves with) instead of becoming an invalid
+  // relative URL now that invalid URLs error distinctly.
+  const raw = (settings.lmStudioUrl || '').trim();
+  return (raw || 'http://127.0.0.1:1234').replace(/\/+$/, '');
 }
 
 // Has the user ever actually configured LM Studio? (Tier 2, audit L7;
@@ -1637,9 +1662,9 @@ async function lmStudioDiscoverModel(ep, headers, signal, deadlineAt, prevModelI
     resp = await lmStudioFetch(ep.models, { headers }, signal, 'model discovery', deadlineAt);
   } catch (e) {
     if (e && e.cancelled) throw e;
-    throw new Error('LM Studio: cannot reach ' + ep.models + ' — is the server running?');
+    throw new Error('LM Studio: cannot reach ' + lmSafeUrl(ep.models) + ' — is the server running?');
   }
-  if (!resp.ok) throw new Error(`LM Studio: HTTP ${resp.status} from ${ep.models}`);
+  if (!resp.ok) throw new Error(`LM Studio: HTTP ${resp.status} from ${lmSafeUrl(ep.models)}`);
   // A garbled (non-JSON) models reply is not "no model loaded" — the
   // server answered, but its reply cannot be read.
   const modelsText = await lmReadBody(resp, deadlineAt, true);
@@ -1724,7 +1749,7 @@ async function lmStudio(texts, settings, signal, deadlineMs) {
     }, signal, 'chat', deadlineAt);
   } catch (e) {
     if (e && e.cancelled) throw e;
-    throw new Error('LM Studio: cannot reach ' + ep.chat + ' (' + ep.label + ') — is the server running? (' + String(e).slice(0, 100) + ')');
+    throw new Error('LM Studio: cannot reach ' + lmSafeUrl(ep.chat) + ' (' + ep.label + ') — is the server running? (' + String(e).split(ep.chat).join(lmSafeUrl(ep.chat)).slice(0, 100) + ')');
   }
   // Read as text, not res.json(): the reply is not reliably JSON, an error
   // status carries the real reason in its body, and json() consumes the stream
@@ -1743,7 +1768,7 @@ async function lmStudio(texts, settings, signal, deadlineMs) {
       bodyText = await lmReadBody(resp, deadlineAt, true);
     } catch (e) {
       if (e && e.cancelled) throw e;
-      throw new Error('LM Studio: cannot reach ' + ep.chat + ' (' + ep.label + ') — is the server running? (' + String(e).slice(0, 100) + ')');
+      throw new Error('LM Studio: cannot reach ' + lmSafeUrl(ep.chat) + ' (' + ep.label + ') — is the server running? (' + String(e).split(ep.chat).join(lmSafeUrl(ep.chat)).slice(0, 100) + ')');
     }
   }
   if (!resp.ok) {
@@ -1767,7 +1792,7 @@ async function lmStudioV1(texts, settings, ep, headers, signal, deadlineAt) {
       }, signal, 'v1 chat', deadlineAt);
     } catch (e) {
       if (e && e.cancelled) throw e;
-      throw new Error('LM Studio: cannot reach ' + ep.chat + ' — is the server running? (' + String(e).slice(0, 100) + ')');
+      throw new Error('LM Studio: cannot reach ' + lmSafeUrl(ep.chat) + ' — is the server running? (' + String(e).split(ep.chat).join(lmSafeUrl(ep.chat)).slice(0, 100) + ')');
     }
   };
   const fail = async (resp, bodyText) => {
@@ -2022,7 +2047,7 @@ export async function checkLmStudio(settings) {
     ({ resp, bodyText } = await probeRequest((signal) => fetch(ep.models, { signal, headers })));
   } catch (e) {
     if (e && e.probeTimeout) return { ok: false, error: e.message };
-    return { ok: false, error: 'cannot reach ' + ep.models + ' (' + ep.label + ') — start the LM Studio server first' };
+    return { ok: false, error: 'cannot reach ' + lmSafeUrl(ep.models) + ' (' + ep.label + ') — start the LM Studio server first' };
   }
   if (!resp.ok) {
     if (resp.status === 429) {
@@ -2030,7 +2055,7 @@ export async function checkLmStudio(settings) {
       return { ok: false, error: secs != null ? `Rate-limited — try again in ${secs}s` : 'Rate-limited — try again shortly' };
     }
     const mapped = mapHttpStatus(resp.status, 'LM Studio');
-    return { ok: false, error: `${mapped || `HTTP ${resp.status} from ${ep.models}`}${bodyText ? ' — ' + bodyText.slice(0, 120) : ''}` };
+    return { ok: false, error: `${mapped || `HTTP ${resp.status} from ${lmSafeUrl(ep.models)}`}${bodyText ? ' — ' + bodyText.slice(0, 120) : ''}` };
   }
   // A garbled (non-JSON) models reply is not "no model loaded".
   let data;
