@@ -8,9 +8,9 @@ Comic Translate 4 Free automatycznie tłumaczy strony mangi i komiksów podczas 
 ⏺ Ręczne tłumaczenie jest zawsze darmowe — kliknij Tłumacz, kliknij obraz prawym przyciskiem myszy lub naciśnij i przytrzymaj go na telefonie. Ręczne tłumaczenie nigdy nie wlicza się do dziennego limitu, z wersją Pro ani bez niej.
 ⏺ Każdy obraz na stronie — automatyczne tłumaczenie obsługuje wszystkie obrazy na stronie (do 50 na jedno uruchomienie), nie tylko główny obraz.
 ⏺ Wstępne tłumaczenie następnej strony (Pro) — podczas czytania bieżącej strony obraz następnej strony jest tłumaczony w tle, więc jest gotowy w momencie, gdy ją otworzysz (tylko jeden obraz; domyślnie włączone, wyłącz w Ustawieniach). Za darmo do 40 obrazów dziennie; bez limitu w wersji Pro.
-⏺ Przełączanie silnika w razie awarii — jeśli wybrany silnik tłumaczenia zawiedzie lub zwróci tekst w niewłaściwym języku, rozszerzenie automatycznie przełącza się na Google Translator, zachowując dymki, które już zostały poprawnie przetłumaczone. Darmowe, zawsze włączone.
+⏺ Przełączanie silnika w razie awarii — jeśli wybrany silnik tłumaczenia zawiedzie lub zwróci tekst w niewłaściwym języku, rozszerzenie automatycznie przełącza się na Google Translate, zachowując dymki, które już zostały poprawnie przetłumaczone. Darmowe, zawsze włączone.
 ⏺ Kliknij prawym przyciskiem myszy dowolny obraz — wybierz „Wyślij do Comic Translate 4 Free”, aby przetłumaczyć konkretny obraz, nawet mniejszy niż minimalny rozmiar. Na telefonie naciśnij i przytrzymaj obraz i dotknij pojawiającej się pigułki.
-⏺ 114 języków docelowych za pośrednictwem Google Translator, Gemini lub własnego lokalnego serwera LM Studio.
+⏺ 114 języków docelowych za pośrednictwem Google Translate, Gemini lub własnego lokalnego serwera LM Studio.
 ⏺ Automatyczne wykrywanie języka źródłowego — japoński, angielski, chiński uproszczony/tradycyjny rozpoznawane automatycznie na podstawie tekstu z OCR.
 ⏺ Obsługa długich pasków / webtoonów — wysokie strony są przetwarzane w nakładających się segmentach, aby tekst pozostał ostry.
 ⏺ 22 języki interfejsu — interfejs rozszerzenia dostosowuje się do ustawień języka przeglądarki.
@@ -20,7 +20,7 @@ Comic Translate 4 Free automatycznie tłumaczy strony mangi i komiksów podczas 
 🔒 Prywatność
 
 ⏺ Sztuczna inteligencja działa na Twoim komputerze. Wykrywanie dymków, OCR i inpainting działają lokalnie w przeglądarce. Wykrywanie i OCR działają za pośrednictwem WebAssembly. Inpainting działa na GPU w Chrome (z rezerwowym WebAssembly) oraz za pośrednictwem WebAssembly w Firefox. Twoje strony nigdy nie opuszczają urządzenia.
-⏺ Wysyłany jest tylko przetłumaczony tekst — tylko wyodrębnione ciągi trafiają do wybranej usługi tłumaczenia (Google / Gemini / Twój lokalny LM Studio).
+⏺ Wysyłany jest tylko przetłumaczony tekst — tylko wyodrębnione ciągi trafiają do wybranej usługi tłumaczenia (Google Translate / Gemini / Twój lokalny LM Studio).
 ⏺ Brak konta, brak śledzenia, brak telemetrii. Wszystkie ustawienia i modele w pamięci podręcznej pozostają w lokalnej pamięci przeglądarki.
 
 🚀 Instalacja
@@ -40,7 +40,7 @@ Wskazówki:
 ⏺ Kliknij prawym przyciskiem myszy dowolny obraz → Wyślij do Comic Translate 4 Free, aby przetłumaczyć tylko ten obraz.
 
 ⏺ Jeśli witryna blokuje pobieranie (HTTP 403), rozszerzenie automatycznie ponawia próbę za pośrednictwem karty w tle.
-⏺ Wybierz silnik tłumaczenia w Ustawieniach: Google Translator (bez klucza), Gemini (wymagany klucz, zalecany — lepsze tłumaczenie mangi) lub LM Studio (serwer lokalny).
+⏺ Wybierz silnik tłumaczenia w Ustawieniach: Google Translate (bez klucza), Gemini (wymagany klucz, zalecany — lepsze tłumaczenie mangi) lub LM Studio (serwer lokalny).
 
 🔑 Uzyskaj klucz API Gemini
 
@@ -65,6 +65,6 @@ Automatyczne tłumaczenie i wstępne tłumaczenie to funkcje Pro — za darmo do
 ⏺ Duże sesje — tłumaczenie dziesiątek obrazów w jednej sesji może spowodować ponowne uruchomienie rozszerzenia w tle. Jeśli tak się stanie, proces automatycznie wznowi się od miejsca, w którym się zatrzymał.
 ⏺ Firefox — modele działają na stronie w tle (bez dokumentów poza ekranem), współdzieląc pamięć ze wszystkim innym. Uruchom ponownie przeglądarkę, jeśli zobaczysz „no available backend found”.
 ⏺ Firefox jest wolniejszy niż Chrome — rozszerzenia Firefox nie mogą używać pamięci współdzielonej do wielowątkowości (SharedArrayBuffer), więc model działa na jednym wątku procesora. Jest to ograniczenie platformy Firefox, a nie błąd rozszerzenia (błąd Mozilli 1673477 (https://bugzilla.mozilla.org/show_bug.cgi?id=1673477)).
-⏺ Google Translator korzysta z nieoficjalnego darmowego punktu końcowego i może podlegać ograniczeniu liczby zapytań.
+⏺ Google Translate korzysta z nieoficjalnego darmowego punktu końcowego i może podlegać ograniczeniu liczby zapytań.
 
 PolyForm Noncommercial License 1.0.0 — zobacz LICENSE.

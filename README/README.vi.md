@@ -47,11 +47,11 @@ Comic Translate 4 Free tự động dịch các trang manga và truyện tranh k
 - Dịch thủ công luôn miễn phí — nhấp vào Translate, nhấp chuột phải vào một hình ảnh, hoặc nhấn giữ hình ảnh trên điện thoại. Dịch thủ công không bao giờ tính vào giới hạn hằng ngày, dù có Pro hay không.
 - Mỗi hình ảnh trên trang — dịch tự động xử lý tất cả hình ảnh trên một trang (tối đa 50 hình mỗi lần chạy), không chỉ hình ảnh chính.
 - Dịch trước trang tiếp theo (Pro) — trong khi bạn đọc trang hiện tại, hình ảnh của trang tiếp theo được dịch trong nền nên đã sẵn sàng ngay khi bạn mở nó (chỉ một hình; bật theo mặc định, tắt được trong Cài đặt). Miễn phí 40 hình ảnh mỗi ngày; không giới hạn với Pro.
-- Chuyển đổi dự phòng công cụ dịch — nếu công cụ dịch đã chọn gặp lỗi, hoặc trả về văn bản sai ngôn ngữ, tiện ích mở rộng sẽ tự động chuyển sang Google Translator, giữ nguyên các bong bóng đã dịch đúng. Miễn phí, luôn bật.
+- Chuyển đổi dự phòng công cụ dịch — nếu công cụ dịch đã chọn gặp lỗi, hoặc trả về văn bản sai ngôn ngữ, tiện ích mở rộng sẽ tự động chuyển sang Google Translate, giữ nguyên các bong bóng đã dịch đúng. Miễn phí, luôn bật.
 - OCR (thử nghiệm) — một công cụ OCR thử nghiệm nhanh cho các trang tiếng Nhật. Bật nó trong Cài đặt, mục Debug. Nhanh hơn nhiều trên điện thoại.
 - Một tab tại một thời điểm — trong khi một tab đang dịch, nút Translate của tab còn lại bị mờ đi. Nút Cancel hiển thị "Cancel other tab".
 - Nhấp chuột phải vào bất kỳ hình ảnh nào — chọn "Gửi đến Comic Translate 4 Free" để dịch một hình ảnh cụ thể, ngay cả khi nó nhỏ hơn kích thước tối thiểu. Trên điện thoại, nhấn giữ hình ảnh và chạm vào viên thuốc hiện ra.
-- 114 ngôn ngữ đích qua Google Translator, Gemini, hoặc máy chủ LM Studio cục bộ của riêng bạn.
+- 114 ngôn ngữ đích qua Google Translate, Gemini, hoặc máy chủ LM Studio cục bộ của riêng bạn.
 - Tự động phát hiện ngôn ngữ nguồn — tiếng Nhật, tiếng Anh, tiếng Trung giản thể/phồn thể được xác định tự động từ văn bản đã OCR.
 - Hỗ trợ truyện dài / webtoon — các trang cao được xử lý thành các đoạn chồng lên nhau để chữ vẫn sắc nét.
 - 22 ngôn ngữ giao diện — giao diện của tiện ích mở rộng tuân theo cài đặt ngôn ngữ của trình duyệt của bạn.
@@ -61,7 +61,7 @@ Comic Translate 4 Free tự động dịch các trang manga và truyện tranh k
 ### 🔒 Quyền riêng tư
 
 - AI chạy trên máy của bạn. Phát hiện bong bóng, OCR và inpainting đều chạy cục bộ trong trình duyệt của bạn. Phát hiện và OCR chạy qua WebAssembly. Inpainting chạy trên GPU trên Chrome (với WebAssembly dự phòng), và qua WebAssembly trên Firefox. Trang của bạn không bao giờ rời khỏi thiết bị của bạn.
-- Chỉ văn bản đã dịch được gửi ra ngoài — chỉ các chuỗi đã trích xuất mới đến dịch vụ dịch thuật bạn chọn (Google / Gemini / LM Studio cục bộ của bạn).
+- Chỉ văn bản đã dịch được gửi ra ngoài — chỉ các chuỗi đã trích xuất mới đến dịch vụ dịch thuật bạn chọn (Google Translate / Gemini / LM Studio cục bộ của bạn).
 - Không tài khoản, không theo dõi, không đo từ xa. Mọi cài đặt và mô hình đã lưu trong bộ nhớ đệm đều ở trong bộ nhớ cục bộ của trình duyệt của bạn.
 
 ---
@@ -108,7 +108,7 @@ Mẹo:
   ![Vertical or horizontal text in tall bubbles](../docs/images/guide-vertical-text.gif)
 
 - Nếu một trang web chặn tải xuống (HTTP 403), tiện ích mở rộng sẽ tự động thử lại qua một tab nền.
-- Chọn công cụ dịch của bạn trong Cài đặt: Google Translator (không cần khóa), Gemini (cần khóa, được khuyến nghị — dịch manga tốt hơn), hoặc LM Studio (máy chủ cục bộ).
+- Chọn công cụ dịch của bạn trong Cài đặt: Google Translate (không cần khóa), Gemini (cần khóa, được khuyến nghị — dịch manga tốt hơn), hoặc LM Studio (máy chủ cục bộ).
 
 ---
 
@@ -143,7 +143,7 @@ Dịch tự động và dịch trước là các tính năng Pro — miễn phí
 - Phiên lớn — dịch hàng chục hình ảnh trong một phiên có thể khởi động lại tiện ích mở rộng ở chế độ nền. Nếu điều đó xảy ra, quá trình chạy sẽ tự động tiếp tục từ chỗ đã dừng lại.
 - Firefox — các mô hình chạy trong trang nền (không có tài liệu offscreen), chia sẻ bộ nhớ với mọi thứ khác. Khởi động lại trình duyệt nếu bạn thấy "no available backend found".
 - Firefox chậm hơn Chrome — các tiện ích mở rộng của Firefox không thể dùng bộ nhớ dùng chung cho đa luồng (SharedArrayBuffer), vì vậy mô hình chạy trên một luồng CPU duy nhất. Đây là giới hạn của nền tảng Firefox, không phải lỗi của tiện ích mở rộng. ([Lỗi Mozilla 1673477](https://bugzilla.mozilla.org/show_bug.cgi?id=1673477)).
-- Google Translator sử dụng endpoint miễn phí không chính thức và có thể bị giới hạn tốc độ.
+- Google Translate sử dụng endpoint miễn phí không chính thức và có thể bị giới hạn tốc độ.
 
 ---
 

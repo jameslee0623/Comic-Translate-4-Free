@@ -8,9 +8,9 @@ Comic Translate 4 Free, siz gezinirken manga ve çizgi roman sayfalarını otoma
 ⏺ Manuel çeviri her zaman ücretsizdir — "Bu sayfayı çevir"e tıklayın, bir resme sağ tıklayın veya telefonda uzun basın. Manuel çeviri, Pro olsun ya da olmasın, günlük limite asla sayılmaz.
 ⏺ Sayfadaki her resim — otomatik çeviri yalnızca ana resmi değil, sayfadaki tüm resimleri işler (çalıştırma başına 50'ye kadar).
 ⏺ Sonraki sayfayı önceden çevir (Pro) — siz geçerli sayfayı okurken sonraki sayfanın resmi arka planda çevrilir, böylece açtığınız anda hazır olur (yalnızca bir resim; varsayılan olarak açık, Ayarlar'dan kapatabilirsiniz). Günde 40 resim ücretsiz; Pro ile sınırsız.
-⏺ Motor yedeklemesi — seçili çeviri motoru başarısız olursa veya yanlış dilde metin döndürürse uzantı, zaten doğru çevrilmiş balonları koruyarak otomatik olarak Google Translator'a geçer. Ücretsiz, her zaman açık.
+⏺ Motor yedeklemesi — seçili çeviri motoru başarısız olursa veya yanlış dilde metin döndürürse uzantı, zaten doğru çevrilmiş balonları koruyarak otomatik olarak Google Translate'a geçer. Ücretsiz, her zaman açık.
 ⏺ Herhangi bir resme sağ tıklayın — belirli bir resmi çevirmek için "Comic Translate 4 Free'ye Gönder"i seçin, minimum boyuttan küçük olsa bile. Telefonda resme uzun basın ve görünen küçük düğmeye dokunun.
-⏺ Google Translator, Gemini veya kendi yerel LM Studio sunucunuz üzerinden 114 hedef dil.
+⏺ Google Translate, Gemini veya kendi yerel LM Studio sunucunuz üzerinden 114 hedef dil.
 ⏺ Kaynak dili otomatik algılama — Japonca, İngilizce, Basitleştirilmiş/Geleneksel Çince, OCR ile çıkarılan metinden otomatik olarak tanımlanır.
 ⏺ Uzun şerit / webtoon desteği — uzun sayfalar, metin keskin kalsın diye örtüşen bölümler hâlinde işlenir.
 ⏺ 22 arayüz dili — uzantı arayüzü tarayıcınızın dil ayarını izler.
@@ -20,7 +20,7 @@ Comic Translate 4 Free, siz gezinirken manga ve çizgi roman sayfalarını otoma
 🔒 Gizlilik
 
 ⏺ Yapay zekâ makinenizde çalışır. Balon algılama, OCR ve iç boyama (inpainting) tamamen tarayıcınızda yerel olarak çalışır. Algılama ve OCR WebAssembly üzerinden çalışır. İç boyama Chrome'da GPU üzerinde (WebAssembly yedeğiyle), Firefox'ta ise WebAssembly üzerinden çalışır. Sayfalarınız cihazınızdan asla ayrılmaz.
-⏺ Yalnızca çevrilen metin gönderilir — yalnızca çıkarılan dizeler, seçtiğiniz çeviri hizmetine gider (Google / Gemini / yerel LM Studio'nuz).
+⏺ Yalnızca çevrilen metin gönderilir — yalnızca çıkarılan dizeler, seçtiğiniz çeviri hizmetine gider (Google Translate / Gemini / yerel LM Studio'nuz).
 ⏺ Hesap yok, izleme yok, telemetri yok. Tüm ayarlar ve önbelleğe alınan modeller tarayıcınızın yerel depolamasında kalır.
 
 🚀 Kurulum
@@ -40,7 +40,7 @@ Kurulumdan sonra modeller arka planda otomatik olarak indirilir (~350 MB: algıl
 ⏺ Herhangi bir resme sağ tıklayın → yalnızca o resmi çevirmek için Comic Translate 4 Free'ye Gönder.
 
 ⏺ Bir site indirmeleri engellerse (HTTP 403), uzantı otomatik olarak arka plan sekmesi üzerinden yeniden dener.
-⏺ Çeviri motorunuzu Ayarlar'da seçin: Google Translator (anahtar gerekmez), Gemini (anahtar gerekli, önerilir — daha iyi manga çevirisi) veya LM Studio (yerel sunucu).
+⏺ Çeviri motorunuzu Ayarlar'da seçin: Google Translate (anahtar gerekmez), Gemini (anahtar gerekli, önerilir — daha iyi manga çevirisi) veya LM Studio (yerel sunucu).
 
 🔑 Gemini API anahtarı alın
 
@@ -65,6 +65,6 @@ Otomatik çeviri ve ön çeviri Pro özellikleridir — günde 40 resim ücretsi
 ⏺ Büyük oturumlar — tek oturumda düzinelerce resim çevirmek uzantıyı arka planda yeniden başlatabilir. Bu olursa çalıştırma kaldığı yerden otomatik olarak devam eder.
 ⏺ Firefox — modeller arka plan sayfasında çalışır (ekran dışı belge yok), belleği diğer her şeyle paylaşır. "no available backend found" görürseniz tarayıcıyı yeniden başlatın.
 ⏺ Firefox, Chrome'dan daha yavaştır — Firefox uzantıları çok iş parçacığı için paylaşılan belleği (SharedArrayBuffer) kullanamaz, bu yüzden model tek CPU iş parçacığında çalışır. Bu bir Firefox platform sınırıdır, uzantı hatası değildir (Mozilla hatası 1673477 (https://bugzilla.mozilla.org/show_bug.cgi?id=1673477)).
-⏺ Google Translator resmi olmayan ücretsiz uç noktayı kullanır ve hız sınırına takılabilir.
+⏺ Google Translate resmi olmayan ücretsiz uç noktayı kullanır ve hız sınırına takılabilir.
 
 PolyForm Noncommercial License 1.0.0 — LICENSE dosyasına bakın.

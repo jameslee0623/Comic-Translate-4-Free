@@ -8,9 +8,9 @@ Comic Translate 4 Free traduz mangá e quadrinhos automaticamente enquanto você
 ⏺ A tradução manual é sempre gratuita — clique em Traduzir, clique com o botão direito em uma imagem ou pressione-a longamente no celular. A tradução manual nunca conta para o limite diário, com ou sem o Pro.
 ⏺ Cada imagem na página — a tradução automática cuida de todas as imagens da página (até 50 por execução), não apenas a imagem principal.
 ⏺ Pré-traduzir a próxima página (Pro) — enquanto você lê a página atual, a imagem da próxima página é traduzida em segundo plano, então já está pronta quando você a abre (apenas uma imagem; ativado por padrão, pode ser desativado nas Configurações). Grátis para 40 imagens por dia; ilimitado com o Pro.
-⏺ Failover de mecanismo — se o mecanismo de tradução selecionado falhar ou devolver texto no idioma errado, a extensão volta automaticamente para o Google Translator, mantendo os balões que já foram traduzidos corretamente. Grátis, sempre ativado.
+⏺ Failover de mecanismo — se o mecanismo de tradução selecionado falhar ou devolver texto no idioma errado, a extensão volta automaticamente para o Google Translate, mantendo os balões que já foram traduzidos corretamente. Grátis, sempre ativado.
 ⏺ Clique com o botão direito em qualquer imagem — escolha "Enviar para Comic Translate 4 Free" para traduzir uma imagem específica, mesmo que seja menor que o tamanho mínimo. No celular, pressione a imagem longamente e toque na pílula que aparece.
-⏺ 114 idiomas de destino via Google Translator, Gemini ou o seu próprio servidor local LM Studio.
+⏺ 114 idiomas de destino via Google Translate, Gemini ou o seu próprio servidor local LM Studio.
 ⏺ Detecção automática do idioma de origem — japonês, inglês, chinês simplificado/tradicional identificados automaticamente a partir do texto lido por OCR.
 ⏺ Suporte a tiras longas / webtoon — páginas altas são processadas em segmentos sobrepostos para que o texto fique nítido.
 ⏺ 22 idiomas de interface — a interface da extensão segue a configuração de idioma do seu navegador.
@@ -20,7 +20,7 @@ Comic Translate 4 Free traduz mangá e quadrinhos automaticamente enquanto você
 🔒 Privacidade
 
 ⏺ A IA roda na sua máquina. A detecção de balões, o OCR e o inpainting rodam todos localmente no seu navegador. A detecção e o OCR rodam via WebAssembly. O inpainting roda na GPU no Chrome (com fallback para WebAssembly) e via WebAssembly no Firefox. Suas páginas nunca saem do seu dispositivo.
-⏺ Apenas o texto traduzido é enviado — apenas as strings extraídas vão para o serviço de tradução que você escolher (Google / Gemini / seu LM Studio local).
+⏺ Apenas o texto traduzido é enviado — apenas as strings extraídas vão para o serviço de tradução que você escolher (Google Translate / Gemini / seu LM Studio local).
 ⏺ Sem conta, sem rastreamento, sem telemetria. Todas as configurações e modelos em cache ficam no armazenamento local do seu navegador.
 
 🚀 Instalação
@@ -40,7 +40,7 @@ Dicas:
 ⏺ Clique com o botão direito em qualquer imagem → Enviar para Comic Translate 4 Free para traduzir só aquela imagem.
 
 ⏺ Se um site bloquear downloads (HTTP 403), a extensão tenta novamente automaticamente por meio de uma aba em segundo plano.
-⏺ Escolha seu mecanismo de tradução em Configurações: Google Translator (sem chave), Gemini (chave necessária, recomendado — melhor tradução de mangá) ou LM Studio (servidor local).
+⏺ Escolha seu mecanismo de tradução em Configurações: Google Translate (sem chave), Gemini (chave necessária, recomendado — melhor tradução de mangá) ou LM Studio (servidor local).
 
 🔑 Obter uma chave de API do Gemini
 
@@ -65,6 +65,6 @@ A tradução automática e a pré-tradução são recursos Pro — grátis para 
 ⏺ Sessões grandes — traduzir dezenas de imagens em uma sessão pode reiniciar a extensão em segundo plano. Se isso acontecer, a execução retoma automaticamente de onde parou.
 ⏺ Firefox — os modelos rodam na página de fundo (sem documentos offscreen), compartilhando memória com todo o resto. Reinicie o navegador se vir "no available backend found".
 ⏺ O Firefox é mais lento que o Chrome — as extensões do Firefox não podem usar memória compartilhada para multithreading (SharedArrayBuffer), então o modelo roda em um único thread de CPU. Isso é um limite da plataforma Firefox, não um bug da extensão. (Bug da Mozilla 1673477 (https://bugzilla.mozilla.org/show_bug.cgi?id=1673477)).
-⏺ O Google Translator usa o endpoint gratuito não oficial e pode ter limite de taxa.
+⏺ O Google Translate usa o endpoint gratuito não oficial e pode ter limite de taxa.
 
 PolyForm Noncommercial License 1.0.0 — ver LICENSE.
