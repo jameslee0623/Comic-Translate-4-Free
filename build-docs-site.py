@@ -10,7 +10,7 @@ as-is instead of running Jekyll).
 import os
 import markdown
 
-REPO = os.path.expanduser("~/workspace/comic-translate-ext")
+REPO = os.path.dirname(os.path.abspath(__file__))
 DOCS = os.path.join(REPO, "docs")
 
 TEMPLATE = """<!DOCTYPE html>

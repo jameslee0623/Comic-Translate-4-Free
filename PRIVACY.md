@@ -1,6 +1,6 @@
 # Privacy Policy — Comic Translate 4 Free
 
-Last updated: November 25, 2026
+Last updated: December 23, 2026
 
 Comic Translate 4 Free is a browser extension that translates text inside comic
 and manga page images. This policy explains what data the extension handles and
@@ -27,9 +27,10 @@ where that data goes.
   keys, the allowed-sites list, model download state, and UI preferences are
   stored locally in your browser (`chrome.storage`). They are never sent
   anywhere.
-- **Pro usage count.** How many images you translated today while a Pro
-  feature was on (for the free 50-images-a-day limit) is stored locally in
-  your browser. It is never sent anywhere.
+- **Pro usage count.** How many finished auto-translated and pre-translated
+  images you translated today (for the free 40-images-a-day limit) is stored
+  locally in your browser. Manual translation never counts. The count is
+  never sent anywhere.
 - **Pro license key.** If you buy Pro, your license key is stored locally in
   your browser. It is sent only to Dodo Payments, to check that it is valid
   (see below).
@@ -50,13 +51,13 @@ service you selected in settings:
 |---|---|---|
 | Google Translate (default, free, no key) | Recognized text, source and target language codes | Subject to Google's privacy policy |
 | Gemini (key required, recommended) | Same as above, plus your API key authenticates the request | Subject to Google's privacy policy; key is stored locally |
-| Azure Translator | Same as above, plus your API key authenticates the request | Subject to Microsoft's privacy policy; key is stored locally |
 | LM Studio | Same as above | Sent to the server URL you configured — commonly your own local machine, in which case data never leaves your device |
 
 ## Pro subscriptions (Dodo Payments)
 
-Pro is an optional paid subscription ($3/month or $30/year) that unlocks
-unlimited auto-translate and pre-translate. Payments are
+Pro is an optional paid subscription that unlocks
+unlimited auto-translate and pre-translate. The current price is shown at
+checkout before you pay. Payments are
 processed by Dodo Payments, the merchant of record. The extension never sees
 or stores your payment details — card numbers, billing addresses, and
 payment history live with Dodo, under Dodo's privacy policy.
