@@ -764,11 +764,10 @@ function setCheckResult(el, r) {
 
 function checkingText() { return ctMsg('checking') || 'checking…'; }
 
-// Gemini setup steps: shown when the user picks Gemini (or clicks Check
-// Gemini connection) with no API key set yet. The steps and buttons are
-// hardcoded English in the HTML (their locale keys went away with the
-// retired-backend notice they used to share). Only the title and body are
-// translated keys.
+// Gemini setup modal: shown when the user picks Gemini (or clicks Check
+// Gemini connection) with no API key set yet. Same section as the guide
+// (James, 2026-12-23): shared markup/CSS in gemini-demo.js/.css, all
+// labels localized via the welcome_gemini_* keys.
 function geminiKeySet() {
   const field = ($('geminiKey') && $('geminiKey').value) || '';
   if (field.trim()) return true;
@@ -785,8 +784,10 @@ function showGeminiSetupModal(force = false) {
   if (!m || m.style.display === 'flex') return;
   geminiModalReturnFocus = document.activeElement;
   m.style.display = 'flex';
+  // Start at the top (title + step 1), not scrolled to the Close button.
+  if (m.firstElementChild) m.firstElementChild.scrollTop = 0;
   const close = $('geminiSetupClose');
-  if (close) close.focus();
+  if (close) close.focus({ preventScroll: true });
 }
 function hideGeminiSetupModal() {
   const m = $('geminiSetupModal');

@@ -532,12 +532,6 @@
   "pro_get_short": {
     "message": "Get Pro"
   },
-  "gemini_setup_title": {
-    "message": "Set up Gemini"
-  },
-  "gemini_setup_body": {
-    "message": "Gemini needs an API key to translate."
-  },
   "model_distil": {
     "message": "OCR (thử nghiệm)"
   },
@@ -606,18 +600,6 @@
   },
   "gemini_setup_step1": {
     "message": "Mở trang khóa API của Google AI Studio. Với người dùng mới, Google tạo sẵn một khóa mặc định cho bạn."
-  },
-  "gemini_setup_step2": {
-    "message": "Sao chép khóa."
-  },
-  "gemini_setup_step3": {
-    "message": "Dán khóa vào ô Khóa API Gemini trong Cài đặt, rồi bấm Kiểm tra kết nối Gemini."
-  },
-  "gemini_setup_step4": {
-    "message": "Chọn Gemini làm công cụ dịch."
-  },
-  "gemini_setup_get_key": {
-    "message": "Lấy khóa Gemini"
   },
   "gemini_setup_dismiss": {
     "message": "Không hiển thị lại"
@@ -828,5 +810,14 @@
   },
   "show_guide_page": {
     "message": "📖 Hiện trang hướng dẫn"
+  },
+  "welcome_guide_again": {
+    "message": "Bạn luôn có thể tìm lại hướng dẫn này ở cuối Cài đặt: “Về dự án này” → “📖 Hiện trang hướng dẫn”."
+  },
+  "welcome_close_guide": {
+    "message": "Đóng trang hướng dẫn"
+  },
+  "welcome_close_fallback": {
+    "message": "Bạn có thể đóng tab này ngay bây giờ."
   }
 }

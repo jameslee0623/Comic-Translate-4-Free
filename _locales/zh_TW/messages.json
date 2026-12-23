@@ -532,12 +532,6 @@
   "pro_get_short": {
     "message": "Get Pro"
   },
-  "gemini_setup_title": {
-    "message": "Set up Gemini"
-  },
-  "gemini_setup_body": {
-    "message": "Gemini needs an API key to translate."
-  },
   "model_distil": {
     "message": "OCR（測試中）"
   },
@@ -606,18 +600,6 @@
   },
   "gemini_setup_step1": {
     "message": "開啟 Google AI Studio API 金鑰頁面。新使用者 Google 會為你建立一個預設金鑰。"
-  },
-  "gemini_setup_step2": {
-    "message": "複製該金鑰。"
-  },
-  "gemini_setup_step3": {
-    "message": "將其貼到設定中的「Gemini API 金鑰」欄位，然後點選「檢查 Gemini 連線」。"
-  },
-  "gemini_setup_step4": {
-    "message": "將翻譯引擎選擇為 Gemini。"
-  },
-  "gemini_setup_get_key": {
-    "message": "取得 Gemini 金鑰"
   },
   "gemini_setup_dismiss": {
     "message": "不再顯示"
@@ -828,5 +810,14 @@
   },
   "show_guide_page": {
     "message": "📖 顯示指南頁"
+  },
+  "welcome_guide_again": {
+    "message": "你隨時可以在設定底部再次找到本指南：「關於此專案」→「📖 顯示指南頁」。"
+  },
+  "welcome_close_guide": {
+    "message": "關閉指南頁"
+  },
+  "welcome_close_fallback": {
+    "message": "你現在可以關閉此分頁了。"
   }
 }

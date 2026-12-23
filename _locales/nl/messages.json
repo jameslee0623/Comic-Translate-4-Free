@@ -532,12 +532,6 @@
   "pro_get_short": {
     "message": "Neem Pro"
   },
-  "gemini_setup_title": {
-    "message": "Gemini instellen"
-  },
-  "gemini_setup_body": {
-    "message": "Gemini heeft een API-sleutel nodig om te vertalen."
-  },
   "model_distil": {
     "message": "OCR (testen)"
   },
@@ -606,18 +600,6 @@
   },
   "gemini_setup_step1": {
     "message": "Open de API-sleutelpagina van Google AI Studio. Voor nieuwe gebruikers maakt Google een standaardsleutel voor je."
-  },
-  "gemini_setup_step2": {
-    "message": "Kopieer de sleutel."
-  },
-  "gemini_setup_step3": {
-    "message": "Plak deze in het veld Gemini API-sleutel in Instellingen en klik daarna op Controleer Gemini-verbinding."
-  },
-  "gemini_setup_step4": {
-    "message": "Kies Gemini als vertaalmotor."
-  },
-  "gemini_setup_get_key": {
-    "message": "Een Gemini-sleutel ophalen"
   },
   "gemini_setup_dismiss": {
     "message": "Niet meer tonen"
@@ -828,5 +810,14 @@
   },
   "show_guide_page": {
     "message": "📖 Gidspagina tonen"
+  },
+  "welcome_guide_again": {
+    "message": "Je vindt deze gids altijd terug onderaan de Instellingen: “Over dit project” → “📖 Gidspagina tonen”."
+  },
+  "welcome_close_guide": {
+    "message": "Gidspagina sluiten"
+  },
+  "welcome_close_fallback": {
+    "message": "Je kunt dit tabblad nu sluiten."
   }
 }

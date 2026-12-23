@@ -532,12 +532,6 @@
   "pro_get_short": {
     "message": "Get Pro"
   },
-  "gemini_setup_title": {
-    "message": "Set up Gemini"
-  },
-  "gemini_setup_body": {
-    "message": "Gemini needs an API key to translate."
-  },
   "model_distil": {
     "message": "OCR (teste)"
   },
@@ -606,18 +600,6 @@
   },
   "gemini_setup_step1": {
     "message": "Abra a página de chaves de API do Google AI Studio. Para novos usuários, o Google cria uma chave padrão para você."
-  },
-  "gemini_setup_step2": {
-    "message": "Copie a chave."
-  },
-  "gemini_setup_step3": {
-    "message": "Cole-a no campo «Chave de API do Gemini» nas configurações e clique em «Testar conexão do Gemini»."
-  },
-  "gemini_setup_step4": {
-    "message": "Escolha o Gemini como mecanismo de tradução."
-  },
-  "gemini_setup_get_key": {
-    "message": "Obter uma chave do Gemini"
   },
   "gemini_setup_dismiss": {
     "message": "Não mostrar novamente"
@@ -828,5 +810,14 @@
   },
   "show_guide_page": {
     "message": "📖 Mostrar página de guia"
+  },
+  "welcome_guide_again": {
+    "message": "Você sempre pode encontrar este guia novamente no final das Configurações: “Sobre este projeto” → “📖 Mostrar página de guia”."
+  },
+  "welcome_close_guide": {
+    "message": "Fechar página de guia"
+  },
+  "welcome_close_fallback": {
+    "message": "Você já pode fechar esta guia."
   }
 }

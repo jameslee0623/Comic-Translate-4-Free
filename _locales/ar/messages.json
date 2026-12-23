@@ -532,12 +532,6 @@
   "pro_get_short": {
     "message": "Get Pro"
   },
-  "gemini_setup_title": {
-    "message": "Set up Gemini"
-  },
-  "gemini_setup_body": {
-    "message": "Gemini needs an API key to translate."
-  },
   "model_distil": {
     "message": "OCR (تجريبي)"
   },
@@ -606,18 +600,6 @@
   },
   "gemini_setup_step1": {
     "message": "افتح صفحة مفاتيح API في Google AI Studio. للمستخدمين الجدد، تنشئ Google مفتاحًا افتراضيًا لك."
-  },
-  "gemini_setup_step2": {
-    "message": "انسخ المفتاح."
-  },
-  "gemini_setup_step3": {
-    "message": "الصقه في حقل «مفتاح Gemini API» في الإعدادات، ثم انقر على «اختبار اتصال Gemini»."
-  },
-  "gemini_setup_step4": {
-    "message": "اختر Gemini كمحرك للترجمة."
-  },
-  "gemini_setup_get_key": {
-    "message": "الحصول على مفتاح Gemini"
   },
   "gemini_setup_dismiss": {
     "message": "عدم الإظهار مجددًا"
@@ -828,5 +810,14 @@
   },
   "show_guide_page": {
     "message": "📖 إظهار صفحة الدليل"
+  },
+  "welcome_guide_again": {
+    "message": "يمكنك دائمًا العثور على هذا الدليل مرة أخرى في أسفل الإعدادات: «حول هذا المشروع» ← «📖 إظهار صفحة الدليل»."
+  },
+  "welcome_close_guide": {
+    "message": "إغلاق صفحة الدليل"
+  },
+  "welcome_close_fallback": {
+    "message": "يمكنك إغلاق علامة التبويب هذه الآن."
   }
 }

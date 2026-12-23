@@ -196,6 +196,18 @@ $('allowAllBtn').onclick = () => {
 
 $('settingsBtn').onclick = () => { chrome.runtime.openOptionsPage(); };
 
+// Close guide page (James, 2026-12-23): remove own tab (tabs permission
+// is already granted); window.close() alone fails for tabs the browser
+// did not open by script. Fallback note if neither works.
+$('closeGuideBtn').onclick = async () => {
+  try {
+    const tab = await chrome.tabs.getCurrent();
+    if (tab && tab.id != null) { await chrome.tabs.remove(tab.id); return; }
+  } catch { /* fall through */ }
+  window.close();
+  setTimeout(() => { $('closeGuideFallback').hidden = false; }, 300);
+};
+
 // ---- stop / resume the model download ----
 $('stopDownloadBtn').onclick = async () => {
   const btn = $('stopDownloadBtn');

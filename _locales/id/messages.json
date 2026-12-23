@@ -532,12 +532,6 @@
   "pro_get_short": {
     "message": "Get Pro"
   },
-  "gemini_setup_title": {
-    "message": "Set up Gemini"
-  },
-  "gemini_setup_body": {
-    "message": "Gemini needs an API key to translate."
-  },
   "model_distil": {
     "message": "OCR (pengujian)"
   },
@@ -606,18 +600,6 @@
   },
   "gemini_setup_step1": {
     "message": "Buka halaman kunci API Google AI Studio. Untuk pengguna baru, Google membuatkan kunci default untuk Anda."
-  },
-  "gemini_setup_step2": {
-    "message": "Salin kunci tersebut."
-  },
-  "gemini_setup_step3": {
-    "message": "Tempelkan ke kolom Kunci API Gemini di Pengaturan, lalu klik Periksa koneksi Gemini."
-  },
-  "gemini_setup_step4": {
-    "message": "Pilih Gemini sebagai mesin penerjemah."
-  },
-  "gemini_setup_get_key": {
-    "message": "Dapatkan kunci Gemini"
   },
   "gemini_setup_dismiss": {
     "message": "Jangan tampilkan lagi"
@@ -828,5 +810,14 @@
   },
   "show_guide_page": {
     "message": "📖 Tampilkan halaman panduan"
+  },
+  "welcome_guide_again": {
+    "message": "Anda selalu dapat menemukan panduan ini lagi di bagian bawah Pengaturan: “Tentang proyek ini” → “📖 Tampilkan halaman panduan”."
+  },
+  "welcome_close_guide": {
+    "message": "Tutup halaman panduan"
+  },
+  "welcome_close_fallback": {
+    "message": "Anda dapat menutup tab ini sekarang."
   }
 }

@@ -532,12 +532,6 @@
   "pro_get_short": {
     "message": "Pro Al"
   },
-  "gemini_setup_title": {
-    "message": "Gemini'yi Kur"
-  },
-  "gemini_setup_body": {
-    "message": "Gemini'nin çeviri yapmak için bir API anahtarına ihtiyacı var."
-  },
   "model_distil": {
     "message": "OCR (test)"
   },
@@ -606,18 +600,6 @@
   },
   "gemini_setup_step1": {
     "message": "Google AI Studio API anahtarları sayfasını açın. Yeni kullanıcılar için Google varsayılan bir anahtar oluşturur."
-  },
-  "gemini_setup_step2": {
-    "message": "Anahtarı kopyalayın."
-  },
-  "gemini_setup_step3": {
-    "message": "Ayarlar'daki Gemini API anahtarı alanına yapıştırın, sonra Gemini bağlantısını kontrol et'e tıklayın."
-  },
-  "gemini_setup_step4": {
-    "message": "Çeviri motoru olarak Gemini'yi seçin."
-  },
-  "gemini_setup_get_key": {
-    "message": "Gemini anahtarı al"
   },
   "gemini_setup_dismiss": {
     "message": "Bir daha gösterme"
@@ -828,5 +810,14 @@
   },
   "show_guide_page": {
     "message": "📖 Kılavuz sayfasını göster"
+  },
+  "welcome_guide_again": {
+    "message": "Bu kılavuzu her zaman Ayarlar’ın en altında yeniden bulabilirsiniz: “Bu proje hakkında” → “📖 Kılavuz sayfasını göster”."
+  },
+  "welcome_close_guide": {
+    "message": "Kılavuz sayfasını kapat"
+  },
+  "welcome_close_fallback": {
+    "message": "Artık bu sekmeyi kapatabilirsiniz."
   }
 }

@@ -532,12 +532,6 @@
   "pro_get_short": {
     "message": "Get Pro"
   },
-  "gemini_setup_title": {
-    "message": "Set up Gemini"
-  },
-  "gemini_setup_body": {
-    "message": "Gemini needs an API key to translate."
-  },
   "model_distil": {
     "message": "OCR (テスト中)"
   },
@@ -606,18 +600,6 @@
   },
   "gemini_setup_step1": {
     "message": "Google AI Studio の API キーページを開きます。新規ユーザーには、Google がデフォルトキーを作成します。"
-  },
-  "gemini_setup_step2": {
-    "message": "キーをコピーします。"
-  },
-  "gemini_setup_step3": {
-    "message": "設定の「Gemini APIキー」欄に貼り付け、「Gemini接続を確認」をクリックします。"
-  },
-  "gemini_setup_step4": {
-    "message": "翻訳エンジンに Gemini を選びます。"
-  },
-  "gemini_setup_get_key": {
-    "message": "Gemini キーを取得"
   },
   "gemini_setup_dismiss": {
     "message": "今後表示しない"
@@ -828,5 +810,14 @@
   },
   "show_guide_page": {
     "message": "📖 ガイドページを表示"
+  },
+  "welcome_guide_again": {
+    "message": "このガイドは、設定の一番下「このプロジェクトについて」→「📖 ガイドページを表示」からいつでも開けます。"
+  },
+  "welcome_close_guide": {
+    "message": "ガイドページを閉じる"
+  },
+  "welcome_close_fallback": {
+    "message": "このタブを閉じてください。"
   }
 }

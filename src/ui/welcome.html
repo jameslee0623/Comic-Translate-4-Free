@@ -3,6 +3,7 @@
 <head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Comic Translate 4 Free</title>
+<link rel="stylesheet" href="gemini-demo.css">
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -72,20 +73,12 @@
      popup faithful to popup.html (header master switch, site box with
      Allow button, Languages, Translate button), labels via the real
      i18n keys. Pure CSS loop; reduced-motion shows the end state. */
-  .demo { margin: 16px auto 4px; max-width: 440px; }
-  .demo figcaption { text-align: center; color: #c9c9ce; font-size: 14px; margin-top: 10px; }
-  .demo figcaption b { color: #fff; display: block; margin-bottom: 2px; }
-  /* Step 5 captions: each step its own centered line (James, 2026-12-23). */
-  .demo figcaption .caption-step { display: block; text-align: center; }
-  .stage { position: relative; height: 330px; border: 1px solid #2e2e33; border-radius: 14px;
-    background: linear-gradient(180deg, #202027, #17171b); overflow: hidden; }
   .browserbar { display: flex; align-items: center; gap: 8px; padding: 10px 12px;
     background: #26262c; border-bottom: 1px solid #33333a; position: relative; }
   .browserbar .dot { width: 10px; height: 10px; border-radius: 50%; background: #3a3a40; flex: none; }
   .browserbar .addr { flex: 1; background: #1b1b1f; color: #9a9aa0; border-radius: 12px;
     padding: 4px 12px; font-size: 12px; white-space: nowrap; overflow: hidden; }
   .browserbar .exticon { width: 24px; height: 24px; border-radius: 6px; flex: none; }
-  .ring { position: absolute; border: 3px solid #f0b429; border-radius: 10px; opacity: 0; pointer-events: none; }
   .ring-icon { right: 6px; top: 5px; width: 34px; height: 34px; }
   .mockpopup { position: absolute; right: 14px; top: 58px; width: min(300px, calc(100% - 28px));
     background: #141417; border: 1px solid #3a3a40; border-radius: 12px; padding: 14px;
@@ -108,8 +101,6 @@
   .mp-selects span { flex: 1; height: 34px; border: 1px solid #3a3a40; border-radius: 8px; background: #232327; }
   .mp-translate { margin-top: 12px; text-align: center; background: #1a73e8; color: #fff;
     border-radius: 8px; padding: 11px; font-weight: 600; }
-  .cursor { position: absolute; width: 22px; height: 22px; z-index: 3; pointer-events: none;
-    filter: drop-shadow(0 2px 3px rgba(0,0,0,.6)); }
   /* Scene A: toolbar icon -> popup -> Allow this site. 7s loop. */
   .pop-a { animation: popA 7s ease-in-out infinite; }
   @keyframes popA { 0%,16% { opacity: 0; transform: translateY(-10px) scale(.97); }
@@ -154,8 +145,6 @@
   /* Step 5 manual demos + CJK vertical demo (James, 2026-12-23). */
   .manual-demos { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
   .manual-demos .demo { margin: 16px 0 4px; max-width: none; width: 100%; }
-  /* Gemini demos stacked, each own full line (James, 2026-12-23). */
-  .gemini-demos { grid-template-columns: 1fr; }
   .stage-manual { height: 300px; }
   .mockpage { position: absolute; inset: 20px 26px; background: #f4f1ea; border-radius: 6px;
     box-shadow: 0 10px 28px rgba(0,0,0,.45); overflow: hidden; }
@@ -249,144 +238,12 @@
   .tallbubble .htext { animation: vtShowH 6s ease-in-out infinite; }
   @keyframes vtShowV { 0%,42% { opacity: 1; } 52%,92% { opacity: 0; } 100% { opacity: 1; } }
   @keyframes vtShowH { 0%,42% { opacity: 0; } 52%,92% { opacity: 1; } 100% { opacity: 0; } }
-  /* Gemini key section demos (James, 2026-12-23): REAL layouts.
-     Step 2 recreates the Google AI Studio API Keys page (captured in
-     James's monitored Chrome, placeholders only — never a real
-     account/project/key). Step 3 embeds the real Settings engine
-     section markup/styles from options.html, scaled down. */
-  h2.gemini-title { font-size: 20px; color: #fff; text-transform: none; letter-spacing: 0; }
-  .gemini-steps { margin: 14px 0 0; padding-left: 22px; color: #c9c9ce; }
-  .gemini-steps li { margin: 8px 0; }
-  .gemini-steps a { color: #8ab4f8; }
-  /* Step 3 text sits below first animation, above Settings demo. */
-  .gemini-step3 { margin: 6px 0 0; }
-  .stage-gemini { height: 360px; }
-  /* --- AI Studio API Keys page, scaled --- */
-  .ais { position: absolute; inset: 0; display: flex; background: #131314; color: #e3e3e3;
-    font-size: 11px; line-height: 1.45; }
-  .ais-side { width: 108px; flex: none; border-right: 1px solid #2a2a2c; padding: 12px 8px;
-    display: flex; flex-direction: column; }
-  .ais-logo { color: #fff; font-size: 10px; font-weight: 600; padding: 0 6px 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .ais-logo b { color: #8ab4f8; font-weight: 400; }
-  .ais-back { color: #c4c7c5; padding: 4px 6px 8px; }
-  .ais-sect { color: #9aa0a6; font-size: 8px; letter-spacing: .09em; padding: 9px 6px 3px; }
-  .ais-item { color: #c4c7c5; padding: 5px 8px; border-radius: 999px; white-space: nowrap;
-    overflow: hidden; text-overflow: ellipsis; }
-  .ais-item.sel { background: #2e3033; color: #fff; }
-  .ais-item .ic { display: inline-block; width: 15px; color: #9aa0a6; }
-  .ais-item.sel .ic { color: #e3e3e3; }
-  .ais-account { margin-top: auto; display: flex; align-items: center; gap: 6px;
-    border: 1px solid #2e3033; border-radius: 999px; padding: 4px 8px 4px 4px;
-    color: #c4c7c5; font-size: 8.5px; white-space: nowrap; overflow: hidden; }
-  .ais-avatar { width: 18px; height: 18px; border-radius: 50%; background: #5f6368; color: #fff;
-    display: flex; align-items: center; justify-content: center; font-size: 10px; flex: none; }
-  .ais-main { flex: 1; min-width: 0; padding: 14px 12px; }
-  .ais-top { display: flex; align-items: center; gap: 10px; }
-  .ais-top h4 { margin: 0; font-size: 18px; font-weight: 500; color: #fff; flex: 1; white-space: nowrap; }
-  .ais-quick { color: #8ab4f8; font-size: 9.5px; white-space: nowrap; }
-  .ais-create { position: relative; background: #2a2a2c; border: 1px solid #444746; color: #e3e3e3;
-    border-radius: 999px; padding: 5px 9px; font-size: 10px; font-weight: 600; white-space: nowrap; }
-  .ais-controls { display: flex; align-items: center; gap: 5px; margin: 14px 0 10px; color: #9aa0a6; font-size: 9.5px; white-space: nowrap; }
-  .ais-pill { border: 1px solid #444746; border-radius: 999px; padding: 3px 7px; color: #c4c7c5; white-space: nowrap; }
-  .ais-pill.sel { background: #2e3033; color: #fff; border-color: #2e3033; }
-  .ais-controls .sp { flex: 1; }
-  .ais-table { font-size: 9.5px; }
-  .ais-trow > span { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-  .ais-trow { display: grid; grid-template-columns: 1.1fr .95fr .58fr .78fr 66px; gap: 6px;
-    padding: 7px 2px; border-bottom: 1px solid #262628; align-items: start; }
-  .ais-trow.head { color: #9aa0a6; padding-bottom: 5px; }
-  .ais-key { color: #8ab4f8; font-family: monospace; font-size: 10px; }
-  .ais-proj { color: #8ab4f8; }
-  .ais-sub { color: #9aa0a6; font-size: 8.5px; }
-  .ais-actions { color: #9aa0a6; letter-spacing: 3px; font-size: 10px; white-space: nowrap; }
-  .ais-help { margin-top: 14px; color: #c4c7c5; font-size: 10.5px; }
-  .ais-help .ais-pill { display: inline-block; margin-top: 6px; }
-  .ais-getstarted { margin-top: auto; background: #1e1f20; border-radius: 999px;
-    padding: 5px 9px; color: #e3e3e3; font-size: 9px; white-space: nowrap; overflow: hidden; }
-  .ais-iconrow { display: flex; justify-content: space-between; padding: 8px 6px 6px; color: #c4c7c5; font-size: 11px; }
-  .ais-account { margin-top: 0; }
-  .ais-sparkle { text-align: center; color: #9aa0a6; font-size: 30px; margin-top: 18px; line-height: 1; }
-  .ais-help { text-align: center; }
-  .ais-copyic { position: relative; color: #c4c7c5; padding: 2px 4px; }
-  .ais-copied { color: #7ee787; font-weight: 700; opacity: 0; animation: aisCopied 6s ease-in-out infinite; }
-  @keyframes aisCopied { 0%,52% { opacity: 0; } 60%,88% { opacity: 1; } 96%,100% { opacity: 0; } }
-  .ring-copy { inset: -4px; animation: ringCopy 6s ease-in-out infinite; }
-  @keyframes ringCopy { 0%,24% { opacity: 0; transform: scale(1.1); } 34%,84% { opacity: 1; transform: scale(1); }
-    94%,100% { opacity: 0; } }
-  .cursor-g1 { z-index: 4; animation: cursorG1 6s ease-in-out infinite; }
-  @keyframes cursorG1 { 0% { left: 42%; top: 82%; opacity: 0; } 6% { opacity: 1; }
-    30% { left: calc(100% - 72px); top: 124px; transform: scale(1); }
-    38% { left: calc(100% - 72px); top: 124px; transform: scale(.78); }
-    46% { left: calc(100% - 72px); top: 124px; transform: scale(1); opacity: 1; }
-    86% { left: calc(100% - 72px); top: 124px; opacity: 1; }
-    96%,100% { left: calc(100% - 72px); top: 124px; opacity: 0; } }
-  /* --- Real Settings page (options.html), scaled --- */
-  .setpage { position: absolute; inset: 0; display: flex; background: #141417; color: #e8e8ea;
-    font-size: 11px; line-height: 1.45; }
-  .set-nav { width: 112px; flex: none; padding: 16px 0 16px 12px; display: flex; flex-direction: column; gap: 1px; }
-  .set-nav span { color: #9a9aa0; font-size: 9px; padding: 5px 8px; border-radius: 6px;
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .set-main { flex: 1; min-width: 0; padding: 16px 16px 16px 10px; }
-  .set-h1 { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 4px; }
-  .set-h1 b { color: #fff; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .set-h1 .ver { color: #8a8a90; font-size: 9px; white-space: nowrap; }
-  .set-saved { color: #7ee787; font-weight: 400; opacity: 0; animation: setSaved 9s ease-in-out infinite; }
-  @keyframes setSaved { 0%,80% { opacity: 0; } 86%,94% { opacity: 1; } 99%,100% { opacity: 0; } }
-  .set-h2 { font-size: 9.5px; color: #9a9aa0; text-transform: uppercase; letter-spacing: .06em;
-    margin: 16px 0 6px; border-bottom: 1px solid #2e2e33; padding-bottom: 5px; }
-  .set-row { display: flex; gap: 8px; align-items: center; margin: 8px 0; }
-  .set-row > label { width: 88px; flex: none; color: #c9c9ce; }
-  .set-ctl { position: relative; flex: 1; min-width: 0; border: 1px solid #3a3a40; border-radius: 6px;
-    background: #232327; padding: 6px 8px; color: #e8e8ea; white-space: nowrap; overflow: hidden; }
-  .set-ctl .chev { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); color: #9a9aa0; }
-  .set-hint { color: #8a8a90; font-size: 9.5px; margin: 2px 0 0 96px; }
-  .set-btn { position: relative; border: 1px solid #3a3a40; border-radius: 6px; background: #232327;
-    color: #e8e8ea; padding: 6px 12px; white-space: nowrap; }
-  .set-result { color: #7ee787; font-size: 10.5px; opacity: 0; animation: setOk 9s ease-in-out infinite; }
-  @keyframes setOk { 0%,52% { opacity: 0; } 58%,93% { opacity: 1; } 99%,100% { opacity: 0; } }
-  .set-dots { letter-spacing: 2px; opacity: 0; animation: setDots 9s ease-in-out infinite; }
-  @keyframes setDots { 0%,16% { opacity: 0; } 24%,94% { opacity: 1; } 99%,100% { opacity: 0; } }
-  .engine-google, .engine-gemini { display: block; padding-right: 16px;
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .engine-google { animation: engineGoogle 9s ease-in-out infinite; }
-  .engine-gemini { position: absolute; left: 8px; right: 24px; top: 6px;
-    animation: engineGemini 9s ease-in-out infinite; }
-  @keyframes engineGoogle { 0%,72% { opacity: 1; } 79%,95% { opacity: 0; } 100% { opacity: 1; } }
-  @keyframes engineGemini { 0%,72% { opacity: 0; } 79%,95% { opacity: 1; } 100% { opacity: 0; } }
-  .ring-keyfield { inset: -5px; animation: ringKey 9s ease-in-out infinite; }
-  @keyframes ringKey { 0%,7% { opacity: 0; transform: scale(1.04); } 14%,28% { opacity: 1; transform: scale(1); }
-    36%,100% { opacity: 0; } }
-  .ring-checkbtn { inset: -5px; animation: ringCheckBtn 9s ease-in-out infinite; }
-  @keyframes ringCheckBtn { 0%,34% { opacity: 0; transform: scale(1.04); } 41%,56% { opacity: 1; transform: scale(1); }
-    64%,100% { opacity: 0; } }
-  .ring-engine { inset: -5px; animation: ringEngine 9s ease-in-out infinite; }
-  @keyframes ringEngine { 0%,66% { opacity: 0; transform: scale(1.04); } 73%,92% { opacity: 1; transform: scale(1); }
-    98%,100% { opacity: 0; } }
-  .cursor-g2 { animation: cursorG2 9s ease-in-out infinite; }
-  @keyframes cursorG2 { 0% { left: 38%; top: 84%; opacity: 0; } 5% { opacity: 1; }
-    15% { left: 68%; top: 196px; transform: scale(1); }
-    19% { left: 68%; top: 196px; transform: scale(.78); }
-    24% { left: 68%; top: 196px; transform: scale(1); }
-    42% { left: 52%; top: 238px; transform: scale(1); }
-    46% { left: 52%; top: 238px; transform: scale(.78); }
-    51% { left: 52%; top: 238px; transform: scale(1); }
-    70% { left: 68%; top: 128px; transform: scale(1); }
-    74% { left: 68%; top: 128px; transform: scale(.78); }
-    79% { left: 68%; top: 128px; transform: scale(1); opacity: 1; }
-    93% { left: 68%; top: 128px; opacity: 1; }
-    98%,100% { left: 68%; top: 128px; opacity: 0; } }
   @media (prefers-reduced-motion: reduce) {
     .pop-a, .ring-icon, .ring-allow, .mp-check, .cursor-a,
     .ring-switch, .mp-switch-b, .mp-switch-b i, .mp-body-b, .cursor-b,
     .ctxmenu, .ctx-send, .ring-send, .cursor-c, .touch-phone, .lppill, .lp-check,
     .vt-label-v, .vt-label-h, .vt-track, .vt-track i,
     .tallbubble .vtext, .tallbubble .htext,
-    .ais-copied, .ring-copy, .cursor-g1, .set-saved, .set-result, .set-dots,
-    .ring-keyfield, .ring-checkbtn, .ring-engine,
-    .engine-google, .engine-gemini, .cursor-g2 { animation: none; }
-    .ais-copied, .ring-copy,
-    .set-dots, .set-result, .ring-engine { opacity: 1; }
-    .engine-google { opacity: 0; }
     .ctxmenu, .lppill { opacity: 1; } .ctx-send { background: #1a73e8; color: #fff; }
     .ring-send { opacity: 1; } .lp-check { opacity: 1; }
     .touch { display: none; }
@@ -575,75 +432,7 @@
   <h2 class="gemini-title" data-i18n="welcome_gemini_title">🔑 Get a Gemini Translating engine key (optional, recommended)</h2>
   <section class="card">
     <p data-i18n="welcome_gemini_intro">Google Translate is the free default, no key needed. Gemini with your own key is recommended for better translation. LM Studio (local) is also optional in Settings. If an engine fails, Google Translate takes over automatically.</p>
-    <ol class="gemini-steps">
-      <li><span data-i18n="gemini_setup_step1">Open the Google AI Studio API keys page. For new users, Google creates a default key for you.</span> <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">aistudio.google.com/apikey</a></li>
-      <li data-i18n="welcome_gemini_step2">Click the copy icon on the “Default Gemini API Key” row.</li>
-    </ol>
-    <div class="manual-demos gemini-demos">
-      <figure class="demo">
-        <div class="stage stage-gemini" aria-hidden="true">
-          <div class="ais">
-            <div class="ais-side">
-              <div class="ais-logo"><b>✦</b> Google AI Studio</div>
-              <div class="ais-back">‹ Dashboard</div>
-              <div class="ais-sect">PROJECT</div>
-              <div class="ais-item sel"><span class="ic">⚿</span>API Keys</div>
-              <div class="ais-item"><span class="ic">🗀</span>Projects</div>
-              <div class="ais-sect">USAGE &amp; BILLING</div>
-              <div class="ais-item"><span class="ic">◔</span>Usage</div>
-              <div class="ais-item"><span class="ic">◐</span>Rate Limit</div>
-              <div class="ais-item"><span class="ic">$</span>Spend</div>
-              <div class="ais-item"><span class="ic">▭</span>Billing</div>
-              <div class="ais-sect">OBSERVE</div>
-              <div class="ais-item"><span class="ic">◎</span>Agents</div>
-              <div class="ais-item"><span class="ic">☰</span>Logs</div>
-              <div class="ais-item">Changelog ↗</div>
-              <div class="ais-getstarted">▦ ✦ Get started ⌃</div><div class="ais-iconrow"><span>🔔</span><span>⚙</span><span>⌕</span><span>⚿</span></div><div class="ais-account"><span class="ais-avatar">Y</span>you@example.com</div>
-            </div>
-            <div class="ais-main">
-              <div class="ais-top"><h4>API Keys</h4><span class="ais-quick">API quickstart</span><span class="ais-create">⚿ Create API key</span></div>
-              <div class="ais-controls"><span>Group by</span><span class="ais-pill sel">• API Key</span><span class="ais-pill">Project</span><span class="sp"></span><span>Filter by</span><span class="ais-pill">All projects ▾</span></div>
-              <div class="ais-table">
-                <div class="ais-trow head"><span>Key</span><span>Project</span><span>Created</span><span>Billing Tier</span><span></span></div>
-                <div class="ais-trow"><span><span class="ais-key">…abcd</span><div class="ais-sub">Default Gemini API Key</div></span><span><span class="ais-proj">Default Gemini Project</span><div class="ais-sub">my-project-123</div></span><span>Dec 23, 2026</span><span><span class="ais-proj">Set up billing</span><div class="ais-sub">Free tier</div></span><span class="ais-actions"><span class="ais-copyic">⧉<span class="ring ring-copy"></span></span><span class="ais-copied">✓</span> $ ▥ ☰ ⋮</span></div>
-              </div>
-              <div class="ais-sparkle">✦</div><div class="ais-help">Can't find your API keys here?<br><span class="ais-pill">Import projects</span></div>
-            </div>
-          </div>
-          <svg class="cursor cursor-g1" viewBox="0 0 24 24"><path d="M5 3 L19 12 L12.5 13.5 L15.5 20 L12.8 21.4 L9.8 15 L5.5 18.5 Z" fill="#fff" stroke="#111" stroke-width="1.4"/></svg>
-        </div>
-        <figcaption><b data-i18n="welcome_demo_gemini_copy_title">Copy the key in Google AI Studio</b><span class="caption-step" data-i18n="welcome_demo_gemini_copy_step1">1. Google creates a default key for new users.</span><span class="caption-step" data-i18n="welcome_demo_gemini_copy_step2">2. Click the copy icon to copy it.</span></figcaption>
-      </figure>
-      <ol class="gemini-steps gemini-step3" start="3">
-        <li data-i18n="welcome_gemini_step3">Paste it into the Gemini API key field in Settings, click “Check Gemini connection”, then pick Gemini as the translating engine in Settings.</li>
-      </ol>
-      <figure class="demo">
-        <div class="stage stage-gemini" aria-hidden="true">
-          <div class="setpage">
-            <div class="set-nav">
-              <span data-i18n="site_whitelist">Site access</span>
-              <span data-i18n="languages">Languages</span>
-              <span data-i18n="translation_backend">Translating engine</span>
-              <span data-i18n="automation">Automation</span>
-              <span data-i18n="models">Models</span>
-              <span data-i18n="pagecache_title">Translated page cache</span>
-              <span data-i18n="support_title">About this project</span>
-            </div>
-            <div class="set-main">
-              <div class="set-h1"><b><span data-i18n="appName">Comic Translate 4 Free</span> — <span data-i18n="options_title">Settings</span> <span class="set-saved" data-i18n="saved">Saved ✓</span></b><span class="ver">2.4.72</span></div>
-              <div class="set-h2" data-i18n="translation_backend">Translating engine</div>
-              <div class="set-row"><label data-i18n="backend">Translating engine</label><span class="set-ctl"><span class="engine-google" data-i18n="backend_google_opt">Google Translate (no key)</span><span class="engine-gemini" data-i18n="backend_gemini_opt">Gemini (key required, recommended)</span><span class="chev">▾</span><span class="ring ring-engine"></span></span></div>
-              <p class="set-hint" data-i18n="backend_google_note">Google Translate needs no key and no setup.</p>
-              <div class="set-row"><label data-i18n="gemini_key">Gemini API key</label><span class="set-ctl"><span class="set-dots">••••••••••••••••</span><span class="ring ring-keyfield"></span></span></div>
-              <div class="set-row"><label></label><span class="set-btn"><span data-i18n="check_gemini">Check Gemini connection</span><span class="ring ring-checkbtn"></span></span><span class="set-result">✓</span></div>
-              <div class="set-h2" data-i18n="automation">Automation</div>
-            </div>
-          </div>
-          <svg class="cursor cursor-g2" viewBox="0 0 24 24"><path d="M5 3 L19 12 L12.5 13.5 L15.5 20 L12.8 21.4 L9.8 15 L5.5 18.5 Z" fill="#fff" stroke="#111" stroke-width="1.4"/></svg>
-        </div>
-        <figcaption><b data-i18n="welcome_demo_gemini_paste_title">Paste the key in Settings</b><span class="caption-step" data-i18n="welcome_demo_gemini_paste_step1">1. Paste the key, then click “Check Gemini connection”.</span><span class="caption-step" data-i18n="welcome_demo_gemini_paste_step2">2. Pick Gemini as the translating engine.</span></figcaption>
-      </figure>
-    </div>
+    <div data-gemini-demo></div>
   </section>
 
   <section class="card" style="margin-top:14px">
@@ -654,8 +443,17 @@
       <a class="btn" href="https://jameslee0623.github.io/Comic-Translate-4-Free/feedback.html" target="_blank" rel="noopener noreferrer" data-i18n="feedback_link">💬 Send feedback</a>
     </div>
   </section>
+
+  <div class="footer">
+    <p class="note" data-i18n="welcome_guide_again">You can always find this guide again at the bottom of Settings: “About this project” → “📖 Show guide page”.</p>
+    <div class="actions">
+      <button id="closeGuideBtn" class="primary" data-i18n="welcome_close_guide">Close guide page</button>
+    </div>
+    <p class="note" id="closeGuideFallback" data-i18n="welcome_close_fallback" hidden>You can close this tab now.</p>
+  </div>
 </div>
 
+<script src="gemini-demo.js"></script>
 <script src="i18n.js"></script>
 <script type="module" src="welcome.js"></script>
 </body>

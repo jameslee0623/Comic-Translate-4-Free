@@ -532,12 +532,6 @@
   "pro_get_short": {
     "message": "Get Pro"
   },
-  "gemini_setup_title": {
-    "message": "Set up Gemini"
-  },
-  "gemini_setup_body": {
-    "message": "Gemini needs an API key to translate."
-  },
   "model_distil": {
     "message": "OCR (testare)"
   },
@@ -606,18 +600,6 @@
   },
   "gemini_setup_step1": {
     "message": "Deschide pagina de chei API Google AI Studio. Pentru utilizatorii noi, Google creează o cheie implicită."
-  },
-  "gemini_setup_step2": {
-    "message": "Copiază cheia."
-  },
-  "gemini_setup_step3": {
-    "message": "Lipește-o în câmpul „Cheie API Gemini\" din Setări, apoi apasă „Verifică conexiunea Gemini\"."
-  },
-  "gemini_setup_step4": {
-    "message": "Alege Gemini ca motor de traducere."
-  },
-  "gemini_setup_get_key": {
-    "message": "Obține o cheie Gemini"
   },
   "gemini_setup_dismiss": {
     "message": "Nu mai afișa"
@@ -828,5 +810,14 @@
   },
   "show_guide_page": {
     "message": "📖 Arată pagina de ghid"
+  },
+  "welcome_guide_again": {
+    "message": "Poți găsi întotdeauna acest ghid din nou în partea de jos a Setărilor: „Despre acest proiect” → „📖 Arată pagina de ghid”."
+  },
+  "welcome_close_guide": {
+    "message": "Închide pagina de ghid"
+  },
+  "welcome_close_fallback": {
+    "message": "Poți închide acum această filă."
   }
 }

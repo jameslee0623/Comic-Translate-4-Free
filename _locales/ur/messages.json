@@ -532,12 +532,6 @@
   "pro_get_short": {
     "message": "Get Pro"
   },
-  "gemini_setup_title": {
-    "message": "Set up Gemini"
-  },
-  "gemini_setup_body": {
-    "message": "Gemini needs an API key to translate."
-  },
   "model_distil": {
     "message": "OCR (جانچ)"
   },
@@ -606,18 +600,6 @@
   },
   "gemini_setup_step1": {
     "message": "Google AI Studio API کلیدوں کا صفحہ کھولیں۔ نئے صارفین کے لیے Google ایک ڈیفالٹ کلید بناتا ہے۔"
-  },
-  "gemini_setup_step2": {
-    "message": "کلید کاپی کریں۔"
-  },
-  "gemini_setup_step3": {
-    "message": "اسے سیٹنگز میں Gemini API کی کے خانے میں چسپاں کریں، پھر Gemini کنکشن چیک کریں پر کلک کریں۔"
-  },
-  "gemini_setup_step4": {
-    "message": "ترجمے کے انجن کے طور پر Gemini منتخب کریں۔"
-  },
-  "gemini_setup_get_key": {
-    "message": "Gemini کلید حاصل کریں"
   },
   "gemini_setup_dismiss": {
     "message": "دوبارہ نہ دکھائیں"
@@ -828,5 +810,14 @@
   },
   "show_guide_page": {
     "message": "📖 گائیڈ صفحہ دکھائیں"
+  },
+  "welcome_guide_again": {
+    "message": "آپ یہ گائیڈ ہمیشہ ترتیبات کے نیچے دوبارہ تلاش کر سکتے ہیں: ”اس پروجیکٹ کے بارے میں“ ← ”📖 گائیڈ صفحہ دکھائیں“۔"
+  },
+  "welcome_close_guide": {
+    "message": "گائیڈ صفحہ بند کریں"
+  },
+  "welcome_close_fallback": {
+    "message": "اب آپ یہ ٹیب بند کر سکتے ہیں۔"
   }
 }

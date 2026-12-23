@@ -1,0 +1,155 @@
+/* Shared Gemini key demos (James, 2026-12-23): guide section and the
+ Settings empty-key setup modal use this one stylesheet + the markup
+ injected by gemini-demo.js, so the two can never drift apart.
+ Step 2 recreates the Google AI Studio API Keys page (captured in
+ James's monitored Chrome, placeholders only — never a real
+ account/project/key). Step 3 embeds the real Settings engine
+ section markup/styles from options.html, scaled down. */
+[data-gemini-demo] * { box-sizing: border-box; }
+.demo { margin: 16px auto 4px; max-width: 440px; }
+.demo figcaption { text-align: center; color: #c9c9ce; font-size: 14px; margin-top: 10px; }
+.demo figcaption b { color: #fff; display: block; margin-bottom: 2px; }
+/* Step 5 captions: each step its own centered line (James, 2026-12-23). */
+.demo figcaption .caption-step { display: block; text-align: center; }
+.stage { position: relative; height: 330px; border: 1px solid #2e2e33; border-radius: 14px;
+  background: linear-gradient(180deg, #202027, #17171b); overflow: hidden; }
+.ring { position: absolute; border: 3px solid #f0b429; border-radius: 10px; opacity: 0; pointer-events: none; }
+.cursor { position: absolute; width: 22px; height: 22px; z-index: 3; pointer-events: none;
+  filter: drop-shadow(0 2px 3px rgba(0,0,0,.6)); }
+h2.gemini-title { font-size: 20px; color: #fff; text-transform: none; letter-spacing: 0; }
+.gemini-steps { margin: 14px 0 0; padding-left: 22px; color: #c9c9ce; }
+.gemini-steps li { margin: 8px 0; }
+.gemini-steps a { color: #8ab4f8; }
+/* Step 3 text sits below first animation, above Settings demo. */
+.gemini-step3 { margin: 6px 0 0; }
+.stage-gemini { height: 360px; }
+/* --- AI Studio API Keys page, scaled --- */
+.ais { position: absolute; inset: 0; display: flex; background: #131314; color: #e3e3e3;
+  font-size: 11px; line-height: 1.45; }
+.ais-side { width: 108px; flex: none; border-right: 1px solid #2a2a2c; padding: 12px 8px;
+  display: flex; flex-direction: column; }
+.ais-logo { color: #fff; font-size: 10px; font-weight: 600; padding: 0 6px 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ais-logo b { color: #8ab4f8; font-weight: 400; }
+.ais-back { color: #c4c7c5; padding: 4px 6px 8px; }
+.ais-sect { color: #9aa0a6; font-size: 8px; letter-spacing: .09em; padding: 9px 6px 3px; }
+.ais-item { color: #c4c7c5; padding: 5px 8px; border-radius: 999px; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; }
+.ais-item.sel { background: #2e3033; color: #fff; }
+.ais-item .ic { display: inline-block; width: 15px; color: #9aa0a6; }
+.ais-item.sel .ic { color: #e3e3e3; }
+.ais-account { margin-top: auto; display: flex; align-items: center; gap: 6px;
+  border: 1px solid #2e3033; border-radius: 999px; padding: 4px 8px 4px 4px;
+  color: #c4c7c5; font-size: 8.5px; white-space: nowrap; overflow: hidden; }
+.ais-avatar { width: 18px; height: 18px; border-radius: 50%; background: #5f6368; color: #fff;
+  display: flex; align-items: center; justify-content: center; font-size: 10px; flex: none; }
+.ais-main { flex: 1; min-width: 0; padding: 14px 12px; }
+.ais-top { display: flex; align-items: center; gap: 10px; }
+.ais-top h4 { margin: 0; font-size: 18px; font-weight: 500; color: #fff; flex: 1; white-space: nowrap; }
+.ais-quick { color: #8ab4f8; font-size: 9.5px; white-space: nowrap; }
+.ais-create { position: relative; background: #2a2a2c; border: 1px solid #444746; color: #e3e3e3;
+  border-radius: 999px; padding: 5px 9px; font-size: 10px; font-weight: 600; white-space: nowrap; }
+.ais-controls { display: flex; align-items: center; gap: 5px; margin: 14px 0 10px; color: #9aa0a6; font-size: 9.5px; white-space: nowrap; }
+.ais-pill { border: 1px solid #444746; border-radius: 999px; padding: 3px 7px; color: #c4c7c5; white-space: nowrap; }
+.ais-pill.sel { background: #2e3033; color: #fff; border-color: #2e3033; }
+.ais-controls .sp { flex: 1; }
+.ais-table { font-size: 9.5px; }
+.ais-trow > span { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ais-trow { display: grid; grid-template-columns: 1.1fr .95fr .58fr .78fr 66px; gap: 6px;
+  padding: 7px 2px; border-bottom: 1px solid #262628; align-items: start; }
+.ais-trow.head { color: #9aa0a6; padding-bottom: 5px; }
+.ais-key { color: #8ab4f8; font-family: monospace; font-size: 10px; }
+.ais-proj { color: #8ab4f8; }
+.ais-sub { color: #9aa0a6; font-size: 8.5px; }
+.ais-actions { color: #9aa0a6; letter-spacing: 3px; font-size: 10px; white-space: nowrap; }
+.ais-help { margin-top: 14px; color: #c4c7c5; font-size: 10.5px; }
+.ais-help .ais-pill { display: inline-block; margin-top: 6px; }
+.ais-getstarted { margin-top: auto; background: #1e1f20; border-radius: 999px;
+  padding: 5px 9px; color: #e3e3e3; font-size: 9px; white-space: nowrap; overflow: hidden; }
+.ais-iconrow { display: flex; justify-content: space-between; padding: 8px 6px 6px; color: #c4c7c5; font-size: 11px; }
+.ais-account { margin-top: 0; }
+.ais-sparkle { text-align: center; color: #9aa0a6; font-size: 30px; margin-top: 18px; line-height: 1; }
+.ais-help { text-align: center; }
+.ais-copyic { position: relative; color: #c4c7c5; padding: 2px 4px; }
+.ais-copied { color: #7ee787; font-weight: 700; opacity: 0; animation: aisCopied 6s ease-in-out infinite; }
+@keyframes aisCopied { 0%,52% { opacity: 0; } 60%,88% { opacity: 1; } 96%,100% { opacity: 0; } }
+.ring-copy { inset: -4px; animation: ringCopy 6s ease-in-out infinite; }
+@keyframes ringCopy { 0%,24% { opacity: 0; transform: scale(1.1); } 34%,84% { opacity: 1; transform: scale(1); }
+  94%,100% { opacity: 0; } }
+.cursor-g1 { z-index: 4; animation: cursorG1 6s ease-in-out infinite; }
+@keyframes cursorG1 { 0% { left: 42%; top: 82%; opacity: 0; } 6% { opacity: 1; }
+  30% { left: calc(100% - 72px); top: 124px; transform: scale(1); }
+  38% { left: calc(100% - 72px); top: 124px; transform: scale(.78); }
+  46% { left: calc(100% - 72px); top: 124px; transform: scale(1); opacity: 1; }
+  86% { left: calc(100% - 72px); top: 124px; opacity: 1; }
+  96%,100% { left: calc(100% - 72px); top: 124px; opacity: 0; } }
+/* --- Real Settings page (options.html), scaled --- */
+.setpage { position: absolute; inset: 0; display: flex; background: #141417; color: #e8e8ea;
+  font-size: 11px; line-height: 1.45; }
+.set-nav { width: 112px; flex: none; padding: 16px 0 16px 12px; display: flex; flex-direction: column; gap: 1px; }
+.set-nav span { color: #9a9aa0; font-size: 9px; padding: 5px 8px; border-radius: 6px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.set-main { flex: 1; min-width: 0; padding: 16px 16px 16px 10px; }
+.set-h1 { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 4px; }
+.set-h1 b { color: #fff; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.set-h1 .ver { color: #8a8a90; font-size: 9px; white-space: nowrap; }
+.set-saved { color: #7ee787; font-weight: 400; opacity: 0; animation: setSaved 9s ease-in-out infinite; }
+@keyframes setSaved { 0%,80% { opacity: 0; } 86%,94% { opacity: 1; } 99%,100% { opacity: 0; } }
+.set-h2 { font-size: 9.5px; color: #9a9aa0; text-transform: uppercase; letter-spacing: .06em;
+  margin: 16px 0 6px; border-bottom: 1px solid #2e2e33; padding-bottom: 5px; }
+.set-row { display: flex; gap: 8px; align-items: center; margin: 8px 0; }
+.set-row > label { width: 88px; flex: none; color: #c9c9ce; }
+.set-ctl { position: relative; flex: 1; min-width: 0; border: 1px solid #3a3a40; border-radius: 6px;
+  background: #232327; padding: 6px 8px; color: #e8e8ea; white-space: nowrap; overflow: hidden; }
+.set-ctl .chev { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); color: #9a9aa0; }
+.set-hint { color: #8a8a90; font-size: 9.5px; margin: 2px 0 0 96px; }
+.set-btn { position: relative; border: 1px solid #3a3a40; border-radius: 6px; background: #232327;
+  color: #e8e8ea; padding: 6px 12px; white-space: nowrap; }
+.set-result { color: #7ee787; font-size: 10.5px; opacity: 0; animation: setOk 9s ease-in-out infinite; }
+@keyframes setOk { 0%,52% { opacity: 0; } 58%,93% { opacity: 1; } 99%,100% { opacity: 0; } }
+.set-dots { letter-spacing: 2px; opacity: 0; animation: setDots 9s ease-in-out infinite; }
+@keyframes setDots { 0%,16% { opacity: 0; } 24%,94% { opacity: 1; } 99%,100% { opacity: 0; } }
+.engine-google, .engine-gemini { display: block; padding-right: 16px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.engine-google { animation: engineGoogle 9s ease-in-out infinite; }
+.engine-gemini { position: absolute; left: 8px; right: 24px; top: 6px;
+  animation: engineGemini 9s ease-in-out infinite; }
+@keyframes engineGoogle { 0%,72% { opacity: 1; } 79%,95% { opacity: 0; } 100% { opacity: 1; } }
+@keyframes engineGemini { 0%,72% { opacity: 0; } 79%,95% { opacity: 1; } 100% { opacity: 0; } }
+.ring-keyfield { inset: -5px; animation: ringKey 9s ease-in-out infinite; }
+@keyframes ringKey { 0%,7% { opacity: 0; transform: scale(1.04); } 14%,28% { opacity: 1; transform: scale(1); }
+  36%,100% { opacity: 0; } }
+.ring-checkbtn { inset: -5px; animation: ringCheckBtn 9s ease-in-out infinite; }
+@keyframes ringCheckBtn { 0%,34% { opacity: 0; transform: scale(1.04); } 41%,56% { opacity: 1; transform: scale(1); }
+  64%,100% { opacity: 0; } }
+.ring-engine { inset: -5px; animation: ringEngine 9s ease-in-out infinite; }
+@keyframes ringEngine { 0%,66% { opacity: 0; transform: scale(1.04); } 73%,92% { opacity: 1; transform: scale(1); }
+  98%,100% { opacity: 0; } }
+.cursor-g2 { animation: cursorG2 9s ease-in-out infinite; }
+@keyframes cursorG2 { 0% { left: 38%; top: 84%; opacity: 0; } 5% { opacity: 1; }
+  15% { left: 68%; top: 196px; transform: scale(1); }
+  19% { left: 68%; top: 196px; transform: scale(.78); }
+  24% { left: 68%; top: 196px; transform: scale(1); }
+  42% { left: 52%; top: 238px; transform: scale(1); }
+  46% { left: 52%; top: 238px; transform: scale(.78); }
+  51% { left: 52%; top: 238px; transform: scale(1); }
+  70% { left: 68%; top: 128px; transform: scale(1); }
+  74% { left: 68%; top: 128px; transform: scale(.78); }
+  79% { left: 68%; top: 128px; transform: scale(1); opacity: 1; }
+  93% { left: 68%; top: 128px; opacity: 1; }
+  98%,100% { left: 68%; top: 128px; opacity: 0; } }
+/* Stacked, each animation its own full line (James, 2026-12-23). */
+.gemini-demos { display: block; }
+.gemini-demos .demo { margin: 16px 0 4px; max-width: none; width: 100%; }
+/* Options page label rule (min-width:220px) must not stretch the
+   scaled Settings mock's labels. */
+.set-row > label { min-width: 0; }
+h2.gemini-title { border-bottom: none; }
+@media (prefers-reduced-motion: reduce) {
+  .ais-copied, .ring-copy, .cursor-g1, .set-saved, .set-result, .set-dots,
+  .ring-keyfield, .ring-checkbtn, .ring-engine,
+  .engine-google, .engine-gemini, .cursor-g2 { animation: none; }
+  .ais-copied, .ring-copy,
+  .set-dots, .set-result, .ring-engine { opacity: 1; }
+  .engine-google { opacity: 0; }
+  .cursor-g1, .cursor-g2 { display: none; }
+}

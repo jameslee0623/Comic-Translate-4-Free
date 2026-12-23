@@ -532,12 +532,6 @@
   "pro_get_short": {
     "message": "Get Pro"
   },
-  "gemini_setup_title": {
-    "message": "Set up Gemini"
-  },
-  "gemini_setup_body": {
-    "message": "Gemini needs an API key to translate."
-  },
   "model_distil": {
     "message": "OCR (тестирование)"
   },
@@ -606,18 +600,6 @@
   },
   "gemini_setup_step1": {
     "message": "Откройте страницу API-ключей Google AI Studio. Для новых пользователей Google создаёт ключ по умолчанию."
-  },
-  "gemini_setup_step2": {
-    "message": "Скопируйте ключ."
-  },
-  "gemini_setup_step3": {
-    "message": "Вставьте его в поле «Ключ API Gemini» в настройках и нажмите «Проверить соединение с Gemini»."
-  },
-  "gemini_setup_step4": {
-    "message": "Выберите Gemini в качестве движка перевода."
-  },
-  "gemini_setup_get_key": {
-    "message": "Получить ключ Gemini"
   },
   "gemini_setup_dismiss": {
     "message": "Больше не показывать"
@@ -828,5 +810,14 @@
   },
   "show_guide_page": {
     "message": "📖 Показать страницу руководства"
+  },
+  "welcome_guide_again": {
+    "message": "Это руководство всегда можно снова найти внизу Настроек: «О проекте» → «📖 Показать страницу руководства»."
+  },
+  "welcome_close_guide": {
+    "message": "Закрыть страницу руководства"
+  },
+  "welcome_close_fallback": {
+    "message": "Теперь эту вкладку можно закрыть."
   }
 }

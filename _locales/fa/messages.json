@@ -532,12 +532,6 @@
   "pro_get_short": {
     "message": "دریافت Pro"
   },
-  "gemini_setup_title": {
-    "message": "راه‌اندازی Gemini"
-  },
-  "gemini_setup_body": {
-    "message": "Gemini برای ترجمه به کلید API نیاز دارد."
-  },
   "model_distil": {
     "message": "OCR (آزمایشی)"
   },
@@ -606,18 +600,6 @@
   },
   "gemini_setup_step1": {
     "message": "صفحه کلیدهای API در Google AI Studio را باز کنید. برای کاربران جدید، Google یک کلید پیش‌فرض برای شما می‌سازد."
-  },
-  "gemini_setup_step2": {
-    "message": "کلید را کپی کنید."
-  },
-  "gemini_setup_step3": {
-    "message": "آن را در فیلد کلید API ‏Gemini در تنظیمات بچسبانید، سپس روی بررسی اتصال Gemini کلیک کنید."
-  },
-  "gemini_setup_step4": {
-    "message": "Gemini را به‌عنوان موتور ترجمه انتخاب کنید."
-  },
-  "gemini_setup_get_key": {
-    "message": "دریافت کلید Gemini"
   },
   "gemini_setup_dismiss": {
     "message": "دیگر نشان نده"
@@ -828,5 +810,14 @@
   },
   "show_guide_page": {
     "message": "📖 نمایش صفحهٔ راهنما"
+  },
+  "welcome_guide_again": {
+    "message": "همیشه می‌توانید این راهنما را در پایین تنظیمات دوباره پیدا کنید: «درباره این پروژه» ← «📖 نمایش صفحهٔ راهنما»."
+  },
+  "welcome_close_guide": {
+    "message": "بستن صفحهٔ راهنما"
+  },
+  "welcome_close_fallback": {
+    "message": "اکنون می‌توانید این برگه را ببندید."
   }
 }

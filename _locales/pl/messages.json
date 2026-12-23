@@ -532,12 +532,6 @@
   "pro_get_short": {
     "message": "Zdobądź Pro"
   },
-  "gemini_setup_title": {
-    "message": "Skonfiguruj Gemini"
-  },
-  "gemini_setup_body": {
-    "message": "Gemini potrzebuje klucza API, aby tłumaczyć."
-  },
   "model_distil": {
     "message": "OCR (testowy)"
   },
@@ -606,18 +600,6 @@
   },
   "gemini_setup_step1": {
     "message": "Otwórz stronę kluczy API Google AI Studio. Dla nowych użytkowników Google tworzy domyślny klucz."
-  },
-  "gemini_setup_step2": {
-    "message": "Skopiuj klucz."
-  },
-  "gemini_setup_step3": {
-    "message": "Wklej go w pole klucza API Gemini w Ustawieniach, a następnie kliknij Sprawdź połączenie z Gemini."
-  },
-  "gemini_setup_step4": {
-    "message": "Wybierz Gemini jako silnik tłumaczenia."
-  },
-  "gemini_setup_get_key": {
-    "message": "Zdobądź klucz Gemini"
   },
   "gemini_setup_dismiss": {
     "message": "Nie pokazuj ponownie"
@@ -828,5 +810,14 @@
   },
   "show_guide_page": {
     "message": "📖 Pokaż stronę przewodnika"
+  },
+  "welcome_guide_again": {
+    "message": "Ten przewodnik zawsze znajdziesz na dole Ustawień: „O tym projekcie” → „📖 Pokaż stronę przewodnika”."
+  },
+  "welcome_close_guide": {
+    "message": "Zamknij stronę przewodnika"
+  },
+  "welcome_close_fallback": {
+    "message": "Możesz teraz zamknąć tę kartę."
   }
 }
