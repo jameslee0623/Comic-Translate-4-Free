@@ -25,12 +25,6 @@ Comic Translate 4 Free traduit automatiquement les pages de manga et de BD penda
 
 🚀 Installation
 
-Chrome / Edge / Brave :
-
-Installer depuis le Chrome Web Store — en un clic, avec mises à jour automatiques.
-
-Firefox :
-
 Installer depuis Firefox Add-ons — en un clic, mises à jour automatiques.
 
 Après l'installation, les modèles se téléchargent automatiquement en arrière-plan (~350 Mo : détecteur, OCR, inpainter). Ils sont mis en cache dans le navigateur et vérifiés par somme de contrôle SHA-256. Si une traduction commence avant qu'ils soient téléchargés, elle attend.

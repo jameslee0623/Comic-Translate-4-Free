@@ -1,11 +1,11 @@
-# AMO Submission Notes — comic-translate-4-free v1.7.0
+# AMO Submission Notes — comic-translate-4-free v1.8.77
 
-## Version notes (v1.7.0)
+## Version notes (v1.8.77)
 
 A browser extension that translates manga/comic pages in-place. All machine
 learning (text detection, OCR, inpainting) runs locally in the browser via
 ONNX Runtime Web (WebAssembly); translation uses the user's choice of
-Google's free API, Gemini, Azure Translator, or a local LM Studio server.
+Google Translate (free, no key), Gemini, or a local LM Studio server.
 
 Key features:
 - Auto-translates every picture on the page (up to 50 per run) on load; right-click any image for
@@ -18,9 +18,11 @@ Key features:
 
 ## Test accounts
 
-No account is required. The default translation backend (Google free API)
-works without any key. Gemini, Azure Translator and LM Studio are optional
-user-configured backends; reviewers can test with the default.
+No account is required. The default translation backend (Google Translate)
+works without any key. Gemini and LM Studio are optional
+user-configured backends; reviewers can test with the default. Manual
+translation is always free; auto-translate/pre-translate are free for
+40 images a day, unlimited with the optional Pro subscription.
 
 To test: install, open the popup, allow a site (or enable "allow all sites"),
 and visit any manga page. The extension auto-translates on page load.
@@ -52,8 +54,12 @@ The vendored `ort.min.js` (v1.30.0, MIT) is unmodified from the npm release.
 ## Privacy
 
 - No analytics, no telemetry, no remote code.
-- OCR text is sent only to the user-selected translation backend.
+- OCR text is sent to the user-selected translation backend, or to the
+  failover backend if it fails (Gemini/LM Studio fail over to Google
+  Translate; Google Translate fails over to a configured Gemini/LM Studio).
+  API keys are sent only to their own service's endpoint.
 - Images are processed locally; the only network requests are model
-  downloads (Hugging Face CDN), translation API calls, and image fetches
-  for translation.
+  downloads (Hugging Face CDN), translation API calls, image fetches
+  for translation, and — only for Pro users — license-key checks to
+  Dodo Payments.
 - `data_collection_permissions` declares the websiteContent usage as required.
