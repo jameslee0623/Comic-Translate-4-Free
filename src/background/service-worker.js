@@ -5141,19 +5141,23 @@ async function joinOrCancelPretranslate(runId, tabUrl, isAuto = true) {
   cancelPretranslate();
 }
 
+// Fresh master-switch read for pre-translate starts. Discovery and
+// recovery both await (page message, quota gate), and the user can
+// flip OFF during those awaits — a check only at entry let a new job
+// start after OFF. Fail open on a read error (snapshot behavior).
+async function extensionOffFresh() {
+  try {
+    const fresh = await getSettings();
+    return !!(fresh && fresh.extensionEnabled === false);
+  } catch { return false; }
+}
+
 // Fire-and-forget entry: called after a run finishes. Starts a background
 // job for the next page, or does nothing (setting off, no next page,
 // incognito, already done).
 async function pretranslateNextPage(sourceTabId, sourceUrl, settings) {
   if (!settings || settings.pretranslateNextPage === false) return;
-  // Master switch: the run's settings snapshot may predate the flip —
-  // the flip cancels this tab's run, but a run on another tab can still
-  // finish and reach here. Re-read fresh, so off really stops
-  // pre-translate. A read failure fails open on the stale snapshot.
-  try {
-    const fresh = await getSettings();
-    if (fresh && fresh.extensionEnabled === false) { diagPush('Extension off — skipping pre-translate.'); return; }
-  } catch { /* fall through on the snapshot */ }
+  if (await extensionOffFresh()) { diagPush('Extension off — skipping pre-translate.'); return; }
   // Freemium gate: pre-translate counts against the 40/day free limit
   // unless Pro is active. A stale Pro validation re-checks in the background.
   {
@@ -5230,6 +5234,9 @@ async function pretranslateNextPage(sourceTabId, sourceUrl, settings) {
     diagPush('Pre-translate: skipping ' + nextUrl.slice(0, 80) + ' — soft-failure backoff (' + softFail.fails + ' failure(s), retry in ' + Math.max(1, Math.round((softFail.retryAt - Date.now()) / 60000)) + ' min).');
     return;
   }
+  // Master OFF during discovery: do not start (and do not cancel a
+  // running job either — the flip's own cancel path owns that).
+  if (await extensionOffFresh()) { diagPush('Extension off during discovery — skipping pre-translate.'); return; }
   // A job already translating this exact next page keeps running —
   // restarting it would redo finished work.
   if (pretranslateJob && samePageUrl(pretranslateJob.url, nextUrl)) return;
@@ -5280,6 +5287,12 @@ async function recoverPretranslateJob() {
       return;
     }
     if (pretranslateJob) return;
+    // Master OFF during recovery awaits: same re-read as discovery.
+    if (await extensionOffFresh()) {
+      diagPush('Pre-translate: resume skipped — extension off: ' + rec.nextUrl);
+      await clearPretranslateJob(rec.nextUrl);
+      return;
+    }
     const attempts = (rec.attempts || 0) + 1;
     diagPush('Pre-translate: resuming ' + rec.nextUrl + ' after background restart (attempt ' + attempts + ' of ' + MAX_PRETRANSLATE_RESUMES + ').');
     startPretranslateJob(rec.nextUrl, rec.sourceTabId, rec.sourceUrl, settings, rec.learnedKey, attempts, rec.startedAt);
@@ -5290,6 +5303,8 @@ async function recoverPretranslateJob() {
 
 async function runPretranslate(job, sourceTabId, settings) {
   const runId = job.runId;
+  // Last gate before any fetch/work, whatever path started the job.
+  if (await extensionOffFresh()) { diagPush('Extension off — pre-translate job not started.'); return false; }
   try { await loadGpuInpaintDead(); } catch {}
   const nextUrl = job.url;
   // ---- fetch the next page (15s cap; credentials 'include' so the
