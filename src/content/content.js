@@ -3057,7 +3057,19 @@
       let cur;
       try { cur = new URL(currentUrl); } catch { return false; }
       if (u.origin !== cur.origin) return false;
-      if (u.href.split('#')[0] === cur.href.split('#')[0]) return false;
+      // Route-aware identity: #/chapter/6 from #/chapter/5 is a real
+      // next page; an anchor jump (#top) on the same route is not.
+      const identity = (href) => {
+        const s = String(href || '');
+        const i = s.indexOf('#');
+        if (i < 0) return s;
+        const h = s.slice(i + 1);
+        const route = h && (h.includes('/') || /^\d+$/.test(h) ||
+          /^[a-z_-]+=\d+/i.test(h) ||
+          /^(page|chapter|ch|episode|ep|p)[-_/=]?\d+/i.test(h));
+        return s.slice(0, i) + (route ? '#' + h : '');
+      };
+      if (identity(u.href) === identity(cur.href)) return false;
     }
     return true;
   }

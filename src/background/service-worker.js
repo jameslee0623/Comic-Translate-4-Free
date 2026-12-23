@@ -4904,13 +4904,27 @@ function extractNextPageImages(html, baseUrl) {
   return out;
 }
 
-// Same page, ignoring the fragment: the next-page URL vs the tab's URL.
+// Same page: anchor fragments ignored, route fragments kept.
+// Hash-routed readers put the chapter in the fragment (#/chapter/5):
+// stripping it made pre-translate join/discovery treat chapter 6 as
+// the chapter-5 page (join waited on the wrong job, discovery skipped
+// the real next page as already running). Route test mirrors
+// routeHashOf/navIdentityOf below.
 function samePageUrl(a, b) {
+  const identity = (href) => {
+    const s = String(href || '');
+    const i = s.indexOf('#');
+    if (i < 0) return s;
+    const h = s.slice(i + 1);
+    const route = h && (h.includes('/') || /^\d+$/.test(h) ||
+      /^[a-z_-]+=\d+/i.test(h) ||
+      /^(page|chapter|ch|episode|ep|p)[-_/=]?\d+/i.test(h));
+    return s.slice(0, i) + (route ? '#' + h : '');
+  };
   try {
-    const ua = new URL(a), ub = new URL(b);
-    ua.hash = ''; ub.hash = '';
-    return ua.href === ub.href;
-  } catch { return a === b; }
+    // Normalize through URL so default ports / encoding compare equal.
+    return identity(new URL(a).href) === identity(new URL(b).href);
+  } catch { return identity(a) === identity(b); }
 }
 
 // Exactly one qualifying picture -> translate it; zero or more than one
