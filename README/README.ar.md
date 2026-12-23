@@ -118,10 +118,11 @@ Firefox:
 
 1. افتح صفحة مفاتيح API في [Google AI Studio](https://aistudio.google.com/apikey). للمستخدمين الجدد، تنشئ Google مفتاحًا افتراضيًا لك.
 2. انقر على أيقونة النسخ في صف «Default Gemini API Key».
-3. الصقه في حقل مفتاح Gemini API في إعدادات الإضافة، ثم انقر على "اختبار اتصال Gemini"
-4. اختر Gemini كمحرك ترجمة في الإعدادات
 
 ![Copy the key in Google AI Studio](../docs/images/guide-gemini-copy-key.gif)
+
+3. الصقه في حقل مفتاح Gemini API في إعدادات الإضافة، ثم انقر على "اختبار اتصال Gemini"
+4. اختر Gemini كمحرك ترجمة في الإعدادات
 
 ![Paste the key in Settings](../docs/images/guide-gemini-paste-key.gif)
 

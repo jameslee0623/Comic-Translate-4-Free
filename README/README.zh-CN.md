@@ -118,10 +118,11 @@ Gemini 的漫画翻译效果最好。要将其用作翻译引擎：
 
 1. 打开 [Google AI Studio](https://aistudio.google.com/apikey) API 密钥页面。新用户 Google 会为你创建一个默认密钥。
 2. 点击“Default Gemini API Key”行上的复制图标。
-3. 把它粘贴到扩展设置里的 Gemini API 密钥字段，然后点击“检查 Gemini 连接”
-4. 在设置中选择 Gemini 作为翻译引擎。
 
 ![Copy the key in Google AI Studio](../docs/images/guide-gemini-copy-key.gif)
+
+3. 把它粘贴到扩展设置里的 Gemini API 密钥字段，然后点击“检查 Gemini 连接”
+4. 在设置中选择 Gemini 作为翻译引擎。
 
 ![Paste the key in Settings](../docs/images/guide-gemini-paste-key.gif)
 

@@ -118,10 +118,11 @@ Gemini liefert die besten Manga-Übersetzungen. Um es als Übersetzungs-Engine z
 
 1. Öffne die API-Schlüsselseite von [Google AI Studio](https://aistudio.google.com/apikey). Für neue Nutzer erstellt Google einen Standardschlüssel für dich.
 2. Klicke auf das Kopiersymbol in der Zeile „Default Gemini API Key“.
-3. Füge ihn in das Feld Gemini-API-Schlüssel in den Einstellungen der Erweiterung ein und klicke dann auf „Gemini-Verbindung prüfen“
-4. Wähle Gemini als Übersetzungs-Engine in den Einstellungen
 
 ![Copy the key in Google AI Studio](../docs/images/guide-gemini-copy-key.gif)
+
+3. Füge ihn in das Feld Gemini-API-Schlüssel in den Einstellungen der Erweiterung ein und klicke dann auf „Gemini-Verbindung prüfen“
+4. Wähle Gemini als Übersetzungs-Engine in den Einstellungen
 
 ![Paste the key in Settings](../docs/images/guide-gemini-paste-key.gif)
 

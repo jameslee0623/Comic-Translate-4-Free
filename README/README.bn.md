@@ -118,10 +118,11 @@ Gemini সেরা মাঙ্গা অনুবাদ দেয়। এট
 
 1. [Google AI Studio](https://aistudio.google.com/apikey) API কী পৃষ্ঠা খুলুন। নতুন ব্যবহারকারীদের জন্য Google একটি ডিফল্ট কী তৈরি করে দেয়।
 2. “Default Gemini API Key” সারিতে কপি আইকনে ক্লিক করুন।
-3. এক্সটেনশনের সেটিংস-এ Gemini API কী ক্ষেত্রে এটি পেস্ট করুন, তারপর "Gemini সংযোগ পরীক্ষা করুন"-এ ক্লিক করুন
-4. সেটিংস-এ অনুবাদ ইঞ্জিন হিসাবে Gemini বেছে নিন
 
 ![Copy the key in Google AI Studio](../docs/images/guide-gemini-copy-key.gif)
+
+3. এক্সটেনশনের সেটিংস-এ Gemini API কী ক্ষেত্রে এটি পেস্ট করুন, তারপর "Gemini সংযোগ পরীক্ষা করুন"-এ ক্লিক করুন
+4. সেটিংস-এ অনুবাদ ইঞ্জিন হিসাবে Gemini বেছে নিন
 
 ![Paste the key in Settings](../docs/images/guide-gemini-paste-key.gif)
 

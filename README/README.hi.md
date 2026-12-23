@@ -118,10 +118,11 @@ Gemini सबसे बेहतरीन मंगा अनुवाद दे
 
 1. [Google AI Studio](https://aistudio.google.com/apikey) API कुंजी पृष्ठ खोलें। नए उपयोगकर्ताओं के लिए Google एक डिफ़ॉल्ट कुंजी बनाता है।
 2. “Default Gemini API Key” पंक्ति में कॉपी आइकन पर क्लिक करें।
-3. इसे एक्सटेंशन की सेटिंग्स में 'Gemini API की' फ़ील्ड में पेस्ट करें, फिर 'Gemini कनेक्शन जांचें' पर क्लिक करें
-4. सेटिंग्स में अनुवाद इंजन के रूप में Gemini चुनें
 
 ![Copy the key in Google AI Studio](../docs/images/guide-gemini-copy-key.gif)
+
+3. इसे एक्सटेंशन की सेटिंग्स में 'Gemini API की' फ़ील्ड में पेस्ट करें, फिर 'Gemini कनेक्शन जांचें' पर क्लिक करें
+4. सेटिंग्स में अनुवाद इंजन के रूप में Gemini चुनें
 
 ![Paste the key in Settings](../docs/images/guide-gemini-paste-key.gif)
 

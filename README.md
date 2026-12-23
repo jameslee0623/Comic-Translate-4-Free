@@ -118,10 +118,11 @@ Gemini gives the best manga translations. To use it as the translation engine:
 
 1. Open the [Google AI Studio](https://aistudio.google.com/apikey) API keys page. For new users, Google creates a default key for you.
 2. Click the copy icon on the “Default Gemini API Key” row.
-3. Paste it into the Gemini API key field in the extension's Settings, then click "Check Gemini connection"
-4. Pick Gemini as the translation engine in Settings
 
 ![Copy the key in Google AI Studio](docs/images/guide-gemini-copy-key.gif)
+
+3. Paste it into the Gemini API key field in the extension's Settings, then click "Check Gemini connection"
+4. Pick Gemini as the translation engine in Settings
 
 ![Paste the key in Settings](docs/images/guide-gemini-paste-key.gif)
 

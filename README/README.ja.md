@@ -118,10 +118,11 @@ Gemini は最高のマンガ翻訳を提供します。翻訳エンジンとし�
 
 1. [Google AI Studio](https://aistudio.google.com/apikey) の API キーページを開きます。新規ユーザーには、Google がデフォルトキーを作成します。
 2. 「Default Gemini API Key」の行のコピーアイコンをクリックします。
-3. 拡張機能の設定にある「Gemini APIキー」欄に貼り付け、「Gemini接続を確認」をクリックする
-4. 設定で Gemini を翻訳エンジンとして選択する
 
 ![Copy the key in Google AI Studio](../docs/images/guide-gemini-copy-key.gif)
+
+3. 拡張機能の設定にある「Gemini APIキー」欄に貼り付け、「Gemini接続を確認」をクリックする
+4. 設定で Gemini を翻訳エンジンとして選択する
 
 ![Paste the key in Settings](../docs/images/guide-gemini-paste-key.gif)
 

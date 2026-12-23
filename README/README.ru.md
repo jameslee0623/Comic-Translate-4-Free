@@ -118,10 +118,11 @@ Gemini даёт лучший перевод манги. Чтобы исполь�
 
 1. Откройте страницу API-ключей [Google AI Studio](https://aistudio.google.com/apikey). Для новых пользователей Google создаёт ключ по умолчанию.
 2. Нажмите значок копирования в строке «Default Gemini API Key».
-3. Вставьте его в поле Ключ API Gemini в настройках расширения и нажмите «Проверить соединение с Gemini»
-4. Выберите Gemini в качестве движка перевода в настройках
 
 ![Copy the key in Google AI Studio](../docs/images/guide-gemini-copy-key.gif)
+
+3. Вставьте его в поле Ключ API Gemini в настройках расширения и нажмите «Проверить соединение с Gemini»
+4. Выберите Gemini в качестве движка перевода в настройках
 
 ![Paste the key in Settings](../docs/images/guide-gemini-paste-key.gif)
 
