@@ -2892,6 +2892,17 @@ async function renderFromTier1(tabId, runId, tier1Entry, tier1Key, settings, tim
   const t0 = performance.now();
   // Blocks from Tier-1 have OCR text but no translations.
   const blocks = tier1Entry.blocks.map(b => ({ ...b }));
+  // All-empty OCR text (a Tier-1 entry written by a run whose OCR
+  // found nothing): nothing to translate, render, or count. Without
+  // this gate the empty blocks translated to empty strings,
+  // onWorkDone still recorded the quota entry, and the inpainted
+  // base rendered with no text over it. noText is the caller's
+  // not-translated/not-counted shape (same as the foreground
+  // no-blocks return).
+  if (!blocks.some(b => b && typeof b.text === 'string' && b.text.trim())) {
+    diagPush('  No text in this picture (cached OCR is empty) — not counting quota.');
+    return { runId, ok: true, noText: true };
+  }
   // Source language was resolved at Tier-1 write time — reuse it verbatim
   // instead of re-detecting (G10). Entries written before this field existed
   // fall back to detection.
@@ -2962,6 +2973,16 @@ async function renderFromTier1(tabId, runId, tier1Entry, tier1Key, settings, tim
     }
   } catch (e) {
     diagPush('Tier-2 cache write failed: ' + String((e && e.message) || e).slice(0, 120));
+  }
+  // All-empty translations are not a finished picture: no Tier-2
+  // entry was stored above, so onWorkDone must not record quota
+  // either (the pre-translate paths already refuse to count these),
+  // and rendering would paint the text-erased base with nothing
+  // over it. Leave the original picture; count nothing.
+  if (!Array.isArray(translated) || !translated.some(t => typeof t === 'string' && t.trim())) {
+    checkCancelled(runId);
+    diagPush('  All translations empty — not counting quota.');
+    return { runId, ok: true, noText: true };
   }
   if (typeof onWorkDone === 'function') onWorkDone();
   checkCancelled(runId);
@@ -6967,6 +6988,20 @@ async function runPipeline(tabId, opts = {}) {
       // after this point no longer discards the OCR work.
       if (tier1Key) stageSaved.ocr = await writeOcrCache(tier1Key, w, h, blocks, effSettings, settings, tabId, mode);
       } // end fresh detect/blocks/OCR (skipped on partial resume)
+      // Blocks exist but OCR read no text in any of them: same
+      // no-text outcome as zero blocks above. Return BEFORE
+      // translate/mask/inpaint — the old path ran all three on empty
+      // text, rendered the inpainted base, and noteWorkDone counted
+      // the picture toward the free quota for producing nothing
+      // (and again on every revisit, since writeOcrCache rightly
+      // refuses to cache all-empty OCR). A partial resume cannot
+      // reach this: lookupPageCache already rejects all-empty
+      // partials. The caller skips doneImgs/doneCountEntries on
+      // r.noText.
+      if (!blocks.some(b => b && typeof b.text === 'string' && b.text.trim())) {
+        diagPush('  No text in this picture (OCR found no text).');
+        return { ok: true, noText: true };
+      }
       // Failover is free, not a Pro feature (2026-11-26): never gated by
       // the daily limit, so a Gemini failure always falls over to Google.
 
