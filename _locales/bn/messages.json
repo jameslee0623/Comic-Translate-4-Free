@@ -541,6 +541,9 @@
   "model_distil": {
     "message": "OCR (পরীক্ষামূলক)"
   },
+  "model_hayai": {
+    "message": "OCR (কোরিয়ান)"
+  },
   "ocr_distil_test": {
     "message": "OCR (পরীক্ষামূলক)"
   },

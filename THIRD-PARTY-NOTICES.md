@@ -59,6 +59,20 @@ Ported files in this repository:
 Changes vs. upstream: rewritten from Python/NumPy to JavaScript, adapted to
 ONNX Runtime Web tensors.
 
+### JustANormalTinkerer/hayai-ocr — Apache License 2.0
+https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.7-supernova — © the
+Hayai authors. The base model card is tagged `license: apache-2.0`; the ONNX
+export repository (`hayai-ocr-v2.7-supernova-onnx`) carries no card or
+LICENSE file of its own.
+
+Ported files in this repository:
+- `src/offscreen/ml/hayai.js` — the ONNX inference loop, a port of the
+  export repository's `inference_onnx.py` (NaFlex patch sizing, prefill +
+  autoregressive decode with KV cache, greedy sampling)
+
+Changes vs. upstream: rewritten from Python/NumPy to JavaScript, adapted to
+ONNX Runtime Web tensors, single-crop only.
+
 ### jameslee0623/ComicTranslate — author's own project
 - `src/background/translators.js` — LM Studio reply parsing ported from
   `lensLocalEngine.js` in the author's own public repository
@@ -78,6 +92,7 @@ files, a few KB to ~130 KB). Their licenses belong to their publishers:
 | Manga inpainter (`lama-manga-dynamic.onnx`) | `ogkalu/lama-manga-onnx-dynamic` — ONNX export of dreMaz/AnimeMangaInpainting | **Apache-2.0** (license tag on the model card); upstream dreMaz/AnimeMangaInpainting card is **MIT**-tagged (lineage: advimman/lama, Apache-2.0) |
 | Baberu OCR (`vision_int4.onnx`, `decoder_prefill_int8.onnx`, `decoder_step_int8.onnx`) — Japanese, English, Simplified/Traditional Chinese | `genshiai-daichi/baberu-ocr` — manga-bubble-trained character OCR | **Apache-2.0** (license tag on the model card; LICENSE file in the repo) |
 | Baberu character vocab (`src/offscreen/ml/dicts/baberu-vocab.json`, bundled) | `tokenizer/vocab.json` from `genshiai-daichi/baberu-ocr` | **Apache-2.0** |
+| Hayai OCR (`hayai_prefill_int4.onnx`, `hayai_decode_int4.onnx`, `tokenizer.json`, `pos_embedding.npy`) — Korean source, downloaded only when Korean is selected | `JustANormalTinkerer/hayai-ocr-v2.7-supernova-onnx` — ONNX export of Hayai OCR v2.7 Supernova | **Apache-2.0** (license tag on the base model card `hayai-ocr-v2.7-supernova`; export repo has no card/LICENSE of its own) |
 
 ## 4. Not used / not shipped
 

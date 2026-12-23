@@ -64,16 +64,43 @@ export const MODEL_GROUPS = [
         url: hf('muscgab/manga-ocr-nar-small-distil', 'onnx/manga_ocr_nar_small_distil_int8_u8s8.onnx') },
     ],
   },
+  {
+    // Hayai OCR v2.7 Supernova int4 (Korean source, branch korean-hayai
+    // 2026-12-22): manga/manhwa-trained, JA/ZH/KO/EN. Real-manhwa test
+    // 24 crops: 17/24 exact, CER 0.078 (PP-OCRv5+line-det 10/24,
+    // Kemolate 0/24). OPTIONAL like Distil: 176 MB must never land on
+    // every install (disable rate) — downloaded only when the user
+    // selects Korean source (opts.includeHayai). Base model
+    // Apache-2.0 (hayai-ocr-v2.7-supernova card); ONNX export repo has
+    // no card/license file of its own. Sizes/hashes from HF resolver
+    // X-Linked-Size/X-Linked-ETag, 2026-12-22.
+    id: 'ocr-hayai', labelKey: 'model_hayai', label: 'OCR (Korean)',
+    files: [
+      { id: 'ocr-hayai-prefill-int4', file: 'hayai_prefill_int4.onnx', bytes: 112231104,
+        sha256: 'bd20e4da252c473cff866669c336bbb65918db5abea467c03fb5ebfb32eaa91d',
+        url: hf('JustANormalTinkerer/hayai-ocr-v2.7-supernova-onnx', 'hayai_prefill_int4.onnx') },
+      { id: 'ocr-hayai-decode-int4', file: 'hayai_decode_int4.onnx', bytes: 62101526,
+        sha256: '0169f02a68678fe0e180c75faef9e5f57fa63c179ea3d368f1aa8db59d0436e5',
+        url: hf('JustANormalTinkerer/hayai-ocr-v2.7-supernova-onnx', 'hayai_decode_int4.onnx') },
+      { id: 'ocr-hayai-tokenizer', file: 'tokenizer.json', bytes: 1247253,
+        sha256: '7188177cd68a86f7df18c32fa564f5a9587c64f2',
+        url: hf('JustANormalTinkerer/hayai-ocr-v2.7-supernova-onnx', 'tokenizer.json') },
+      { id: 'ocr-hayai-pos-embedding', file: 'pos_embedding.npy', bytes: 786560,
+        sha256: '1f17badc2e3b79ce56ba095ea1b9b3cd1ed4edbeaffd03f9c230a5b4d803394f',
+        url: hf('JustANormalTinkerer/hayai-ocr-v2.7-supernova-onnx', 'pos_embedding.npy') },
+    ],
+  },
 ];
 
 // OCR engine routing by source language (LANGS in shared/settings.js):
-//   ja/en/zh-CN/zh-TW -> Baberu ('ocr-baberu' group; manga-trained)
+//   ko -> Hayai ('ocr-hayai' group; manhwa-trained, lazy download)
+//   ja/en/zh-CN/zh-TW/auto -> Baberu ('ocr-baberu' group; manga-trained)
 // (manga-ocr removed 2026-09-29: superseded by Baberu for Japanese.
 // Pororo + PP-OCRv5 en/chinese models removed 2026-09-28: superseded.
 // PP-OCRv6 small removed 2026-09-29: Baberu covers Traditional Chinese.
 // PP-OCRv5 Korean removed 2026-09-29: OCR quality too low for translation.)
 export function ocrEngineForLang(lang) {
-  return 'ocr-baberu'; // all source languages use Baberu
+  return lang === 'ko' ? 'ocr-hayai' : 'ocr-baberu';
 }
 
 // Baberu character vocab, bundled (JSON array; id>=4 -> charset[id-4]).
@@ -161,6 +188,7 @@ export async function getModelStatus(opts = {}) {
     // is on. Otherwise every install/run/popup treats the 31 MB test
     // file as required.
     if (g.id === 'ocr-distil' && !opts.includeDistil) continue;
+    if (g.id === 'ocr-hayai' && !opts.includeHayai) continue;
     const files = [];
     let done = true, sizeMismatch = false;
     for (const f of g.files) {
@@ -293,7 +321,9 @@ export async function getModelDownloadState(opts = {}) {
   // every file (per-file lookups keep working), but missing/totalBytes/
   // loadedBytes cover only the models the run actually needs. Distil
   // counts only when the test is on (opts.includeDistil).
-  const gated = opts.includeDistil ? files : files.filter(f => f.group !== 'ocr-distil');
+  const gated = files.filter(f =>
+    (opts.includeDistil || f.group !== 'ocr-distil') &&
+    (opts.includeHayai || f.group !== 'ocr-hayai'));
   const missing = gated.filter(f => !f.done);
   return {
     files,

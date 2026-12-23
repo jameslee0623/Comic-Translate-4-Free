@@ -541,6 +541,9 @@
   "model_distil": {
     "message": "OCR（測試中）"
   },
+  "model_hayai": {
+    "message": "OCR（韩语）"
+  },
   "ocr_distil_test": {
     "message": "OCR（測試中）"
   },

@@ -3,7 +3,7 @@
 // Baberu reads Japanese, English, and both Chineses with a single model, so
 // detection runs on the OCR'd text — no extra model or download. Heuristics:
 //   hiragana/katakana present -> Japanese (kana never appears in Chinese)
-//   hangul present -> Korean (unsupported: treated as undetectable)
+//   hangul present -> Korean (Hayai OCR; explicit ko source, or auto text)
 //   CJK ideographs -> Chinese; Simplified vs Traditional by a vote over
 //     common distinctive characters (国/國, 语/語, …). Short texts with no
 //     distinctive chars are genuinely ambiguous -> null.
@@ -56,11 +56,16 @@ export function chineseVariantCounts(text) {
   return { simp, trad };
 }
 
-// One block of OCR text -> 'ja' | 'en' | 'zh-CN' | 'zh-TW' | null.
+// One block of OCR text -> 'ja' | 'en' | 'zh-CN' | 'zh-TW' | 'ko' | null.
 export function detectBlockLang(text) {
   if (!text || !text.trim()) return null;
-  if (KANA_RE.test(text)) return 'ja';
-  if (HANGUL_RE.test(text)) return null; // Korean: no OCR support, undetectable
+  // Hangul majority wins over stray kana: Hayai garble on Korean
+  // system/SFX boxes mixes kana into mostly-Hangul text (2026-12-22
+  // real test), and that block is still Korean. Pure kana = Japanese.
+  const hangul = (text.match(/[가-힯]/g) || []).length;
+  const kana = (text.match(/[぀-ヿㇰ-ㇿ]/g) || []).length;
+  if (hangul && hangul >= kana) return 'ko';
+  if (kana) return 'ja';
   if (CJK_RE.test(text)) {
     const { simp: s, trad: t } = chineseVariantCounts(text);
     // No distinctive chars: genuinely ambiguous (could be kanji-only
@@ -84,7 +89,7 @@ export function detectBlockLang(text) {
 // over the whole page (the block vote discards the counts); a still-
 // equal sum follows detectBlockLang's own s >= t rule (zh-CN).
 export function detectPageLang(texts) {
-  const votes = { ja: 0, en: 0, 'zh-CN': 0, 'zh-TW': 0 };
+  const votes = { ja: 0, en: 0, 'zh-CN': 0, 'zh-TW': 0, ko: 0 };
   let simpTotal = 0, tradTotal = 0;
   for (const t of texts || []) {
     const l = detectBlockLang(t);
@@ -97,6 +102,7 @@ export function detectPageLang(texts) {
   const tied = Object.keys(votes).filter(l => votes[l] === bestN);
   if (tied.length === 1) return tied[0];
   if (tied.includes('ja')) return 'ja';
+  if (tied.includes('ko')) return 'ko'; // hangul is script-specific like kana
   const zhTied = tied.filter(l => l === 'zh-CN' || l === 'zh-TW');
   if (zhTied.length === 2) return simpTotal >= tradTotal ? 'zh-CN' : 'zh-TW';
   if (zhTied.length === 1) return zhTied[0];

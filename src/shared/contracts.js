@@ -24,7 +24,7 @@ export const MSG = {
   // Pixel bytes never travel in these messages: they go through the IDB pixel
   // bus (shared/pixel-bus.js) and only the lookup key crosses here.
   ML_PING: 'ml/ping',                    // {} -> {ok, loaded:{detector,baberu,inpaint}}
-  ML_ENSURE: 'ml/ensure',                // {model:'detector'|'ocr-baberu'|'ocr-distil'|'inpaint'} -> {ok} | {ok:false,error}
+  ML_ENSURE: 'ml/ensure',                // {model:'detector'|'ocr-baberu'|'ocr-distil'|'ocr-hayai'|'inpaint'} -> {ok} | {ok:false,error}
   ML_DETECT: 'ml/detect',                // {key,width,height,threshold,runId,noStrip?} -> {ok, boxes:[{xyxy,label,score}], ms, inputMean}
   ML_OCR: 'ml/ocr',                      // {crops:[{id,key,width,height}], sourceLang, runId, useDistil} -> {ok, results:[{id,text,chars,chunks,hitCeiling}], ms, engine}
   ML_INPAINT: 'ml/inpaint',              // {patches:[{id,key,maskKey,width,height}], runId, attempt?} -> {ok, results:[{id,key,width,height}], ms}

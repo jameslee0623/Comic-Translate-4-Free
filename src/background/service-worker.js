@@ -3735,6 +3735,19 @@ async function includeDistilModels() {
   return !!s.ocrDistilTest;
 }
 
+// Hayai Korean OCR (branch korean-hayai): optional like Distil — the
+// 176 MB group counts toward download-all / the run gate only when
+// Korean is the selected source language. Install/update/watchdog for
+// every other source never fetch it.
+async function includeHayaiModels() {
+  const s = await getSettings().catch(() => ({}));
+  return s.sourceLang === 'ko';
+}
+async function includeOptionalModels() {
+  const s = await getSettings().catch(() => ({}));
+  return { includeDistil: !!s.ocrDistilTest, includeHayai: s.sourceLang === 'ko' };
+}
+
 // Download-all (2.4.29): the single entry point for starting every
 // missing model, used by install/update, the watchdog, run start, and
 // the Settings "Download all" button alike. The old auto path only
@@ -3746,13 +3759,14 @@ async function includeDistilModels() {
 // the log proves it ran. A live download is never duplicated: a file
 // with a fresh mark is skipped. A file the watchdog gave up on, or one
 // with a permanent failure (404), is skipped too.
-async function downloadAllMissingModels(source, groupIds, includeDistil) {
+async function downloadAllMissingModels(source, groupIds, includeDistil, includeHayai) {
   let state;
   // 2.4.31 (R6): a run passes its run-start Distil snapshot in — the
   // flag must not flip mid-run. Callers outside a run (install,
   // watchdog, Settings) pass nothing and read it fresh, as before.
   const useDistil = (typeof includeDistil === 'boolean') ? includeDistil : await includeDistilModels();
-  try { state = await getModelDownloadState({ includeDistil: useDistil }); } catch { return { started: [], skippedGaveUp: [] }; }
+  const useHayai = (typeof includeHayai === 'boolean') ? includeHayai : await includeHayaiModels();
+  try { state = await getModelDownloadState({ includeDistil: useDistil, includeHayai: useHayai }); } catch { return { started: [], skippedGaveUp: [] }; }
   // 2.4.31 (R5): a caller may scope the download to specific groups
   // (the per-file Download button in Settings) — only files in those
   // groups start. No groups (or an empty list) means all missing
@@ -3779,7 +3793,8 @@ async function downloadAllMissingModels(source, groupIds, includeDistil) {
     // reset semantics. 'run' and 'install' are not retries and still
     // skip gave-up files.
     const retryApplies = source === 'manual' ||
-      (source === 'distil-enabled' && f.group === 'ocr-distil');
+      (source === 'distil-enabled' && f.group === 'ocr-distil') ||
+      (source === 'korean-selected' && f.group === 'ocr-hayai');
     // 2.4.30 (A-D8): a file the watchdog gave up on is skipped — but an
     // explicit user action (the Settings "Download all" button, source
     // 'manual', or toggling the Distil test back on, source
@@ -3873,7 +3888,7 @@ async function downloadAllMissingModels(source, groupIds, includeDistil) {
 
 // Wait until all models are downloaded, showing progress in the pill.
 // Throws if the wait is cancelled, stalls, or hits the overall cap.
-async function waitForModels(runId, includeDistil) {
+async function waitForModels(runId, includeDistil, includeHayai) {
   // 2.4.31 (R6): the Distil flag is snapshotted ONCE for the whole run
   // — the caller (runPipeline) passes its run-start snapshot in, so the
   // download-all below, this wait loop, and the post-wait re-check all
@@ -3883,7 +3898,8 @@ async function waitForModels(runId, includeDistil) {
   // attempted to load a missing Distil model after it was toggled off.
   // No snapshot passed (no other caller) reads it fresh once, here.
   const useDistil = (typeof includeDistil === 'boolean') ? includeDistil : await includeDistilModels();
-  await downloadAllMissingModels('run', undefined, useDistil);
+  const useHayai = (typeof includeHayai === 'boolean') ? includeHayai : await includeHayaiModels();
+  await downloadAllMissingModels('run', undefined, useDistil, useHayai);
   const t0 = Date.now();
   // 2.2.12: stall is tracked PER FILE, not on the aggregate byte sum.
   // The old aggregate check false-fired on a healthy slow file (its own
@@ -3896,7 +3912,7 @@ async function waitForModels(runId, includeDistil) {
   for (;;) {
     if (isCancelled(runId)) throw Object.assign(new Error('cancelled'), { cancelled: true });
     let state;
-    try { state = await getModelDownloadState({ includeDistil: useDistil }); } catch (e) {
+    try { state = await getModelDownloadState({ includeDistil: useDistil, includeHayai: useHayai }); } catch (e) {
       throw new Error('could not check downloaded models: ' + String((e && e.message) || e).slice(0, 100));
     }
     // 2.4.41 M3-F1(b): the done-file sweep runs BEFORE the early return
@@ -4098,7 +4114,7 @@ async function modelWatchdogTick() {
     if (r.tabId !== null && r.tabId !== undefined && !r.cancelled && !isRunStale(r)) return;
   }
   let state;
-  try { state = await getModelDownloadState({ includeDistil: await includeDistilModels() }); } catch { return; }
+  try { state = await getModelDownloadState(await includeOptionalModels()); } catch { return; }
   // 2.4.41 M3-F1(b): the done-file sweep runs BEFORE the early return
   // below, for the same reason as in waitForModels — when the last
   // missing file finished, a stale error for it was never swept.
@@ -5508,7 +5524,10 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
         type: MSG.ML_OCR, runId, sourceLang: settings.sourceLang, useDistil: settings.ocrDistilTest,
         crops: crops.map(({ id, key, width, height }) => ({ id, key, width, height })),
       });
-      for (const res of r.results) blocks[res.id].text = res.text;
+      for (const res of r.results) {
+        blocks[res.id].text = res.text;
+        if (res.bad) diagPush('OCR bad block dropped (crop ' + res.id + '): ' + String(res.badText || '').slice(0, 80));
+      }
     }
     checkCancelled(runId);
     if (settings.debugMode) {
@@ -5954,6 +5973,7 @@ async function runPipeline(tabId, opts = {}) {
     // (settings.ocrDistilTest) is the same run-start snapshot, so
     // toggling the test mid-run cannot flip the gate.
     const runUseDistil = !!settings.ocrDistilTest;
+    const runUseHayai = settings.sourceLang === 'ko';
     // A run starting before the startup GPU-dead load landed would
     // retry a known-dead GPU (SW-A L1 remainder). The load is one
     // storage read, already in flight since worker start.
@@ -6007,14 +6027,14 @@ async function runPipeline(tabId, opts = {}) {
         // right-click Send, auto, resume. No ML call runs before it, so
         // a run can never reach "model not in local cache" mid-pipeline.
         persistDiagStage(runId, 'models-wait');
-        await waitForModels(runId, runUseDistil);
+        await waitForModels(runId, runUseDistil, runUseHayai);
         // 2.2.19: never start ML with a model still missing — if the wait
         // ever returns early, fail here with a clear error instead of
         // hitting "model not in local cache" at detect/OCR/inpaint.
         // 2.4.31 (R6): the re-check uses the same run-start snapshot as
         // the wait — a fresh read here could disagree with the wait and
         // fail a run that already passed.
-        const st = await getModelDownloadState({ includeDistil: runUseDistil }).catch(() => null);
+        const st = await getModelDownloadState({ includeDistil: runUseDistil, includeHayai: runUseHayai }).catch(() => null);
         if (st && st.missing.length) {
           throw new Error('models are not ready (' + st.missing.map(f => f.id).join(', ') + ' still missing) — the download did not finish; open Settings → Models and tap "Download all models".');
         }
@@ -6850,6 +6870,7 @@ async function runPipeline(tabId, opts = {}) {
           imgTimings.ocrEngine = r.engine || '';
           for (const res of r.results) {
             blocks[res.id].text = res.text;
+            if (res.bad) diagPush('OCR bad block dropped (crop ' + res.id + '): ' + String(res.badText || '').slice(0, 80));
             ocrStats.set(res.id, { chars: res.chars, chunks: res.chunks, hitCeiling: res.hitCeiling, stopped: res.stopped, skipped: !!res.skipped });
           }
           // DIAG (2.0.9): OCR split + slowest crops, so one Mac run shows
@@ -9386,6 +9407,11 @@ chrome.storage.onChanged.addListener((changes, area) => {
       if (nv.ocrDistilTest && !ov.ocrDistilTest) {
         downloadAllMissingModels('distil-enabled').catch(() => {});
       }
+      // Hayai downloads lazily the first time Korean source is
+      // selected (176 MB — never on install for other sources).
+      if (nv.sourceLang === 'ko' && ov.sourceLang !== 'ko') {
+        downloadAllMissingModels('korean-selected').catch(() => {});
+      }
       // Backend/language fix clears the pre-translate soft-failure
       // backoff so the next trigger retries the next page at once.
       maybeClearPretranslateBackoff(nv, ov);
@@ -9826,7 +9852,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           // of the generic "downloading" line.
           const errors = {};
           for (const [id, rec] of modelDownloadErrors) errors[id] = rec.error;
-          sendResponse({ ok: true, models: await getModelStatus({ includeDistil: await includeDistilModels() }), errors });
+          sendResponse({ ok: true, models: await getModelStatus(await includeOptionalModels()), errors });
           break;
         }
         case MSG.DOWNLOAD_MODEL: {

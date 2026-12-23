@@ -2,7 +2,7 @@
 // (Content scripts use chrome.storage directly via messaging to avoid duplication.)
 
 export const DEFAULT_SETTINGS = {
-  sourceLang: 'auto', // 'auto' = detect from the OCR'd text; or 'ja' | 'en' | 'zh-CN' | 'zh-TW'
+  sourceLang: 'auto', // 'auto' = detect from the OCR'd text; or 'ja' | 'en' | 'zh-CN' | 'zh-TW' | 'ko' (ko = Hayai OCR, lazy download)
   ocrDistilTest: false, // distil OCR test (2026-11-25): when on, Japanese (or auto) pages OCR with the small distil model instead of Baberu; EN/ZH stay on Baberu
   bypassInpaint: false, // skip inpaint test (2026-11-26): when on, LaMa never loads and the translated text renders over the original image; hidden in the Debug section
   targetLang: 'en', // static fallback only — with no stored value, readSettingsRaw()/getSettings() use the browser language instead (browserTargetLang, below)
@@ -46,13 +46,13 @@ export const DEFAULT_SETTINGS = {
 
 export const LANGS = [
   ['ja', 'Japanese'], ['en', 'English'], ['zh-CN', 'Chinese (Simplified)'],
-  ['zh-TW', 'Chinese (Traditional)'],
+  ['zh-TW', 'Chinese (Traditional)'], ['ko', 'Korean'],
 ];
 
 // Native names for the source-language dropdowns in popup/options UI.
 export const NATIVE_LANGS = [
   ['ja', '日本語'], ['en', 'English'], ['zh-CN', '简体中文'],
-  ['zh-TW', '繁體中文'],
+  ['zh-TW', '繁體中文'], ['ko', '한국어'],
 ];
 
 // Target languages offered in the UI. Google-style codes, matching LANGS.
