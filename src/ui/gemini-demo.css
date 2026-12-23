@@ -20,8 +20,8 @@ h2.gemini-title { font-size: 20px; color: #fff; text-transform: none; letter-spa
 .gemini-steps { margin: 14px 0 0; padding-left: 22px; color: #c9c9ce; }
 .gemini-steps li { margin: 8px 0; }
 .gemini-steps a { color: #8ab4f8; }
-/* Step 3 text sits below first animation, above Settings demo. */
-.gemini-step3 { margin: 6px 0 0; }
+/* Steps 3-4 text sits below first animation, above Settings demo. */
+.gemini-steps34 { margin: 6px 0 0; }
 .stage-gemini { height: 360px; }
 /* --- AI Studio API Keys page, scaled --- */
 .ais { position: absolute; inset: 0; display: flex; background: #131314; color: #e3e3e3;

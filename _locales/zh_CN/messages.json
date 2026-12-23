@@ -781,8 +781,12 @@
     "description": "Guide Gemini setup step 2: pick or create a Google Cloud project if asked, copy the key."
   },
   "welcome_gemini_step3": {
-    "message": "粘贴到设置中的 Gemini API 密钥栏，点击“Check Gemini connection”，再在设置中选择 Gemini 作为翻译引擎。",
-    "description": "Guide Gemini setup step 3: paste key in Settings, check connection, pick Gemini engine. Match Settings labels."
+    "message": "粘贴到扩展程序设置中的 Gemini API 密钥栏，然后点击“检查 Gemini 连接”。",
+    "description": "Guide Gemini setup step 3: paste key in extension Settings, then check connection. Match Settings labels."
+  },
+  "welcome_gemini_step4": {
+    "message": "在设置中选择 Gemini 作为翻译引擎。",
+    "description": "Guide Gemini setup step 4: pick Gemini as translation engine in Settings."
   },
   "welcome_demo_gemini_copy_title": {
     "message": "在 Google AI Studio 复制密钥",

@@ -47,8 +47,9 @@ document.querySelectorAll('[data-gemini-demo]').forEach(el => {
       </div>
       <figcaption><b data-i18n="welcome_demo_gemini_copy_title">Copy the key in Google AI Studio</b><span class="caption-step" data-i18n="welcome_demo_gemini_copy_step1">1. Google creates a default key for new users.</span><span class="caption-step" data-i18n="welcome_demo_gemini_copy_step2">2. Click the copy icon to copy it.</span></figcaption>
     </figure>
-    <ol class="gemini-steps gemini-step3" start="3">
-      <li data-i18n="welcome_gemini_step3">Paste it into the Gemini API key field in Settings, click “Check Gemini connection”, then pick Gemini as the translating engine in Settings.</li>
+    <ol class="gemini-steps gemini-steps34" start="3">
+      <li data-i18n="welcome_gemini_step3">Paste it into the Gemini API key field in the extension's Settings, then click “Check Gemini connection”.</li>
+      <li data-i18n="welcome_gemini_step4">Pick Gemini as the translation engine in Settings.</li>
     </ol>
     <figure class="demo">
       <div class="stage stage-gemini" dir="ltr" aria-hidden="true">

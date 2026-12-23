@@ -781,8 +781,12 @@
     "description": "Guide Gemini setup step 2: pick or create a Google Cloud project if asked, copy the key."
   },
   "welcome_gemini_step3": {
-    "message": "सेटिंग्स में Gemini API कुंजी फ़ील्ड में चिपकाएँ, “Check Gemini connection” पर क्लिक करें, फिर सेटिंग्स में अनुवाद इंजन के रूप में Gemini चुनें।",
-    "description": "Guide Gemini setup step 3: paste key in Settings, check connection, pick Gemini engine. Match Settings labels."
+    "message": "एक्सटेंशन की सेटिंग्स में Gemini API कुंजी फ़ील्ड में चिपकाएँ, फिर “Gemini कनेक्शन जांचें” पर क्लिक करें।",
+    "description": "Guide Gemini setup step 3: paste key in extension Settings, then check connection. Match Settings labels."
+  },
+  "welcome_gemini_step4": {
+    "message": "सेटिंग्स में अनुवाद इंजन के रूप में Gemini चुनें।",
+    "description": "Guide Gemini setup step 4: pick Gemini as translation engine in Settings."
   },
   "welcome_demo_gemini_copy_title": {
     "message": "Google AI Studio में कुंजी कॉपी करें",

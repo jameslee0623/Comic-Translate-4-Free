@@ -781,8 +781,12 @@
     "description": "Guide Gemini setup step 2: pick or create a Google Cloud project if asked, copy the key."
   },
   "welcome_gemini_step3": {
-    "message": "設定のGemini APIキー欄に貼り付け、「Check Gemini connection」をクリックして、設定で翻訳エンジンにGeminiを選びます。",
-    "description": "Guide Gemini setup step 3: paste key in Settings, check connection, pick Gemini engine. Match Settings labels."
+    "message": "拡張機能の設定のGemini APIキー欄に貼り付け、「Gemini接続を確認」をクリックします。",
+    "description": "Guide Gemini setup step 3: paste key in extension Settings, then check connection. Match Settings labels."
+  },
+  "welcome_gemini_step4": {
+    "message": "設定で翻訳エンジンにGeminiを選びます。",
+    "description": "Guide Gemini setup step 4: pick Gemini as translation engine in Settings."
   },
   "welcome_demo_gemini_copy_title": {
     "message": "Google AI Studioでキーをコピー",

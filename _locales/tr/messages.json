@@ -781,8 +781,12 @@
     "description": "Guide Gemini setup step 2: pick or create a Google Cloud project if asked, copy the key."
   },
   "welcome_gemini_step3": {
-    "message": "Ayarlar'daki Gemini API anahtarı alanına yapıştırın, “Check Gemini connection”a tıklayın, sonra Ayarlar'da çeviri motoru olarak Gemini'yi seçin.",
-    "description": "Guide Gemini setup step 3: paste key in Settings, check connection, pick Gemini engine. Match Settings labels."
+    "message": "Uzantının Ayarlarındaki Gemini API anahtarı alanına yapıştırın, ardından “Gemini bağlantısını kontrol et”e tıklayın.",
+    "description": "Guide Gemini setup step 3: paste key in extension Settings, then check connection. Match Settings labels."
+  },
+  "welcome_gemini_step4": {
+    "message": "Ayarlar'da çeviri motoru olarak Gemini'yi seçin.",
+    "description": "Guide Gemini setup step 4: pick Gemini as translation engine in Settings."
   },
   "welcome_demo_gemini_copy_title": {
     "message": "Anahtarı Google AI Studio'da kopyalayın",

@@ -781,8 +781,12 @@
     "description": "Guide Gemini setup step 2: pick or create a Google Cloud project if asked, copy the key."
   },
   "welcome_gemini_step3": {
-    "message": "설정의 Gemini API 키 칸에 붙여넣고 “Check Gemini connection”을 클릭한 뒤, 설정에서 번역 엔진으로 Gemini를 선택하세요.",
-    "description": "Guide Gemini setup step 3: paste key in Settings, check connection, pick Gemini engine. Match Settings labels."
+    "message": "확장 프로그램 설정의 Gemini API 키 칸에 붙여넣은 뒤 “Gemini 연결 확인”을 클릭하세요.",
+    "description": "Guide Gemini setup step 3: paste key in extension Settings, then check connection. Match Settings labels."
+  },
+  "welcome_gemini_step4": {
+    "message": "설정에서 번역 엔진으로 Gemini를 선택하세요.",
+    "description": "Guide Gemini setup step 4: pick Gemini as translation engine in Settings."
   },
   "welcome_demo_gemini_copy_title": {
     "message": "Google AI Studio에서 키 복사",

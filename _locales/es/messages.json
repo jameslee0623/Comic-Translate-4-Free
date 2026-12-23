@@ -781,8 +781,12 @@
     "description": "Guide Gemini setup step 2: pick or create a Google Cloud project if asked, copy the key."
   },
   "welcome_gemini_step3": {
-    "message": "Pégala en el campo de clave API de Gemini en Ajustes, haz clic en «Check Gemini connection» y elige Gemini como motor de traducción en Ajustes.",
-    "description": "Guide Gemini setup step 3: paste key in Settings, check connection, pick Gemini engine. Match Settings labels."
+    "message": "Pégala en el campo de clave API de Gemini en Ajustes de la extensión y luego haz clic en «Comprobar la conexión de Gemini».",
+    "description": "Guide Gemini setup step 3: paste key in extension Settings, then check connection. Match Settings labels."
+  },
+  "welcome_gemini_step4": {
+    "message": "Elige Gemini como motor de traducción en Ajustes.",
+    "description": "Guide Gemini setup step 4: pick Gemini as translation engine in Settings."
   },
   "welcome_demo_gemini_copy_title": {
     "message": "Copia la clave en Google AI Studio",

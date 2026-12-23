@@ -781,8 +781,12 @@
     "description": "Guide Gemini setup step 2: pick or create a Google Cloud project if asked, copy the key."
   },
   "welcome_gemini_step3": {
-    "message": "貼到設定中的 Gemini API 金鑰欄，點擊「Check Gemini connection」，再在設定中選擇 Gemini 作為翻譯引擎。",
-    "description": "Guide Gemini setup step 3: paste key in Settings, check connection, pick Gemini engine. Match Settings labels."
+    "message": "貼到擴充功能設定中的 Gemini API 金鑰欄，然後點擊「檢查 Gemini 連線」。",
+    "description": "Guide Gemini setup step 3: paste key in extension Settings, then check connection. Match Settings labels."
+  },
+  "welcome_gemini_step4": {
+    "message": "在設定中選擇 Gemini 作為翻譯引擎。",
+    "description": "Guide Gemini setup step 4: pick Gemini as translation engine in Settings."
   },
   "welcome_demo_gemini_copy_title": {
     "message": "在 Google AI Studio 複製金鑰",
