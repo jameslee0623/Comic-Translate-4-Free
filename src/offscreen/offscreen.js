@@ -762,12 +762,15 @@ async function ensureModel(kind) {
     await threadsReady();
     // 2.3.8 (low-memory, iOS only): release every other session before
     // loading this model, so at most one big model is resident. The old
-    // stage-pair list missed the LaMa preload: inpaint (206MB) stayed
-    // resident through detect, then Baberu (121MB) loaded beside it at
-    // OCR 38% — ~327MB of model bytes plus WASM heaps on iPhone 11,
-    // and the extension process died there (Settings alive, background
-    // unreachable). A released model reloads on demand (ensureModel
-    // checks .loaded), so this only costs reload time.
+    // stage-pair list missed pairs: detector ensure released nothing,
+    // Baberu ensure released only detector (distil 31MB stayed beside
+    // Baberu 122MB on a truncated-crop fallback), and a LaMa preload
+    // (only when skip-inpaint is OFF) stayed through detect+OCR.
+    // NOTE James's 2026-12-23 Orion death had skip-inpaint ON + distil
+    // test OCR, so LaMa was never preloaded there — resident was
+    // distil alone (detector released), or distil+Baberu if a crop
+    // truncated. That death's cause is still unproven. A released
+    // model reloads on demand (ensureModel checks .loaded).
     if (isLowMemoryDevice()) {
       for (const other of MODEL_KINDS) {
         if (other !== kind) await resetGroup(other);
@@ -1452,6 +1455,11 @@ const handlers = {
     // Reverted to sequential in 2.0.11; do not re-add concurrency here
     // without a new measurement.
     const results = [];
+    // Low-memory (iOS): once a truncated distil crop loads Baberu,
+    // ensureModel has released distil (one-model rule) — stay on Baberu
+    // for the rest of this call instead of ping-ponging reloads, and
+    // never call distil.ocr on a released session ('session not loaded').
+    let baberuRest = false;
     try {
       for (const c of crops) {
         throwIfCancelled(runId);
@@ -1478,7 +1486,8 @@ const handlers = {
         // reads up to ~256 chars; the chunked path is a rare fallback
         // for over-long crops, re-OCR'd in overlapping pieces.
         let r;
-        if (engine === 'ocr-distil') {
+        if (engine === 'ocr-distil' && !baberuRest) {
+          if (!distil.loaded) await ensureModel('ocr-distil');
           // OOM recovery, same as Baberu below: drop the inpainter first
           // to free memory, then retry this crop once.
           let d;
@@ -1501,6 +1510,7 @@ const handlers = {
             // Long box — distil cut it off at 65 chars. Load Baberu
             // (only when a truncation actually happens) and re-read.
             await ensureModel('ocr-baberu');
+            if (isLowMemoryDevice()) baberuRest = true;
             r = await baberu.ocrChunked(u8, c.width, c.height, {
               lang: sourceLang || 'ja',
               shouldAbort: () => cancelledRuns.has(runId),

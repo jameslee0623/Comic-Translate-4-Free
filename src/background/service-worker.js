@@ -6537,8 +6537,7 @@ async function runPipeline(tabId, opts = {}) {
       // Skip-inpaint (Debug setting): never load LaMa at all.
       // iOS (Orion) low-memory: never preload — ensureModel keeps only
       // one model resident there, so a preloaded LaMa would be released
-      // at detect anyway; loading 206MB first only adds peak memory
-      // and time before OCR (the iPhone 11 OCR-38% death).
+      // at detect anyway; loading 206MB first only adds peak memory.
       const lowMemoryUa = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
       const lowMemoryDevice = /iPhone|iPad|iPod/.test(lowMemoryUa)
         || (/Macintosh/.test(lowMemoryUa) && typeof navigator !== 'undefined'
