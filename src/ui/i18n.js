@@ -30,7 +30,12 @@ function ctApplyI18n(root) {
   // which is the language chrome.i18n renders in.
   try {
     const ui = chrome && chrome.i18n && chrome.i18n.getUILanguage && chrome.i18n.getUILanguage();
-    if (ui && doc.documentElement) doc.documentElement.lang = ui;
+    if (ui && doc.documentElement) {
+      doc.documentElement.lang = ui;
+      // RTL locales (audit D3): mirror the page; demo stages/mocks pin
+      // dir="ltr" in markup — their absolute-positioned scenes assume it.
+      doc.documentElement.dir = ['ar', 'fa', 'ur'].includes(ui.split('-')[0].toLowerCase()) ? 'rtl' : 'ltr';
+    }
   } catch { /* keep the HTML default */ }
   doc.querySelectorAll('[data-i18n]').forEach(el => {
     const m = ctMsg(el.getAttribute('data-i18n'));

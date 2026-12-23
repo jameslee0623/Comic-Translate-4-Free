@@ -14,7 +14,7 @@ document.querySelectorAll('[data-gemini-demo]').forEach(el => {
   </ol>
   <div class="gemini-demos">
     <figure class="demo">
-      <div class="stage stage-gemini" aria-hidden="true">
+      <div class="stage stage-gemini" dir="ltr" aria-hidden="true">
         <div class="ais">
           <div class="ais-side">
             <div class="ais-logo"><b>✦</b> Google AI Studio</div>
@@ -51,7 +51,7 @@ document.querySelectorAll('[data-gemini-demo]').forEach(el => {
       <li data-i18n="welcome_gemini_step3">Paste it into the Gemini API key field in Settings, click “Check Gemini connection”, then pick Gemini as the translating engine in Settings.</li>
     </ol>
     <figure class="demo">
-      <div class="stage stage-gemini" aria-hidden="true">
+      <div class="stage stage-gemini" dir="ltr" aria-hidden="true">
         <div class="setpage">
           <div class="set-nav">
             <span data-i18n="site_whitelist">Site access</span>
