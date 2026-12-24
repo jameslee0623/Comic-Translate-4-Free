@@ -5985,11 +5985,37 @@ async function runPretranslate(job, sourceTabId, settings) {
 // When the user switches to that page and the picture serves from
 // cache, runOneImage fills the normal debug tab row back with these
 // payloads. Only the latest pre-translated picture is kept (evicts
-// previous). SW memory only: payloads are 420px thumbs + rows, a few
-// hundred KB typical; size-guarded below. SW restart loses them —
-// then it is just a long-ago cached pic: cached tab only, by design.
+// previous). Persisted in storage.local (debug mode only): Firefox
+// MV3 background is a non-persistent event page and Chrome's worker
+// also unloads when idle, so memory-only stages were lost while the
+// user read the current page — arrival then showed cached tab only,
+// no backfill (Mac FF 1.9.0). Payloads are 420px thumbs + rows, a
+// few hundred KB typical; size-guarded below.
 let preDebugSaved = null; // {key, pageUrl, imageUrl, at, stages:{stage:payload}, bytes}
 const PRE_DEBUG_MAX_BYTES = 6 * 1024 * 1024;
+const PRE_DEBUG_STORAGE_KEY = 'ctPreDebugSaved';
+let preDebugPersistChain = Promise.resolve();
+function persistPreDebugSaved() {
+  const snapshot = preDebugSaved;
+  preDebugPersistChain = preDebugPersistChain.then(async () => {
+    try {
+      if (snapshot) await chrome.storage.local.set({ [PRE_DEBUG_STORAGE_KEY]: snapshot });
+      else await chrome.storage.local.remove(PRE_DEBUG_STORAGE_KEY);
+    } catch {}
+  });
+  return preDebugPersistChain;
+}
+async function loadPreDebugSaved() {
+  if (preDebugSaved) return preDebugSaved;
+  try {
+    const got = await chrome.storage.local.get(PRE_DEBUG_STORAGE_KEY);
+    const rec = got && got[PRE_DEBUG_STORAGE_KEY];
+    if (rec && typeof rec.key === 'string' && rec.stages && typeof rec.stages === 'object') {
+      preDebugSaved = rec;
+    }
+  } catch {}
+  return preDebugSaved;
+}
 function savePreDebugStage(stage, payload) {
   if (!preDebugSaved) return;
   let bytes = 0;
@@ -6005,6 +6031,7 @@ function savePreDebugStage(stage, payload) {
   if (old) { try { preDebugSaved.bytes -= JSON.stringify(old).length; } catch {} }
   preDebugSaved.stages[stage] = payload;
   preDebugSaved.bytes += bytes;
+  persistPreDebugSaved();
 }
 
 
@@ -6013,10 +6040,15 @@ function savePreDebugStage(stage, payload) {
 // (James 2026-12-17). Returns true when restored. Long-ago cached
 // pic (no saved stages / key mismatch): false, cached tab only.
 async function restorePreDebugStages(imgEmitDebug, rgba, w, h, settings) {
-  if (!settings.debugMode || !preDebugSaved) return false;
+  if (!settings.debugMode) return false;
+  await loadPreDebugSaved();
+  if (!preDebugSaved) { diagPush('Debug backfill: no saved pre-translate stages.'); return false; }
   let key;
   try { key = await buildCacheKeyTier1(rgba, w, h, settings); } catch { return false; }
-  if (key !== preDebugSaved.key) return false;
+  if (key !== preDebugSaved.key) {
+    diagPush('Debug backfill: saved stages are for a different picture/settings (key mismatch), cached tab only.');
+    return false;
+  }
   const order = ['capture', 'detect', 'blocks', 'ocr', 'mask', 'translate', 'inpaint', 'render'];
   let restored = 0;
   for (const stage of order) {
@@ -6201,7 +6233,7 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
     checkCancelled(runId);
     if (settings.debugMode) {
       const thumbs = [];
-      for (const c of crops.filter(x => x.data).slice(0, 40)) {
+      for (const c of crops.slice(0, 40)) {
         const px = await pixelTake(c.key).catch(() => null);
         if (px) { await pixelPut(c.key, px); thumbs.push({ id: c.id, text: blocks[c.id].text, thumb: await rgbaToDataURL(new Uint8ClampedArray(px), c.width, c.height, 200) }); }
       }
@@ -10457,6 +10489,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     // side): updateSettingsField now rejects on failure (2.4.35 Tier 1),
     // and a bare call here would leave an unhandled rejection — the
     // surrounding try/catch only catches synchronous throws. Log it.
+    if (!msg.on) { preDebugSaved = null; persistPreDebugSaved(); }
     try { updateSettingsField('debugMode', !!msg.on).catch(e => console.warn('[ct] debug-mode persist failed:', e)); } catch {}
     return false;
   }
