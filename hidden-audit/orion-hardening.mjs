@@ -232,7 +232,7 @@ ok('recycle LOW sites (pretranslate/sliced/split)', sw.includes('threshold: sett
 ok('recycle GPU guard both checks', (b.match(/activeChromeGpuJobs\.size === 0/g) || []).length >= 2);
 ok('restartingPromise identity finally x2', (b.match(/if \(restartingPromise === p\) restartingPromise = null/g) || []).length === 2
   && !b.includes('finally(() => { restartingPromise = null; })'));
-ok('restart rechecks claim after download await', b.includes('if (restartingPromise) return restartingPromise;'));
+ok('restart rechecks claim after download await', b.includes('if (restartingPromise) { decide(true); return restartingPromise; }'));
 ok('bounded closeDocument all sites', b.includes('ML_CLOSE_DOCUMENT_TIMEOUT_MS = 5000')
   && (b.match(/await closeMlDocumentBounded\(\);/g) || []).length === 4
   && (b.match(/chrome\.offscreen\.closeDocument\(\)/g) || []).length === 1);
@@ -368,10 +368,10 @@ ok('late close seq + hasDocument recreate', b.includes('mlCloseSettledSeq !== cl
 // --- FIX ROUND 5 (2.5.12/1.9.12)
 ok('slow-start close GPU guard + recheck after download await',
   b.includes('activeChromeGpuJobs.size === 0 &&\n            !(await mlDownloadInFlight()) &&\n            activeChromeGpuJobs.size === 0'));
-ok('timeout reset not reported while GPU defers restart',
-  b.includes('activeChromeGpuJobs.size === 0 && mlDownloadsInFlight === 0) hostReset = true'));
-ok('OOM freed not reported while GPU defers restart',
-  b.includes('mlDownloadsInFlight === 0 && activeChromeGpuJobs.size === 0) e.mlFreed = true'));
+ok('timeout/OOM reporting keys off restart claim decision',
+  b.includes('requestMlHostRestart(runId, resolve)') && b.includes('requestMlHostRestart(msg.runId, resolve)')
+  && b.includes('if (await restartClaimed) hostReset = true')
+  && b.includes('if (restartClaimed && !directHandlers()'));
 {
   // Behavioral: under a registered GPU job the restart defers, so
   // neither a timeout (mlHostReset) nor an OOM (mlFreed) may report
@@ -423,6 +423,104 @@ ok('OOM freed not reported while GPU defers restart',
   await gpu2.p;
   await new Promise(r => setTimeout(r, 300));
   ok('timeout deferred restart fires after GPU job settles', closes === 3);
+  delete globalThis.chrome;
+}
+
+// --- FIX ROUND 6 (2.5.13/1.9.13)
+ok('ensure joins creatingPromise before alive check',
+  b.indexOf('  if (creatingPromise) {') >= 0
+  && b.indexOf('  if (creatingPromise) {') < b.indexOf('  if (await mlHostAlive()) return;'));
+ok('blocked-kill rechecks GPU/other/download after download await',
+  b.includes('} else if (activeChromeGpuJobs.size !== 0 || otherRunsMlInFlight(runId) ||'));
+ok('restart decision callback at claim/defer points',
+  (b.match(/decide\(false\)/g) || []).length >= 5 && (b.match(/decide\(true\)/g) || []).length >= 2);
+{
+  // Behavioral: a fresh persisted download mark (download started
+  // before a SW restart; in-memory count 0) defers the restart, so
+  // neither OOM (mlFreed) nor timeout (mlHostReset) may report the
+  // host freed/reset. Clearing the mark restores both reports.
+  let closes = 0, detectOom = true;
+  let dlMark = { ctModelDlInflight: { m: Date.now() } };
+  globalThis.chrome = {
+    runtime: { sendMessage: async (msg) => {
+      if (msg.type === MSG.ML_PING) return { ok: true };
+      if (msg.type === MSG.ML_DIAG) return new Promise(() => {}); // hung op: 10s timeout
+      if (msg.type === MSG.ML_DETECT && detectOom) return { ok: false, error: 'out of memory' };
+      return { ok: true, boxes: [] };
+    } },
+    offscreen: { closeDocument: async () => { closes++; }, createDocument: async () => {} },
+    storage: { local: { get: async () => dlMark } },
+  };
+  const oomErr = await bridge.callMl({ type: MSG.ML_DETECT, runId: 'oom-run6' }).catch(e => e);
+  await new Promise(r => setTimeout(r, 300));
+  ok('OOM under persisted download: mlFreed not reported, no close',
+    oomErr instanceof Error && !oomErr.mlFreed && closes === 0);
+  detectOom = false;
+  const toErr = await bridge.callMl({ type: MSG.ML_DIAG, runId: 'diag-run6' }).catch(e => e);
+  await new Promise(r => setTimeout(r, 300));
+  ok('timeout under persisted download: mlTimeout but no mlHostReset, no close',
+    toErr.mlTimeout === true && !toErr.mlHostReset && closes === 0);
+  dlMark = {};
+  detectOom = true;
+  const oomErr2 = await bridge.callMl({ type: MSG.ML_DETECT, runId: 'oom-run6' }).catch(e => e);
+  await new Promise(r => setTimeout(r, 300));
+  ok('OOM after persisted mark clears: mlFreed reported + restart closes',
+    oomErr2.mlFreed === true && closes === 1);
+  delete globalThis.chrome;
+}
+{
+  // Behavioral: a GPU job registering during the blocked-kill close
+  // must not send into the closing doc even when the doc answers
+  // ping 'ready' mid-close (wedge cleared / scripts ran during the
+  // slow close). Its ensure joins the creator, waits the close out,
+  // recreates, and only then sends.
+  const events = [];
+  let exists = true, ready = false, creates = 0;
+  globalThis.chrome = {
+    runtime: { sendMessage: async (msg) => {
+      if (msg.type === MSG.ML_PING) {
+        if (ready) return { ok: true };
+        return new Promise(() => {}); // blocked: 3s probe race expires
+      }
+      if (msg.type === MSG.ML_GPU_INPAINT) {
+        events.push('gpu-send exists=' + exists + ' ready=' + ready);
+        return { ok: true, results: [] };
+      }
+      return { ok: true, boxes: [] };
+    } },
+    offscreen: {
+      closeDocument: () => {
+        events.push('close-start');
+        return new Promise(r => setTimeout(() => {
+          exists = false; ready = false; events.push('close-settled'); r();
+        }, 1000));
+      },
+      createDocument: async () => {
+        creates++;
+        if (exists) throw new Error('Only a single offscreen document may be created');
+        exists = true; ready = true; events.push('create');
+      },
+    },
+    storage: { local: { get: async () => ({}) } },
+  };
+  const ensureErrP = bridge.ensureMlHost('blocked-run6').catch(e => e);
+  // Wait for the blocked-kill close to start (2 blocked probes).
+  for (let i = 0; i < 200 && !events.includes('close-start'); i++) {
+    await new Promise(r => setTimeout(r, 50));
+  }
+  ok('blocked-kill close started', events.includes('close-start'));
+  ready = true; // doc answers ping during the slow close
+  const gpuRes = await bridge.runChromeGpuInpaint({
+    runId: 'gpu-run6', patches: [{ id: 1, key: 'k', maskKey: 'm', width: 4, height: 4 }],
+    cancelGpuMessage: () => {},
+  }).catch(e => e);
+  const ensureErr = await ensureErrP;
+  ok('blocked-kill creator reports host reset', ensureErr && ensureErr.mlHostReset === true);
+  ok('GPU registering during close sends only to recreated doc',
+    gpuRes && Array.isArray(gpuRes.results) && creates >= 1
+    && events.indexOf('close-settled') >= 0
+    && events.findIndex(e => e.startsWith('gpu-send')) > events.indexOf('close-settled')
+    && events.some(e => e === 'gpu-send exists=true ready=true'));
   delete globalThis.chrome;
 }
 

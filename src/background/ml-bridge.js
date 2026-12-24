@@ -177,14 +177,16 @@ export async function ensureMlHost(runId, fromRestart) {
   // (restartMlHost's own ensure passes fromRestart — awaiting itself
   // would deadlock).
   if (!fromRestart && restartingPromise) { try { await restartingPromise; } catch {} }
-  if (await mlHostAlive()) return;
   if (directHandlers()) return; // Firefox: the host is this page; handlers are ready.
-  if (typeof chrome.offscreen === 'undefined') {
-    throw new Error('this browser does not support offscreen documents — ML cannot run');
-  }
-  // Two concurrent callMl()s can both see !alive and both call createDocument;
-  // the second throws "Only a single offscreen document may be created".
-  // Serialize creation so the loser waits for (or reaps the benefit of) the winner's document.
+  // Join an in-flight creation BEFORE the alive check: the creator may
+  // be closing the doc (blocked-kill / slow-start close inside its
+  // poll), and a doc whose wedge clears or whose scripts finally run
+  // during that slow close answers the ping 'ready' — returning on
+  // that answer sends the caller (e.g. a Chrome GPU job registering
+  // during the close) into a doc the close then kills. Joining first
+  // waits the close out; the joiner retry below then recreates. A
+  // creator merely polling a loading doc returns as soon as its own
+  // poll sees ready, so joining costs no extra budget there.
   if (creatingPromise) {
     // Joiner, not creator: if the in-flight creation fails, this caller
     // must not inherit that failure blindly — by the time it resumes,
@@ -198,11 +200,20 @@ export async function ensureMlHost(runId, fromRestart) {
       await creatingPromise;
     } catch (e) {
       if (await mlHostAlive()) return;
-      if (e && e.mlTimeout) return ensureMlHost(runId);
+      // Preserve fromRestart: a restart's own ensure retrying without
+      // it would await restartingPromise — itself — and deadlock.
+      if (e && e.mlTimeout) return ensureMlHost(runId, fromRestart);
       throw e;
     }
     return;
   }
+  if (await mlHostAlive()) return;
+  if (typeof chrome.offscreen === 'undefined') {
+    throw new Error('this browser does not support offscreen documents — ML cannot run');
+  }
+  // Two concurrent callMl()s can both see !alive and both call createDocument;
+  // the second throws "Only a single offscreen document may be created".
+  // Serialize creation so the loser waits for (or reaps the benefit of) the winner's document.
   if (!creatingPromise) {
     creatingPromise = (async () => {
       // 2.4.39 L2-F1: monotonic deadline — a wall-clock jump (NTP step,
@@ -303,6 +314,14 @@ export async function ensureMlHost(runId, fromRestart) {
             // (restartMlHost) already defers on this guard; the
             // poll's kill must match it.
             blockedStreak = 0;
+          } else if (activeChromeGpuJobs.size !== 0 || otherRunsMlInFlight(runId) ||
+              mlDownloadsInFlight !== 0) {
+            // Registered during the download await above (the GPU /
+            // other-run checks ran before it): same guards, rechecked
+            // synchronously with the close decision, as the slow-start
+            // close below rechecks its GPU guard. Without this a job
+            // registering in that window was closed under.
+            blockedStreak = 0;
           } else if (++blockedStreak >= ML_HOST_BLOCKED_PINGS_TO_KILL) {
             await closeMlDocumentBounded();
             // Recovery is done (wedged doc closed) — mark retryable
@@ -347,8 +366,10 @@ export async function ensureMlHost(runId, fromRestart) {
         // counting resumes on the next poll after it settles. The
         // GPU check repeats after the download await (a job can
         // register during it); a job registering after that check
-        // waits on creatingPromise in its ensure, so it sends only
-        // after this close settles and its joiner retry recreates.
+        // joins creatingPromise in its ensure (join runs before the
+        // alive check, so a doc answering ping mid-close cannot
+        // release it early), so it sends only after this close
+        // settles and its joiner retry recreates.
         let closedSlowDoc = false;
         if (activeChromeGpuJobs.size === 0 &&
             !(await mlDownloadInFlight()) &&
@@ -881,13 +902,29 @@ async function runMlViaWorker(msg) {
 // the claim below is safe without a check: it registers before its
 // ensureHost, and ensure waits restartingPromise, so it only sends
 // to the fresh doc.
-export async function restartMlHost(runId) {
-  if (directHandlers()) return;
-  if (typeof chrome.offscreen === 'undefined') return;
+// onDecision(claimed), when given, fires exactly once at the
+// claim/defer decision — synchronously with the guards that make it
+// — not at restart completion (awaiting this function waits the
+// whole close+recreate). Timeout/OOM reporting keys mlHostReset /
+// mlFreed off it, so the report can never disagree with the restart
+// actually running: every deferral (GPU job, in-memory or persisted
+// download, another run) reports not-reset/not-freed, and a claim
+// (or joining a restart/recycle already closing the doc) reports
+// reset/freed, since the retry's ensure waits restartingPromise.
+export async function restartMlHost(runId, onDecision) {
+  let decided = false;
+  const decide = (claimed) => {
+    if (decided) return;
+    decided = true;
+    try { onDecision?.(claimed); } catch {}
+  };
+  if (directHandlers()) { decide(false); return; }
+  if (typeof chrome.offscreen === 'undefined') { decide(false); return; }
   if (!restartingPromise) {
     if (activeChromeGpuJobs.size !== 0) {
       mlHostRestartPending = true;
       mlHostRestartPendingRunId = runId;
+      decide(false);
       return;
     }
     // 2.4.37 M3-LOW: the guard also covers a fresh persisted download
@@ -902,6 +939,7 @@ export async function restartMlHost(runId) {
     if (await mlDownloadInFlight()) {
       mlHostRestartPending = true;
       mlHostRestartPendingRunId = runId;
+      decide(false);
       return;
     }
     // The download await above is a clobber window: a stage recycle
@@ -915,10 +953,16 @@ export async function restartMlHost(runId) {
     // synchronously with the claim: a job registered before this
     // line defers the restart, a job registering after it waits on
     // restartingPromise in ensure and sends only to the fresh doc.
-    if (restartingPromise) return restartingPromise;
-    if (activeChromeGpuJobs.size !== 0) {
+    if (restartingPromise) { decide(true); return restartingPromise; }
+    // Recheck every deferral guard synchronously with the claim, not
+    // just the GPU job: a download dispatch (in-memory count) or
+    // another run's call registering during the persisted-mark await
+    // above would otherwise be closed under by this restart.
+    if (activeChromeGpuJobs.size !== 0 || mlDownloadsInFlight !== 0 ||
+        otherRunsMlInFlight(runId)) {
       mlHostRestartPending = true;
       mlHostRestartPendingRunId = runId;
+      decide(false);
       return;
     }
     let p;
@@ -931,6 +975,7 @@ export async function restartMlHost(runId) {
     })().finally(() => { if (restartingPromise === p) restartingPromise = null; });
     restartingPromise = p;
   }
+  decide(true); // claimed above, or joining the restart already in flight
   return restartingPromise;
 }
 
@@ -1065,15 +1110,19 @@ function otherRunsMlInFlight(runId) {
 // closed the offscreen document out from under run B's in-flight
 // detect/OCR/inpaint. No-op on Firefox (no offscreen document; the
 // worker kill in cancelMlRun is already guarded by onlyCaller).
-function requestMlHostRestart(runId) {
-  if (directHandlers()) return;
-  if (typeof chrome === 'undefined' || typeof chrome.offscreen === 'undefined') return;
+// onDecision(claimed) as in restartMlHost: fires at the claim/defer
+// decision so timeout/OOM reporting matches the restart's fate.
+function requestMlHostRestart(runId, onDecision) {
+  const decide = (claimed) => { try { onDecision?.(claimed); } catch {} };
+  if (directHandlers()) { decide(false); return; }
+  if (typeof chrome === 'undefined' || typeof chrome.offscreen === 'undefined') { decide(false); return; }
   if (otherRunsMlInFlight(runId)) {
     mlHostRestartPending = true;
     mlHostRestartPendingRunId = runId;
+    decide(false);
     return;
   }
-  restartMlHost(runId).catch(() => {});
+  restartMlHost(runId, onDecision).catch(() => decide(false));
 }
 
 // Best-effort abort of a run's in-flight ML work. Used when callMl times out:
@@ -1087,7 +1136,7 @@ function requestMlHostRestart(runId) {
 // 2.4.35 (T1-11): the Chrome restart is requested, not forced —
 // requestMlHostRestart restarts at once only when this run is the sole
 // caller, and defers until other runs' in-flight calls settle.
-function cancelMlRun(runId, timedOutCallId, attemptToken) {
+async function cancelMlRun(runId, timedOutCallId, attemptToken) {
   // Returns true when the host was actually reset (worker killed or doc
   // restart requested as sole caller) — callMlChecked retries only then.
   let hostReset = false;
@@ -1143,27 +1192,36 @@ function cancelMlRun(runId, timedOutCallId, attemptToken) {
   }
   // T1-11: restart only when this run is the sole caller; otherwise the
   // restart is deferred until other runs' in-flight calls settle.
-  // Report a reset only when the restart will actually run now: a
-  // registered Chrome GPU job (or an in-flight download) defers it
-  // in restartMlHost, and reporting mlHostReset then sends
-  // callMlChecked's retry straight back into the same wedged doc —
-  // the retry burns its full timeout behind the hung op instead of
-  // failing the run now and letting the deferred restart fire when
-  // the GPU job/download settles.
-  if (!directHandlers() && !otherRunsMlInFlight(runId) &&
-      activeChromeGpuJobs.size === 0 && mlDownloadsInFlight === 0) hostReset = true;
-  requestMlHostRestart(runId);
-  if (!runId) return hostReset;
-  try {
-    const direct = directHandlers();
-    if (direct && direct[MSG.ML_CANCEL]) {
-      direct[MSG.ML_CANCEL]({ runId, timeoutOnly: true, attempt: attemptToken });
-      return hostReset;
+  // Report a reset only when the restart actually claims: a
+  // registered Chrome GPU job, another run, or an in-flight download
+  // — in-memory OR a fresh persisted mark from before a SW restart
+  // (in-memory count 0 then, so a sync count check reported reset
+  // while restartMlHost deferred on the mark) — defers it, and
+  // reporting mlHostReset then sends callMlChecked's retry straight
+  // back into the same wedged doc: the retry burns its full timeout
+  // behind the hung op instead of failing the run now and letting
+  // the deferred restart fire when the job/download settles. The
+  // decision callback fires at restartMlHost's claim/defer point,
+  // synchronously with its guards, so the report cannot disagree
+  // with the restart's fate. The ML_CANCEL below still goes out
+  // before the decision is awaited.
+  const restartClaimed = new Promise((resolve) => requestMlHostRestart(runId, resolve));
+  if (runId) {
+    let sentDirect = false;
+    try {
+      const direct = directHandlers();
+      if (direct && direct[MSG.ML_CANCEL]) {
+        direct[MSG.ML_CANCEL]({ runId, timeoutOnly: true, attempt: attemptToken });
+        sentDirect = true;
+      }
+    } catch { /* fall through to messaging */ }
+    if (!sentDirect) {
+      try {
+        chrome.runtime.sendMessage({ type: MSG.ML_CANCEL, runId, timeoutOnly: true, attempt: attemptToken }).catch(() => {});
+      } catch { /* host unreachable */ }
     }
-  } catch { /* fall through to messaging */ }
-  try {
-    chrome.runtime.sendMessage({ type: MSG.ML_CANCEL, runId, timeoutOnly: true, attempt: attemptToken }).catch(() => {});
-  } catch { /* host unreachable */ }
+  }
+  if (await restartClaimed) hostReset = true;
   return hostReset;
 }
 
@@ -1456,13 +1514,16 @@ async function callMlDispatch(msg, opts = {}) {
   // mid-inference, so the timer only abandons the wait; cancelMlRun then
   // restarts the host so the orphaned op cannot complete late into a dead run.
   const timeoutP = new Promise((_, reject) => {
-    timer = setTimeout(() => {
+    timer = setTimeout(async () => {
       // Stop the runaway op first: without this it keeps running past the
       // race and could complete late (stale pixelPut, double resource use).
       // DIAGNOSTIC (temporary): proves whether the timeout ever fired —
       // a silent stall with no timeout line means the timeout died too.
       console.error('[ct-diag] ML timeout fired type ' + msg.type + ' run ' + msg.runId + ' after ' + (timeoutMs / 1000) + 's');
-      const hostReset = cancelMlRun(msg.runId, mlCallIdByMsg.get(effMsg), attemptToken);
+      // cancelMlRun resolves at the restart claim/defer decision
+      // (persisted-download check included), so mlHostReset below
+      // matches whether the doc is actually being reset.
+      const hostReset = await cancelMlRun(msg.runId, mlCallIdByMsg.get(effMsg), attemptToken).catch(() => false);
       const group = ML_GROUP_FOR_TYPE[msg.type] || 'ML';
       const err = new Error(`ML host timed out during ${group} after ${timeoutMs / 1000}s — the ML thread will be restarted automatically. Try again.`);
       err.mlTimeout = true;
@@ -1512,11 +1573,16 @@ async function callMlDispatch(msg, opts = {}) {
         }
       } else {
         failMlPendingForRun(msg.runId, () => e);
-        if (!directHandlers() && !otherRunsMlInFlight(msg.runId) && mlDownloadsInFlight === 0 && activeChromeGpuJobs.size === 0) e.mlFreed = true; // doc restart frees heap (not while a download or GPU job defers it — reporting freed then retries into the same unfreed heap)
       }
       // T1-11: same guard as the timeout path — do not restart the doc
-      // out from under another run's in-flight call.
-      requestMlHostRestart(msg.runId);
+      // out from under another run's in-flight call. mlFreed keys off
+      // the restart's claim/defer decision: doc restart frees the
+      // heap only when it actually claims; while a GPU job, another
+      // run, or a download (in-memory or a fresh persisted mark from
+      // before a SW restart) defers it, reporting freed would retry
+      // into the same unfreed heap.
+      const restartClaimed = await new Promise((resolve) => requestMlHostRestart(msg.runId, resolve));
+      if (restartClaimed && !directHandlers() && !(e && e.mlWorkerOom)) e.mlFreed = true;
     }
     throw e;
   } finally {
