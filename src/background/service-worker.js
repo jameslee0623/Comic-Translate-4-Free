@@ -754,7 +754,15 @@ async function hasPageHostAccess(host, pageUrl) {
 const ensureContentInflight = new Map(); // tabId -> Promise<boolean>
 function ensureContent(tabId, opts = {}) {
   const existing = ensureContentInflight.get(tabId);
-  if (existing) return existing;
+  if (existing) {
+    // Joiner keeps its own failure semantics: a fire-and-forget inject
+    // already in flight must not silently satisfy a run that needs the
+    // script (throwOnFail) when that attempt fails/times out.
+    return existing.then(ok => {
+      if (!ok && opts.throwOnFail) throw new Error('content script injection timed out after 5s');
+      return ok;
+    });
+  }
   const p = (async () => {
     try {
       const pong = await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/ping' }), MSG_TIMEOUT_MS, 'content ping');
@@ -764,7 +772,16 @@ function ensureContent(tabId, opts = {}) {
       }
     } catch (e) {
       const m = String((e && e.message) || e);
-      if (!/receiving end|no receiver|could not establish|message port|timed out/i.test(m)) {
+      if (/timed out/i.test(m)) {
+        // Ping timeout is NOT proof of absence (Orion: script present but
+        // busy/suspended). Injecting on top hangs the same way and the
+        // run then blamed the page ('no pictures'). Report not-ready;
+        // the run falls back to a direct inventory attempt.
+        diagPush('Content ping timed out on tab ' + tabId + ' — script may be present but not answering; not injecting on top.');
+        if (opts.throwOnFail) throw new Error('content script did not answer ping (timed out after 5s)');
+        return false;
+      }
+      if (!/receiving end|no receiver|could not establish|message port/i.test(m)) {
         diagPush('Content ping failed (' + m.slice(0, 80) + ') — not injecting.');
         return false;
       }
@@ -788,6 +805,12 @@ function ensureContent(tabId, opts = {}) {
       diagPush('Content script injected on tab ' + tabId + '.');
       return true;
     } catch (e) {
+      // Orion injection can complete AFTER the 5s race loses. Re-ping
+      // once before declaring failure — a late-loaded script is usable.
+      try {
+        const pong2 = await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/ping' }), MSG_TIMEOUT_MS, 'content ping');
+        if (pong2 && pong2.ok) { diagPush('Content script answered after injection timeout on tab ' + tabId + ' — continuing.'); return true; }
+      } catch {}
       diagPush('Content injection failed on tab ' + tabId + ': ' + String((e && e.message) || e).slice(0, 100));
       if (opts.throwOnFail) throw e;
       return false;
@@ -2084,7 +2107,14 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
     if (listFailed) throw new Error('could not read the page\'s pictures — the content script did not answer the picture inventory (it may have timed out or the page reloaded)');
   }
   if (!list.length) {
-    throw new Error('no pictures found on this page — the extension translates the page\'s own pictures, not a screenshot of the page');
+    // Proven empty only when content answered AND saw zero pictures at
+    // all. Empty list with pictures present (still loading / force-load
+    // failed) is unproven — never screenshot-blame, never negative-cache.
+    const err = new Error(total > 0
+      ? 'could not read the page\'s pictures yet — ' + total + ' picture(s) on the page are still loading or the content script did not finish; try Translate again'
+      : 'no pictures found on this page — the extension translates the page\'s own pictures, not a screenshot of the page');
+    err.noPicsProven = total === 0;
+    throw err;
   }
   // The minimum-size gate uses the DISPLAYED size (what the user sees) —
   // collectPageImages returns the on-screen w/h. A big file shown small does
@@ -6415,6 +6445,9 @@ async function runPipeline(tabId, opts = {}) {
   // a stale worker-side URL would refuse honest renders.
   const runPageUrl = (typeof opts.pageUrl === 'string' && opts.pageUrl) ? opts.pageUrl : '';
   runs.set(runId, { cancelled: false, tabId, abortController, startedAt: Date.now(), lastProgressAt: Date.now(), pageUrl: runPageUrl, seq: ++runSeq, auto: !!opts.auto });
+  // Manual Translate always retries fresh: clear any no-pictures
+  // negative cache for this tab (manual is never negative-cached).
+  if (!opts.auto && typeof noPicsNegativeCache !== 'undefined') noPicsNegativeCache.delete(tabId);
   // Provisional pre-inventory claim preempt: a manual run supersedes a
   // pending auto claim on this tab before it reaches inventory.
   if (!opts.auto && typeof autoStartPending !== 'undefined') {
@@ -6725,7 +6758,11 @@ async function runPipeline(tabId, opts = {}) {
       } catch (e) {
         const msg = String((e && e.message) || e);
         if (/host permission/i.test(msg) && tabHost) throw hostAccessError(tabHost);
-        throw new Error('could not access this tab (extension pages and some sites block injection): ' + msg.slice(0, 100));
+        // Injection/ping failure does not prove the script is absent
+        // (Orion timeouts on a standard page). Fall through to the
+        // inventory attempt: if the script is there, list-images works;
+        // if not, inventory throws its own distinct not-answering error.
+        diagPush('Content injection not confirmed (' + msg.slice(0, 80) + ') — trying picture inventory directly.');
       }
       // Tell the page this run is the current one. A render from any older run
       // (e.g. a page the user already left) is ignored by the content script.
@@ -7319,6 +7356,22 @@ async function runPipeline(tabId, opts = {}) {
         if (!settings.bypassInpaint) { await ensureModels(); await ensureMlPrepped(); }
       } else {
       checkCancelled(runId);
+      // Detect checkpoint resume: exact-picture geometry saved before a
+      // previous OCR death — skip detect, go straight to OCR below.
+      let checkpointBlocks = null;
+      try {
+        if (tier1Key) {
+          const got = await chrome.storage.local.get('ctDetectCheckpoint');
+          const cp = got && got.ctDetectCheckpoint;
+          if (cp && cp.key === tier1Key && cp.w === w && cp.h === h && Array.isArray(cp.blocks) && cp.blocks.length) checkpointBlocks = cp.blocks;
+        }
+      } catch {}
+      if (checkpointBlocks) {
+        blocks = checkpointBlocks.map(x => ({ ...x, text: '' }));
+        imgTimings.detect = 0; imgTimings.blocks = 0; imgTimings.blockCount = blocks.length;
+        diagPush('  Resuming from detect checkpoint (' + blocks.length + ' block(s)) — detect skipped, OCR next.');
+        await ensureModels(); await ensureMlPrepped();
+      } else {
       // 2.4.30 (R2): the model wait is lazy — it runs here, after the
       // cache lookup above, so a full cache hit never waits for models.
       // The one-time ML prep (LaMa preload / thread info / GPU warmup)
@@ -7403,7 +7456,16 @@ async function runPipeline(tabId, opts = {}) {
       // nothing, and again on every revisit. The caller skips it in
       // doneImgs/doneCountEntries when r.noText is set.
       if (!blocks.length) { diagPush('  No text in this picture.'); return { ok: true, noText: true }; }
+      // Detect checkpoint: if the process dies in OCR (Orion), the next
+      // run on this exact picture skips detect and goes straight to OCR.
+      try {
+        if (tier1Key) await chrome.storage.local.set({ ctDetectCheckpoint: {
+          key: tier1Key, w, h, at: Date.now(),
+          blocks: blocks.map(b => ({ xyxy: b.xyxy, bubble_xyxy: b.bubble_xyxy, text_class: b.text_class, font_color: b.font_color, source_lang: b.source_lang || '' })),
+        } });
+      } catch {}
 
+      } // end fresh detect/blocks (skipped on detect-checkpoint resume)
       // ---- 4. OCR (sequential — the mask stage needs blk.text, so it must
       // wait for OCR; see buildBlockMaskData's `if (!blk.text ...)` guard).
       checkCancelled(runId);
@@ -7425,6 +7487,8 @@ async function runPipeline(tabId, opts = {}) {
           crops.push({ id: i, key: pxKey, data: settings.debugMode ? c.data : null, width: c.w, height: c.h, x: c.x, y: c.y, bw: b.xyxy[2] - b.xyxy[0], bh: b.xyxy[3] - b.xyxy[1] }); // crop pixels kept only for debug thumbnails
         }
         const ocrPrepMs = Math.round(performance.now() - ocrPrepT0);
+        diagPush('  OCR prep: ' + crops.length + ' crop(s) in ' + ocrPrepMs + 'ms; dispatching ML_OCR.');
+        try { persistDiagStage(runId, 'ocr-load'); } catch {}
         let ocrEngineLabel = '', ocrCallMs = 0;
         // Per-crop OCR diagnostics for the debug panel: char count and whether
         // this crop needed the Baberu chunked re-OCR (v1.1: >256 chars, rare).
@@ -7441,11 +7505,19 @@ async function runPipeline(tabId, opts = {}) {
           // 2.4.32 (T1-2): heartbeat — one OCR call can stay silent for
           // 120s + one 120s retry with ticks only at completion, most of
           // the 5-minute staleness bound.
-          const r = await withLivenessBeat(() => imgSetProgress('ocr', 0.38), () => callMlChecked(runId, {
-            type: MSG.ML_OCR, runId, sourceLang: settings.sourceLang, useDistil: settings.ocrDistilTest,
-            debug: !!settings.debugMode, recycleAfter: !settings.ocrDistilTest,
-            crops: crops.map(({ id, key, width, height }) => ({ id, key, width, height })),
-          }));
+          const ocrWaitT0 = Date.now();
+          const ocrBeat = setInterval(() => {
+            diagPush('  OCR waiting ' + Math.round((Date.now() - ocrWaitT0) / 1000) + 's (background alive; ML worker in load/inference).');
+            try { touchRun(runId); } catch {}
+          }, 15000);
+          let r;
+          try {
+            r = await withLivenessBeat(() => imgSetProgress('ocr', 0.38), () => callMlChecked(runId, {
+              type: MSG.ML_OCR, runId, sourceLang: settings.sourceLang, useDistil: settings.ocrDistilTest,
+              debug: !!settings.debugMode, recycleAfter: !settings.ocrDistilTest,
+              crops: crops.map(({ id, key, width, height }) => ({ id, key, width, height })),
+            }));
+          } finally { clearInterval(ocrBeat); }
           ocrCallMs = Math.round(performance.now() - ocrCallT0);
           ocrEngineLabel = (MODEL_GROUPS.find(g => g.id === r.engine) || {}).label || r.engine || '';
           imgTimings.ocrEngine = r.engine || '';
@@ -7506,6 +7578,7 @@ async function runPipeline(tabId, opts = {}) {
       // parallel branches — a translate/inpaint failure or cancel
       // after this point no longer discards the OCR work.
       if (tier1Key) stageSaved.ocr = await writeOcrCache(tier1Key, w, h, blocks, effSettings, settings, tabId, mode);
+      try { await chrome.storage.local.remove('ctDetectCheckpoint'); } catch {}
       } // end fresh detect/blocks/OCR (skipped on partial resume)
       // Blocks exist but OCR read no text in any of them: same
       // no-text outcome as zero blocks above. Return BEFORE
@@ -8331,9 +8404,9 @@ async function runPipeline(tabId, opts = {}) {
   } catch (e) {
     // No-pictures on an AUTO run is quiet (ad/landing pages) and
     // negative-cached so triggers stop re-asking for 10 minutes.
-    if (opts.auto && e && /no pictures found/i.test(String(e.message || ''))) {
+    if (opts.auto && e && e.noPicsProven && /no pictures found/i.test(String(e.message || ''))) {
       try { noPicsNegativeCache.set(tabId, { url: runPageUrl || runTabUrl, at: Date.now() }); } catch {}
-      diagPush('Auto-translate: no pictures on this page — staying quiet (negative-cached 10 min).');
+      diagPush('Auto-translate: no pictures on this page (proven empty) — staying quiet (negative-cached 10 min).');
       // Terminal quiet progress: without it the sticky capture pill and
       // the tab keep-alive stay live forever on a picture-less page.
       try { setProgress(runId, 'idle', 0); } catch {}

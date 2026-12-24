@@ -41,7 +41,11 @@ if (typeof ort !== 'undefined') {
 // machine uses 4. Firefox is unaffected in practice:
 // SharedArrayBuffer is off there, so ORT still runs single-threaded
 // (thread-info numThreads 1) regardless of core count.
-if (typeof ort !== 'undefined') ort.env.wasm.numThreads = Math.max(1, (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4);
+const __ctLowMemAtImport = (() => { try { const n = navigator || {}; const ua = n.userAgent || '';
+  return /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && n.maxTouchPoints > 1)
+    || /iPhone|iPad|iPod/.test(n.platform || '') || (typeof n.deviceMemory === 'number' && n.deviceMemory > 0 && n.deviceMemory <= 2);
+} catch { return false; } })();
+if (typeof ort !== 'undefined') ort.env.wasm.numThreads = __ctLowMemAtImport ? 1 : Math.max(1, (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4);
 
 // Chrome 2.0.13: measured thread count (ML_BENCH_THREADS). The benchmark
 // runs once, in the background, after a successful run, and saves the
@@ -105,7 +109,7 @@ async function saveMeasuredThreads(value) {
     try { await chrome.storage.sync.set({ measuredThreads: value }); } catch {}
   }
 }
-let threadsApplied = Math.max(1, (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4);
+let threadsApplied = __ctLowMemAtImport ? 1 : Math.max(1, (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4);
 let threadsApplying = null;
 async function threadsReady() {
   if (threadsApplying) { try { await threadsApplying; } catch {} return; }
@@ -123,7 +127,7 @@ async function threadsReady() {
       // also the sane upper bound for any value.
       const cores = Math.max(1, (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4);
       const foreign = m && Number.isInteger(m.hardwareConcurrency) && m.hardwareConcurrency !== cores;
-      const wanted = (!foreign && m && Number.isInteger(m.threads) && m.threads >= 1)
+      const wanted = __ctLowMemAtImport ? 1 : (!foreign && m && Number.isInteger(m.threads) && m.threads >= 1)
         ? Math.min(m.threads, cores) : null;
       if (wanted !== null && wanted !== threadsApplied) {
         threadsApplied = wanted;
@@ -770,7 +774,9 @@ function residentModels() {
 // runs; slight realloc cost, bounded and only on low-memory devices.
 function sessionOptionsFor() {
   return isLowMemoryDevice()
-    ? { enableCpuMemArena: false, enableMemPattern: false }
+    ? { enableCpuMemArena: false, enableMemPattern: false,
+        graphOptimizationLevel: 'basic',
+        extra: { session: { disable_prepacking: '1' } } }
     : {};
 }
 
@@ -789,6 +795,7 @@ async function ensureModel(kind) {
   }
   const ensureT0 = performance.now();
   const loadedBefore = residentModels();
+  mlDiagLine('ensureModel ' + kind + ' start resident=[' + loadedBefore.join(',') + ']' + (isLowMemoryDevice() ? ' lowmem threads=1' : ''));
   const p = (async () => {
     // Stamp load START: a cross-realm re-download completing during
     // this load stamps its marker after loadStart, so the next
@@ -1508,7 +1515,9 @@ const handlers = {
     // and is invisible in r.ms, so the SW split can tell load from run
     // (same as inpaint loadMs in 2.0.5).
     const loadT0 = performance.now();
+    mlDiagLine('ML_OCR entry engine=' + engine + ' crops=' + (crops ? crops.length : 0) + ' resident=[' + residentModels().join(',') + ']');
     await ensureModel(engine);
+    mlDiagLine('ML_OCR model ready engine=' + engine + ' loadMs=' + Math.round(performance.now() - loadT0));
     const loadMs = Math.round(performance.now() - loadT0);
     throwIfCancelled(runId);
     const t0 = performance.now();
@@ -1540,7 +1549,10 @@ const handlers = {
     // never call distil.ocr on a released session ('session not loaded').
     let baberuRest = false;
     try {
+      let cropIdx = 0;
       for (const c of crops) {
+        cropIdx++;
+        if (isLowMemoryDevice()) mlDiagLine('ML_OCR crop ' + cropIdx + '/' + crops.length + ' ' + c.width + 'x' + c.height);
         throwIfCancelled(runId);
         // DIAG (2.0.9): per-crop ms — Baberu is autoregressive, so time
         // grows with output tokens; one long crop can dominate the stage.

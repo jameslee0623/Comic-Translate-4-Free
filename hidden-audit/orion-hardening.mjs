@@ -55,7 +55,7 @@ ok('OOM retry only freed (SW)', sw.includes('e.mlFreed'));
 ok('skip-inpaint gate', sw.includes('includeInpaint: !settings.bypassInpaint'));
 ok('ensureContent single-flight', sw.includes('ensureContentInflight'));
 ok('ad popup gate allow-all only', sw.includes("cross-host popup tab (allow-all off)"));
-ok('no-pics negative cache', sw.includes('noPicsNegativeCache'));
+ok('no-pics negative cache proven only', sw.includes('e.noPicsProven') && sw.includes('err.noPicsProven = total === 0'));
 ok('cancel auto close/nav', (sw.match(/cancelRunsWhere\(r => r\.tabId === tabId && r\.auto\)/g) || []).length >= 2);
 ok('orphan ML-death cap1 degraded', sw.includes('const MAX_AUTO_RESUMES = mlDeath ? 1 : 2'));
 ok('alarm skip live', sw.includes('Alarm recovery skipped — run is still live'));
@@ -88,6 +88,21 @@ for (const loc of locales) {
   if (!d.models_retry || !d.models_ios_hint || !d.models_busy_retrying) ok('locale keys ' + loc, false);
 }
 ok('locale new keys all present', true);
+
+
+ok('manual clears negative cache', sw.includes('noPicsNegativeCache.delete(tabId);') && sw.includes('manual is never negative-cached'));
+ok('ping timeout not absent', sw.includes('script may be present but not answering; not injecting on top'));
+ok('injection late re-ping', sw.includes('answered after injection timeout'));
+ok('inventory fallback after injection fail', sw.includes('trying picture inventory directly'));
+ok('unproven empty not screenshot blame', sw.includes('still loading or the content script did not finish'));
+ok('ensureContent joiner throwOnFail', sw.includes('Joiner keeps its own failure semantics'));
+ok('ocr heartbeat diag 15s', sw.includes('OCR waiting ') && sw.includes('}, 15000);'));
+ok('ocr prep diag + microstage', sw.includes('OCR prep: ') && sw.includes("persistDiagStage(runId, 'ocr-load')"));
+ok('detect checkpoint write/read/clear', sw.includes('ctDetectCheckpoint') && sw.includes('Resuming from detect checkpoint'));
+ok('lowmem threads=1 import', o.includes('__ctLowMemAtImport ? 1'));
+ok('lowmem session basic+no prepack', o.includes("graphOptimizationLevel: 'basic'") && o.includes("disable_prepacking: '1'"));
+ok('ensureModel start diag', o.includes("' start resident=["));
+ok('ML_OCR entry/crop diag', o.includes('ML_OCR entry engine=') && o.includes('ML_OCR crop '));
 
 console.log(failures ? failures + ' FAILURES' : 'ALL PASS');
 process.exit(failures ? 1 : 0);
