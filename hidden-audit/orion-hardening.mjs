@@ -60,7 +60,7 @@ ok('cancel auto close/nav', (sw.match(/cancelRunsWhere\(r => r\.tabId === tabId 
 ok('orphan ML-death cap from checkpoint', sw.includes('const MAX_AUTO_RESUMES = mlDeath ? ocrResumeCap(ocrCpForCap) : 2'));
 ok('alarm skip live', sw.includes('Alarm recovery skipped — run is still live'));
 ok('keepalive sweep', sw.includes('Keepalive sweep: cleared dead run alarm'));
-ok('persisted ML dispatch', sw.includes('mlType: msg.type, mlAt: Date.now()'));
+ok('persisted ML dispatch', sw.includes('beginMlTypeInFlight(runId, msg.type)') && sw.includes('mlType: type, mlAt: Date.now()'));
 ok('fresh active recheck', sw.includes('tab no longer active'));
 ok('poll backoff', sw.includes('pollDelay = Math.min(2000'));
 ok('crop data debug only', sw.includes('data: settings.debugMode ? c.data : null'));
@@ -190,6 +190,43 @@ ok('checkpoint poison rollback + failed clears', sw.includes('unmarkOcrAttempt(o
 ok('per-crop recycle last only', sw.includes('recycleAfter: pi === pendingIds.length - 1'));
 ok('lowmem debug thumbs null-safe', sw.includes('crops.filter(x => x.data).slice(0, 40)'));
 ok('skip-inpaint keeps download marks', sw.includes("f.group === 'inpaint' && includeInpaint === false"));
+
+// --- FIX ROUND 2 (2.5.9/1.9.9)
+ok('lowmem doc recycle stage-only success-only', b.includes('ML host document recycled after')
+  && b.includes('settledOk && msg.recycleAfter && isLowMemoryDevice()')
+  && b.includes('chrome.offscreen.closeDocument()'));
+ok('force-load partial all-no-text return', sw.includes('noText: true, ...(forceLoadPartial ? { partial: true }'));
+ok('mlType parallel branch preserved', sw.includes('mlTypeInFlight.get(runId)?.type')
+  && sw.includes("withMlTypeInFlight(runId, MSG.ML_GPU_INPAINT")
+  && sw.includes("{ mlType: '', mlAt: 0 }")
+  && sw.includes("extra && 'mlType' in extra"));
+{
+  const gate = sw.slice(sw.indexOf('Master switch flipped during the gate await'));
+  const order = ['await getSettings()', 'tab no longer active', 'manual run preempted this start', 'runPipeline(tabId, { auto: true']
+    .map(s => gate.indexOf(s));
+  ok('manual preempt after getSettings+active rechecks', order.every((v, i) => v >= 0 && (i === 0 || v > order[i - 1])));
+}
+ok('recycle LOW sites (pretranslate/sliced/split)', sw.includes('threshold: settings.detectionThreshold, runId, recycleAfter: true')
+  && sw.includes('recycleAfter: y1 >= h')
+  && sw.includes('si === subs.length - 1'));
+{
+  // Behavioral: Chrome/Orion doc recycle on lowmem (iPhone UA above).
+  let closes = 0, failDetect = false;
+  globalThis.chrome = {
+    runtime: { sendMessage: async (msg) => msg.type === MSG.ML_PING ? { ok: true }
+      : failDetect ? { ok: false, error: 'boom' } : { ok: true, boxes: [] } },
+    offscreen: { closeDocument: async () => { closes++; }, createDocument: async () => {} },
+    storage: { local: { get: async () => ({}) } },
+  };
+  await bridge.callMl({ type: MSG.ML_DETECT, recycleAfter: true });
+  ok('doc recycled after successful stage', closes === 1);
+  await bridge.callMl({ type: MSG.ML_DETECT });
+  ok('no recycle without stage flag', closes === 1);
+  failDetect = true;
+  await bridge.callMl({ type: MSG.ML_DETECT, recycleAfter: true }).catch(() => {});
+  ok('no recycle after failed stage (retry host kept)', closes === 1);
+  delete globalThis.chrome;
+}
 
 console.log(failures ? failures + ' FAILURES' : 'ALL PASS');
 process.exit(failures ? 1 : 0);

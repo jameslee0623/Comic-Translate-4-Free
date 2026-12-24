@@ -1025,6 +1025,45 @@ function runCancelState(runId) {
 let currentRun = null;           // {runId, stage, progress} | null
 let currentRunSeq = 0;           // seq of the run that owns currentRun
 let runSeq = 0;                  // ensures runId uniqueness within the same millisecond
+// ML op(s) in flight per run, for the persisted run record's mlType.
+// The parallel translate/mask branches tick setProgress with their own
+// stage names while inpaint ML is still running; a stage change alone
+// must not clear mlType then (a death in that window read as non-ML:
+// no degraded resume). persistRunRecord consults this map, and the
+// last endMlTypeInFlight clears mlType explicitly.
+const mlTypeInFlight = new Map(); // runId -> {type, at, count}
+function beginMlTypeInFlight(runId, type) {
+  const cur = mlTypeInFlight.get(runId);
+  if (cur) { cur.count++; cur.type = type; cur.at = Date.now(); }
+  else mlTypeInFlight.set(runId, { type, at: Date.now(), count: 1 });
+  // Persisted heartbeat + ML dispatch info: if the process dies in
+  // this call, the run record names the exact ML op it died in.
+  try {
+    const t = runs.get(runId)?.tabId;
+    if (t != null) persistRunRecord(runId, t, persistedStageByRun.get(runId) || 'ml',
+      { mlType: type, mlAt: Date.now() });
+  } catch {}
+}
+// Bracket form for ML work that does not go through callMlChecked
+// (GPU inpaint): same mlType lifetime, parallel-branch safe.
+async function withMlTypeInFlight(runId, type, fn) {
+  beginMlTypeInFlight(runId, type);
+  try { return await fn(); } finally { endMlTypeInFlight(runId); }
+}
+function endMlTypeInFlight(runId) {
+  const cur = mlTypeInFlight.get(runId);
+  if (!cur) return;
+  if (--cur.count > 0) return;
+  mlTypeInFlight.delete(runId);
+  // Clear explicitly, so a later death is not blamed on this finished
+  // op. Only while the run entry is still live: persisting after
+  // clearRunRecord would resurrect a record for a finished run.
+  try {
+    const t = runs.get(runId)?.tabId;
+    if (t != null) persistRunRecord(runId, t, persistedStageByRun.get(runId) || 'ml',
+      { mlType: '', mlAt: 0 });
+  } catch {}
+}
 // 2.4.31: a run whose pipeline never settles (wedged ML call, dead
 // worker) stays in the map forever, and every live-run guard treats it
 // as still going — auto-translate skips, the menu stays grayed out,
@@ -1089,13 +1128,9 @@ globalThis.__ctInpaintProgress = (runId, frac) => {
 // the run was cancelled (ML_CANCEL), surface the quiet 'cancelled' shape
 // instead of a scary host error.
 async function callMlChecked(runId, msg) {
-  // Persisted heartbeat + ML dispatch info: if the process dies in this
-  // call, the run record names the exact ML op it died in.
-  try {
-    const t = runs.get(runId)?.tabId;
-    if (t != null) persistRunRecord(runId, t, persistedStageByRun.get(runId) || 'ml',
-      { mlType: msg.type, mlAt: Date.now() });
-  } catch {}
+  // mlType stays live across this call's retries (begin/end bracket
+  // the whole checked call, not each attempt).
+  beginMlTypeInFlight(runId, msg.type);
   try {
     // tabId rides along so the alarm backup (ml-bridge.js) can tell the
     // tab's pill the run failed even if this worker died mid-call.
@@ -1126,6 +1161,8 @@ async function callMlChecked(runId, msg) {
       }
     }
     throw e;
+  } finally {
+    endMlTypeInFlight(runId);
   }
 }
 
@@ -2936,12 +2973,20 @@ async function persistRunRecord(runId, tabId, stage, extra) {
         url: (extra && extra.url) || (prev && prev.url) || '',
         auto: (extra && extra.auto != null) ? !!extra.auto : (prev && prev.auto != null ? !!prev.auto : undefined),
         pageUrl: (extra && extra.pageUrl) || (prev && prev.pageUrl) || '',
-        // mlType names the ML op in flight; a stage change without a
-        // fresh mlType means that op finished — keeping the old value
-        // made every later death look like an ML death (degraded
-        // resume + wrong cap). Same-stage persists (heartbeat) keep it.
-        mlType: (extra && extra.mlType) || (prev && prev.stage === stage ? prev.mlType : '') || '',
-        mlAt: (extra && extra.mlType) ? (extra.mlAt || Date.now()) : (prev && prev.stage === stage ? (prev.mlAt || 0) : 0),
+        // mlType names the ML op in flight. An explicit extra.mlType
+        // (dispatch, or '' when the last op ends) wins. Otherwise a
+        // live in-flight op keeps its mlType across ANY stage change —
+        // the parallel translate/mask branches tick their own stages
+        // while inpaint ML runs, and clearing there made a death in
+        // that window read as non-ML. With nothing in flight, a stage
+        // change clears it (keeping the old value made every later
+        // death look like an ML death); same-stage persists keep it.
+        mlType: (extra && 'mlType' in extra) ? (extra.mlType || '')
+          : ((typeof mlTypeInFlight !== 'undefined' && mlTypeInFlight.get(runId)?.type)
+            || (prev && prev.stage === stage ? prev.mlType : '') || ''),
+        mlAt: (extra && 'mlType' in extra) ? (extra.mlType ? (extra.mlAt || Date.now()) : 0)
+          : ((typeof mlTypeInFlight !== 'undefined' && mlTypeInFlight.get(runId)?.at)
+            || (prev && prev.stage === stage ? (prev.mlAt || 0) : 0)),
         degraded: (extra && extra.degraded != null) ? !!extra.degraded : !!(prev && prev.degraded),
       };
       await chrome.storage.local.set({ [ACTIVE_RUNS_KEY]: all });
@@ -2967,6 +3012,9 @@ async function clearRunRecord(runId) {
       diagPush('Run record clear failed: ' + String((e && e.message) || e).slice(0, 80));
     } finally {
       persistedStageByRun.delete(runId);
+      // A wedged/swept run's ML call may never settle to end its
+      // mlType entry; the record is gone, so the entry is moot.
+      if (typeof mlTypeInFlight !== 'undefined') mlTypeInFlight.delete(runId);
     }
   });
 }
@@ -6114,7 +6162,7 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
       const pxKey = `detect:${runId}`;
       pxKeys.push(pxKey);
       await pixelPut(pxKey, rgba.buffer);
-      const r = await callMlChecked(runId, { type: MSG.ML_DETECT, key: pxKey, width: w, height: h, threshold: settings.detectionThreshold, runId });
+      const r = await callMlChecked(runId, { type: MSG.ML_DETECT, key: pxKey, width: w, height: h, threshold: settings.detectionThreshold, runId, recycleAfter: true });
       detections = r.boxes;
     }
     checkCancelled(runId);
@@ -7611,9 +7659,11 @@ async function runPipeline(tabId, opts = {}) {
                 const r = await withLivenessBeat(() => imgSetProgress('ocr', 0.38), () => callMlChecked(runId, {
                   type: MSG.ML_OCR, runId, sourceLang: settings.sourceLang, useDistil: settings.ocrDistilTest,
                   debug: !!settings.debugMode,
-                  // Recycle only after the LAST crop: per-crop recycle
-                  // reloaded the OCR model for every crop (HIGH3).
-                  recycleAfter: pi === pendingIds.length - 1,
+                  // Recycle only after the LAST crop's last sub-crop:
+                  // per-crop recycle reloaded the OCR model for every
+                  // crop (HIGH3), and a split crop's first half is not
+                  // a stage boundary either.
+                  recycleAfter: pi === pendingIds.length - 1 && si === subs.length - 1,
                   crops: [cropMsg],
                 }));
                 ocrEngineLabel = (MODEL_GROUPS.find(g => g.id === r.engine) || {}).label || r.engine || '';
@@ -7916,12 +7966,12 @@ async function runPipeline(tabId, opts = {}) {
               // to prove liveness while none does. The watchdog still
               // bounds the wait itself, so the beat cannot mask a wedged
               // GPU run — it only covers the silence.
-              r = await withLivenessBeat(() => touchRun(runId), () => runGpuInpaint({
+              r = await withLivenessBeat(() => touchRun(runId), () => withMlTypeInFlight(runId, MSG.ML_GPU_INPAINT, () => runGpuInpaint({
                 runId, patches: wirePatches,
                 onProgress: (frac) => parProgress('inpaint', frac),
                 diag: diagPush,
                 isCancelled: () => isCancelled(runId),
-              }));
+              })));
               inpaintPath = 'gpu';
             } catch (e) {
               checkCancelled(runId);
@@ -7958,12 +8008,12 @@ async function runPipeline(tabId, opts = {}) {
             try {
               // 2.4.35 (T1-17): heartbeat — same single-huge-tile silence
               // as the Firefox GPU attempt above (silent stamp, same reason).
-              r = await withLivenessBeat(() => touchRun(runId), () => runChromeGpuInpaint({
+              r = await withLivenessBeat(() => touchRun(runId), () => withMlTypeInFlight(runId, MSG.ML_GPU_INPAINT, () => runChromeGpuInpaint({
                 runId, patches: wirePatches,
                 onProgress: (frac) => parProgress('inpaint', frac),
                 diag: diagPush,
                 isCancelled: () => isCancelled(runId),
-              }));
+              })));
               inpaintPath = 'gpu';
             } catch (e) {
               checkCancelled(runId);
@@ -8463,7 +8513,11 @@ async function runPipeline(tabId, opts = {}) {
           }), MSG_TIMEOUT_MS, 'run summary');
         } catch {}
         if (settings.debugMode) await sendDiagLog(tabId, runId);
-        result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], noText: true, ...(opts.resume ? { resumed: true, alreadyDone } : {}) };
+        // forceLoadPartial rides along like every other ok return:
+        // without it a hidden-tab all-no-text run consumed the auto
+        // dedupe window and the visible trigger never re-ran to find
+        // the pictures force-load could not scroll to.
+        result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], noText: true, ...(forceLoadPartial ? { partial: true } : {}), ...(opts.resume ? { resumed: true, alreadyDone } : {}) };
         return result;
       }
       const err = new Error('no picture could be translated (' + failedImgs.join('; ').slice(0, 400) + ')');
@@ -8788,6 +8842,9 @@ async function detectSliced(rgba, w, h, threshold, runId, pxKeys, onSlice) {
       type: MSG.ML_DETECT, key: pxKey, width: w, height: c.h, threshold, runId,
       // SW already sliced; detector must not strip again (double seams).
       noStrip: true,
+      // Recycle only after the LAST slice (per-slice recycle would
+      // reload the detector for every slice, like per-crop OCR did).
+      recycleAfter: y1 >= h,
     });
     for (const b of r.boxes) {
       all.push({ ...b, xyxy: [b.xyxy[0], b.xyxy[1] + y0, b.xyxy[2], b.xyxy[3] + y0] });
@@ -9575,6 +9632,21 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
           return { skipped: 'navigated' };
         }
       }
+      // Master switch flipped during the gate await: off stops this
+      // start too, and our dedupe record goes with it. This await (and
+      // the active recheck below) must run BEFORE the manual-preempt
+      // check: preempt used to run first, so a manual run landing
+      // during the getSettings await deleted our claim unseen and
+      // this auto start then proceeded over it.
+      {
+        const fresh = await getSettings().catch(() => null);
+        if (fresh && fresh.extensionEnabled === false) {
+          const cur = autoFired.get(tabId);
+          if (cur && cur.url === url && cur.at === ownAt) autoFired.delete(tabId);
+          diagPush('Extension off — skipping ' + url.slice(0, 120) + srcTag);
+          return { skipped: 'disabled' };
+        }
+      }
       // Fresh active recheck immediately before start. (No URL veto:
       // tabs.get can lag an SPA pushState, and the stale URL vetoed
       // honest starts; the live-URL ask above is the URL check.)
@@ -9587,9 +9659,11 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
           return { skipped: 'inactive' };
         }
       }
-      // Manual preempt: a manual run deleted our pending claim while
-      // we awaited — it owns the tab now, do not start (and do not
-      // cancel it via runPipeline's tab claim).
+      // Manual preempt, LAST and synchronous before runPipeline: a
+      // manual run deleted our pending claim while we awaited — it
+      // owns the tab now, do not start (and do not cancel it via
+      // runPipeline's tab claim). No await may sit between this check
+      // and the runPipeline call below.
       if (pendingMap) {
         const curClaim = pendingMap.get(tabId);
         if (!curClaim || curClaim.at !== claimStamp || curClaim.url !== claimUrl) {
@@ -9597,17 +9671,6 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
           if (cur && cur.url === url && cur.at === ownAt) autoFired.delete(tabId);
           diagPush('Auto-translate skipped — manual run preempted this start: ' + url.slice(0, 120) + srcTag);
           return { skipped: 'manual-preempt' };
-        }
-      }
-      // Master switch flipped during the gate await: off stops this
-      // start too, and our dedupe record goes with it.
-      {
-        const fresh = await getSettings().catch(() => null);
-        if (fresh && fresh.extensionEnabled === false) {
-          const cur = autoFired.get(tabId);
-          if (cur && cur.url === url && cur.at === ownAt) autoFired.delete(tabId);
-          diagPush('Extension off — skipping ' + url.slice(0, 120) + srcTag);
-          return { skipped: 'disabled' };
         }
       }
       // 2.4.30 (D3): the run continues in the background — the decision

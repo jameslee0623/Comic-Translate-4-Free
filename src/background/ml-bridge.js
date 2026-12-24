@@ -1312,8 +1312,10 @@ async function callMlDispatch(msg, opts = {}) {
   // sees them — count them separately so a restart never closes the
   // doc mid-download (restartMlHost defers while this is non-zero).
   if (msg.type === MSG.ML_DOWNLOAD) mlDownloadsInFlight++;
+  let settledOk = false; // stage-boundary recycle below is success-only
   try {
     const res = await Promise.race([callMlInner(effMsg), timeoutP]);
+    settledOk = true;
     // Settled successfully: no retry of this op follows, so its
     // attempt entry has done its job — drop it. Entries used to live
     // until the 512 bound evicted them, so eviction (and the attempt
@@ -1360,19 +1362,43 @@ async function callMlDispatch(msg, opts = {}) {
       try { await chrome.storage.local.remove(storageKey); } catch (e) { mlWorkerDiag('ML alarm entry clear failed: ' + String((e && e.message) || e).slice(0, 80)); }
       try { await chrome.alarms.clear(alarmName); } catch (e) { mlWorkerDiag('ML alarm clear failed: ' + String((e && e.message) || e).slice(0, 80)); }
     }
-    // Worker recycle at explicit stage boundaries only (caller sets
-    // recycleAfter on the last OCR crop / detect / inpaint). Recycling
-    // after every low-memory ML_OCR reloaded the model per crop.
-    // Worker-kill only: closing the Chrome doc raced downloads and
-    // in-flight restarts for no proven gain. Never while a download
-    // (incl. persisted, from a previous SW life), a restart, or
-    // another run is in flight.
+    // Host recycle at explicit stage boundaries only (caller sets
+    // recycleAfter on the last OCR crop / detect / inpaint), and only
+    // after a SUCCESSFUL stage: a failed/timed-out call already has
+    // its own host-reset/retry path, and recycling there could close
+    // the fresh host its retry is about to use. Recycling after every
+    // low-memory ML_OCR reloaded the model per crop.
+    // Firefox: kill the ML worker. Chrome/Orion: close the offscreen
+    // document — that is the actual iOS host, and worker-kill-only
+    // left its heap (the Orion killer) resident across every stage.
+    // The next queued ML call re-ensures the doc (callMlDispatch
+    // preflight) and reloads only the next stage's one model.
+    // Never while a download (incl. persisted, from a previous SW
+    // life), a restart/creation, or another run is in flight; guards
+    // are re-checked after the download await, and the doc close
+    // rides restartingPromise so a concurrent ensure/download waits
+    // for the close instead of creating a doc the close then kills.
     try {
-      if (msg.recycleAfter && isLowMemoryDevice() && mlWorker && mlPending.size === 0 &&
+      if (settledOk && msg.recycleAfter && isLowMemoryDevice() &&
           !otherRunsMlInFlight(msg.runId) && !restartingPromise && !creatingPromise &&
-          !(await mlDownloadInFlight())) {
-        killMlWorker();
-        mlWorkerDiag('ML worker recycled after ' + msg.type + ' (low-memory stage boundary)');
+          !(await mlDownloadInFlight()) &&
+          !otherRunsMlInFlight(msg.runId) && !restartingPromise && !creatingPromise &&
+          mlDownloadsInFlight === 0) {
+        if (mlWorker) {
+          if (mlPending.size === 0) {
+            killMlWorker();
+            mlWorkerDiag('ML worker recycled after ' + msg.type + ' (low-memory stage boundary)');
+          }
+        } else if (!directHandlers() && typeof chrome !== 'undefined' &&
+            chrome.offscreen && typeof chrome.offscreen.closeDocument === 'function') {
+          restartingPromise = (async () => {
+            try {
+              await chrome.offscreen.closeDocument();
+              mlWorkerDiag('ML host document recycled after ' + msg.type + ' (low-memory stage boundary)');
+            } catch {}
+          })().finally(() => { restartingPromise = null; });
+          await restartingPromise;
+        }
       }
     } catch {}
     // T1-11: un-track last, so a restart deferred by this run's timeout
