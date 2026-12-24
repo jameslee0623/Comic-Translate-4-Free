@@ -602,7 +602,7 @@ ok('persisted download storage read bounded 3s fail-open',
 
 // --- FIX ROUND 8 (2.5.15/1.9.15)
 ok('GPU job snapshots close seq at send, converts late-close failure',
-  b.includes('const closeSettledAtSend = mlCloseSettledSeq;')
+  b.includes('closeSettledAtSend = mlCloseSettledSeq;')
   && b.includes('mlCloseSettledSeq !== closeSettledAtSend'));
 {
   // Behavioral: a close still pending when ensure returns (bounded
@@ -655,6 +655,115 @@ ok('GPU job snapshots close seq at send, converts late-close failure',
     lateErr instanceof Error && lateErr.gpuSkipped === true
     && String(lateErr.message).startsWith('GPU_SKIPPED: ML host document closed'));
   delete globalThis.chrome;
+}
+
+// --- FIX ROUND 9 (2.5.16/1.9.16)
+ok('watchdog skips ML_GPU_CANCEL if close settled; offscreen only pending runId',
+  b.includes('if (mlCloseSettledSeq === closeSettledAtSend)')
+  && o.includes('[...chromeGpuPending.values()].some(p => p.runId === runId)'));
+{
+  // Behavioral (bridge): job started in a doc a late close then
+  // kills; the doc is recreated (another run's job lives there)
+  // before the hang watchdog fires. The watchdog must NOT send
+  // ML_GPU_CANCEL — it would land in the recreated doc and
+  // terminate its shared GPU worker, killing the other job. The
+  // rejection still converts to gpuSkipped (round 8). Negative
+  // control first: a real hang with no close settlement still
+  // sends ML_GPU_CANCEL and stays a plain hang failure.
+  let exists = true, ready = true;
+  const cancels = [];
+  globalThis.chrome = {
+    runtime: { sendMessage: async (msg) => {
+      if (msg.type === MSG.ML_PING) { if (ready) return { ok: true }; throw new Error('no listener'); }
+      if (msg.type === MSG.ML_GPU_INPAINT) {
+        // Started forward, then silence (hung job / dead doc).
+        setTimeout(() => bridge.notifyChromeGpuProgress(msg.runId, 0), 0);
+        return new Promise(() => {});
+      }
+      return { ok: true, boxes: [] };
+    } },
+    offscreen: {
+      closeDocument: () => new Promise(r => setTimeout(() => {
+        exists = false; ready = false; r();
+      }, 6000)), // past the 5s bound: recycle returns, close still pending
+      createDocument: async () => {
+        if (exists) throw new Error('Only a single offscreen document may be created');
+        exists = true; ready = true;
+      },
+    },
+    storage: { local: { get: async () => ({}) } },
+  };
+  const patch = [{ id: 1, key: 'k', maskKey: 'm', width: 4, height: 4 }];
+  const hangErr = await bridge.runChromeGpuInpaint({
+    runId: 'gpu-hang-run9', patches: patch, loadWindowMs: 400, watchdogInactivityMs: 400,
+    cancelGpuMessage: (m) => cancels.push(m),
+  }).catch(e => e);
+  ok('real GPU hang, no close settlement: ML_GPU_CANCEL sent, not gpuSkipped',
+    cancels.some(m => m.type === MSG.ML_GPU_CANCEL && m.runId === 'gpu-hang-run9')
+    && hangErr instanceof Error && !hangErr.gpuSkipped
+    && String(hangErr.message).includes('GPU inpaint hang'));
+  cancels.length = 0;
+  await bridge.callMl({ type: MSG.ML_DETECT, runId: 'recycle-run9', recycleAfter: true });
+  const jobP = bridge.runChromeGpuInpaint({
+    runId: 'gpu-late-close-run9', patches: patch, loadWindowMs: 3000, watchdogInactivityMs: 3000,
+    cancelGpuMessage: (m) => cancels.push(m),
+  }).catch(e => e);
+  // Close settles ~1s after the send; another run recreates the
+  // doc before the watchdog fires at ~3s.
+  setTimeout(() => { exists = true; ready = true; }, 1500);
+  const lateErr = await jobP;
+  ok('watchdog after late close: no ML_GPU_CANCEL into recreated doc, gpuSkipped',
+    !cancels.some(m => m.type === MSG.ML_GPU_CANCEL)
+    && lateErr instanceof Error && lateErr.gpuSkipped === true
+    && String(lateErr.message).startsWith('GPU_SKIPPED: ML host document closed'));
+  delete globalThis.chrome;
+}
+{
+  // Behavioral (offscreen): a stale ML_GPU_CANCEL whose runId has
+  // no pending job in this doc must not terminate the shared GPU
+  // worker (another run's job is pending there); the pending
+  // runId's own cancel still terminates and rejects it.
+  globalThis.document = {};
+  Object.defineProperty(globalThis, 'navigator', {
+    value: { userAgent: 'Mozilla/5.0', gpu: {}, hardwareConcurrency: 4, maxTouchPoints: 0 },
+    configurable: true,
+  });
+  let terminated = false;
+  const posted = [];
+  globalThis.Worker = class {
+    constructor() { setTimeout(() => this.onmessage && this.onmessage({ data: { type: 'ml-ready' } }), 0); }
+    postMessage(m) {
+      posted.push(m);
+      // Started signal, as the real worker posts at dequeue: marks
+      // the pending entry started (a queued bystander would reject
+      // GPU_SKIPPED on terminate, the started job rejects cancelled).
+      if (m.type === MSG.ML_INPAINT) {
+        setTimeout(() => this.onmessage && this.onmessage({ data: { type: 'inpaint-started', runId: m.runId, callId: m.callId } }), 0);
+      }
+    }
+    terminate() { terminated = true; }
+  };
+  globalThis.chrome = { runtime: { getURL: (p) => p, sendMessage: async () => ({ ok: true }) } };
+  const off = await import('../src/offscreen/offscreen.js');
+  const jobOutcome = off.mlHandlers[MSG.ML_GPU_INPAINT]({
+    patches: [{ id: 1, key: 'k', maskKey: 'm', width: 4, height: 4 }],
+    runId: 'gpu-other-run9', jobId: 'gpu-other-run9#1',
+  }).then(() => 'resolved', e => e);
+  for (let i = 0; i < 100 && !posted.some(m => m.type === MSG.ML_INPAINT); i++) {
+    await new Promise(r => setTimeout(r, 20));
+  }
+  ok('offscreen GPU job pending in recreated doc',
+    posted.some(m => m.type === MSG.ML_INPAINT && m.runId === 'gpu-other-run9'));
+  await new Promise(r => setTimeout(r, 50)); // inpaint-started lands: pending entry started
+  off.mlHandlers[MSG.ML_GPU_CANCEL]({ runId: 'gpu-stale-run9' });
+  ok('stale ML_GPU_CANCEL (no pending runId): worker not terminated', terminated === false);
+  off.mlHandlers[MSG.ML_GPU_CANCEL]({ runId: 'gpu-other-run9' });
+  const jobErr = await jobOutcome;
+  ok('pending runId ML_GPU_CANCEL: worker terminated, job cancelled',
+    terminated === true && jobErr instanceof Error && jobErr.cancelled === true);
+  delete globalThis.chrome;
+  delete globalThis.document;
+  delete globalThis.Worker;
 }
 
 console.log(failures ? failures + ' FAILURES' : 'ALL PASS');

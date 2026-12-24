@@ -2394,12 +2394,26 @@ export async function runChromeGpuInpaint(opts) {
   // so the watchdog cannot fire in the gap between reply and
   // clearWatchdog and terminate the shared GPU worker after a success.
   let settled = false;
+  // Close-sequence snapshot for the late-close checks below: taken
+  // here, refreshed at send (after ensure). fireWatchdog reads it,
+  // so it must exist before the watchdog can arm.
+  let closeSettledAtSend = mlCloseSettledSeq;
   const clearWatchdog = () => { if (watchdogTimer) { clearTimeout(watchdogTimer); watchdogTimer = null; } };
   const fireWatchdog = () => {
     if (settled || watchdogFired) return;
     watchdogFired = true;
     try { diag('Inpaint GPU stalled (no progress for ' + (lastWindowMs / 1000) + 's) — stopping it.'); } catch {}
-    try { cancelGpuMessage({ type: MSG.ML_GPU_CANCEL, runId }); } catch {}
+    // A close settling since the send snapshot means the doc that
+    // held this job is already gone — the silence is host teardown
+    // (the catch below converts it to gpuSkipped), not a GPU hang.
+    // ML_GPU_CANCEL now would land in a RECREATED doc and terminate
+    // its shared GPU worker, killing another run's job that never
+    // hung. Skip the cancel; rejecting is enough. The offscreen
+    // handler independently ignores a cancel whose runId has no
+    // pending job there (belt and suspenders).
+    if (mlCloseSettledSeq === closeSettledAtSend) {
+      try { cancelGpuMessage({ type: MSG.ML_GPU_CANCEL, runId }); } catch {}
+    }
     try { cancelReject?.(gpuHangError(lastWindowMs)); } catch {}
   };
   const armWatchdog = (windowMs) => {
@@ -2496,9 +2510,12 @@ export async function runChromeGpuInpaint(opts) {
     // GPU failure, yet the SW marked GPU dead for the version. A
     // close settling between this snapshot and the job's failure
     // proves host teardown, so the catch below converts that
-    // failure to gpuSkipped (WASM fallback, no dead mark). A real
-    // GPU failure with no settlement in the window is untouched.
-    const closeSettledAtSend = mlCloseSettledSeq;
+    // failure to gpuSkipped (WASM fallback, no dead mark), and
+    // fireWatchdog skips its ML_GPU_CANCEL so the cancel cannot
+    // land in a recreated doc and kill another run's GPU job. A
+    // real GPU failure with no settlement in the window is
+    // untouched.
+    closeSettledAtSend = mlCloseSettledSeq;
     let res;
     try {
     res = await new Promise((resolve, reject) => {

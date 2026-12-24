@@ -1368,8 +1368,17 @@ const handlers = {
   // creates a fresh worker and pays the model load again. User cancel
   // does NOT use this path (it sends ML_CANCEL, which keeps the
   // worker alive).
+  // Only a runId with a pending job in THIS document may kill the
+  // worker: a watchdog cancel for a job whose doc was closed and
+  // recreated (late close settled under it) arrives here with no
+  // pending entry, and terminating unconditionally killed the
+  // recreated doc's other GPU job. No pending entry = stale
+  // cancel, ignore it. (The bridge also skips sending the cancel
+  // when a close settled since its send snapshot.)
   [MSG.ML_GPU_CANCEL]({ runId }) {
-    if (runId) terminateChromeGpuWorker(Object.assign(new Error('cancelled'), { cancelled: true }));
+    if (runId && [...chromeGpuPending.values()].some(p => p.runId === runId)) {
+      terminateChromeGpuWorker(Object.assign(new Error('cancelled'), { cancelled: true }));
+    }
     return { ok: true };
   },
 
