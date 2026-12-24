@@ -429,7 +429,7 @@ ok('timeout/OOM reporting keys off restart claim decision',
 // --- FIX ROUND 6 (2.5.13/1.9.13)
 ok('ensure joins creatingPromise before alive check',
   b.indexOf('  if (creatingPromise) {') >= 0
-  && b.indexOf('  if (creatingPromise) {') < b.indexOf('  if (await mlHostAlive()) return;'));
+  && b.indexOf('  if (creatingPromise) {') < b.indexOf('  const closeSettledBeforeAlive = mlCloseSettledSeq;'));
 ok('blocked-kill rechecks GPU/other/download after download await',
   b.includes('} else if (activeChromeGpuJobs.size !== 0 || otherRunsMlInFlight(runId) ||'));
 ok('restart decision callback at claim/defer points',
@@ -521,6 +521,82 @@ ok('restart decision callback at claim/defer points',
     && events.indexOf('close-settled') >= 0
     && events.findIndex(e => e.startsWith('gpu-send')) > events.indexOf('close-settled')
     && events.some(e => e === 'gpu-send exists=true ready=true'));
+  delete globalThis.chrome;
+}
+
+// --- FIX ROUND 7 (2.5.14/1.9.14)
+ok('alive shortcuts snapshot close seq (joiner + main)',
+  (b.match(/closeSettledBeforeAlive/g) || []).length >= 4
+  && (b.match(/mlCloseSettledSeq === closeSettledBeforeAlive/g) || []).length === 2);
+ok('poll ready rechecks close seq snapshot',
+  (b.match(/mlCloseSettledSeq !== closeSettledAtStart/g) || []).length >= 2);
+ok('persisted download storage read bounded 3s fail-open',
+  b.includes('MODEL_DL_STORAGE_READ_TIMEOUT_MS = 3000')
+  && b.includes('if (saved === readTimeout)'));
+{
+  // Behavioral: a late close (settling after the 5s bound, so no
+  // creating/restarting promise is left to join) that settles
+  // during ensure's alive ping must not release the caller on the
+  // dead doc's 'ready' reply — ensure falls through and recreates.
+  const events = [];
+  let exists = true, ready = true, creates = 0, pingDelayMs = 0;
+  globalThis.chrome = {
+    runtime: { sendMessage: async (msg) => {
+      if (msg.type === MSG.ML_PING) {
+        const wasReady = ready;
+        if (pingDelayMs) await new Promise(r => setTimeout(r, pingDelayMs));
+        if (wasReady) return { ok: true }; // reply sent before the close landed
+        throw new Error('no listener');
+      }
+      return { ok: true, boxes: [] };
+    } },
+    offscreen: {
+      closeDocument: () => new Promise(r => setTimeout(() => {
+        exists = false; ready = false; events.push('close-settled'); r();
+      }, 6000)), // past the 5s bound: recycle returns, close still pending
+      createDocument: async () => {
+        creates++;
+        if (exists) throw new Error('Only a single offscreen document may be created');
+        exists = true; ready = true; events.push('create');
+      },
+    },
+    storage: { local: { get: async () => ({}) } },
+  };
+  // Stage recycle starts the close; its bounded await returns at
+  // ~5s with the close still pending and restartingPromise cleared.
+  await bridge.callMl({ type: MSG.ML_DETECT, runId: 'recycle-run7', recycleAfter: true });
+  pingDelayMs = 1500; // close settles ~1s into this ping; reply lands after
+  await bridge.ensureMlHost('late-close-alive-run7');
+  ok('late close during alive ping: ensure recreates, no dead-doc release',
+    creates >= 1 && exists && ready
+    && events.indexOf('create') > events.indexOf('close-settled'));
+  delete globalThis.chrome;
+}
+{
+  // Behavioral: a persisted-download storage read that never
+  // settles must not hang the restart claim/defer decision — it
+  // bounds at 3s and fails open (no download), so the restart
+  // claims and closes.
+  let exists = true, ready = true, closes = 0, claimed = null;
+  globalThis.chrome = {
+    runtime: { sendMessage: async (msg) => {
+      if (msg.type === MSG.ML_PING) { if (ready) return { ok: true }; throw new Error('no listener'); }
+      return { ok: true, boxes: [] };
+    } },
+    offscreen: {
+      closeDocument: async () => { closes++; exists = false; ready = false; },
+      createDocument: async () => {
+        if (exists) throw new Error('Only a single offscreen document may be created');
+        exists = true; ready = true;
+      },
+    },
+    storage: { local: { get: () => new Promise(() => {}) } }, // never settles
+  };
+  const t0 = Date.now();
+  await bridge.restartMlHost('hung-storage-run7', (c) => { claimed = c; });
+  const waited = Date.now() - t0;
+  ok('hung persisted-download read: 3s bound, fail-open, restart claims',
+    claimed === true && closes === 1 && ready && waited >= 2500 && waited < 10000);
   delete globalThis.chrome;
 }
 

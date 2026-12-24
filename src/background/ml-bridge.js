@@ -199,7 +199,15 @@ export async function ensureMlHost(runId, fromRestart) {
     try {
       await creatingPromise;
     } catch (e) {
-      if (await mlHostAlive()) return;
+      // Snapshot the close sequence before the alive ping: a late
+      // close (past closeMlDocumentBounded's 5s bound) settling
+      // during the ping means the 'ready' answer came from the doc
+      // that close just killed — returning on it sends the caller
+      // into a dead doc. Only an alive answer with no close
+      // settlement during the ping counts; otherwise fall through
+      // to the mlTimeout retry (recreates) or the original error.
+      const closeSettledBeforeAlive = mlCloseSettledSeq;
+      if (await mlHostAlive() && mlCloseSettledSeq === closeSettledBeforeAlive) return;
       // Preserve fromRestart: a restart's own ensure retrying without
       // it would await restartingPromise — itself — and deadlock.
       if (e && e.mlTimeout) return ensureMlHost(runId, fromRestart);
@@ -207,7 +215,16 @@ export async function ensureMlHost(runId, fromRestart) {
     }
     return;
   }
-  if (await mlHostAlive()) return;
+  // Same close-sequence snapshot as the joiner path above: this
+  // alive shortcut runs with no creating/restarting promise to join
+  // (both clear once a bounded close times out), so a late close
+  // settling during the ping is otherwise invisible here and the
+  // caller is released into the doc that close just killed. On a
+  // settlement during the ping, fall through to the creation poll
+  // below — its fresh snapshot recreates (or re-polls a fresh doc
+  // someone else created) instead of trusting the dead doc's reply.
+  const closeSettledBeforeAlive = mlCloseSettledSeq;
+  if (await mlHostAlive() && mlCloseSettledSeq === closeSettledBeforeAlive) return;
   if (typeof chrome.offscreen === 'undefined') {
     throw new Error('this browser does not support offscreen documents — ML cannot run');
   }
@@ -228,10 +245,12 @@ export async function ensureMlHost(runId, fromRestart) {
       // reporting absence), create again inside the same budget
       // instead of polling a nonexistent doc for the full 60s. The
       // close-sequence snapshot is taken BEFORE the create attempt,
-      // so a close settling between create and first ping is caught;
-      // the harmless false trigger (that close is why create then
-      // succeeded on a fresh doc) just loops once — create throws
-      // "single", the snapshot refreshes, and polling continues.
+      // so a close settling between create and first ping is caught
+      // — including on a 'ready' ping, whose reply may have been
+      // sent by the doc that close just killed; the harmless false
+      // trigger (that close is why create then succeeded on a fresh
+      // doc) just loops once — create throws "single", the snapshot
+      // refreshes, and polling continues.
       while (true) {
       const closeSettledAtStart = mlCloseSettledSeq;
       try {
@@ -274,6 +293,14 @@ export async function ensureMlHost(runId, fromRestart) {
       while (mlMonotonicNow() < deadline) {
         const state = await mlHostPingState();
         if (state === 'ready') {
+          // A close settling since the snapshot (during create or
+          // during this ping) may have killed the doc that sent
+          // this reply — recreate/re-poll with a fresh snapshot
+          // instead of releasing the caller into a dead doc.
+          if (mlCloseSettledSeq !== closeSettledAtStart) {
+            docGone = true;
+            break;
+          }
           mlHostSlowStartExhaustions = 0;
           return;
         }
@@ -1043,10 +1070,31 @@ const MODEL_DL_STALL_MS = 3 * 60 * 1000; // owner: service-worker.js MODEL_DOWNL
 let persistedDlClockBase = { wall: Date.now(), mono: mlMonotonicNow() };
 let persistedDlJumpGraceUntilMono = 0;
 const MODEL_DL_JUMP_MIN_MS = 60 * 1000;
+// Bounded storage read: every close site awaits this check (restart
+// claim/defer decision, blocked-kill, slow-start close, stage
+// recycle), so a chrome.storage.local.get that never settles hangs
+// the decision — and, on the timeout path, the mlHostReset report
+// that waits on it — forever. Bound it at 3s (the blocked-ping
+// probe's bound: a local storage read slower than that is wedged,
+// not slow) and fail open, exactly like a storage error below:
+// reads as "no download", so recovery proceeds. A late settlement
+// is ignored; the race keeps its handlers attached, so a late
+// rejection is not unhandled.
+const MODEL_DL_STORAGE_READ_TIMEOUT_MS = 3000;
 async function persistedDownloadInFlight() {
   try {
     if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.local || typeof chrome.storage.local.get !== 'function') return false;
-    const saved = await chrome.storage.local.get(MODEL_DL_INFLIGHT_KEY);
+    const readTimeout = {};
+    let timer = null;
+    const saved = await Promise.race([
+      chrome.storage.local.get(MODEL_DL_INFLIGHT_KEY),
+      new Promise(r => { timer = setTimeout(() => r(readTimeout), MODEL_DL_STORAGE_READ_TIMEOUT_MS); }),
+    ]).finally(() => { if (timer) clearTimeout(timer); });
+    if (saved === readTimeout) {
+      mlWorkerDiag('Persisted download mark read did not settle in ' +
+        (MODEL_DL_STORAGE_READ_TIMEOUT_MS / 1000) + 's — treating as no download');
+      return false;
+    }
     const rec = (saved && saved[MODEL_DL_INFLIGHT_KEY]) || {};
     if (!Object.keys(rec).length) return false;
     const now = Date.now();
