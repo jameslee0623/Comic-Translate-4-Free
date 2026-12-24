@@ -600,5 +600,62 @@ ok('persisted download storage read bounded 3s fail-open',
   delete globalThis.chrome;
 }
 
+// --- FIX ROUND 8 (2.5.15/1.9.15)
+ok('GPU job snapshots close seq at send, converts late-close failure',
+  b.includes('const closeSettledAtSend = mlCloseSettledSeq;')
+  && b.includes('mlCloseSettledSeq !== closeSettledAtSend'));
+{
+  // Behavioral: a close still pending when ensure returns (bounded
+  // close timed out, doc answered 'ready', no settlement during the
+  // ping) settles after the GPU job is sent and kills the doc under
+  // it. That failure is host teardown, not a GPU failure — it must
+  // convert to gpuSkipped so the SW does not mark GPU dead for the
+  // version. Negative control first: a real GPU failure with no
+  // close settlement in the window stays a plain failure.
+  let exists = true, ready = true, gpuMode = 'fail';
+  globalThis.chrome = {
+    runtime: { sendMessage: async (msg) => {
+      if (msg.type === MSG.ML_PING) { if (ready) return { ok: true }; throw new Error('no listener'); }
+      if (msg.type === MSG.ML_GPU_INPAINT) {
+        if (gpuMode === 'fail') return { ok: false, error: 'GPU worker exploded' };
+        // Job running in the doc; the late close kills it mid-job.
+        while (exists) await new Promise(r => setTimeout(r, 50));
+        throw new Error('The message port closed before a response was received');
+      }
+      return { ok: true, boxes: [] };
+    } },
+    offscreen: {
+      closeDocument: () => new Promise(r => setTimeout(() => {
+        exists = false; ready = false; r();
+      }, 6000)), // past the 5s bound: recycle returns, close still pending
+      createDocument: async () => {
+        if (exists) throw new Error('Only a single offscreen document may be created');
+        exists = true; ready = true;
+      },
+    },
+    storage: { local: { get: async () => ({}) } },
+  };
+  const patch = [{ id: 1, key: 'k', maskKey: 'm', width: 4, height: 4 }];
+  const realErr = await bridge.runChromeGpuInpaint({
+    runId: 'gpu-real-fail-run8', patches: patch, cancelGpuMessage: () => {},
+  }).catch(e => e);
+  ok('real GPU failure, no close settlement: not gpuSkipped',
+    realErr instanceof Error && !realErr.gpuSkipped
+    && String(realErr.message).includes('GPU worker exploded'));
+  // Stage recycle starts the close; bounded await returns at ~5s
+  // with the close still pending. Ensure's alive ping is instant
+  // (no settlement during it), so the job sends into the closing
+  // doc and the close settles ~1s later, under the running job.
+  await bridge.callMl({ type: MSG.ML_DETECT, runId: 'recycle-run8', recycleAfter: true });
+  gpuMode = 'late-close';
+  const lateErr = await bridge.runChromeGpuInpaint({
+    runId: 'gpu-late-close-run8', patches: patch, cancelGpuMessage: () => {},
+  }).catch(e => e);
+  ok('late close kills GPU job: gpuSkipped, no dead mark',
+    lateErr instanceof Error && lateErr.gpuSkipped === true
+    && String(lateErr.message).startsWith('GPU_SKIPPED: ML host document closed'));
+  delete globalThis.chrome;
+}
+
 console.log(failures ? failures + ' FAILURES' : 'ALL PASS');
 process.exit(failures ? 1 : 0);

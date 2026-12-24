@@ -2485,7 +2485,23 @@ export async function runChromeGpuInpaint(opts) {
     }
     const hostMs = Math.round(performance.now() - hostT0);
     if (isCancelled()) throw gpuCancelledError();
-    const res = await new Promise((resolve, reject) => {
+    // Late-close snapshot, taken after ensure (round 7 made ensure
+    // itself recheck settlements during its ping/poll, so a close
+    // settling up to here is already handled by recreation). What
+    // ensure cannot see: a close still pending when it returns —
+    // bounded close timed out, doc answered 'ready', no settlement
+    // during the ping — that settles AFTER the job is sent and
+    // kills the doc under it. The job then fails with a port-closed
+    // rejection / no reply / watchdog silence, none of which is a
+    // GPU failure, yet the SW marked GPU dead for the version. A
+    // close settling between this snapshot and the job's failure
+    // proves host teardown, so the catch below converts that
+    // failure to gpuSkipped (WASM fallback, no dead mark). A real
+    // GPU failure with no settlement in the window is untouched.
+    const closeSettledAtSend = mlCloseSettledSeq;
+    let res;
+    try {
+    res = await new Promise((resolve, reject) => {
       cancelReject = reject;
       // No hang-watchdog arm at send: the job may sit in the shared
       // GPU worker's queue behind another run. The started forward
@@ -2519,6 +2535,14 @@ export async function runChromeGpuInpaint(opts) {
         resolve(r);
       }, (e) => { settled = true; clearWatchdog(); clearQueueTimer(); reject(e); });
     });
+    } catch (e) {
+      if (e && !e.gpuSkipped && !e.cancelled && !isCancelled()
+          && mlCloseSettledSeq !== closeSettledAtSend) {
+        throw gpuSkippedError('GPU_SKIPPED: ML host document closed under the GPU job (late close settled: '
+          + String((e && e.message) || e).slice(0, 80) + '), using WASM path');
+      }
+      throw e;
+    }
     clearWatchdog();
     clearQueueTimer();
     return { results: (res && res.results) || [], ms: (res && res.ms) || 0, totalTiles: (res && res.totalTiles) || 0, readyMs: (res && res.readyMs), loadMs: (res && res.loadMs) || 0, patchStats: (res && res.patchStats) || [], tileMax: (res && res.tileMax) || 0, hostMs, docMs: (res && res.docMs) || 0 };
