@@ -888,8 +888,10 @@ async function ensureModel(kind) {
 // later run. releaseRun therefore deliberately does nothing — it marks
 // the handler-exit points where the flag's lifetime was considered.
 const cancelledRuns = new Set();
-function throwIfCancelled(runId) {
+const cancelledAttempts = new Set(); // runId#attempt timed out: queued job must not run as orphan
+function throwIfCancelled(runId, attempt) {
   if (runId && cancelledRuns.has(runId)) throw new Error('cancelled');
+  if (runId && attempt != null && cancelledAttempts.has(runId + '#' + attempt)) throw new Error('cancelled');
 }
 function releaseRun(_runId) { /* see above: flags persist by design */ }
 
@@ -1169,7 +1171,9 @@ function uniformBackgroundFill(rgba, mask, w, h) {
 // by fileId (a Set — a superseded zombie attempt can overlap the live
 // one). ML_DOWNLOAD_STOP aborts them all; partial chunks stay for resume.
 const downloadControllers = new Map(); // fileId -> Set<AbortController>
+let baberuRestRunId = null; // lowmem: distil truncated in this run -> stay on Baberu for its remaining per-crop calls
 let downloadQueue = Promise.resolve(); // low-memory download serializer
+let downloadStopGen = 0; // bumped by ML_DOWNLOAD_STOP: queued jobs from before the stop must not start
 function registerDownloadController(fileId) {
   const ctrl = new AbortController();
   if (!downloadControllers.has(fileId)) downloadControllers.set(fileId, new Set());
@@ -1212,7 +1216,11 @@ const handlers = {
     // Low-memory: serialize downloads — parallel 100MB+ fetches + chunk
     // buffers are peak memory the iOS ceiling counts. Desktop unchanged.
     if (isLowMemoryDevice()) {
-      const run = () => handlers.__downloadOne(msg);
+      const gen = downloadStopGen;
+      const run = () => {
+        if (gen !== downloadStopGen) throw new Error('download stopped by user');
+        return handlers.__downloadOne(msg);
+      };
       const p = downloadQueue.then(run, run);
       downloadQueue = p.catch(() => {});
       return p;
@@ -1290,6 +1298,7 @@ const handlers = {
   // Not compute-queue work (like ML_DOWNLOAD), so it runs at once even
   // while inference is queued. Idempotent: nothing in flight = stopped 0.
   [MSG.ML_DOWNLOAD_STOP]() {
+    downloadStopGen++; // queued serializer jobs check this at start
     let stopped = 0;
     for (const set of downloadControllers.values()) {
       for (const ctrl of set) { try { ctrl.abort(); stopped++; } catch {} }
@@ -1303,6 +1312,7 @@ const handlers = {
   // popup "delete model" during a run must wait for the in-flight compute
   // to finish instead of disposing the session that run is using.
   async [MSG.ML_RESET]({ group }) {
+    baberuRestRunId = null;
     await resetGroup(group || '*');
     return { ok: true };
   },
@@ -1311,7 +1321,7 @@ const handlers = {
   // detect/ocr/inpaint handlers check this flag between units of work and
   // throw, so a cancelled run stops burning CPU instead of finishing a page
   // the user already left.
-  [MSG.ML_CANCEL]({ runId, jobOnly, jobId, timeoutOnly }) {
+  [MSG.ML_CANCEL]({ runId, jobOnly, jobId, timeoutOnly, attempt }) {
     if (jobOnly) {
       // Queue-expiry rescue for ONE GPU job (see ml-bridge
       // fireQueueTimer): drop that job only. The run is NOT
@@ -1327,9 +1337,12 @@ const handlers = {
     }
     if (runId && timeoutOnly) {
       // Timeout cancel: the retry reuses this runId — poisoning
-      // cancelledRuns would abort the retry itself. Queued-job skip is
-      // handled by the bridge callId; a running op is host-killed or
-      // finishes into attempt-namespaced keys.
+      // cancelledRuns would abort the retry itself. Mark only this
+      // ATTEMPT: a still-queued job for it throws at its first check
+      // instead of running to completion as an orphan in front of
+      // the retry; the retry (attempt+1) is unaffected.
+      cancelledAttempts.add(runId + '#' + (attempt || 1));
+      while (cancelledAttempts.size > 128) cancelledAttempts.delete(cancelledAttempts.values().next().value);
       return { ok: true, timeoutOnly: true };
     }
     if (runId) {
@@ -1469,8 +1482,8 @@ const handlers = {
     return { ok: true, results: (res && res.results) || [], ms: (res && res.ms) || 0, totalTiles: (res && res.totalTiles) || 0, readyMs, loadMs: (res && res.loadMs) || 0, patchStats: (res && res.patchStats) || [], tileMax: (res && res.tileMax) || 0, docMs: Math.round(performance.now() - docT0) };
   },
 
-  async [MSG.ML_DETECT]({ key, width, height, threshold, runId, noStrip }) {
-    throwIfCancelled(runId);
+  async [MSG.ML_DETECT]({ key, width, height, threshold, runId, noStrip, attempt, attemptToken }) {
+    throwIfCancelled(runId, attemptToken ?? attempt ?? 1);
     const t0 = performance.now();
     // Pixel bytes arrive via the IDB pixel bus (see pixel-bus.js) — they do
     // not survive chrome.runtime messaging from the service worker.
@@ -1479,9 +1492,9 @@ const handlers = {
     let boxes;
     const runDetect = async () => {
       await ensureModel('detector');
-      throwIfCancelled(runId);
+      throwIfCancelled(runId, attemptToken ?? attempt ?? 1);
       return detector.detect(buf, width, height, threshold, {
-        shouldAbort: () => cancelledRuns.has(runId),
+        shouldAbort: () => cancelledRuns.has(runId) || cancelledAttempts.has(runId + '#' + (attemptToken ?? attempt ?? 1)),
         noStrip: !!noStrip,
       });
     };
@@ -1493,24 +1506,28 @@ const handlers = {
       // small image — during model load or inference. Drop the heavy models
       // we don't need for detection and retry once; they reload on demand.
       if (!isOom(e)) throw e;
-      const freedDetect = (await resetGroup('ocr-baberu')) || (await resetGroup('inpaint')) || (await resetGroup('ocr-distil'));
+      const freedDetect = [await resetGroup('ocr-baberu'), await resetGroup('inpaint'), await resetGroup('ocr-distil')].some(Boolean);
       if (!freedDetect) throw e; // nothing freed: retry would OOM identically
       boxes = await runDetect();
     } finally {
       releaseRun(runId);
     }
-    throwIfCancelled(runId);
+    throwIfCancelled(runId, attemptToken ?? attempt ?? 1);
     return { ok: true, boxes, ms: Math.round(performance.now() - t0), inputMean: +meanBrightness(buf).toFixed(4) };
   },
 
-  async [MSG.ML_OCR]({ crops, runId, sourceLang, useDistil, debug }) {
-    throwIfCancelled(runId);
+  async [MSG.ML_OCR]({ crops, runId, sourceLang, useDistil, debug, attempt, attemptToken }) {
+    throwIfCancelled(runId, attemptToken ?? attempt ?? 1);
     // Distil test (2026-11-25): when the test setting is on and the source
     // is Japanese (or auto — his manga pages are Japanese), OCR with the
     // distil model instead of Baberu. English/Chinese sources stay on
     // Baberu (distil reads Japanese only).
     const useDistilForRun = !!useDistil && (!sourceLang || sourceLang === 'ja' || sourceLang === 'auto');
-    const engine = useDistilForRun ? 'ocr-distil' : ocrEngineForLang(sourceLang || 'ja');
+    // Per-crop low-memory calls share the runId: if an earlier crop of
+    // THIS run already fell back to Baberu, do not reload distil here
+    // (ping-pong reload per crop). A new run starts on distil again.
+    const engine = (useDistilForRun && !(isLowMemoryDevice() && baberuRestRunId === runId))
+      ? 'ocr-distil' : ocrEngineForLang(sourceLang || 'ja');
     // DIAG (2.0.9): time the model load separately — it runs before t0
     // and is invisible in r.ms, so the SW split can tell load from run
     // (same as inpaint loadMs in 2.0.5).
@@ -1519,7 +1536,7 @@ const handlers = {
     await ensureModel(engine);
     mlDiagLine('ML_OCR model ready engine=' + engine + ' loadMs=' + Math.round(performance.now() - loadT0));
     const loadMs = Math.round(performance.now() - loadT0);
-    throwIfCancelled(runId);
+    throwIfCancelled(runId, attemptToken ?? attempt ?? 1);
     const t0 = performance.now();
     // Stddev of a crop's grayscale pixels, sampled every 4th pixel. A
     // near-uniform crop (detector false positive on flat background) scores
@@ -1547,13 +1564,13 @@ const handlers = {
     // ensureModel has released distil (one-model rule) — stay on Baberu
     // for the rest of this call instead of ping-ponging reloads, and
     // never call distil.ocr on a released session ('session not loaded').
-    let baberuRest = false;
+    let baberuRest = engine !== 'ocr-distil' && baberuRestRunId === runId;
     try {
       let cropIdx = 0;
       for (const c of crops) {
         cropIdx++;
         if (isLowMemoryDevice()) mlDiagLine('ML_OCR crop ' + cropIdx + '/' + crops.length + ' ' + c.width + 'x' + c.height);
-        throwIfCancelled(runId);
+        throwIfCancelled(runId, attemptToken ?? attempt ?? 1);
         // DIAG (2.0.9): per-crop ms — Baberu is autoregressive, so time
         // grows with output tokens; one long crop can dominate the stage.
         const cT0 = performance.now();
@@ -1584,7 +1601,7 @@ const handlers = {
           let d;
           try {
             d = await distil.ocr(u8, c.width, c.height, {
-              shouldAbort: () => cancelledRuns.has(runId),
+              shouldAbort: () => cancelledRuns.has(runId) || cancelledAttempts.has(runId + '#' + (attemptToken ?? attempt ?? 1)),
             });
           } catch (e) {
             if (!isOom(e) || c._oomRetried) {
@@ -1594,17 +1611,17 @@ const handlers = {
             if (!(await resetGroup('inpaint'))) throw e; // OOM retry only when freed
             c._oomRetried = true;
             d = await distil.ocr(u8, c.width, c.height, {
-              shouldAbort: () => cancelledRuns.has(runId),
+              shouldAbort: () => cancelledRuns.has(runId) || cancelledAttempts.has(runId + '#' + (attemptToken ?? attempt ?? 1)),
             });
           }
           if (d.truncated) {
             // Long box — distil cut it off at 65 chars. Load Baberu
             // (only when a truncation actually happens) and re-read.
             await ensureModel('ocr-baberu');
-            if (isLowMemoryDevice()) baberuRest = true;
+            if (isLowMemoryDevice()) { baberuRest = true; baberuRestRunId = runId; }
             r = await baberu.ocrChunked(u8, c.width, c.height, {
               lang: sourceLang || 'ja',
-              shouldAbort: () => cancelledRuns.has(runId),
+              shouldAbort: () => cancelledRuns.has(runId) || cancelledAttempts.has(runId + '#' + (attemptToken ?? attempt ?? 1)),
             });
           } else {
             r = { text: d.text, chunks: 1, hitCeiling: false, stopped: 'eos' };
@@ -1613,7 +1630,7 @@ const handlers = {
           try {
             r = await baberu.ocrChunked(u8, c.width, c.height, {
               lang: sourceLang || 'ja',
-              shouldAbort: () => cancelledRuns.has(runId),
+              shouldAbort: () => cancelledRuns.has(runId) || cancelledAttempts.has(runId + '#' + (attemptToken ?? attempt ?? 1)),
             });
           } catch (e) {
             // OOM recovery: drop the inpainter (206MB, not needed for OCR)
@@ -1634,7 +1651,7 @@ const handlers = {
             c._oomRetried = true;
             r = await baberu.ocrChunked(u8, c.width, c.height, {
               lang: sourceLang || 'ja',
-              shouldAbort: () => cancelledRuns.has(runId),
+              shouldAbort: () => cancelledRuns.has(runId) || cancelledAttempts.has(runId + '#' + (attemptToken ?? attempt ?? 1)),
             });
           }
         }
@@ -1645,7 +1662,7 @@ const handlers = {
     }
     // Guard against late completion after timeout/cancel: don't deliver
     // stale results if the run was cancelled while we were working.
-    throwIfCancelled(runId);
+    throwIfCancelled(runId, attemptToken ?? attempt ?? 1);
     // DIAG (2.1.11): report the thread count this realm actually used,
     // so the log shows whether OCR really ran the measured best count
     // (4 on the M4) or fell back to the raw core count.
@@ -1679,13 +1696,13 @@ const handlers = {
       resident: residentModels(), deviceMemory, jsHeapMB };
   },
 
-  async [MSG.ML_INPAINT]({ patches, runId, attempt }) {
+  async [MSG.ML_INPAINT]({ patches, runId, attempt, attemptToken }) {
     // `attempt` (from ml-bridge.js): if this is a retry after a timed-out
     // call, namespace the `:out` result keys (`key:out#a2`) so a late
     // completion of the timed-out attempt can't clobber this retry's output.
     // The SW reads resKey from the response, so this is transparent to it.
     const outSuffix = attempt > 1 ? `#a${attempt}` : '';
-    throwIfCancelled(runId);
+    throwIfCancelled(runId, attemptToken ?? attempt ?? 1);
     // No patches: return before ensureModel — loading the 206MB LaMa
     // model for an empty job is pure waste (ML_GPU_INPAINT already
     // early-returns this way).
@@ -1705,7 +1722,7 @@ const handlers = {
     // patch) and the per-run overhead. The size follows the provider
     // actually running, so the WASM fallback keeps 512 automatically.
     const tileMax = providersFor('inpaint')[0] === 'webgpu' ? 1024 : TILE_MAX;
-    throwIfCancelled(runId);
+    throwIfCancelled(runId, attemptToken ?? attempt ?? 1);
     const t0 = performance.now();
     const results = [];
     // MEASURE1: total LaMa tiles across all patches, by the same
@@ -1753,7 +1770,7 @@ const handlers = {
     // GPU buffers), not a number to tune. Reverted in 2.0.12.
     try {
       for (const [pi, p] of patches.entries()) {
-        throwIfCancelled(runId);
+        throwIfCancelled(runId, attemptToken ?? attempt ?? 1);
         const pT0 = performance.now();
         const rgbaRaw = await pixelPeek(p.key);
         const maskRaw = await pixelPeek(p.maskKey);
@@ -1794,7 +1811,7 @@ const handlers = {
             if (/cancel/i.test(msg)) throw e;
             if (providersFor('inpaint')[0] === 'webgpu' && globalThis.__ctGpuInpaintWorker) throw e;
             if (!isOom(e)) throw e;
-            const freedInpaint = (await resetGroup('detector')) || (await resetGroup('ocr-baberu')) || (await resetGroup('ocr-distil'));
+            const freedInpaint = [await resetGroup('detector'), await resetGroup('ocr-baberu'), await resetGroup('ocr-distil')].some(Boolean);
             if (!freedInpaint) throw e; // nothing freed: no identical retry
             p._oomRetried = true;
             out = await inpainter.inpaintPatch(

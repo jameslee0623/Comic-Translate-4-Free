@@ -744,8 +744,22 @@ async function verifyFileHash(db, fileId, chunkCount, totalBytes, expectedHash) 
     try { console.warn(`[ct-dl] ${fileId}: no pinned SHA-256 and X-Linked-ETag absent or not a SHA-256 (${String(expectedHash).slice(0, 40)}), skipping integrity check (size check only)`); } catch {}
     return null;
   }
-  // Streaming hash: one IDB chunk at a time, never the whole file in RAM
-  // (also works where crypto.subtle is missing — no size-only fallback).
+  // Desktop: WebCrypto (native, fast) — JS streaming SHA over 206MB
+  // took many seconds there for no memory need. Low-memory devices
+  // keep streaming: one IDB chunk at a time, never the whole file.
+  const lowMemHash = (() => { try {
+    const nav = (typeof navigator !== 'undefined') ? navigator : {};
+    const ua = nav.userAgent || '';
+    return /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && nav.maxTouchPoints > 1)
+      || /iPhone|iPad|iPod/.test(nav.platform || '')
+      || (typeof nav.deviceMemory === 'number' && nav.deviceMemory > 0 && nav.deviceMemory <= 2);
+  } catch { return false; } })();
+  if (!lowMemHash && typeof crypto !== 'undefined' && crypto.subtle && crypto.subtle.digest) {
+    const buf = await readChunked(db, fileId, { bytes: totalBytes, chunks: chunkCount });
+    if (!buf || buf.byteLength !== totalBytes) return false;
+    const digest = await crypto.subtle.digest('SHA-256', buf);
+    return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('') === clean;
+  }
   const hasher = createSha256();
   let seen = 0;
   for (let i = 0; i < chunkCount; i++) {

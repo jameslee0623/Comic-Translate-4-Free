@@ -1212,9 +1212,11 @@ async function copyDiagLogAll() {
 
 let refreshModelsSeq = 0;
 let modelsBusyRetries = 0;
+let modelsBusyTimer = null; // single pending busy-retry; focus/visibility refreshes must not stack timers
 const isIosDevice = /iPhone|iPad|iPod/.test(navigator.userAgent || '') ||
   (/Macintosh/.test(navigator.userAgent || '') && navigator.maxTouchPoints > 1);
 async function refreshModels() {
+  if (modelsBusyTimer) { clearTimeout(modelsBusyTimer); modelsBusyTimer = null; }
   const seq = ++refreshModelsSeq;
   const r = await bgMessageTimeout({ type: 'ct/get-models' })
     .then(v => v || { ok: false });
@@ -1229,7 +1231,11 @@ async function refreshModels() {
     if (!isError && modelsBusyRetries < 5) {
       modelsBusyRetries++;
       box.innerHTML = `<span style="color:#9a9aa0">${escapeHtml(ctMsg('models_busy_retrying') || 'Background is busy — retrying…')}</span>`;
-      setTimeout(() => { refreshModels(); }, 2000 * modelsBusyRetries);
+      const retrySeq = seq;
+      modelsBusyTimer = setTimeout(() => {
+        modelsBusyTimer = null;
+        if (retrySeq === refreshModelsSeq) refreshModels(); // stale timer never re-renders
+      }, 2000 * modelsBusyRetries);
       return;
     }
     modelsBusyRetries = 0;

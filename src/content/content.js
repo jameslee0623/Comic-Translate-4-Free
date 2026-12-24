@@ -1647,7 +1647,7 @@
     let containersScrolled = 0;
     // Hidden tab: no scroll-through (it would fight the user on return
     // and observers may not fire) — direct triggers only, partial result.
-    const hiddenPartial = typeof document !== 'undefined' && document.hidden;
+    const hiddenPartial = typeof document !== 'undefined' && document.hidden && needsScroll();
     if (needsScroll() && !hiddenPartial) {
       scrolled = true;
       // The user may scroll during the scroll-through (it is visible
@@ -1788,6 +1788,7 @@
   // worker can check host permission for ALL of them — not just the ones
   // that made the inventory.
   let lastBigSrcs = [];
+  let lastInventoryUnresolved = 0; // pictures that could still become usable (see collectPageImages)
   // Pictures the inventory cannot see at all: inside iframes (the
   // script is top-frame only), drawn on <canvas>, or shown as CSS
   // background-image. All three used to produce the same silent
@@ -1845,7 +1846,7 @@
     try {
       const reasons = { notConn: 0, notComplete: 0, noNat: 0, dispSmall: 0 };
       lastBigSrcs = [];
-      let nBig = 0, nBigIn = 0;
+      let nBig = 0, nBigIn = 0, nUnresolved = 0;
       for (const im of all) {
         // Big is decided FIRST, from natural size OR width/height attributes.
         // On a 403 site a picture that failed to load has natural size 0, but
@@ -1871,6 +1872,11 @@
         // Count reasons only for big pictures LEFT OUT of the list: the
         // diag reports why big pictures were left out, so tiny pictures
         // (e.g. a 16px icon) must not inflate the counts attached to it.
+        // Unresolved = could still become a usable picture: big but
+        // not in the list (unloaded/failed/too-small-on-screen), or
+        // displayed at inventory size and still loading. Loaded icons
+        // are resolved — an icons-only page is proven picture-less.
+        if (im.isConnected && !inList && (isBig || (!im.complete && r.width >= 120 && r.height >= 120))) nUnresolved++;
         if (isBig && !inList) {
           if (!im.isConnected) reasons.notConn++;
           else if (!im.complete) reasons.notComplete++;
@@ -1902,11 +1908,13 @@
       // so a normal run logs nothing here. Finalized after the dedupe
       // below so duplicate copies are named in the same line.
       diagLeftOut = nBig - nBigIn;
+      lastInventoryUnresolved = nUnresolved;
       if (reasons.notConn) diagWhy.push(reasons.notConn + ' not connected');
       if (reasons.notComplete) diagWhy.push(reasons.notComplete + ' not loaded yet');
       if (reasons.noNat) diagWhy.push(reasons.noNat + ' no image data');
       if (reasons.dispSmall) diagWhy.push(reasons.dispSmall + ' too small on screen');
     } catch (e) {
+      lastInventoryUnresolved = all.length; // unknown: never proven empty
       lastInventoryDiag = 'Inventory check failed: ' + String((e && e.message) || e).slice(0, 120);
       diagLeftOut = -1; // diag already set; do not overwrite below
     }
@@ -3860,7 +3868,7 @@
     if (msg.type === 'ct/get-url') { sendResponse({ url: location.href }); return false; }
     if (msg.type === 'ct/list-images') {
       // Multi-pic inventory: every qualifying picture, top to bottom.
-      try { const images = collectPageImages(); sendResponse({ ok: true, images, total: allImages().length, diag: lastInventoryDiag, bigSrcs: lastBigSrcs }); }
+      try { const images = collectPageImages(); sendResponse({ ok: true, images, total: allImages().length, unresolved: lastInventoryUnresolved, diag: lastInventoryDiag, bigSrcs: lastBigSrcs }); }
       catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
       return false;
     }

@@ -23,7 +23,7 @@ import {
   pageCacheStats, clearPageCache,
 } from '../shared/page-cache.js';
 import { baseDomain, displayHost, fetchWithRedirectGuard, hasChromiumLocalNetworkGuard, hostOf, isPrivateHost, isSameHost, privateHostBlockedError, privateHostDnrRegexFilters, sameHostDnrAllowRegexFilter, privateBlockResourceTypeLists, isSiteAllowed, isPublicSuffix, imageHostOrigins, originAccessPatterns, recordGrantOwners } from '../shared/site-access.js';
-import { newOcrCheckpoint, validOcrCheckpoint, ocrCropState, markOcrAttempt, recordOcrResult, ocrCheckpointProgress, ocrResumeCap, ocrStrategyForAttempt } from '../shared/ocr-checkpoint.js';
+import { newOcrCheckpoint, validOcrCheckpoint, ocrCropState, markOcrAttempt, unmarkOcrAttempt, recordOcrResult, ocrCheckpointProgress, ocrResumeCap, ocrStrategyForAttempt, checkpointKeyFor, checkpointKeyMatches, ocrCheckpointFresh } from '../shared/ocr-checkpoint.js';
 import { urlShape, applyPattern, patternNumber, observeRules, observeLinkRules, observePicLinkRules, activeRuleFor, activeLinkTexts, activePicLinkRule, noteLearnResult } from '../shared/next-page-learn.js';
 
 // Skip-inpaint is a Debug setting now (settings.bypassInpaint), not a
@@ -767,22 +767,18 @@ function ensureContent(tabId, opts = {}) {
   const p = (async () => {
     try {
       const pong = await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/ping' }), MSG_TIMEOUT_MS, 'content ping');
-      if (pong && pong.ok) {
-        if (pong.loading) {
-          // Early listener only: main handlers may not exist yet. Poll
-          // briefly for loaded; inventory must not run against a
-          // half-loaded script (empty/malformed reply -> false no-pics).
-          for (let i = 0; i < 10; i++) {
-            await new Promise(r => setTimeout(r, 500));
-            try {
-              const p2 = await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/ping' }), MSG_TIMEOUT_MS, 'content ping');
-              if (p2 && p2.ok && !p2.loading) break;
-              if (i === 9) diagPush('Content script still loading on tab ' + tabId + ' after 5s — continuing to inventory fallback.');
-            } catch { break; }
-          }
-        }
+      if (pong && pong.ok && !pong.loading) {
         if (opts.log !== false) diagPush('Content script already present on tab ' + tabId + ' — injection skipped.');
         return true;
+      }
+      if (pong && pong.ok && pong.loading) {
+        // The IIFE is synchronous, so a ping can only observe
+        // loading:true if a previous injection THREW mid-load and
+        // __ctContentLoaded never set. Polling/returning true left a
+        // half-loaded script in place forever; fall through and
+        // re-inject (the loaded-guard allows it, early listener is
+        // already registered once).
+        diagPush('Content script half-loaded on tab ' + tabId + ' (loading flag stuck) — re-injecting.');
       }
     } catch (e) {
       const m = String((e && e.message) || e);
@@ -1188,7 +1184,8 @@ function touchRun(runId) {
 // translation network requests, and kill the Firefox translate worker.
 // cancelRunsForTab (tab-scoped, below) and the CANCEL_RUN handler (popup
 // Cancel button) both use this so cancellation is complete on every path.
-function abortRunResources(id, r) {
+function abortRunResources(id, r, opts = {}) {
+  if (opts.quietPill) r.quietCancelPill = true; // navigation cancel: no Cancelled pill on the destination page
   r.cancelled = true;
   // Deliberate drop (Cancel button or superseded run): its later errors
   // must stay quiet. Distinct from the branch-dead abort below, whose
@@ -1219,11 +1216,11 @@ function abortRunResources(id, r) {
   try { cancelChromeGpuInpaint(id); } catch {}
 }
 
-async function cancelRunsWhere(pred) {
+async function cancelRunsWhere(pred, opts = {}) {
   const ids = [];
   for (const [id, r] of runs) {
     if (pred(r)) {
-      abortRunResources(id, r);
+      abortRunResources(id, r, opts);
       ids.push(id);
     }
   }
@@ -2085,7 +2082,7 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
     if (!opts.quiet) diagPush('Manual send: picture matched by ' + (info.match === 'uid' ? 'the pressed picture (uid)' : 'URL (visible copy)') + (manualUid && info.match !== 'uid' ? ' — the uid did not match any element' : ''));
     return { images: [info], skipped: [], ignored: 0 };
   }
-  let list = [], total = 0;
+  let list = [], total = 0, unresolved = null;
   let listFailed = false;
   // Hosts of every big picture (for the run header) and any of them
   // missing host permission. Computed here, logged once in the run
@@ -2096,6 +2093,10 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
     if (!r || r.ok !== true || !Array.isArray(r.images)) throw new Error('malformed inventory reply');
     list = r.images;
     total = r?.total || list.length;
+    // Pictures that could still become usable (big-but-unloaded/failed,
+    // or displayed big and still loading). Icons/spacers are resolved:
+    // a page of only icons is PROVEN picture-less, not 'still loading'.
+    unresolved = (typeof r.unresolved === 'number') ? r.unresolved : total;
     // Content-script inventory note: only present when big pictures were
     // left out of the inventory (e.g. still loading). Plain, one line.
     if (!opts.quiet && r?.diag) {
@@ -2125,10 +2126,10 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
     // Proven empty only when content answered AND saw zero pictures at
     // all. Empty list with pictures present (still loading / force-load
     // failed) is unproven — never screenshot-blame, never negative-cache.
-    const err = new Error(total > 0
-      ? 'could not read the page\'s pictures yet — ' + total + ' picture(s) on the page are still loading or the content script did not finish; try Translate again'
+    const err = new Error(unresolved > 0
+      ? 'could not read the page\'s pictures yet — ' + unresolved + ' picture(s) on the page are still loading or the content script did not finish; try Translate again'
       : 'no pictures found on this page — the extension translates the page\'s own pictures, not a screenshot of the page');
-    err.noPicsProven = total === 0;
+    err.noPicsProven = unresolved === 0;
     throw err;
   }
   // The minimum-size gate uses the DISPLAYED size (what the user sees) —
@@ -2158,11 +2159,16 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
     if (Math.max(im.w || 0, im.h || 0) < minSize) skippedDetail.push({ w: im.w || 0, h: im.h || 0, src: im.src || '', reason: `below min size ${minSize}px` });
   }
   if (dedupedList.length - eligible.length) skipped.push(`${dedupedList.length - eligible.length} below the minimum image size of ${minSize}px (change it in Settings)`);
-  try { if (typeof noPicsNegativeCache !== 'undefined') noPicsNegativeCache.delete(tabId); } catch {}
   const picked = eligible.slice(0, MAX_IMAGES_PER_PAGE);
   for (const im of eligible.slice(MAX_IMAGES_PER_PAGE)) skippedDetail.push({ w: im.w || 0, h: im.h || 0, src: im.src || '', reason: `over ${MAX_IMAGES_PER_PAGE}-image per-run cap` });
   if (eligible.length - picked.length) skipped.push(`${eligible.length - picked.length} over the ${MAX_IMAGES_PER_PAGE}-image per-run cap`);
-  if (!picked.length) throw new Error(`no usable pictures on this page (${skipped.join('; ')}).`);
+  if (!picked.length) {
+    const err = new Error(`no usable pictures on this page (${skipped.join('; ')}).`);
+    // All pictures known and below the minimum: proven, so an auto run
+    // stays quiet instead of erroring + retriggering on every trigger.
+    err.noPicsProven = unresolved === 0;
+    throw err;
+  }
   // Pictures the inventory never considered (icons, spacers, hidden or
   // still-loading <img>) — reported so untranslated ones are accounted for.
   return { images: picked, skipped, skippedDetail, ignored: Math.max(0, total - list.length), inventoryHosts, inventoryMissing, inventoryTotal: total };
@@ -2930,8 +2936,12 @@ async function persistRunRecord(runId, tabId, stage, extra) {
         url: (extra && extra.url) || (prev && prev.url) || '',
         auto: (extra && extra.auto != null) ? !!extra.auto : (prev && prev.auto != null ? !!prev.auto : undefined),
         pageUrl: (extra && extra.pageUrl) || (prev && prev.pageUrl) || '',
-        mlType: (extra && extra.mlType) || (prev && prev.mlType) || '',
-        mlAt: (extra && extra.mlAt) || (prev && prev.mlAt) || 0,
+        // mlType names the ML op in flight; a stage change without a
+        // fresh mlType means that op finished — keeping the old value
+        // made every later death look like an ML death (degraded
+        // resume + wrong cap). Same-stage persists (heartbeat) keep it.
+        mlType: (extra && extra.mlType) || (prev && prev.stage === stage ? prev.mlType : '') || '',
+        mlAt: (extra && extra.mlType) ? (extra.mlAt || Date.now()) : (prev && prev.stage === stage ? (prev.mlAt || 0) : 0),
         degraded: (extra && extra.degraded != null) ? !!extra.degraded : !!(prev && prev.degraded),
       };
       await chrome.storage.local.set({ [ACTIVE_RUNS_KEY]: all });
@@ -4354,7 +4364,13 @@ async function waitForModels(runId, includeDistil, includeInpaint) {
       }
     }
     if (!state.missing.length) {
-      for (const f of state.files) modelDownloadInflight.delete(f.id);
+      // Only gated files: skip-inpaint/distil-off must not clear the
+      // in-flight mark of a LaMa/distil download still running.
+      for (const f of state.files) {
+        if (f.group === 'inpaint' && includeInpaint === false) continue;
+        if (f.group === 'ocr-distil' && !useDistil) continue;
+        modelDownloadInflight.delete(f.id);
+      }
       persistModelDownloadInflight();
       return;
     }
@@ -6271,7 +6287,7 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
               diagPush('Pre-translate: Inpaint fell back to WASM (GPU failed: ' + String((e && e.message) || e).slice(0, 80) + ').');
               markGpuInpaintDead().catch(() => {});
             }
-            r = await callMlChecked(runId, { type: MSG.ML_INPAINT, runId, patches: wirePatches });
+            r = await callMlChecked(runId, { type: MSG.ML_INPAINT, runId, patches: wirePatches, recycleAfter: true });
           }
         } else if (!directHandlers() && !gpuDowngraded && gpuInpaintAllowed()) {
           try {
@@ -6285,18 +6301,18 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
             checkCancelled(runId);
             if (e && e.gpuSkipped) {
               diagPush('Pre-translate: Inpaint skipped GPU (' + String((e && e.message) || e).slice(0, 80) + '), using WASM.');
-              r = await callMlChecked(runId, { type: MSG.ML_INPAINT, runId, patches: wirePatches });
+              r = await callMlChecked(runId, { type: MSG.ML_INPAINT, runId, patches: wirePatches, recycleAfter: true });
             } else {
               gpuDowngraded = true;
               diagPush('Pre-translate: Inpaint fell back to WASM (GPU failed: ' + String((e && e.message) || e).slice(0, 80) + ').');
               markGpuInpaintDead().catch(() => {});
-              r = await callMlChecked(runId, { type: MSG.ML_INPAINT, runId, patches: wirePatches });
+              r = await callMlChecked(runId, { type: MSG.ML_INPAINT, runId, patches: wirePatches, recycleAfter: true });
             }
           }
         } else {
           r = await callMlChecked(runId, {
             type: MSG.ML_INPAINT, runId,
-            patches: wirePatches,
+            patches: wirePatches, recycleAfter: true,
           });
         }
         for (const res of r.results) {
@@ -6461,11 +6477,11 @@ async function runPipeline(tabId, opts = {}) {
   // a stale worker-side URL would refuse honest renders.
   const runPageUrl = (typeof opts.pageUrl === 'string' && opts.pageUrl) ? opts.pageUrl : '';
   runs.set(runId, { cancelled: false, tabId, abortController, startedAt: Date.now(), lastProgressAt: Date.now(), pageUrl: runPageUrl, seq: ++runSeq, auto: !!opts.auto });
-  // Manual Translate always retries fresh: clear any no-pictures
-  // negative cache for this tab (manual is never negative-cached).
-  if (!opts.auto && typeof noPicsNegativeCache !== 'undefined') noPicsNegativeCache.delete(tabId);
   // Provisional pre-inventory claim preempt: a manual run supersedes a
   // pending auto claim on this tab before it reaches inventory.
+  // maybeAutoStart re-checks its claim before starting, so deleting it
+  // here actually stops that auto start (it used to proceed and cancel
+  // this manual run).
   if (!opts.auto && typeof autoStartPending !== 'undefined') {
     if (autoStartPending.delete(tabId)) diagPush('Manual run preempted a provisional auto-translate claim on this tab.');
   }
@@ -6479,6 +6495,7 @@ async function runPipeline(tabId, opts = {}) {
   // header; doneImgs counts the pictures translated in this run.
   let runTotal = 0, runAlreadyDone = 0;
   let pipeRef = null; // pipelined queue state, for footer totals (SW-C M5)
+  let forceLoadPartial = false; // hidden-tab partial force-load; function scope so the catch can read it
   const diagProgressFailsAtStart = (typeof diagProgressFails !== 'undefined') ? diagProgressFails : 0;
   const doneImgs = [];
   // Finished pictures that count toward the free daily quota (auto runs
@@ -6851,6 +6868,7 @@ async function runPipeline(tabId, opts = {}) {
       }
       forceLoadPromise.then(
         r => {
+          if (r && r.partial) { forceLoadPartial = true; diagPush('Force-load partial (tab hidden, no scroll-through) — a visible trigger may find more pictures.'); }
           diagPush('Force-load: ' + (r && r.ok ? (r.loaded + '/' + r.total + ' pictures loaded in ' + r.ms + 'ms' + (r.scrolled ? ' (' + r.steps + ' scroll steps)' : '') + ((r.filterSkipped || 0) ? ', ' + r.filterSkipped + ' skipped' : '')) : 'failed: ' + String((r && r.error) || 'no reply').slice(0, 80)));
           forceLoadSettled = true;
         },
@@ -7021,7 +7039,7 @@ async function runPipeline(tabId, opts = {}) {
             // 2.4.22 (SW-B-5): the normal success path pre-translates the
             // next page — this early return used to skip it entirely.
             try { pretranslateNextPage(tabId, tabUrl, settings); } catch {}
-            result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], resumed: !!opts.resume, alreadyDone };
+            result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], ...(forceLoadPartial ? { partial: true } : {}), resumed: !!opts.resume, alreadyDone };
             return result;
           }
           // Fresh pictures arrived while waiting — fall through to the
@@ -7050,7 +7068,7 @@ async function runPipeline(tabId, opts = {}) {
         if (settings.debugMode) await sendDiagLog(tabId, runId);
         // 2.4.22 (SW-B-5): same as the pipelined branch above.
         try { pretranslateNextPage(tabId, tabUrl, settings); } catch {}
-        result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], resumed: !!opts.resume, alreadyDone };
+        result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], ...(forceLoadPartial ? { partial: true } : {}), resumed: !!opts.resume, alreadyDone };
         return result;
       }
       }
@@ -7379,7 +7397,7 @@ async function runPipeline(tabId, opts = {}) {
         if (tier1Key) {
           const got = await chrome.storage.local.get('ctDetectCheckpoint');
           const cp = got && got.ctDetectCheckpoint;
-          if (cp && cp.key === tier1Key && cp.w === w && cp.h === h && Array.isArray(cp.blocks) && cp.blocks.length) checkpointBlocks = cp.blocks;
+          if (cp && checkpointKeyMatches(cp.key, tier1Key) && ocrCheckpointFresh(cp) && cp.w === w && cp.h === h && Array.isArray(cp.blocks) && cp.blocks.length) checkpointBlocks = cp.blocks;
         }
       } catch {}
       if (checkpointBlocks) {
@@ -7419,7 +7437,7 @@ async function runPipeline(tabId, opts = {}) {
         // (ml-bridge caps ML_DETECT at 30s, so the single-call silence is
         // 60s with retry — the beat covers the queueing case, where a
         // pre-translate ML call ahead of it pushes the total past 5 min.)
-        const r = await withLivenessBeat(() => imgSetProgress('detect', 0.1), () => callMlChecked(runId, { type: MSG.ML_DETECT, key: pxKey, width: w, height: h, threshold: settings.detectionThreshold, runId }));
+        const r = await withLivenessBeat(() => imgSetProgress('detect', 0.1), () => callMlChecked(runId, { type: MSG.ML_DETECT, key: pxKey, width: w, height: h, threshold: settings.detectionThreshold, runId, recycleAfter: true }));
         detections = r.boxes;
         detectInputMean = r.inputMean;
         if (detectInputMean != null && detectInputMean < 0.004) {
@@ -7476,7 +7494,7 @@ async function runPipeline(tabId, opts = {}) {
       // run on this exact picture skips detect and goes straight to OCR.
       try {
         if (tier1Key) await chrome.storage.local.set({ ctDetectCheckpoint: {
-          key: tier1Key, w, h, at: Date.now(),
+          key: checkpointKeyFor(tier1Key), w, h, at: Date.now(),
           blocks: blocks.map(b => ({ xyxy: b.xyxy, bubble_xyxy: b.bubble_xyxy, text_class: b.text_class, font_color: b.font_color, source_lang: b.source_lang || '' })),
         } });
       } catch {}
@@ -7507,8 +7525,8 @@ async function runPipeline(tabId, opts = {}) {
           try {
             const got = await chrome.storage.local.get('ctOcrCheckpoint');
             const cp = got && got.ctOcrCheckpoint;
-            ocrCp = validOcrCheckpoint(cp, tier1Key, w, h, blocks.length) ? cp : newOcrCheckpoint(tier1Key, w, h, blocks.length);
-          } catch { ocrCp = newOcrCheckpoint(tier1Key, w, h, blocks.length); }
+            ocrCp = validOcrCheckpoint(cp, tier1Key, w, h, blocks.length) ? cp : newOcrCheckpoint(checkpointKeyFor(tier1Key), w, h, blocks.length);
+          } catch { ocrCp = newOcrCheckpoint(checkpointKeyFor(tier1Key), w, h, blocks.length); }
           const prog = ocrCheckpointProgress(ocrCp);
           if (prog.done || prog.failed) diagPush('  OCR checkpoint resume: ' + prog.done + ' done, ' + prog.failed + ' failed-skipped, ' + prog.remaining + ' remaining.');
           for (let i = 0; i < blocks.length; i++) {
@@ -7519,6 +7537,9 @@ async function runPipeline(tabId, opts = {}) {
               ocrStats.set(i, { chars: res.chars, chunks: res.chunks, hitCeiling: res.hitCeiling, stopped: res.stopped, skipped: !!res.skipped });
             } else if (st === 'failed') {
               diagPush('  OCR crop ' + i + ' failed: killed the background at normal, half-size, and split. Reporting failure, not skipping.');
+              // Clear the checkpoint: keeping it made every later run
+              // fail permanently at this crop. Next run starts fresh.
+              try { await chrome.storage.local.remove(['ctDetectCheckpoint', 'ctOcrCheckpoint']); } catch {}
               throw new Error('OCR could not read one text bubble on this device (the background died at normal, half-size, and split attempts). Translation stopped instead of skipping it.');
             }
           }
@@ -7552,7 +7573,7 @@ async function runPipeline(tabId, opts = {}) {
             // Retry after a kill is smaller: attempt 2 half-size,
             // attempt 3 split in two halves. Still dying = failed run,
             // never a skipped bubble counted as success.
-            for (const i of pendingIds) {
+            for (let pi = 0; pi < pendingIds.length; pi++) { const i = pendingIds[pi];
               checkCancelled(runId);
               const b = blocks[i];
               let c = cropForBlock(rgba, w, h, b.xyxy, b.bubble_xyxy);
@@ -7579,6 +7600,7 @@ async function runPipeline(tabId, opts = {}) {
               c = null;
               const texts = [];
               let lastRes = null;
+              try {
               for (let si = 0; si < subs.length; si++) {
                 const sub = subs[si];
                 const pxKey = `ocr:${runId}:${i}:${si}`;
@@ -7588,7 +7610,10 @@ async function runPipeline(tabId, opts = {}) {
                 subs[si] = null;
                 const r = await withLivenessBeat(() => imgSetProgress('ocr', 0.38), () => callMlChecked(runId, {
                   type: MSG.ML_OCR, runId, sourceLang: settings.sourceLang, useDistil: settings.ocrDistilTest,
-                  debug: !!settings.debugMode, recycleAfter: !settings.ocrDistilTest,
+                  debug: !!settings.debugMode,
+                  // Recycle only after the LAST crop: per-crop recycle
+                  // reloaded the OCR model for every crop (HIGH3).
+                  recycleAfter: pi === pendingIds.length - 1,
                   crops: [cropMsg],
                 }));
                 ocrEngineLabel = (MODEL_GROUPS.find(g => g.id === r.engine) || {}).label || r.engine || '';
@@ -7596,6 +7621,12 @@ async function runPipeline(tabId, opts = {}) {
                 lastRes = (r.results && r.results[0]) || { id: i, text: '', chars: 0 };
                 if (lastRes.text && lastRes.text.trim()) texts.push(lastRes.text.trim());
                 try { await pixelDrop(pxKey); } catch {}
+              }
+              } catch (e) {
+                // Survived error (timeout/cancel/model): only a process
+                // kill may burn the attempt — roll it back.
+                if (ocrCp) { unmarkOcrAttempt(ocrCp, i); await saveOcrCp(); }
+                throw e;
               }
               subs = null;
               const combined = { ...(lastRes || {}), id: i, text: texts.join(' '), chars: texts.join(' ').length, skipped: false };
@@ -7631,7 +7662,7 @@ async function runPipeline(tabId, opts = {}) {
         const ocrThumbs = [];
         // Thumbnails are debug-panel only — skip the 40 canvas encodes in normal runs.
         if (settings.debugMode) {
-          for (const c of crops.slice(0, 40)) {
+          for (const c of crops.filter(x => x.data).slice(0, 40)) {
             ocrThumbs.push({
               id: c.id, text: blocks[c.id].text,
               ...(ocrStats.get(c.id) || {}),
@@ -7909,7 +7940,7 @@ async function runPipeline(tabId, opts = {}) {
               // 2.4.32 (T1-2): heartbeat — a single-tile WASM inpaint
               // has no per-tile tick, so one call can stay silent 240s
               // (120s + one 120s retry) with ticks only at completion.
-              r = await withLivenessBeat(() => parProgress('inpaint', par.inpaint), () => callMlChecked(runId, { type: MSG.ML_INPAINT, runId, patches: wirePatches }));
+              r = await withLivenessBeat(() => parProgress('inpaint', par.inpaint), () => callMlChecked(runId, { type: MSG.ML_INPAINT, runId, patches: wirePatches, recycleAfter: true }));
             }
           } else if (!directHandlers() && !gpuDowngradedThisRun && gpuInpaintAllowed()) {
           // GPU1-Chrome: LaMa on WebGPU in a dedicated worker spawned by
@@ -7940,14 +7971,14 @@ async function runPipeline(tabId, opts = {}) {
                 inpaintPath = 'gpu-skipped-wasm';
                 diagPush('  Inpaint skipped GPU (' + String((e && e.message) || e).slice(0, 80) + '), using WASM.');
                 // 2.4.32 (T1-2): heartbeat — see the WASM fallback above.
-                r = await withLivenessBeat(() => parProgress('inpaint', par.inpaint), () => callMlChecked(runId, { type: MSG.ML_INPAINT, runId, patches: wirePatches }));
+                r = await withLivenessBeat(() => parProgress('inpaint', par.inpaint), () => callMlChecked(runId, { type: MSG.ML_INPAINT, runId, patches: wirePatches, recycleAfter: true }));
               } else {
                 gpuDowngradedThisRun = true;
                 inpaintPath = 'gpu-failed-wasm';
                 diagPush('  Inpaint fell back to WASM (GPU failed: ' + String((e && e.message) || e).slice(0, 80) + ').');
                 markGpuInpaintDead().catch(() => {});
                 // 2.4.32 (T1-2): heartbeat — see the WASM fallback above.
-                r = await withLivenessBeat(() => parProgress('inpaint', par.inpaint), () => callMlChecked(runId, { type: MSG.ML_INPAINT, runId, patches: wirePatches }));
+                r = await withLivenessBeat(() => parProgress('inpaint', par.inpaint), () => callMlChecked(runId, { type: MSG.ML_INPAINT, runId, patches: wirePatches, recycleAfter: true }));
               }
             }
           } else {
@@ -7959,7 +7990,7 @@ async function runPipeline(tabId, opts = {}) {
             // 2.4.32 (T1-2): heartbeat — see the WASM fallback above.
             r = await withLivenessBeat(() => parProgress('inpaint', par.inpaint), () => callMlChecked(runId, {
               type: MSG.ML_INPAINT, runId,
-              patches: wirePatches,
+              patches: wirePatches, recycleAfter: true,
             }));
           }
           inpaintMs = r.ms;
@@ -8477,21 +8508,22 @@ async function runPipeline(tabId, opts = {}) {
     // handles its own errors and never touches this run's result).
     try { pretranslateNextPage(tabId, tabUrl, settings); } catch {}
     if (settings.debugMode) await sendDiagLog(tabId, runId);
-    result = { runId, ok: true, images: doneImgs.length, imageSrcs: doneSrcs, failed: failedImgs, ...(opts.resume ? { resumed: true, alreadyDone } : {}) };
+    result = { runId, ok: true, images: doneImgs.length, imageSrcs: doneSrcs, failed: failedImgs, ...(forceLoadPartial ? { partial: true } : {}), ...(opts.resume ? { resumed: true, alreadyDone } : {}) };
     // Freemium: auto-translate finished pictures count toward the free
     // daily quota; manual translate never counts (see
     // countFinishedQuota). A partial run counts in the catch below.
     await countFinishedQuota();
   } catch (e) {
-    // No-pictures on an AUTO run is quiet (ad/landing pages) and
-    // negative-cached so triggers stop re-asking for 10 minutes.
-    if (opts.auto && !opts.resume && e && e.noPicsProven && /no pictures found/i.test(String(e.message || ''))) {
-      try { noPicsNegativeCache.set(tabId, { url: runPageUrl || runTabUrl, at: Date.now() }); } catch {}
-      diagPush('Auto-translate: no pictures on this page (proven empty) — staying quiet (negative-cached 10 min).');
+    // No-pictures / all-below-minimum on an AUTO run is quiet
+    // (ad/landing pages). No negative cache: it blocked SPA pages
+    // that gained pictures at the same URL; the 2-min auto dedupe
+    // (kept because this returns ok) bounds re-asking.
+    if (opts.auto && !opts.resume && e && e.noPicsProven) {
+      diagPush('Auto-translate: no usable pictures on this page (proven) — staying quiet.');
       // Terminal quiet progress: without it the sticky capture pill and
       // the tab keep-alive stay live forever on a picture-less page.
       try { setProgress(runId, 'idle', 0); } catch {}
-      result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], noPics: true };
+      result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], noPics: true, ...(forceLoadPartial ? { partial: true } : {}) };
       return result;
     }
     let msg;
@@ -8522,7 +8554,7 @@ async function runPipeline(tabId, opts = {}) {
     const deadEntry = runs.get(runId);
     if (deadEntry) deadEntry.cancelled = true;
     if (quietCancel) {
-      setProgress(runId, 'cancelled', 0);
+      setProgress(runId, (deadEntry && deadEntry.quietCancelPill) ? 'idle' : 'cancelled', 0);
       msg = 'cancelled';
     } else {
       const err = branchError || e;
@@ -8773,19 +8805,7 @@ async function detectSliced(rgba, w, h, threshold, runId, pxKeys, onSlice) {
 // Fires the pipeline automatically when an allowed page finishes loading —
 // no button click needed. One run per page load; only for the active tab.
 const autoFired = new Map(); // tabId -> {url, at}
-if (chrome.tabs.onCreated) chrome.tabs.onCreated.addListener(async (tab) => {
-  try {
-    if (!tab || tab.openerTabId == null || !tab.url) return;
-    const opener = await chrome.tabs.get(tab.openerTabId).catch(() => null);
-    const openerHost = opener ? hostOf(opener.url || '') : '';
-    const host = hostOf(tab.url || '');
-    if (host && openerHost && host !== openerHost) {
-      adPopupTabs.set(tab.id, { openerHost, at: Date.now() });
-      diagPush('Cross-host popup tab noted (' + openerHost + ' -> ' + host + ') — auto-translate gated unless allow-all is on.');
-    }
-  } catch {}
-});
-chrome.tabs.onRemoved.addListener(tabId => { adPopupTabs.delete(tabId); noPicsNegativeCache.delete(tabId);
+chrome.tabs.onRemoved.addListener(tabId => {
   // Cancel auto runs on tab close (manual runs die with the tab anyway,
   // but their ML must stop now, not at the next stage boundary).
   try { cancelRunsWhere(r => r.tabId === tabId && r.auto).catch(() => {}); } catch {}
@@ -9101,10 +9121,9 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   // dedupe still blocks double-fires for the same load.
   if (changeInfo && changeInfo.status === 'loading') {
     autoFired.delete(tabId); pageNavLastWant.delete(tabId);
-    try { noPicsNegativeCache.delete(tabId); } catch {}
     // Cancel auto runs on navigation: the page they were translating is
     // gone; ML must stop now, not render onto the new page.
-    try { cancelRunsWhere(r => r.tabId === tabId && r.auto).catch(() => {}); } catch {}
+    try { cancelRunsWhere(r => r.tabId === tabId && r.auto, { quietPill: true }).catch(() => {}); } catch {}
   }
   // Learned next-page rules: watch URL changes (URL-only learning). Runs
   // on the 'loading' event, which carries changeInfo.url — the 'complete'
@@ -9260,8 +9279,6 @@ chrome.tabs.onActivated.addListener((activeInfo) => {
 // once set); the claim is keyed by tab+url, so a navigation to a different
 // URL on the same tab is never blocked by it.
 const autoStartPending = new Map(); // tabId -> {url, at}
-const noPicsNegativeCache = new Map(); // tabId -> {url, at} auto no-pictures quiet cache
-const adPopupTabs = new Map(); // tabId -> {openerHost, at} cross-host popup gate
 // Hosts whose "site not allowed" skip already logged this worker
 // lifetime. The line exists to name a silent bail (2.4.48), but every
 // tab switch to a disallowed site logged it again — normal browsing
@@ -9380,24 +9397,6 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
       if (settings.extensionEnabled === false) { diagPush('Extension off — skipping ' + url.slice(0, 120) + srcTag); return { skipped: 'disabled' }; }
       if (!settings.autoTranslateOnLoad) { diagPush('Auto-translate off — skipping ' + url.slice(0, 120) + srcTag); return { skipped: 'off' }; }
       if (!tab || !tab.active) { diagPush('Auto-translate skipped — tab not active: ' + url.slice(0, 120) + srcTag); return { skipped: 'inactive' }; }
-      // Negative cache: this exact page already proved picture-less.
-      {
-        const neg = (typeof noPicsNegativeCache !== 'undefined') ? noPicsNegativeCache.get(tabId) : null;
-        if (neg && neg.url === url && Date.now() - neg.at < 600000) {
-          diagPush('Auto-translate skipped — no pictures here recently (negative cache): ' + url.slice(0, 120) + srcTag);
-          return { skipped: 'no-pics' };
-        }
-      }
-      // Ad-popup gate: a cross-host popup tab auto-translates only when
-      // allow-all is on (the user opted into every site). Whitelist-only
-      // users never asked for ad tabs to run ML.
-      {
-        const ad = (typeof adPopupTabs !== 'undefined') ? adPopupTabs.get(tabId) : null;
-        if (ad && !settings.allowAllSites) {
-          diagPush('Auto-translate skipped — cross-host popup tab (allow-all off): ' + url.slice(0, 120) + srcTag);
-          return { skipped: 'ad-popup' };
-        }
-      }
       const prev = autoFired.get(tabId);
       const now = Date.now();
       if (prev && prev.url === url && now - prev.at < 120000) { diagPush('Auto-translate skipped — same page within 2 minutes: ' + url.slice(0, 120) + srcTag); return { skipped: 'dedupe' }; } // same load, don't double-fire
@@ -9576,8 +9575,9 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
           return { skipped: 'navigated' };
         }
       }
-      // Fresh active/URL recheck immediately before start: the trigger's
-      // tab snapshot may be stale after the gate/cancel awaits.
+      // Fresh active recheck immediately before start. (No URL veto:
+      // tabs.get can lag an SPA pushState, and the stale URL vetoed
+      // honest starts; the live-URL ask above is the URL check.)
       {
         const freshTab = await chrome.tabs.get(tabId).catch(() => null);
         if (freshTab && !freshTab.active) {
@@ -9586,11 +9586,17 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
           diagPush('Auto-translate skipped — tab no longer active: ' + url.slice(0, 120) + srcTag);
           return { skipped: 'inactive' };
         }
-        if (freshTab && freshTab.url && typeof navIdentityOf === 'function' && navIdentityOf(freshTab.url) !== url) {
+      }
+      // Manual preempt: a manual run deleted our pending claim while
+      // we awaited — it owns the tab now, do not start (and do not
+      // cancel it via runPipeline's tab claim).
+      if (pendingMap) {
+        const curClaim = pendingMap.get(tabId);
+        if (!curClaim || curClaim.at !== claimStamp || curClaim.url !== claimUrl) {
           const cur = autoFired.get(tabId);
           if (cur && cur.url === url && cur.at === ownAt) autoFired.delete(tabId);
-          diagPush('Auto-translate skipped — tab URL changed while starting: ' + url.slice(0, 120) + srcTag);
-          return { skipped: 'navigated' };
+          diagPush('Auto-translate skipped — manual run preempted this start: ' + url.slice(0, 120) + srcTag);
+          return { skipped: 'manual-preempt' };
         }
       }
       // Master switch flipped during the gate await: off stops this
@@ -9614,6 +9620,12 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
         // pictures count, manual never does, cache serves do not
         // recount, a partial run counts what finished), so nothing to
         // add here.
+        if (r.partial) {
+          // Hidden-tab partial force-load: do not consume the dedupe
+          // window — the visible trigger must be able to finish it.
+          const cur = autoFired.get(tabId);
+          if (cur && cur.url === url) autoFired.delete(tabId);
+        }
         if (!r.ok && !r.cancelled) {
           console.warn('[ct] auto-translate failed:', String(r.error).slice(0, 160));
           // 2.3.5: a failed auto run must not consume the dedupe window.

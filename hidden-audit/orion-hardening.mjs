@@ -54,9 +54,9 @@ ok('retry only host reset', sw.includes('e.mlTimeout && e.mlHostReset'));
 ok('OOM retry only freed (SW)', sw.includes('e.mlFreed'));
 ok('skip-inpaint gate', sw.includes('includeInpaint: !settings.bypassInpaint'));
 ok('ensureContent single-flight', sw.includes('ensureContentInflight'));
-ok('ad popup gate allow-all only', sw.includes("cross-host popup tab (allow-all off)"));
-ok('no-pics negative cache proven only', sw.includes('e.noPicsProven') && sw.includes('err.noPicsProven = total === 0'));
-ok('cancel auto close/nav', (sw.match(/cancelRunsWhere\(r => r\.tabId === tabId && r\.auto\)/g) || []).length >= 2);
+ok('ad popup gate reverted (pendingUrl miss + permanent block)', !sw.includes('adPopupTabs'));
+ok('no-pics proven via unresolved, no negative cache', sw.includes('e.noPicsProven') && sw.includes('err.noPicsProven = unresolved === 0') && !sw.includes('noPicsNegativeCache'));
+ok('cancel auto close/nav', (sw.match(/cancelRunsWhere\(r => r\.tabId === tabId && r\.auto/g) || []).length >= 2);
 ok('orphan ML-death cap from checkpoint', sw.includes('const MAX_AUTO_RESUMES = mlDeath ? ocrResumeCap(ocrCpForCap) : 2'));
 ok('alarm skip live', sw.includes('Alarm recovery skipped — run is still live'));
 ok('keepalive sweep', sw.includes('Keepalive sweep: cleared dead run alarm'));
@@ -90,7 +90,7 @@ for (const loc of locales) {
 ok('locale new keys all present', true);
 
 
-ok('manual clears negative cache', sw.includes('noPicsNegativeCache.delete(tabId);') && sw.includes('manual is never negative-cached'));
+ok('manual preempt honoured', sw.includes('manual run preempted this start'));
 ok('ping timeout not absent', sw.includes('script may be present but not answering; not injecting on top'));
 ok('injection late re-ping', sw.includes('answered after injection timeout'));
 ok('inventory fallback after injection fail', sw.includes('trying picture inventory directly'));
@@ -154,6 +154,42 @@ const oc = await import('../src/shared/ocr-checkpoint.js');
 ok('per-crop checkpoint wired', sw.includes('ctOcrCheckpoint') && sw.includes('markOcrAttempt(ocrCp, i)') && sw.includes('one crop at a time (checkpointed)'));
 ok('degraded keeps smallest OCR', sw.includes('smallest OCR kept') && !sw.includes('ocrDistilTest: false'));
 ok('orphan cap scales with checkpoint', sw.includes('ocrResumeCap(ocrCpForCap)'));
+
+
+// --- FIX ROUND 1 (2.5.8/1.9.8) behavioral
+{
+  const cp100 = oc.newOcrCheckpoint('k', 10, 10, 100);
+  ok('resume cap hard max 12 (not 303)', oc.ocrResumeCap(cp100) === 12);
+  const stale = { ...oc.newOcrCheckpoint('k', 10, 10, 100), at: Date.now() - oc.OCR_CHECKPOINT_TTL_MS - 1 };
+  ok('stale checkpoint cap 1 + invalid', oc.ocrResumeCap(stale) === 1 && !oc.validOcrCheckpoint(stale, 'k', 10, 10, 100));
+  ok('degraded bypass key matches checkpoint', oc.checkpointKeyMatches('v2t3~h~1x1~ja~0.5~m~false~false', 'v2t3~h~1x1~ja~0.5~m~false~true')
+    && oc.checkpointKeyFor('v2t3~h~1x1~ja~0.5~m~false~true') === 'v2t3~h~1x1~ja~0.5~m~false~cp');
+  const cp = oc.newOcrCheckpoint(oc.checkpointKeyFor('a~false'), 10, 10, 2);
+  oc.markOcrAttempt(cp, 0); oc.unmarkOcrAttempt(cp, 0);
+  ok('ordinary error rolls attempt back', oc.ocrCropState(cp, 0) === 'pending' && !cp.attempts[0]);
+  ok('valid checkpoint across bypass flip', oc.validOcrCheckpoint(cp, 'a~true', 10, 10, 2));
+}
+ok('download timeout covers serializer queue', bridge.mlTimeoutFor({ type: MSG.ML_DOWNLOAD }, 2) === 45 * 60 * 1000
+  && bridge.mlTimeoutFor({ type: MSG.ML_DOWNLOAD }) === 15 * 60 * 1000);
+ok('recycle only explicit stage boundary', b.includes('msg.recycleAfter && isLowMemoryDevice()') && !b.includes('msg.type === MSG.ML_OCR ||'));
+ok('recycle download/restart guard', b.includes('await mlDownloadInFlight()') && b.includes('!restartingPromise'));
+ok('timeoutOnly attempt-token-scoped', b.includes('attemptToken') && o.includes('cancelledAttempts') && o.includes('attemptToken ?? attempt'));
+ok('download stop kills queued serializer jobs', o.includes('downloadStopGen') && o.includes('gen !== downloadStopGen'));
+ok('OOM frees all groups (no short-circuit)', o.includes("].some(Boolean)") && !o.includes("|| (await resetGroup"));
+ok('baberuRest sticky per run', o.includes('baberuRestRunId === runId') && o.includes('baberuRestRunId = runId'));
+ok('desktop SHA native, lowmem streaming', src('src/shared/model-specs.js').includes('!lowMemHash && typeof crypto'));
+ok('options busy timer single + seq-guarded', opt.includes('modelsBusyTimer') && opt.includes('retrySeq === refreshModelsSeq'));
+ok('early ping loading re-injects', sw.includes('loading flag stuck'));
+ok('fresh URL veto removed, active kept', !sw.includes('tab URL changed while starting') && sw.includes('tab no longer active'));
+ok('cancel pill quiet on navigation', sw.includes('quietCancelPill') && sw.includes("{ quietPill: true }"));
+ok('force-load partial clears dedupe', sw.includes('forceLoadPartial') && sw.includes('r.partial') && c.includes('document.hidden && needsScroll()'));
+ok('below-min proven quiet', (sw.match(/err\.noPicsProven = unresolved === 0/g) || []).length === 2);
+ok('content unresolved count', c.includes('lastInventoryUnresolved') && c.includes('unresolved: lastInventoryUnresolved'));
+ok('stale mlType cleared on stage change', sw.includes('prev.stage === stage ? prev.mlType'));
+ok('checkpoint poison rollback + failed clears', sw.includes('unmarkOcrAttempt(ocrCp, i)') && sw.includes('Next run starts fresh'));
+ok('per-crop recycle last only', sw.includes('recycleAfter: pi === pendingIds.length - 1'));
+ok('lowmem debug thumbs null-safe', sw.includes('crops.filter(x => x.data).slice(0, 40)'));
+ok('skip-inpaint keeps download marks', sw.includes("f.group === 'inpaint' && includeInpaint === false"));
 
 console.log(failures ? failures + ' FAILURES' : 'ALL PASS');
 process.exit(failures ? 1 : 0);

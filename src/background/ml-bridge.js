@@ -315,7 +315,12 @@ const ML_TIMEOUT_DEFAULT_MS = 90 * 1000;
 // a many-crop page on a phone legitimately exceeds a flat 120s, while a
 // 2-crop call hung for 120s is already dead. 30s base + 15s/crop, floor
 // the old 120s, cap 300s (alarm/stale bounds still cover it via beats).
-export function mlTimeoutFor(msg) {
+export function mlTimeoutFor(msg, queueAhead = 0) {
+  if (msg && msg.type === MSG.ML_DOWNLOAD && queueAhead > 0) {
+    // Low-memory downloads serialize in the host: the timer must cover
+    // queue wait + this file, not just this file.
+    return ML_TIMEOUT_MS[MSG.ML_DOWNLOAD] * (queueAhead + 1);
+  }
   if (msg && msg.type === MSG.ML_OCR && Array.isArray(msg.crops)) {
     const scaled = 30 * 1000 + 15 * 1000 * msg.crops.length;
     return Math.min(300 * 1000, Math.max(ML_TIMEOUT_MS[MSG.ML_OCR], scaled));
@@ -923,7 +928,7 @@ function requestMlHostRestart(runId) {
 // 2.4.35 (T1-11): the Chrome restart is requested, not forced —
 // requestMlHostRestart restarts at once only when this run is the sole
 // caller, and defers until other runs' in-flight calls settle.
-function cancelMlRun(runId, timedOutCallId) {
+function cancelMlRun(runId, timedOutCallId, attemptToken) {
   // Returns true when the host was actually reset (worker killed or doc
   // restart requested as sole caller) — callMlChecked retries only then.
   let hostReset = false;
@@ -947,7 +952,7 @@ function cancelMlRun(runId, timedOutCallId) {
     if (runId) {
       // timeoutOnly: do NOT poison cancelledRuns — the retry reuses this
       // runId and must not abort itself at its first stage check.
-      try { mlWorker.postMessage({ type: MSG.ML_CANCEL, runId, timeoutOnly: true, callId: ++mlCallSeq }); } catch {}
+      try { mlWorker.postMessage({ type: MSG.ML_CANCEL, runId, timeoutOnly: true, attempt: attemptToken, callId: ++mlCallSeq }); } catch {}
     }
     for (const [callId, p] of [...mlPending.entries()]) {
       if (isTimedOut(callId, p)) {
@@ -985,12 +990,12 @@ function cancelMlRun(runId, timedOutCallId) {
   try {
     const direct = directHandlers();
     if (direct && direct[MSG.ML_CANCEL]) {
-      direct[MSG.ML_CANCEL]({ runId, timeoutOnly: true });
+      direct[MSG.ML_CANCEL]({ runId, timeoutOnly: true, attempt: attemptToken });
       return hostReset;
     }
   } catch { /* fall through to messaging */ }
   try {
-    chrome.runtime.sendMessage({ type: MSG.ML_CANCEL, runId, timeoutOnly: true }).catch(() => {});
+    chrome.runtime.sendMessage({ type: MSG.ML_CANCEL, runId, timeoutOnly: true, attempt: attemptToken }).catch(() => {});
   } catch { /* host unreachable */ }
   return hostReset;
 }
@@ -1224,9 +1229,13 @@ export function isMlWaitLive(runId) {
 }
 
 async function callMlDispatch(msg, opts = {}) {
-  const timeoutMs = mlTimeoutFor(msg);
+  const timeoutMs = mlTimeoutFor(msg, isLowMemoryDevice() ? mlDownloadsInFlight : 0);
   const attempt = nextAttempt(msg);
-  const effMsg = attempt > 1 ? { ...msg, attempt } : msg;
+  // Unique per dispatch: attempt numbers reset after a success, so a
+  // timeout-cancel keyed by attempt alone would poison the NEXT crop
+  // (attempt 1 again). The token names exactly this dispatch.
+  const attemptToken = ++mlCallSeq;
+  const effMsg = { ...msg, attemptToken, ...(attempt > 1 ? { attempt } : {}) };
   // Alarm backup, wherever chrome.alarms exists — both manifests now
   // declare the "alarms" permission (manifest.json and
   // manifest.firefox.json), so this also serves Firefox (a 6-minute
@@ -1286,7 +1295,7 @@ async function callMlDispatch(msg, opts = {}) {
       // DIAGNOSTIC (temporary): proves whether the timeout ever fired —
       // a silent stall with no timeout line means the timeout died too.
       console.error('[ct-diag] ML timeout fired type ' + msg.type + ' run ' + msg.runId + ' after ' + (timeoutMs / 1000) + 's');
-      const hostReset = cancelMlRun(msg.runId, mlCallIdByMsg.get(effMsg));
+      const hostReset = cancelMlRun(msg.runId, mlCallIdByMsg.get(effMsg), attemptToken);
       const group = ML_GROUP_FOR_TYPE[msg.type] || 'ML';
       const err = new Error(`ML host timed out during ${group} after ${timeoutMs / 1000}s — the ML thread will be restarted automatically. Try again.`);
       err.mlTimeout = true;
@@ -1334,7 +1343,7 @@ async function callMlDispatch(msg, opts = {}) {
         }
       } else {
         failMlPendingForRun(msg.runId, () => e);
-        if (!directHandlers() && !otherRunsMlInFlight(msg.runId)) e.mlFreed = true; // doc restart frees heap
+        if (!directHandlers() && !otherRunsMlInFlight(msg.runId) && mlDownloadsInFlight === 0) e.mlFreed = true; // doc restart frees heap (not while a download defers it)
       }
       // T1-11: same guard as the timeout path — do not restart the doc
       // out from under another run's in-flight call.
@@ -1351,21 +1360,19 @@ async function callMlDispatch(msg, opts = {}) {
       try { await chrome.storage.local.remove(storageKey); } catch (e) { mlWorkerDiag('ML alarm entry clear failed: ' + String((e && e.message) || e).slice(0, 80)); }
       try { await chrome.alarms.clear(alarmName); } catch (e) { mlWorkerDiag('ML alarm clear failed: ' + String((e && e.message) || e).slice(0, 80)); }
     }
-    // Worker recycle between stages: low-memory always (heap fragmentation
-    // is the iOS killer; one model is resident anyway, so reload is the
-    // same cost), and after Baberu OCR when the caller flags it. Only
-    // when nothing else is pending/downloading — never under another run.
+    // Worker recycle at explicit stage boundaries only (caller sets
+    // recycleAfter on the last OCR crop / detect / inpaint). Recycling
+    // after every low-memory ML_OCR reloaded the model per crop.
+    // Worker-kill only: closing the Chrome doc raced downloads and
+    // in-flight restarts for no proven gain. Never while a download
+    // (incl. persisted, from a previous SW life), a restart, or
+    // another run is in flight.
     try {
-      const recycle = isLowMemoryDevice() && (msg.recycleAfter ||
-        msg.type === MSG.ML_DETECT || msg.type === MSG.ML_OCR || msg.type === MSG.ML_INPAINT);
-      if (recycle && !otherRunsMlInFlight(msg.runId) && mlDownloadsInFlight === 0) {
-        if (mlWorker && mlPending.size === 0) {
-          killMlWorker();
-          mlWorkerDiag('ML worker recycled after ' + msg.type + ' (low-memory/Baberu stage boundary)');
-        } else if (!directHandlers() && typeof chrome !== 'undefined' && chrome.offscreen) {
-          await chrome.offscreen.closeDocument().catch(() => {});
-          mlWorkerDiag('ML host document recycled after ' + msg.type + ' (low-memory stage boundary)');
-        }
+      if (msg.recycleAfter && isLowMemoryDevice() && mlWorker && mlPending.size === 0 &&
+          !otherRunsMlInFlight(msg.runId) && !restartingPromise && !creatingPromise &&
+          !(await mlDownloadInFlight())) {
+        killMlWorker();
+        mlWorkerDiag('ML worker recycled after ' + msg.type + ' (low-memory stage boundary)');
       }
     } catch {}
     // T1-11: un-track last, so a restart deferred by this run's timeout
