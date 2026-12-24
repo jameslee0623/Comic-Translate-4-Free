@@ -57,7 +57,7 @@ ok('ensureContent single-flight', sw.includes('ensureContentInflight'));
 ok('ad popup gate allow-all only', sw.includes("cross-host popup tab (allow-all off)"));
 ok('no-pics negative cache proven only', sw.includes('e.noPicsProven') && sw.includes('err.noPicsProven = total === 0'));
 ok('cancel auto close/nav', (sw.match(/cancelRunsWhere\(r => r\.tabId === tabId && r\.auto\)/g) || []).length >= 2);
-ok('orphan ML-death cap1 degraded', sw.includes('const MAX_AUTO_RESUMES = mlDeath ? 1 : 2'));
+ok('orphan ML-death cap from checkpoint', sw.includes('const MAX_AUTO_RESUMES = mlDeath ? ocrResumeCap(ocrCpForCap) : 2'));
 ok('alarm skip live', sw.includes('Alarm recovery skipped — run is still live'));
 ok('keepalive sweep', sw.includes('Keepalive sweep: cleared dead run alarm'));
 ok('persisted ML dispatch', sw.includes('mlType: msg.type, mlAt: Date.now()'));
@@ -103,6 +103,57 @@ ok('lowmem threads=1 import', o.includes('__ctLowMemAtImport ? 1'));
 ok('lowmem session basic+no prepack', o.includes("graphOptimizationLevel: 'basic'") && o.includes("disable_prepacking: '1'"));
 ok('ensureModel start diag', o.includes("' start resident=["));
 ok('ML_OCR entry/crop diag', o.includes('ML_OCR entry engine=') && o.includes('ML_OCR crop '));
+
+
+// --- per-crop OCR checkpoint: kill simulation (make-it-work)
+const oc = await import('../src/shared/ocr-checkpoint.js');
+{
+  // Kill after every single crop: each restart resumes next crop, completes.
+  let store = oc.newOcrCheckpoint('k', 100, 100, 5);
+  let restarts = 0, guard = 0;
+  while (oc.ocrCheckpointProgress(store).remaining > 0 && guard++ < 50) {
+    const cp = JSON.parse(JSON.stringify(store)); // persisted state only
+    const id = [0,1,2,3,4].find(i => oc.ocrCropState(cp, i) === 'pending');
+    oc.markOcrAttempt(cp, id); store = JSON.parse(JSON.stringify(cp)); // attempt persisted pre-call
+    oc.recordOcrResult(cp, { id, text: 't' + id, chars: 2 });
+    store = JSON.parse(JSON.stringify(cp)); restarts++; // kill here
+  }
+  const prog = oc.ocrCheckpointProgress(store);
+  ok('kill-after-each-crop completes', prog.done === 5 && prog.remaining === 0 && restarts === 5);
+  ok('checkpoint texts survive', [0,1,2,3,4].every(i => store.results[i].text === 't' + i));
+}
+{
+  // Same crop kills at normal + half, split succeeds: bubble read, not skipped.
+  let store = oc.newOcrCheckpoint('k', 100, 100, 3);
+  const strategies = [];
+  let guard = 0;
+  while (oc.ocrCheckpointProgress(store).remaining > 0 && guard++ < 50) {
+    const cp = JSON.parse(JSON.stringify(store));
+    const id = [0,1,2].find(i => oc.ocrCropState(cp, i) === 'pending');
+    const attempt = oc.markOcrAttempt(cp, id);
+    if (id === 1) strategies.push(oc.ocrStrategyForAttempt(attempt));
+    store = JSON.parse(JSON.stringify(cp));
+    if (id === 1 && attempt < 3) continue; // dies at normal, then half
+    oc.recordOcrResult(cp, { id, text: 't' + id, chars: 2 });
+    store = JSON.parse(JSON.stringify(cp));
+  }
+  const prog = oc.ocrCheckpointProgress(store);
+  ok('kill twice then split reads bubble', prog.done === 3 && prog.failed === 0 && strategies.join() === 'normal,half,split');
+}
+{
+  // Crop kills at all three strategies: failed state, run must report
+  // failure (SW throws), never skip-as-success.
+  let store = oc.newOcrCheckpoint('k', 100, 100, 1);
+  for (let a = 0; a < 3; a++) { oc.markOcrAttempt(store, 0); store = JSON.parse(JSON.stringify(store)); }
+  ok('kill at all strategies = failed', oc.ocrCropState(store, 0) === 'failed' && oc.ocrCheckpointProgress(store).failed === 1);
+  ok('resume cap bounded by attempts', oc.ocrResumeCap(store) === 6);
+  ok('invalid checkpoint rejected', !oc.validOcrCheckpoint(store, 'other', 100, 100, 1));
+  ok('failed crop throws, not skipped', sw.includes('Translation stopped instead of skipping it') && !sw.includes('continuing without it'));
+  ok('half+split retry wired', sw.includes("strategy === 'half'") && sw.includes("strategy === 'split'") && sw.includes('resizeBilinearRGBA(c.data'));
+}
+ok('per-crop checkpoint wired', sw.includes('ctOcrCheckpoint') && sw.includes('markOcrAttempt(ocrCp, i)') && sw.includes('one crop at a time (checkpointed)'));
+ok('degraded keeps smallest OCR', sw.includes('smallest OCR kept') && !sw.includes('ocrDistilTest: false'));
+ok('orphan cap scales with checkpoint', sw.includes('ocrResumeCap(ocrCpForCap)'));
 
 console.log(failures ? failures + ' FAILURES' : 'ALL PASS');
 process.exit(failures ? 1 : 0);

@@ -23,6 +23,7 @@ import {
   pageCacheStats, clearPageCache,
 } from '../shared/page-cache.js';
 import { baseDomain, displayHost, fetchWithRedirectGuard, hasChromiumLocalNetworkGuard, hostOf, isPrivateHost, isSameHost, privateHostBlockedError, privateHostDnrRegexFilters, sameHostDnrAllowRegexFilter, privateBlockResourceTypeLists, isSiteAllowed, isPublicSuffix, imageHostOrigins, originAccessPatterns, recordGrantOwners } from '../shared/site-access.js';
+import { newOcrCheckpoint, validOcrCheckpoint, ocrCropState, markOcrAttempt, recordOcrResult, ocrCheckpointProgress, ocrResumeCap, ocrStrategyForAttempt } from '../shared/ocr-checkpoint.js';
 import { urlShape, applyPattern, patternNumber, observeRules, observeLinkRules, observePicLinkRules, activeRuleFor, activeLinkTexts, activePicLinkRule, noteLearnResult } from '../shared/next-page-learn.js';
 
 // Skip-inpaint is a Debug setting now (settings.bypassInpaint), not a
@@ -6136,7 +6137,7 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
     checkCancelled(runId);
     if (settings.debugMode) {
       const thumbs = [];
-      for (const c of crops.slice(0, 40)) {
+      for (const c of crops.filter(x => x.data).slice(0, 40)) {
         const px = await pixelTake(c.key).catch(() => null);
         if (px) { await pixelPut(c.key, px); thumbs.push({ id: c.id, text: blocks[c.id].text, thumb: await rgbaToDataURL(new Uint8ClampedArray(px), c.width, c.height, 200) }); }
       }
@@ -6585,12 +6586,12 @@ async function runPipeline(tabId, opts = {}) {
     // use this one value, and the OCR engine choice
     // (settings.ocrDistilTest) is the same run-start snapshot, so
     // toggling the test mid-run cannot flip the gate.
-    const runUseDistil = !!settings.ocrDistilTest && !opts.degraded;
+    const runUseDistil = !!settings.ocrDistilTest;
     if (opts.degraded) {
-      // Degraded resume after an ML death: skip inpaint + distil so the
-      // resumed run's peak memory is the smallest possible.
-      settings = { ...settings, bypassInpaint: true, ocrDistilTest: false };
-      diagPush('Degraded resume: inpaint and Distil test off for this run (low-memory safety).');
+      // Degraded resume after an ML death: skip inpaint only. Distil
+      // (31MB) stays — dropping it forced Baberu (122MB), a bigger peak.
+      settings = { ...settings, bypassInpaint: true };
+      diagPush('Degraded resume: inpaint off for this run, smallest OCR kept (low-memory safety).');
     }
     // A run starting before the startup GPU-dead load landed would
     // retry a known-dead GPU (SW-A L1 remainder). The load is one
@@ -7493,67 +7494,132 @@ async function runPipeline(tabId, opts = {}) {
         // worker's own compute time only and under-counts the stage.
         const ocrPrepT0 = performance.now();
         const crops = [];
-        for (const [i, b] of blocks.entries()) {
-          const c = cropForBlock(rgba, w, h, b.xyxy, b.bubble_xyxy);
-          if (!c) continue;
-          const pxKey = `ocr:${runId}:${i}`;
-          imgPxKeys.push(pxKey);
-          await pixelPut(pxKey, c.data.buffer);
-          crops.push({ id: i, key: pxKey, data: settings.debugMode ? c.data : null, width: c.w, height: c.h, x: c.x, y: c.y, bw: b.xyxy[2] - b.xyxy[0], bh: b.xyxy[3] - b.xyxy[1] }); // crop pixels kept only for debug thumbnails
+        const ocrStats = new Map();
+        let ocrEngineLabel = '', ocrCallMs = 0;
+        const lowMemOcr = isLowMemoryDevice();
+        // Per-crop checkpoint (low-memory only): attempt persisted BEFORE
+        // each ML call, result persisted right after. A process kill
+        // resumes at the next unfinished crop; a crop killing twice is
+        // skipped failed. Desktop keeps the one batch call.
+        let ocrCp = null;
+        const saveOcrCp = async () => { try { if (ocrCp) await chrome.storage.local.set({ ctOcrCheckpoint: ocrCp }); } catch {} };
+        if (lowMemOcr && tier1Key) {
+          try {
+            const got = await chrome.storage.local.get('ctOcrCheckpoint');
+            const cp = got && got.ctOcrCheckpoint;
+            ocrCp = validOcrCheckpoint(cp, tier1Key, w, h, blocks.length) ? cp : newOcrCheckpoint(tier1Key, w, h, blocks.length);
+          } catch { ocrCp = newOcrCheckpoint(tier1Key, w, h, blocks.length); }
+          const prog = ocrCheckpointProgress(ocrCp);
+          if (prog.done || prog.failed) diagPush('  OCR checkpoint resume: ' + prog.done + ' done, ' + prog.failed + ' failed-skipped, ' + prog.remaining + ' remaining.');
+          for (let i = 0; i < blocks.length; i++) {
+            const st = ocrCropState(ocrCp, i);
+            if (st === 'done') {
+              const res = ocrCp.results[i];
+              blocks[i].text = res.text;
+              ocrStats.set(i, { chars: res.chars, chunks: res.chunks, hitCeiling: res.hitCeiling, stopped: res.stopped, skipped: !!res.skipped });
+            } else if (st === 'failed') {
+              diagPush('  OCR crop ' + i + ' failed: killed the background at normal, half-size, and split. Reporting failure, not skipping.');
+              throw new Error('OCR could not read one text bubble on this device (the background died at normal, half-size, and split attempts). Translation stopped instead of skipping it.');
+            }
+          }
+          await saveOcrCp();
+        }
+        const pendingIds = blocks.map((b, i) => i).filter(i => !ocrCp || ocrCropState(ocrCp, i) === 'pending');
+        if (!lowMemOcr) {
+          for (const i of pendingIds) {
+            const b = blocks[i];
+            const c = cropForBlock(rgba, w, h, b.xyxy, b.bubble_xyxy);
+            if (!c) continue;
+            const pxKey = `ocr:${runId}:${i}`;
+            imgPxKeys.push(pxKey);
+            await pixelPut(pxKey, c.data.buffer);
+            crops.push({ id: i, key: pxKey, data: settings.debugMode ? c.data : null, width: c.w, height: c.h, x: c.x, y: c.y, bw: b.xyxy[2] - b.xyxy[0], bh: b.xyxy[3] - b.xyxy[1] });
+          }
         }
         const ocrPrepMs = Math.round(performance.now() - ocrPrepT0);
-        diagPush('  OCR prep: ' + crops.length + ' crop(s) in ' + ocrPrepMs + 'ms; dispatching ML_OCR.');
+        diagPush('  OCR prep: ' + pendingIds.length + ' crop(s) pending in ' + ocrPrepMs + 'ms; dispatching ML_OCR' + (lowMemOcr ? ' one crop at a time (checkpointed).' : '.'));
         try { persistDiagStage(runId, 'ocr-load'); } catch {}
-        let ocrEngineLabel = '', ocrCallMs = 0;
-        // Per-crop OCR diagnostics for the debug panel: char count and whether
-        // this crop needed the Baberu chunked re-OCR (v1.1: >256 chars, rare).
-        const ocrStats = new Map();
-        if (crops.length) {
-          const ocrCallT0 = performance.now();
-          // OCR is single-worker (2.1.26): the 2-worker pool (2.1.10-2.1.25)
-          // was removed — it never beat single on any page (standard page
-          // pool 4,932ms vs single 4,920ms; dense page pool 8,121ms vs
-          // single 7,961ms). Single uses the measured best thread count
-          // (4 on the M4) via threadsReady() in the doc. The thread bench
-          // itself stays: it measures and saves the best count, and single
-          // OCR reads it on every run.
-          // 2.4.32 (T1-2): heartbeat — one OCR call can stay silent for
-          // 120s + one 120s retry with ticks only at completion, most of
-          // the 5-minute staleness bound.
-          const ocrWaitT0 = Date.now();
-          const ocrBeat = setInterval(() => {
-            diagPush('  OCR waiting ' + Math.round((Date.now() - ocrWaitT0) / 1000) + 's (background alive; ML worker in load/inference).');
-            try { touchRun(runId); } catch {}
-          }, 15000);
-          let r;
-          try {
-            r = await withLivenessBeat(() => imgSetProgress('ocr', 0.38), () => callMlChecked(runId, {
+        const ocrCallT0 = performance.now();
+        const ocrWaitT0 = Date.now();
+        const ocrBeat = setInterval(() => {
+          diagPush('  OCR waiting ' + Math.round((Date.now() - ocrWaitT0) / 1000) + 's (background alive; ML worker in load/inference).');
+          try { touchRun(runId); } catch {}
+        }, 15000);
+        try {
+          if (lowMemOcr) {
+            // Sequential: build one crop, mark attempt, call, persist
+            // result, drop pixels — never all crops resident at once.
+            // Retry after a kill is smaller: attempt 2 half-size,
+            // attempt 3 split in two halves. Still dying = failed run,
+            // never a skipped bubble counted as success.
+            for (const i of pendingIds) {
+              checkCancelled(runId);
+              const b = blocks[i];
+              let c = cropForBlock(rgba, w, h, b.xyxy, b.bubble_xyxy);
+              if (!c) { if (ocrCp) { recordOcrResult(ocrCp, { id: i, text: '', skipped: true }); await saveOcrCp(); } continue; }
+              const attempt = ocrCp ? (ocrCp.attempts[i] || 0) + 1 : 1;
+              const strategy = ocrStrategyForAttempt(attempt);
+              if (strategy !== 'normal') diagPush('  OCR crop ' + i + ' retry attempt ' + attempt + ': ' + strategy + ' (previous attempt killed the background).');
+              if (ocrCp) { markOcrAttempt(ocrCp, i); await saveOcrCp(); }
+              // Sub-crops for this strategy: [crop] normal/half, two halves split.
+              let subs = [];
+              if (strategy === 'half') {
+                const dw = Math.max(1, Math.round(c.w / 2)), dh = Math.max(1, Math.round(c.h / 2));
+                subs = [{ data: resizeBilinearRGBA(c.data, c.w, c.h, dw, dh), w: dw, h: dh }];
+              } else if (strategy === 'split') {
+                if (c.w >= c.h) {
+                  const mx = Math.floor(c.w / 2);
+                  subs = [cropRGBA(c.data, c.w, 0, 0, mx, c.h), cropRGBA(c.data, c.w, mx, 0, c.w, c.h)];
+                } else {
+                  const my = Math.floor(c.h / 2);
+                  subs = [cropRGBA(c.data, c.w, 0, 0, c.w, my), cropRGBA(c.data, c.w, 0, my, c.w, c.h)];
+                }
+              } else subs = [{ data: c.data, w: c.w, h: c.h }];
+              crops.push({ id: i, key: `ocr:${runId}:${i}`, data: null, x: c.x, y: c.y, width: c.w, height: c.h });
+              c = null;
+              const texts = [];
+              let lastRes = null;
+              for (let si = 0; si < subs.length; si++) {
+                const sub = subs[si];
+                const pxKey = `ocr:${runId}:${i}:${si}`;
+                imgPxKeys.push(pxKey);
+                await pixelPut(pxKey, sub.data.buffer);
+                const cropMsg = { id: i, key: pxKey, width: sub.w, height: sub.h };
+                subs[si] = null;
+                const r = await withLivenessBeat(() => imgSetProgress('ocr', 0.38), () => callMlChecked(runId, {
+                  type: MSG.ML_OCR, runId, sourceLang: settings.sourceLang, useDistil: settings.ocrDistilTest,
+                  debug: !!settings.debugMode, recycleAfter: !settings.ocrDistilTest,
+                  crops: [cropMsg],
+                }));
+                ocrEngineLabel = (MODEL_GROUPS.find(g => g.id === r.engine) || {}).label || r.engine || '';
+                imgTimings.ocrEngine = r.engine || '';
+                lastRes = (r.results && r.results[0]) || { id: i, text: '', chars: 0 };
+                if (lastRes.text && lastRes.text.trim()) texts.push(lastRes.text.trim());
+                try { await pixelDrop(pxKey); } catch {}
+              }
+              subs = null;
+              const combined = { ...(lastRes || {}), id: i, text: texts.join(' '), chars: texts.join(' ').length, skipped: false };
+              blocks[i].text = combined.text;
+              ocrStats.set(i, { chars: combined.chars, chunks: combined.chunks || 0, hitCeiling: !!combined.hitCeiling, stopped: combined.stopped || '', skipped: false });
+              if (ocrCp) { recordOcrResult(ocrCp, combined); await saveOcrCp(); }
+              const prog = ocrCp ? ocrCheckpointProgress(ocrCp) : null;
+              if (prog) imgSetProgress('ocr', 0.38 + 0.17 * (prog.done + prog.failed) / Math.max(1, prog.done + prog.failed + prog.remaining));
+            }
+          } else if (crops.length) {
+            const r = await withLivenessBeat(() => imgSetProgress('ocr', 0.38), () => callMlChecked(runId, {
               type: MSG.ML_OCR, runId, sourceLang: settings.sourceLang, useDistil: settings.ocrDistilTest,
               debug: !!settings.debugMode, recycleAfter: !settings.ocrDistilTest,
               crops: crops.map(({ id, key, width, height }) => ({ id, key, width, height })),
             }));
-          } finally { clearInterval(ocrBeat); }
-          ocrCallMs = Math.round(performance.now() - ocrCallT0);
-          ocrEngineLabel = (MODEL_GROUPS.find(g => g.id === r.engine) || {}).label || r.engine || '';
-          imgTimings.ocrEngine = r.engine || '';
-          for (const res of r.results) {
-            blocks[res.id].text = res.text;
-            ocrStats.set(res.id, { chars: res.chars, chunks: res.chunks, hitCeiling: res.hitCeiling, stopped: res.stopped, skipped: !!res.skipped });
+            ocrEngineLabel = (MODEL_GROUPS.find(g => g.id === r.engine) || {}).label || r.engine || '';
+            imgTimings.ocrEngine = r.engine || '';
+            for (const res of r.results) {
+              blocks[res.id].text = res.text;
+              ocrStats.set(res.id, { chars: res.chars, chunks: res.chunks, hitCeiling: res.hitCeiling, stopped: res.stopped, skipped: !!res.skipped });
+            }
           }
-          // DIAG (2.0.9): OCR split + slowest crops, so one Mac run shows
-          // whether OCR time is one long crop, even per-crop cost, or the
-          // Baberu load — the fix depends on which it is.
-          const cropById = new Map(crops.map(c => [c.id, c]));
-          let ocrChars = 0, ocrSkipped = 0;
-          const ocrSlow = [];
-          for (const res of r.results) {
-            ocrChars += res.chars || 0;
-            if (res.skipped) ocrSkipped++;
-            const cc = cropById.get(res.id);
-            ocrSlow.push({ id: res.id, w: cc ? cc.width : 0, h: cc ? cc.height : 0, chars: res.chars || 0, chunks: res.chunks || 0, skipped: !!res.skipped, ms: res.ms || 0 });
-          }
-          ocrSlow.sort((a, b) => b.ms - a.ms);
-        }
+        } finally { clearInterval(ocrBeat); }
+        ocrCallMs = Math.round(performance.now() - ocrCallT0);
         // Stage time is wall-clock from stage start (ocrPrepT0, set when the
         // stage received the blocks) to when the OCR results are assigned.
         // It includes prep (crop building + pixelPut), message transit, the
@@ -7593,7 +7659,7 @@ async function runPipeline(tabId, opts = {}) {
       // parallel branches — a translate/inpaint failure or cancel
       // after this point no longer discards the OCR work.
       if (tier1Key) stageSaved.ocr = await writeOcrCache(tier1Key, w, h, blocks, effSettings, settings, tabId, mode);
-      try { await chrome.storage.local.remove('ctDetectCheckpoint'); } catch {}
+      try { await chrome.storage.local.remove(['ctDetectCheckpoint', 'ctOcrCheckpoint']); } catch {}
       } // end fresh detect/blocks/OCR (skipped on partial resume)
       // Blocks exist but OCR read no text in any of them: same
       // no-text outcome as zero blocks above. Return BEFORE
@@ -10838,7 +10904,12 @@ async function recoverOrphanedRuns() {
         // degraded — repeating the exact peak-memory path is how iOS
         // kills the process again.
         const mlDeath = !!(rec && (rec.mlType || /detect|ocr|inpaint|models-wait|lama-preload/i.test(rec.stage || '')));
-        const MAX_AUTO_RESUMES = mlDeath ? 1 : 2;
+        // Per-crop OCR checkpoint: each resume finishes a crop or burns
+        // one of its 2 attempts, so the cap scales with crop count and
+        // still cannot loop. No checkpoint: old cap 1.
+        let ocrCpForCap = null;
+        try { const gotCp = await chrome.storage.local.get('ctOcrCheckpoint'); ocrCpForCap = gotCp && gotCp.ctOcrCheckpoint; } catch {}
+        const MAX_AUTO_RESUMES = mlDeath ? ocrResumeCap(ocrCpForCap) : 2;
         const resumes = (rec && rec.resumes) || 0;
         if (resumes < MAX_AUTO_RESUMES && rec && rec.tabId != null && rec.url) {
           let resumed = false;
