@@ -9673,6 +9673,19 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
           return { skipped: 'manual-preempt' };
         }
       }
+      // Final other-tab recheck, synchronous with the start below:
+      // the last foregroundRunState check ran before the live-URL /
+      // getSettings / tabs.get awaits, and a foreground run can have
+      // started on another tab during any of them (manual tap, that
+      // tab's own auto). One tab at a time — skip, never cancel the
+      // other tab's run. No await may sit between this check and
+      // the runPipeline call below.
+      if (foregroundRunState(tabId).other) {
+        const cur = autoFired.get(tabId);
+        if (cur && cur.url === url && cur.at === ownAt) autoFired.delete(tabId);
+        diagPush('Auto-translate skipped — a run started on another tab while starting: ' + url.slice(0, 120) + srcTag);
+        return { skipped: 'other-tab' };
+      }
       // 2.4.30 (D3): the run continues in the background — the decision
       // ({started:true}) is returned now, so the AUTO_START handler can
       // ack the content script with the outcome instead of acking blind

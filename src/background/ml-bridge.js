@@ -82,6 +82,32 @@ export async function mlHostAlive() {
   return (await mlHostPingState()) === 'ready';
 }
 
+// Bounded offscreen close: closeDocument() on a wedged doc can fail
+// to settle at all, and every caller awaits it (ensure's blocked/slow
+// kills, restartMlHost, the low-memory stage recycle) — an unbounded
+// await there hangs the restart/recycle promise forever, and every
+// later ensure waits on that promise, so ML never recovers. Bound it
+// at 5s: longer than the 3s blocked-ping probe above, so a merely
+// slow doc still gets its close, short enough that recovery proceeds
+// and the next ensure re-checks whatever host actually exists (a
+// still-closing doc reads as loading/blocked there and is handled by
+// that poll). Errors settle as "closed" — callers already swallowed
+// them; only a non-settling close is news, and it is logged.
+const ML_CLOSE_DOCUMENT_TIMEOUT_MS = 5000;
+async function closeMlDocumentBounded() {
+  if (typeof chrome === 'undefined' || !chrome.offscreen ||
+      typeof chrome.offscreen.closeDocument !== 'function') return;
+  let timer = null;
+  try {
+    const settled = await Promise.race([
+      chrome.offscreen.closeDocument().then(() => true, () => true),
+      new Promise(r => { timer = setTimeout(() => r(false), ML_CLOSE_DOCUMENT_TIMEOUT_MS); }),
+    ]);
+    if (!settled) mlWorkerDiag('ML host document close did not settle in ' +
+      (ML_CLOSE_DOCUMENT_TIMEOUT_MS / 1000) + 's — continuing; next ensure re-checks the host');
+  } catch {} finally { if (timer) clearTimeout(timer); }
+}
+
 // 2.4.35 (T1-10): poll budget and slow-start accounting for ensureMlHost.
 // The doc's load is script parse only (models load later, via ML_ENSURE),
 // so 60s is ~2x the old worst case (~32s) and far past any real script
@@ -205,7 +231,7 @@ export async function ensureMlHost(runId, fromRestart) {
             // poll's kill must match it.
             blockedStreak = 0;
           } else if (++blockedStreak >= ML_HOST_BLOCKED_PINGS_TO_KILL) {
-            try { await chrome.offscreen.closeDocument(); } catch {}
+            await closeMlDocumentBounded();
             // Recovery is done (wedged doc closed) — mark retryable
             // so callMlChecked retries once on a fresh doc instead of
             // failing the run for a host that is already fixed.
@@ -236,7 +262,7 @@ export async function ensureMlHost(runId, fromRestart) {
         if (!(await mlDownloadInFlight())) {
           if (++mlHostSlowStartExhaustions >= ML_HOST_SLOW_START_MAX) {
             mlHostSlowStartExhaustions = 0;
-            try { await chrome.offscreen.closeDocument(); } catch {}
+            await closeMlDocumentBounded();
             closedSlowDoc = true;
           }
         }
@@ -767,13 +793,23 @@ export async function restartMlHost(runId) {
       mlHostRestartPendingRunId = runId;
       return;
     }
-    restartingPromise = (async () => {
+    // The download await above is a clobber window: a stage recycle
+    // (or another restart) can claim restartingPromise while this
+    // call waited, and overwriting it would orphan that close —
+    // ensure would stop waiting for it and could create a doc the
+    // orphaned close then kills. Join the claim instead. The
+    // finally is identity-guarded for the same reason: it must
+    // never null a newer claim that replaced this one.
+    if (restartingPromise) return restartingPromise;
+    let p;
+    p = (async () => {
       try { await creatingPromise; } catch {}
-      try { await chrome.offscreen.closeDocument(); } catch {}
+      await closeMlDocumentBounded();
       try { await ensureMlHost(runId, true); } catch (e) {
         console.warn('[ct] ML host restart failed, next call will retry:', String((e && e.message) || e).slice(0, 120));
       }
-    })().finally(() => { restartingPromise = null; });
+    })().finally(() => { if (restartingPromise === p) restartingPromise = null; });
+    restartingPromise = p;
   }
   return restartingPromise;
 }
@@ -1378,11 +1414,19 @@ async function callMlDispatch(msg, opts = {}) {
     // are re-checked after the download await, and the doc close
     // rides restartingPromise so a concurrent ensure/download waits
     // for the close instead of creating a doc the close then kills.
+    // Chrome GPU inpaint is guarded too: it bypasses callMl (no
+    // mlInFlightByRun entry), but its worker lives inside the
+    // offscreen doc, so closing the doc under another run's GPU job
+    // would kill that job. activeChromeGpuJobs registers before the
+    // job's ensureHost, so a job starting after this check waits on
+    // restartingPromise in ensure and only sends to the fresh doc.
     try {
       if (settledOk && msg.recycleAfter && isLowMemoryDevice() &&
           !otherRunsMlInFlight(msg.runId) && !restartingPromise && !creatingPromise &&
+          activeChromeGpuJobs.size === 0 &&
           !(await mlDownloadInFlight()) &&
           !otherRunsMlInFlight(msg.runId) && !restartingPromise && !creatingPromise &&
+          activeChromeGpuJobs.size === 0 &&
           mlDownloadsInFlight === 0) {
         if (mlWorker) {
           if (mlPending.size === 0) {
@@ -1391,12 +1435,15 @@ async function callMlDispatch(msg, opts = {}) {
           }
         } else if (!directHandlers() && typeof chrome !== 'undefined' &&
             chrome.offscreen && typeof chrome.offscreen.closeDocument === 'function') {
-          restartingPromise = (async () => {
-            try {
-              await chrome.offscreen.closeDocument();
-              mlWorkerDiag('ML host document recycled after ' + msg.type + ' (low-memory stage boundary)');
-            } catch {}
-          })().finally(() => { restartingPromise = null; });
+          // Identity-guarded finally: never null a newer
+          // restartingPromise claim (restartMlHost) that replaced
+          // this recycle while it closed.
+          let p;
+          p = (async () => {
+            await closeMlDocumentBounded();
+            mlWorkerDiag('ML host document recycled after ' + msg.type + ' (low-memory stage boundary)');
+          })().finally(() => { if (restartingPromise === p) restartingPromise = null; });
+          restartingPromise = p;
           await restartingPromise;
         }
       }

@@ -228,5 +228,54 @@ ok('recycle LOW sites (pretranslate/sliced/split)', sw.includes('threshold: sett
   delete globalThis.chrome;
 }
 
+// --- FIX ROUND 3 (2.5.10/1.9.10)
+ok('recycle GPU guard both checks', (b.match(/activeChromeGpuJobs\.size === 0/g) || []).length >= 2);
+ok('restartingPromise identity finally x2', (b.match(/if \(restartingPromise === p\) restartingPromise = null/g) || []).length === 2
+  && !b.includes('finally(() => { restartingPromise = null; })'));
+ok('restart rechecks claim after download await', b.includes('if (restartingPromise) return restartingPromise;'));
+ok('bounded closeDocument all sites', b.includes('ML_CLOSE_DOCUMENT_TIMEOUT_MS = 5000')
+  && (b.match(/await closeMlDocumentBounded\(\);/g) || []).length === 4
+  && (b.match(/chrome\.offscreen\.closeDocument\(\)/g) || []).length === 1);
+{
+  const gate = sw.slice(sw.indexOf('Master switch flipped during the gate await'));
+  const order = ['manual run preempted this start', 'a run started on another tab while starting', 'runPipeline(tabId, { auto: true']
+    .map(s => gate.indexOf(s));
+  ok('auto final other-tab recheck before start', order.every((v, i) => v >= 0 && (i === 0 || v > order[i - 1])));
+}
+{
+  // Behavioral: recycle must not close the doc under a Chrome GPU
+  // job (it bypasses callMl tracking), and a closeDocument that
+  // never settles must not hang the recycle (5s bound).
+  let closes = 0, hangClose = false;
+  globalThis.chrome = {
+    runtime: { sendMessage: async (msg) => msg.type === MSG.ML_PING ? { ok: true } : { ok: true, boxes: [] } },
+    offscreen: {
+      closeDocument: () => { closes++; return hangClose ? new Promise(() => {}) : Promise.resolve(); },
+      createDocument: async () => {},
+    },
+    storage: { local: { get: async () => ({}) } },
+  };
+  let resolveGpu;
+  const gpuP = bridge.runChromeGpuInpaint({
+    runId: 'gpu-run', patches: [{ id: 1, key: 'k', maskKey: 'm', width: 4, height: 4 }],
+    ensureHost: async () => {},
+    sendGpuMessage: () => new Promise(r => { resolveGpu = r; }),
+    cancelGpuMessage: () => {},
+  });
+  await new Promise(r => setTimeout(r, 50)); // job registered + sent
+  await bridge.callMl({ type: MSG.ML_DETECT, runId: 'other-run', recycleAfter: true });
+  ok('no doc recycle under GPU job', closes === 0);
+  resolveGpu({ ok: true, results: [] });
+  await gpuP;
+  await bridge.callMl({ type: MSG.ML_DETECT, runId: 'other-run', recycleAfter: true });
+  ok('doc recycle resumes after GPU job', closes === 1);
+  hangClose = true;
+  const t0 = Date.now();
+  await bridge.callMl({ type: MSG.ML_DETECT, runId: 'other-run', recycleAfter: true });
+  const waited = Date.now() - t0;
+  ok('hung closeDocument bounded (~5s, not forever)', closes === 2 && waited >= 4000 && waited < 15000);
+  delete globalThis.chrome;
+}
+
 console.log(failures ? failures + ' FAILURES' : 'ALL PASS');
 process.exit(failures ? 1 : 0);
