@@ -338,9 +338,21 @@ export async function ensureMlHost(runId, fromRestart) {
         // delay the download loss to the 3rd ~60s poll, when the
         // slow-start close fired instead. The guard covers the
         // in-memory count and, after a SW restart, a fresh persisted
-        // download mark.
+        // download mark. A registered Chrome GPU job guards it the
+        // same way: its worker lives in this doc and can progress
+        // while the doc loop reads 'blocked'/'loading' here, so
+        // counting these exhaustions would only delay the GPU kill
+        // to the 3rd poll. Neither count nor close while one is
+        // registered — bounded by the GPU watchdog/queue bound, and
+        // counting resumes on the next poll after it settles. The
+        // GPU check repeats after the download await (a job can
+        // register during it); a job registering after that check
+        // waits on creatingPromise in its ensure, so it sends only
+        // after this close settles and its joiner retry recreates.
         let closedSlowDoc = false;
-        if (!(await mlDownloadInFlight())) {
+        if (activeChromeGpuJobs.size === 0 &&
+            !(await mlDownloadInFlight()) &&
+            activeChromeGpuJobs.size === 0) {
           if (++mlHostSlowStartExhaustions >= ML_HOST_SLOW_START_MAX) {
             mlHostSlowStartExhaustions = 0;
             await closeMlDocumentBounded();
@@ -1131,7 +1143,15 @@ function cancelMlRun(runId, timedOutCallId, attemptToken) {
   }
   // T1-11: restart only when this run is the sole caller; otherwise the
   // restart is deferred until other runs' in-flight calls settle.
-  if (!directHandlers() && !otherRunsMlInFlight(runId)) hostReset = true;
+  // Report a reset only when the restart will actually run now: a
+  // registered Chrome GPU job (or an in-flight download) defers it
+  // in restartMlHost, and reporting mlHostReset then sends
+  // callMlChecked's retry straight back into the same wedged doc —
+  // the retry burns its full timeout behind the hung op instead of
+  // failing the run now and letting the deferred restart fire when
+  // the GPU job/download settles.
+  if (!directHandlers() && !otherRunsMlInFlight(runId) &&
+      activeChromeGpuJobs.size === 0 && mlDownloadsInFlight === 0) hostReset = true;
   requestMlHostRestart(runId);
   if (!runId) return hostReset;
   try {
@@ -1492,7 +1512,7 @@ async function callMlDispatch(msg, opts = {}) {
         }
       } else {
         failMlPendingForRun(msg.runId, () => e);
-        if (!directHandlers() && !otherRunsMlInFlight(msg.runId) && mlDownloadsInFlight === 0) e.mlFreed = true; // doc restart frees heap (not while a download defers it)
+        if (!directHandlers() && !otherRunsMlInFlight(msg.runId) && mlDownloadsInFlight === 0 && activeChromeGpuJobs.size === 0) e.mlFreed = true; // doc restart frees heap (not while a download or GPU job defers it — reporting freed then retries into the same unfreed heap)
       }
       // T1-11: same guard as the timeout path — do not restart the doc
       // out from under another run's in-flight call.

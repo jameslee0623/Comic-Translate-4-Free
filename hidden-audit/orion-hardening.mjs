@@ -365,5 +365,66 @@ ok('late close seq + hasDocument recreate', b.includes('mlCloseSettledSeq !== cl
   delete globalThis.chrome;
 }
 
+// --- FIX ROUND 5 (2.5.12/1.9.12)
+ok('slow-start close GPU guard + recheck after download await',
+  b.includes('activeChromeGpuJobs.size === 0 &&\n            !(await mlDownloadInFlight()) &&\n            activeChromeGpuJobs.size === 0'));
+ok('timeout reset not reported while GPU defers restart',
+  b.includes('activeChromeGpuJobs.size === 0 && mlDownloadsInFlight === 0) hostReset = true'));
+ok('OOM freed not reported while GPU defers restart',
+  b.includes('mlDownloadsInFlight === 0 && activeChromeGpuJobs.size === 0) e.mlFreed = true'));
+{
+  // Behavioral: under a registered GPU job the restart defers, so
+  // neither a timeout (mlHostReset) nor an OOM (mlFreed) may report
+  // the host reset/freed — callMlChecked would retry into the same
+  // wedged/unfreed doc. The deferred restart still fires on settle,
+  // and without a GPU job the OOM freed report returns.
+  let closes = 0, detectOom = false;
+  globalThis.chrome = {
+    runtime: { sendMessage: async (msg) => {
+      if (msg.type === MSG.ML_PING) return { ok: true };
+      if (msg.type === MSG.ML_DIAG) return new Promise(() => {}); // hung op: 10s timeout
+      if (msg.type === MSG.ML_DETECT && detectOom) return { ok: false, error: 'out of memory' };
+      return { ok: true, boxes: [] };
+    } },
+    offscreen: { closeDocument: async () => { closes++; }, createDocument: async () => {} },
+    storage: { local: { get: async () => ({}) } },
+  };
+  const startGpu = (runId) => {
+    let resolveGpu;
+    const p = bridge.runChromeGpuInpaint({
+      runId, patches: [{ id: 1, key: 'k', maskKey: 'm', width: 4, height: 4 }],
+      ensureHost: async () => {},
+      sendGpuMessage: () => new Promise(r => { resolveGpu = r; }),
+      cancelGpuMessage: () => {},
+    });
+    return { p, resolve: () => resolveGpu({ ok: true, results: [] }) };
+  };
+  // OOM under GPU job: no mlFreed, no close until the job settles.
+  detectOom = true;
+  const gpu1 = startGpu('gpu-run5a');
+  await new Promise(r => setTimeout(r, 50)); // job registered + sent
+  const oomErr = await bridge.callMl({ type: MSG.ML_DETECT, runId: 'oom-run5' }).catch(e => e);
+  ok('OOM under GPU job: mlFreed not reported', oomErr instanceof Error && !oomErr.mlFreed && closes === 0);
+  gpu1.resolve();
+  await gpu1.p;
+  await new Promise(r => setTimeout(r, 300)); // deferred restart fires
+  ok('OOM deferred restart fires after GPU job settles', closes === 1);
+  // OOM with no GPU job: freed reported, restart closes at once.
+  const oomErr2 = await bridge.callMl({ type: MSG.ML_DETECT, runId: 'oom-run5' }).catch(e => e);
+  await new Promise(r => setTimeout(r, 300));
+  ok('OOM without GPU job: mlFreed reported + restart closes', oomErr2.mlFreed === true && closes === 2);
+  detectOom = false;
+  // Timeout under GPU job: mlHostReset not reported.
+  const gpu2 = startGpu('gpu-run5b');
+  await new Promise(r => setTimeout(r, 50));
+  const toErr = await bridge.callMl({ type: MSG.ML_DIAG, runId: 'diag-run5' }).catch(e => e);
+  ok('timeout under GPU job: mlTimeout but no mlHostReset', toErr.mlTimeout === true && !toErr.mlHostReset && closes === 2);
+  gpu2.resolve();
+  await gpu2.p;
+  await new Promise(r => setTimeout(r, 300));
+  ok('timeout deferred restart fires after GPU job settles', closes === 3);
+  delete globalThis.chrome;
+}
+
 console.log(failures ? failures + ' FAILURES' : 'ALL PASS');
 process.exit(failures ? 1 : 0);
