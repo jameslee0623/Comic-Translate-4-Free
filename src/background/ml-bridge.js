@@ -89,23 +89,66 @@ export async function mlHostAlive() {
 // later ensure waits on that promise, so ML never recovers. Bound it
 // at 5s: longer than the 3s blocked-ping probe above, so a merely
 // slow doc still gets its close, short enough that recovery proceeds
-// and the next ensure re-checks whatever host actually exists (a
-// still-closing doc reads as loading/blocked there and is handled by
-// that poll). Errors settle as "closed" — callers already swallowed
-// them; only a non-settling close is news, and it is logged.
+// and the next ensure re-checks whatever host actually exists.
+// Errors settle as "closed" — callers already swallowed them; only a
+// non-settling close is news, and it is logged.
+//
+// A close that settles LATE (after the bound) is the trap the bound
+// alone does not fix: the next ensure sees the still-closing doc,
+// createDocument throws "single offscreen", and its readiness poll
+// then waits on a doc that vanishes mid-poll — ping reads 'loading'
+// (no listener) for the full 60s budget even though no doc exists
+// to load. So every close is sequence-numbered and its settlement
+// recorded (mlCloseSettledSeq, even past the bound): ensure's poll
+// snapshots the sequence before creating and, if a close settles
+// during the poll, recreates at once instead of stranding. The
+// sequence also covers a close settling between the create attempt
+// and the first ping. A close that never settles changes nothing —
+// the doc may still be functional, and the poll proceeds as before.
 const ML_CLOSE_DOCUMENT_TIMEOUT_MS = 5000;
+let mlCloseSeq = 0;
+let mlCloseSettledSeq = 0;
 async function closeMlDocumentBounded() {
   if (typeof chrome === 'undefined' || !chrome.offscreen ||
       typeof chrome.offscreen.closeDocument !== 'function') return;
+  const seq = ++mlCloseSeq;
+  let closeP;
+  try {
+    closeP = Promise.resolve(chrome.offscreen.closeDocument()).then(
+      () => { if (seq > mlCloseSettledSeq) mlCloseSettledSeq = seq; return true; },
+      () => { if (seq > mlCloseSettledSeq) mlCloseSettledSeq = seq; return true; },
+    );
+  } catch {
+    // Synchronous throw: no close is pending. Record settlement so a
+    // concurrent poll recreates/re-checks instead of assuming a
+    // close is still coming.
+    if (seq > mlCloseSettledSeq) mlCloseSettledSeq = seq;
+    return;
+  }
   let timer = null;
   try {
     const settled = await Promise.race([
-      chrome.offscreen.closeDocument().then(() => true, () => true),
+      closeP,
       new Promise(r => { timer = setTimeout(() => r(false), ML_CLOSE_DOCUMENT_TIMEOUT_MS); }),
     ]);
     if (!settled) mlWorkerDiag('ML host document close did not settle in ' +
       (ML_CLOSE_DOCUMENT_TIMEOUT_MS / 1000) + 's — continuing; next ensure re-checks the host');
   } catch {} finally { if (timer) clearTimeout(timer); }
+}
+// Definitive doc absence, when the platform can say so. The close
+// sequence above only knows closes this SW lifetime initiated; a
+// close started before a SW restart (or by the browser) settles
+// invisibly here, and ensure's poll would strand the same 60s.
+// chrome.offscreen.hasDocument() answers existence directly —
+// false means recreate now, not poll. Fail-open: no API (Orion),
+// a throw, or a non-boolean reads as "unknown" (false return), so
+// the poll behaves exactly as before on platforms without it.
+async function mlDocGone() {
+  try {
+    if (typeof chrome === 'undefined' || !chrome.offscreen ||
+        typeof chrome.offscreen.hasDocument !== 'function') return false;
+    return (await chrome.offscreen.hasDocument()) === false;
+  } catch { return false; }
 }
 
 // 2.4.35 (T1-10): poll budget and slow-start accounting for ensureMlHost.
@@ -162,6 +205,24 @@ export async function ensureMlHost(runId, fromRestart) {
   }
   if (!creatingPromise) {
     creatingPromise = (async () => {
+      // 2.4.39 L2-F1: monotonic deadline — a wall-clock jump (NTP step,
+      // user change) must not end the 60s poll early or extend it. The
+      // value is in-memory only, never persisted or passed to an API
+      // that wants epoch ms. One deadline covers every recreate below:
+      // a doc that keeps vanishing cannot extend the budget.
+      const deadline = mlMonotonicNow() + ML_HOST_START_BUDGET_MS;
+      let blockedStreak = 0;
+      // Recreate loop: if the doc being polled vanishes mid-poll (a
+      // late-settling close from closeMlDocumentBounded, or hasDocument
+      // reporting absence), create again inside the same budget
+      // instead of polling a nonexistent doc for the full 60s. The
+      // close-sequence snapshot is taken BEFORE the create attempt,
+      // so a close settling between create and first ping is caught;
+      // the harmless false trigger (that close is why create then
+      // succeeded on a fresh doc) just loops once — create throws
+      // "single", the snapshot refreshes, and polling continues.
+      while (true) {
+      const closeSettledAtStart = mlCloseSettledSeq;
       try {
         await chrome.offscreen.createDocument({
           url: 'src/offscreen/offscreen.html',
@@ -198,23 +259,35 @@ export async function ensureMlHost(runId, fromRestart) {
       //   in flight, a blocked ping may be that run's legit op holding
       //   the loop, so never kill — keep waiting, and on budget
       //   exhaustion throw 'busy' without closing.
-      // 2.4.39 L2-F1: monotonic deadline — a wall-clock jump (NTP step,
-      // user change) must not end the 60s poll early or extend it. The
-      // value is in-memory only, never persisted or passed to an API
-      // that wants epoch ms. (The local `deadline` is used only by the
-      // while condition below — no other reader needs epoch ms.)
-      const deadline = mlMonotonicNow() + ML_HOST_START_BUDGET_MS;
-      let blockedStreak = 0;
+      let docGone = false;
       while (mlMonotonicNow() < deadline) {
         const state = await mlHostPingState();
         if (state === 'ready') {
           mlHostSlowStartExhaustions = 0;
           return;
         }
+        if (mlCloseSettledSeq !== closeSettledAtStart || await mlDocGone()) {
+          // The doc this poll was waiting on is gone (late close
+          // settled, or hasDocument says absent): ping would read
+          // 'loading' until the budget ran out. Recreate instead.
+          docGone = true;
+          break;
+        }
         if (state === 'blocked') {
           if (otherRunsMlInFlight(runId)) {
             // Another run's op may be holding the doc's loop — do not
             // count this toward the kill streak, and never close below.
+            blockedStreak = 0;
+          } else if (activeChromeGpuJobs.size !== 0) {
+            // A Chrome GPU job's worker lives inside this doc (it
+            // bypasses callMl tracking): the doc loop can be wedged
+            // on WASM while the GPU worker still progresses, and
+            // closing here would kill that job. Never count toward
+            // the kill while one is registered — the deferral is
+            // bounded by the GPU watchdog/queue bound (or this
+            // poll's own budget when the job is still waiting on
+            // ensure and falls back to WASM), after which the next
+            // poll's kill proceeds.
             blockedStreak = 0;
           } else if (await mlDownloadInFlight()) {
             // 2.4.37 M3-M1/M3-LOW: a download is fetching in the doc — closing
@@ -241,6 +314,14 @@ export async function ensureMlHost(runId, fromRestart) {
           blockedStreak = 0;
         }
         await new Promise(r => setTimeout(r, 200));
+      }
+      if (!docGone || mlMonotonicNow() >= deadline) break;
+      // Doc vanished with budget left: recreate. The streak resets —
+      // blocked probes against the dead doc say nothing about the
+      // fresh one — and the sleep keeps a repeatedly-vanishing doc
+      // from spinning create/ping inside the budget.
+      blockedStreak = 0;
+      await new Promise(r => setTimeout(r, 200));
       }
       // Budget exhausted. A doc that only ever said 'loading' is still
       // starting — leave it alive so the next call finds it ready once
@@ -775,10 +856,28 @@ async function runMlViaWorker(msg) {
 // download would discard download progress. The deferred restart
 // fires from trackMlEnd / the download's own settle (see
 // maybeFireDeferredRestart below).
+// A Chrome GPU inpaint job defers it too: GPU calls bypass callMl
+// (no mlInFlightByRun entry, so requestMlHostRestart's other-run
+// guard cannot see them), but their worker lives inside the
+// offscreen doc — closing it under a registered job kills that job
+// mid-inpaint. The stage recycle already guards on
+// activeChromeGpuJobs; the restart must match. Any run's job counts,
+// including the requester's own (a parallel stage can time out
+// while its GPU job progresses). Deferral is bounded by the GPU
+// watchdog/queue bound, and the job's settle fires the deferred
+// restart (runChromeGpuInpaint's finally). A job registering after
+// the claim below is safe without a check: it registers before its
+// ensureHost, and ensure waits restartingPromise, so it only sends
+// to the fresh doc.
 export async function restartMlHost(runId) {
   if (directHandlers()) return;
   if (typeof chrome.offscreen === 'undefined') return;
   if (!restartingPromise) {
+    if (activeChromeGpuJobs.size !== 0) {
+      mlHostRestartPending = true;
+      mlHostRestartPendingRunId = runId;
+      return;
+    }
     // 2.4.37 M3-LOW: the guard also covers a fresh persisted download
     // mark (a download started before a SW restart — in a fresh SW
     // the in-memory count is 0, so without this the alarm path's
@@ -799,8 +898,17 @@ export async function restartMlHost(runId) {
     // ensure would stop waiting for it and could create a doc the
     // orphaned close then kills. Join the claim instead. The
     // finally is identity-guarded for the same reason: it must
-    // never null a newer claim that replaced this one.
+    // never null a newer claim that replaced this one. The same
+    // window lets a GPU job register and send, so re-check it
+    // synchronously with the claim: a job registered before this
+    // line defers the restart, a job registering after it waits on
+    // restartingPromise in ensure and sends only to the fresh doc.
     if (restartingPromise) return restartingPromise;
+    if (activeChromeGpuJobs.size !== 0) {
+      mlHostRestartPending = true;
+      mlHostRestartPendingRunId = runId;
+      return;
+    }
     let p;
     p = (async () => {
       try { await creatingPromise; } catch {}
@@ -908,12 +1016,15 @@ function trackMlStart(runId) {
   mlInFlightByRun.set(runId, (mlInFlightByRun.get(runId) || 0) + 1);
 }
 // Fire a deferred restart once nothing is left to disrupt: no run has
-// a dispatched call left AND no download is in flight. Called from
-// trackMlEnd (last run settles) and from the download's settle in
-// callMlDispatch, so whichever finishes last fires it.
+// a dispatched call left, no download is in flight, and no Chrome
+// GPU job is registered (its worker lives in the doc being closed).
+// Called from trackMlEnd (last run settles), the download's settle
+// in callMlDispatch, and runChromeGpuInpaint's finally, so whichever
+// finishes last fires it.
 function maybeFireDeferredRestart() {
   if (!mlHostRestartPending) return;
   if (mlInFlightByRun.size !== 0 || mlDownloadsInFlight !== 0) return;
+  if (activeChromeGpuJobs.size !== 0) return;
   mlHostRestartPending = false;
   const runId = mlHostRestartPendingRunId;
   mlHostRestartPendingRunId = undefined;
@@ -2282,6 +2393,9 @@ export async function runChromeGpuInpaint(opts) {
     clearQueueTimer();
     if (activeChromeGpuJobs.get(runId) === job) activeChromeGpuJobs.delete(runId);
     if (chromeGpuProgressHooks.get(runId)) chromeGpuProgressHooks.delete(runId);
+    // A restart deferred only for this job (restartMlHost's GPU
+    // guard) fires now that nothing GPU-side is left in the doc.
+    maybeFireDeferredRestart();
   }
 }
 

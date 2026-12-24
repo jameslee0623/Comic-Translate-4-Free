@@ -277,5 +277,93 @@ ok('bounded closeDocument all sites', b.includes('ML_CLOSE_DOCUMENT_TIMEOUT_MS =
   delete globalThis.chrome;
 }
 
+// --- FIX ROUND 4 (2.5.11/1.9.11)
+ok('restart GPU guard entry+recheck', (b.match(/activeChromeGpuJobs\.size !== 0/g) || []).length >= 4);
+ok('blocked-kill GPU guard', b.includes('closing here would kill that job'));
+ok('deferred restart GPU settle fire', b.includes('maybeFireDeferredRestart();\n  }\n}\n\n// Canvas'));
+ok('late close seq + hasDocument recreate', b.includes('mlCloseSettledSeq !== closeSettledAtStart')
+  && b.includes('chrome.offscreen.hasDocument') && b.includes('docGone = true'));
+{
+  // Behavioral: restart must not close the doc under a Chrome GPU
+  // job; the deferred restart fires when the job settles.
+  let closes = 0;
+  globalThis.chrome = {
+    runtime: { sendMessage: async (msg) => msg.type === MSG.ML_PING ? { ok: true } : { ok: true, boxes: [] } },
+    offscreen: { closeDocument: async () => { closes++; }, createDocument: async () => {} },
+    storage: { local: { get: async () => ({}) } },
+  };
+  let resolveGpu;
+  const gpuP = bridge.runChromeGpuInpaint({
+    runId: 'gpu-run4', patches: [{ id: 1, key: 'k', maskKey: 'm', width: 4, height: 4 }],
+    ensureHost: async () => {},
+    sendGpuMessage: () => new Promise(r => { resolveGpu = r; }),
+    cancelGpuMessage: () => {},
+  });
+  await new Promise(r => setTimeout(r, 50)); // job registered + sent
+  await bridge.restartMlHost('other-run4');
+  ok('restart deferred under GPU job (no close)', closes === 0);
+  resolveGpu({ ok: true, results: [] });
+  await gpuP;
+  await new Promise(r => setTimeout(r, 300)); // deferred restart fires
+  ok('deferred restart fires after GPU job settles', closes === 1);
+  delete globalThis.chrome;
+}
+{
+  // Behavioral: a close settling after the 5s bound must not strand
+  // restart's ensure poll for 60s — the poll sees the settlement,
+  // recreates, and returns ready. No hasDocument in this mock: the
+  // close sequence alone must carry it.
+  let exists = true, ready = false, creates = 0;
+  globalThis.chrome = {
+    runtime: { sendMessage: async (msg) => {
+      if (msg.type === MSG.ML_PING) { if (ready) return { ok: true }; throw new Error('no listener'); }
+      return { ok: true, boxes: [] };
+    } },
+    offscreen: {
+      closeDocument: () => new Promise(r => setTimeout(() => { exists = false; ready = false; r(); }, 6000)),
+      createDocument: async () => {
+        creates++;
+        if (exists) throw new Error('Only a single offscreen document may be created');
+        exists = true; ready = true;
+      },
+    },
+    storage: { local: { get: async () => ({}) } },
+  };
+  const t0 = Date.now();
+  await bridge.restartMlHost('late-close-run');
+  const waited = Date.now() - t0;
+  ok('late close: ensure poll recreates, no 60s strand', ready && creates >= 2 && waited >= 5000 && waited < 20000);
+  delete globalThis.chrome;
+}
+{
+  // Behavioral: doc vanishing mid-poll with no close this SW
+  // initiated (hasDocument reports absence) also recreates at once.
+  let exists = true, ready = false, creates = 0;
+  globalThis.chrome = {
+    runtime: { sendMessage: async (msg) => {
+      if (msg.type === MSG.ML_PING) { if (ready) return { ok: true }; throw new Error('no listener'); }
+      return { ok: true, boxes: [] };
+    } },
+    offscreen: {
+      closeDocument: async () => { exists = false; ready = false; },
+      createDocument: async () => {
+        creates++;
+        if (exists) throw new Error('Only a single offscreen document may be created');
+        exists = true; ready = true;
+      },
+      hasDocument: async () => exists,
+    },
+    storage: { local: { get: async () => ({}) } },
+  };
+  const t0 = Date.now();
+  const ensureP = bridge.ensureMlHost('gone-run');
+  await new Promise(r => setTimeout(r, 300)); // poll running on loading doc
+  exists = false; // external/late close lands
+  await ensureP;
+  const waited = Date.now() - t0;
+  ok('doc gone mid-poll: recreate, no 60s strand', ready && creates >= 2 && waited < 10000);
+  delete globalThis.chrome;
+}
+
 console.log(failures ? failures + ' FAILURES' : 'ALL PASS');
 process.exit(failures ? 1 : 0);

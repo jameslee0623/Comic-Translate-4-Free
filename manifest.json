@@ -47,7 +47,7 @@
     "contextMenus",
     "declarativeNetRequestWithHostAccess"
   ],
-  "version": "2.5.10",
+  "version": "2.5.11",
   "default_locale": "en",
   "web_accessible_resources": [
     {
