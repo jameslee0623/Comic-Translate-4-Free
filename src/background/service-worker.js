@@ -767,7 +767,20 @@ function ensureContent(tabId, opts = {}) {
     try {
       const pong = await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/ping' }), MSG_TIMEOUT_MS, 'content ping');
       if (pong && pong.ok) {
-        if (opts.log !== false) diagPush('Content script already present on tab ' + tabId + (pong.loading ? ' (still loading)' : '') + ' — injection skipped.');
+        if (pong.loading) {
+          // Early listener only: main handlers may not exist yet. Poll
+          // briefly for loaded; inventory must not run against a
+          // half-loaded script (empty/malformed reply -> false no-pics).
+          for (let i = 0; i < 10; i++) {
+            await new Promise(r => setTimeout(r, 500));
+            try {
+              const p2 = await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/ping' }), MSG_TIMEOUT_MS, 'content ping');
+              if (p2 && p2.ok && !p2.loading) break;
+              if (i === 9) diagPush('Content script still loading on tab ' + tabId + ' after 5s — continuing to inventory fallback.');
+            } catch { break; }
+          }
+        }
+        if (opts.log !== false) diagPush('Content script already present on tab ' + tabId + ' — injection skipped.');
         return true;
       }
     } catch (e) {
@@ -2079,7 +2092,8 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
   let inventoryHosts = [], inventoryMissing = [];
   try {
     const r = await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/list-images' }), DATA_TIMEOUT_MS, 'list-images');
-    list = r?.images || [];
+    if (!r || r.ok !== true || !Array.isArray(r.images)) throw new Error('malformed inventory reply');
+    list = r.images;
     total = r?.total || list.length;
     // Content-script inventory note: only present when big pictures were
     // left out of the inventory (e.g. still loading). Plain, one line.
@@ -2143,6 +2157,7 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
     if (Math.max(im.w || 0, im.h || 0) < minSize) skippedDetail.push({ w: im.w || 0, h: im.h || 0, src: im.src || '', reason: `below min size ${minSize}px` });
   }
   if (dedupedList.length - eligible.length) skipped.push(`${dedupedList.length - eligible.length} below the minimum image size of ${minSize}px (change it in Settings)`);
+  try { if (typeof noPicsNegativeCache !== 'undefined') noPicsNegativeCache.delete(tabId); } catch {}
   const picked = eligible.slice(0, MAX_IMAGES_PER_PAGE);
   for (const im of eligible.slice(MAX_IMAGES_PER_PAGE)) skippedDetail.push({ w: im.w || 0, h: im.h || 0, src: im.src || '', reason: `over ${MAX_IMAGES_PER_PAGE}-image per-run cap` });
   if (eligible.length - picked.length) skipped.push(`${eligible.length - picked.length} over the ${MAX_IMAGES_PER_PAGE}-image per-run cap`);
@@ -8404,7 +8419,7 @@ async function runPipeline(tabId, opts = {}) {
   } catch (e) {
     // No-pictures on an AUTO run is quiet (ad/landing pages) and
     // negative-cached so triggers stop re-asking for 10 minutes.
-    if (opts.auto && e && e.noPicsProven && /no pictures found/i.test(String(e.message || ''))) {
+    if (opts.auto && !opts.resume && e && e.noPicsProven && /no pictures found/i.test(String(e.message || ''))) {
       try { noPicsNegativeCache.set(tabId, { url: runPageUrl || runTabUrl, at: Date.now() }); } catch {}
       diagPush('Auto-translate: no pictures on this page (proven empty) — staying quiet (negative-cached 10 min).');
       // Terminal quiet progress: without it the sticky capture pill and
@@ -9020,6 +9035,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   // dedupe still blocks double-fires for the same load.
   if (changeInfo && changeInfo.status === 'loading') {
     autoFired.delete(tabId); pageNavLastWant.delete(tabId);
+    try { noPicsNegativeCache.delete(tabId); } catch {}
     // Cancel auto runs on navigation: the page they were translating is
     // gone; ML must stop now, not render onto the new page.
     try { cancelRunsWhere(r => r.tabId === tabId && r.auto).catch(() => {}); } catch {}
