@@ -2129,7 +2129,12 @@
       // onto the element.
       src: wasTranslated ? im.dataset.ctOriginal : (imageIdentity(srcUrl) === imageIdentity(cur) ? srcUrl : cur),
       w: Math.round(im.getBoundingClientRect().width), h: Math.round(im.getBoundingClientRect().height),
-      nw: im.naturalWidth || 0, nh: im.naturalHeight || 0,
+      // Element natural size describes the thumbnail copy, not the
+      // clicked full picture (Drive 200x190 crop vs 612x963 file):
+      // reporting it makes decoded-size sanity reject the real file
+      // as a different picture. Unknown when src is the clicked URL.
+      nw: (!wasTranslated && srcUrl !== cur) ? 0 : (im.naturalWidth || 0),
+      nh: (!wasTranslated && srcUrl !== cur) ? 0 : (im.naturalHeight || 0),
       translated: wasTranslated,
       match: 'url',
     };
