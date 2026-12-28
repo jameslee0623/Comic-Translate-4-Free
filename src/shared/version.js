@@ -23,4 +23,3 @@ export const BUILD = '2.4.69';
 // a pasted log says exactly which code was running (James, 2026-12-27:
 // same version number across branch fixes made logs unidentifiable).
 export const COMMIT = 'dev';
->>>>>>> e104175 (feat: diagnostic log shows version and git commit)
