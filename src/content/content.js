@@ -3341,6 +3341,7 @@
   // we stay silent rather than show an error.
   let dingCtx = null;
   async function maybeDing() {
+    if (window.top !== window.self) return; // one ding, not per-frame overlap
     try {
       const { settings } = await chrome.storage.local.get('settings');
       if (settings && settings.playDing === false) return; // default on
