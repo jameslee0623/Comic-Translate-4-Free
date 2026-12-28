@@ -3789,7 +3789,8 @@
       if (window.top !== window.self) return false;
       // Next file in grid order = right-arrow next preview.
       const thumbs = allImages().filter(im => /drive-usercontent\//.test(realSrc(im) || ''));
-      let idx = thumbs.findIndex(im => im.closest('[aria-selected="true"]'));
+      let idx = msg.currentId ? thumbs.findIndex(im => (realSrc(im) || '').includes('/' + msg.currentId + '=')) : -1;
+      if (idx < 0) idx = thumbs.findIndex(im => im.closest('[aria-selected="true"]'));
       if (idx < 0) { sendResponse({ ok: true, url: '' }); return false; }
       const next = thumbs[idx + 1];
       let url = '';
