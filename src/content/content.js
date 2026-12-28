@@ -66,13 +66,17 @@
     // lasts. lastPic must not latch it (flip during a live run, or
     // auto toggled off/on while pending, left it untranslated forever).
     let viewerPendingRetry = false;
+    let viewerDedupeRetryAt = 0;
     try {
       chrome.storage.onChanged.addListener((changes, area) => {
         if (area !== 'local' || !changes.settings) return;
         const nv = changes.settings.newValue || {}, ov = changes.settings.oldValue || {};
         const turnedOn = (nv.autoTranslateOnLoad && !ov.autoTranslateOnLoad) ||
           (nv.extensionEnabled !== false && ov.extensionEnabled === false);
-        if (turnedOn && viewerPendingRetry) { viewerRetryAt = 0; lastPic = ''; }
+        if (turnedOn && viewerPendingRetry) { viewerRetryAt = 0; viewerDedupeRetryAt = 0; lastPic = ''; }
+      });
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible' && viewerPendingRetry && !viewerDedupeRetryAt) viewerRetryAt = 0;
       });
     } catch {}
     const fireViewer = () => {
@@ -89,39 +93,60 @@
           ['error','cancelled'].includes(ctLastRunOutcome);
         const idle = viewerFiredAt && ctLastRunOutcomeAt > viewerFiredAt && ctLastRunOutcome === 'idle';
         const stale = viewerFiredAt && Date.now() - viewerFiredAt > 125000 &&
-          ctLastRunOutcome !== 'done';
-        if (viewerServed) { lastPic = ''; viewerServed = false; viewerAttempts = 0; viewerAttemptSrc = ''; }
+          !(ctLastRunOutcome === 'done' && ctLastRunOutcomeAt > viewerFiredAt);
+        if (viewerServed) { lastPic = ''; viewerServed = false; viewerAttempts = 0; viewerAttemptSrc = ''; viewerDedupeRetryAt = 0; }
         else if (hardFailed && viewerAttempts < 3) {
-          viewerAttempts++; lastPic = ''; viewerRetryAt = Date.now() + 15000;
+          viewerAttempts++; lastPic = ''; viewerDedupeRetryAt = 0; viewerRetryAt = Date.now() + 15000;
+        } else if (viewerDedupeRetryAt && Date.now() >= viewerDedupeRetryAt &&
+            !(ctLastRunOutcome === 'done' && ctLastRunOutcomeAt > viewerFiredAt)) {
+          // Dedupe only proved a claim existed within 2 min — that claim
+          // may have skipped/failed without serving this picture. Retry
+          // once the worker dedupe window has passed, no attempt burn.
+          lastPic = ''; viewerDedupeRetryAt = 0; viewerRetryAt = 0;
         } else if (idle || stale) {
           // Cache-only miss / dead dedupe: refire at dedupe-window rate,
           // not hard-capped (limit may clear while preview stays open).
-          lastPic = ''; viewerRetryAt = Date.now() + (idle ? 125000 : 0);
+          lastPic = ''; viewerDedupeRetryAt = 0; viewerRetryAt = Date.now() + (idle ? 125000 : 0);
         } else return;
       }
       if (!src || Date.now() < viewerRetryAt) return;
       if (viewerAttemptSrc !== src) { viewerAttemptSrc = src; viewerAttempts = 0; }
       if (viewerAttempts >= 3) return;
-      lastPic = src; viewerFiredAt = Date.now(); viewerServed = false;
+      lastPic = src; viewerFiredAt = Date.now(); viewerServed = false; viewerDedupeRetryAt = 0;
       const idm = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(location.href)) || /[?&]id=([A-Za-z0-9_-]{10,})/.exec(location.href);
       const picUrl = idm ? ('https://lh3.googleusercontent.com/u/0/d/' + idm[1]) : src;
       const fail = (soft) => { if (lastPic === src) { lastPic = ''; viewerPendingRetry = !!soft; if (!soft) viewerAttempts++; viewerRetryAt = Date.now() + (soft ? 60000 : 15000); } };
       try { chrome.runtime.sendMessage({ type: 'ct/auto-start', reason: 'drive-viewer', url: location.href + '#pic=' + encodeURIComponent(picUrl) }, (resp) => { void chrome.runtime.lastError;
         if (resp && resp.ok) { viewerPendingRetry = false; return; }
-        // live-other: a run for a DIFFERENT picture owns the tab; the
-        // worker queues this claim and drains it when that run ends.
-        // drive-pending: queued behind pre-translate. Neither is
-        // handled yet — retry (bounded rate, no attempt burn) instead
-        // of latching lastPic, so a cleared queue (toggle off/on)
-        // still refires. live-own/dedupe mean THIS picture is the
-        // one already running/handled: latch as before.
-        if (resp && ['live-other','drive-pending'].includes(resp.reason)) {
+        // Transient skips are not handled yet and must not burn the
+        // 3-attempt cap: live-other/drive-pending (queued), other-tab
+        // (another tab's run), inactive (visibilitychange wakes the
+        // retry), manual-preempt (manual run owns the tab), navigated
+        // (claim raced a flip). Retry at a bounded rate instead of
+        // latching lastPic, so a cleared queue (toggle off/on) or a
+        // finished other run still refires this picture.
+        if (resp && ['live-other','drive-pending','other-tab','manual-preempt','navigated'].includes(resp.reason)) {
           if (lastPic === src) { lastPic = ''; viewerPendingRetry = true; viewerRetryAt = Date.now() + 15000; }
           return;
         }
-        if (resp && ['dedupe','live-own'].includes(resp.reason)) { viewerPendingRetry = false; return; }
-        fail(resp && ['off','disabled','host','drive-folder'].includes(resp.reason));
-      }); } catch { fail(false); }
+        if (resp && resp.reason === 'inactive') {
+          if (lastPic === src) { lastPic = ''; viewerPendingRetry = true; viewerRetryAt = Date.now() + 60000; }
+          return;
+        }
+        // Dedupe: a claim for this picture exists inside the worker's
+        // 2-min window, but it may yet skip/fail without serving it.
+        // Keep the latch (served detection needs it) and retry after
+        // the window if no done outcome landed — no attempt burn.
+        if (resp && resp.reason === 'dedupe') {
+          if (lastPic === src) { viewerPendingRetry = true; viewerDedupeRetryAt = Date.now() + 125000; }
+          return;
+        }
+        if (resp && resp.reason === 'live-own') { viewerPendingRetry = false; return; }
+        // off/disabled/host/drive-folder/error/no-reply: soft retry,
+        // never an attempt burn (error included — a worker error
+        // before any run started says nothing about this picture).
+        fail(!resp || !resp.reason || ['off','disabled','host','drive-folder','error','limit','unknown'].includes(resp.reason));
+      }); } catch { fail(true); }
     };
     fireViewer();
     setInterval(fireViewer, 1000);
@@ -1310,13 +1335,16 @@
   // params (?w=800 -> ?w=1600 on resize/DPR change), a CDN token
   // query appearing at lazy swap, a relative data-src swapped in as
   // an absolute live src — must not refuse capture/render (re-audit
-  // round 3 M4). An explicit size marker in the path (-800x600,
-  // _w1600, -thumb) is stripped for the same reason; a bare number
-  // suffix is NOT (p100.jpg vs p101.jpg are different pages). A
-  // different origin or a different path is a different picture and
-  // still refuses. data: URLs compare exactly (the payload IS the
-  // identity). Unparseable URLs fall back to query/hash-stripped
-  // string comparison.
+  // round 3 M4). A size marker in the PATH (-800x600, _w1600,
+  // -thumb) is NOT stripped: on an arbitrary host those are just
+  // filename characters, and pic-thumb.jpg / pic-full.jpg (or
+  // page-800x600.jpg / page-1024x768.jpg) can be distinct pictures
+  // — stripping merged them into one identity, so inventory dedupe
+  // dropped one, render could paint the wrong copy, and quota
+  // counted two pictures as one. A different origin or a different
+  // path is a different picture and still refuses. data: URLs
+  // compare exactly (the payload IS the identity). Unparseable
+  // URLs fall back to query/hash-stripped string comparison.
   const VOLATILE_Q=new Set(['w','h','width','height','size','quality','q','token','expires','signature','sig','auth','policy','key-pair-id','auditcontext','utm_source','utm_medium','utm_campaign']); function stableQuery(u){const p=[...u.searchParams].filter(([k])=>!VOLATILE_Q.has(k.toLowerCase())).sort();return p.length?'?'+new URLSearchParams(p).toString():'';}
   function imageIdentity(url) {
     const s = String(url || '');
@@ -1324,8 +1352,7 @@
     if (/^data:/i.test(s)) return s;
     try {
       const u = new URL(s, location.href);
-      let path = u.pathname.replace(
-        /[-_](?:\d{2,5}x\d{2,5}|w\d{2,5}|h\d{2,5}|small|medium|large|thumb|thumbnail|original|full)(?=\.[a-z0-9]+$)/i, '');
+      let path = u.pathname;
       // Google Drive / googleusercontent: the file id is in the path
       // and the size is a =w1920-h963-iv1 suffix that changes between
       // the page <img> and the context-menu URL (James, 2026-12-27).
@@ -1364,7 +1391,6 @@
       // hidden copy and reported done with the screen unchanged.
       for (const k of [...u.searchParams.keys()]) if (VOLATILE_Q.has(k.toLowerCase()) || k.toLowerCase().startsWith('utm_')) u.searchParams.delete(k);
       u.hash = '';
-      u.pathname = u.pathname.replace(/[-_](?:\d{2,5}x\d{2,5}|w\d{2,5}|h\d{2,5}|small|medium|large|thumb|thumbnail|original|full)(?=\.[a-z0-9]+$)/i, '');
       return u.href;
     } catch { return id; }
   }
@@ -4171,17 +4197,63 @@
       invalidateImageCache();
       if (window.top !== window.self) return false;
       // Next file in grid order = right-arrow next preview.
-      const thumbs = allImages().filter(im => /drive-usercontent\//.test(realSrc(im) || ''));
-      let idx = msg.currentId ? thumbs.findIndex(im => (realSrc(im) || '').includes('/' + msg.currentId + '=')) : -1;
-      if (idx < 0) idx = thumbs.findIndex(im => im.closest('[aria-selected="true"]'));
+      const thumbId = (im) => { const m = /drive-usercontent\/([A-Za-z0-9_-]{10,})/.exec(realSrc(im) || ''); return m ? m[1] : ''; };
+      const seenThumbIds = new Set();
+      const thumbs = allImages().filter(im => {
+        const id = thumbId(im);
+        if (!id || seenThumbIds.has(id)) return false;
+        seenThumbIds.add(id); return true;
+      });
+      let idx = msg.currentId ? thumbs.findIndex(im => thumbId(im) === msg.currentId) : -1;
+      // aria-selected is the grid SELECTION, not proof of the preview's
+      // current file: when the current id is known but its thumbnail
+      // is not in the grid (virtualized out), falling back to the
+      // selection pre-translated the successor of a different file.
+      // Only an unknown current id may use the selection.
+      if (idx < 0 && !msg.currentId) idx = thumbs.findIndex(im => im.closest('[aria-selected="true"]'));
       if (idx < 0) { sendResponse({ ok: true, url: '', diag: 'thumbs=' + thumbs.length + ' idx=-1 current=' + (msg.currentId || 'none') + ' first=' + ((thumbs[0] && realSrc(thumbs[0])) || '').slice(0, 120) }); return false; }
       const next = thumbs[idx + 1];
+      // A non-image file (PDF/video/doc) also has a drive-usercontent
+      // thumbnail; pre-translating it burns quota on a preview that
+      // will never serve as a picture. The item's own label/name
+      // carries the filename/type — proven non-image means no pre.
+      // Unknown type stays eligible (names without extensions are
+      // normal comic pages; refusing them would kill pre entirely).
+      const nextIsNonImage = (im) => {
+        if (!im) return false;
+        const texts = [];
+        let el = im;
+        for (let i = 0; el && i < 7; i++, el = el.parentElement) {
+          for (const a of ['aria-label', 'title', 'alt']) {
+            const v = el.getAttribute && el.getAttribute(a);
+            if (v) texts.push(v);
+          }
+          const t = (el.textContent || '').trim();
+          if (t && t.length <= 200) texts.push(t);
+          if (el.getAttribute && (el.getAttribute('aria-selected') != null ||
+              ['gridcell', 'row', 'listitem', 'option'].includes(el.getAttribute('role') || '') ||
+              el.getAttribute('data-id'))) break;
+        }
+        const IMG_EXT = new Set(['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'avif', 'heic', 'heif', 'tif', 'tiff', 'svg']);
+        const NON_EXT = new Set(['pdf', 'mp4', 'mov', 'mkv', 'avi', 'webm', 'mp3', 'wav', 'flac', 'ogg', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'rtf', 'zip', 'rar', '7z', 'epub', 'csv', 'odt', 'ods', 'odp']);
+        for (const t of texts) {
+          const exts = [...String(t).matchAll(/\.([a-z0-9]{2,5})(?=$|[\s"')\]])/gi)].map(m => m[1].toLowerCase());
+          const ext = exts[exts.length - 1];
+          if (ext && IMG_EXT.has(ext)) return false;
+          if (ext && NON_EXT.has(ext)) return true;
+        }
+        const joined = texts.join(' ');
+        if (/\b(pdf|video|audio|folder|google docs|google sheets|google slides|spreadsheet|presentation)\b/i.test(joined)) return true;
+        return false;
+      };
       let url = '';
-      if (next) {
-        const m = /drive-usercontent\/([A-Za-z0-9_-]{10,})/.exec(realSrc(next) || '');
-        if (m) url = 'https://lh3.google.com/u/0/d/' + m[1] + '=h963-iv1?auditContext=forDisplay';
+      let nextDiag = '';
+      if (next && nextIsNonImage(next)) nextDiag = ' next-non-image';
+      else if (next) {
+        const id = thumbId(next);
+        if (id) url = 'https://lh3.google.com/u/0/d/' + id + '=h963-iv1?auditContext=forDisplay';
       }
-      sendResponse({ ok: true, url, diag: 'thumbs=' + thumbs.length + ' idx=' + idx + ' current=' + (msg.currentId || 'none') });
+      sendResponse({ ok: true, url, diag: 'thumbs=' + thumbs.length + ' idx=' + idx + ' current=' + (msg.currentId || 'none') + nextDiag });
       return false;
     }
     if (msg.type === 'ct/list-images') {

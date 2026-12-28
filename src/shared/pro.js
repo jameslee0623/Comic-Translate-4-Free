@@ -118,7 +118,10 @@ export function proUsageKey(raw) {
     try {
       const u = new URL(s);
       const fid = /(?:^|\.)google(?:usercontent)?\.com$/i.test(u.hostname) && /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(u.pathname);
-      let path=u.pathname.replace(/[-_](?:\d{2,5}x\d{2,5}|w\d{2,5}|h\d{2,5}|small|medium|large|thumb|thumbnail|original|full)(?=\.[a-z0-9]+$)/i,''); key = fid ? 'drive:' + fid[1] : (/^i\d+\.nhentai\.net$/i.test(u.hostname)?'nhentai-cdn:'+path:u.origin+path+stableQuery(u));
+      // Size suffix in the filename is identity, not a variant
+      // marker: pic-thumb.jpg / pic-full.jpg can be distinct
+      // pictures, and stripping counted two pictures as one.
+      const path=u.pathname; key = fid ? 'drive:' + fid[1] : (/^i\d+\.nhentai\.net$/i.test(u.hostname)?'nhentai-cdn:'+path:u.origin+path+stableQuery(u));
     } catch { /* unparsable: fall through to the length bound */ }
   }
   if (key.length <= 512) return key;
