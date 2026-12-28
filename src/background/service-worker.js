@@ -7240,6 +7240,19 @@ async function runPipeline(tabId, opts = {}) {
           sticky: true,
         }), MSG_TIMEOUT_MS, 'pill notice');
       } catch { /* pill is best-effort */ }
+      // Bring the popup to the user (James, 2026-12-28): allow-once
+      // cannot cover a picture host nobody knew at allow time (Drive
+      // menu URL lh3.google.com vs page thumbnails), and
+      // permissions.request from the worker has no user gesture, so
+      // the second grant must at least present itself instead of
+      // hiding behind a pill notice. Best-effort: some browsers
+      // refuse programmatic popup opening.
+      try {
+        const tab = await chrome.tabs.get(tabId).catch(() => null);
+        const open = (chrome.action && chrome.action.openPopup) || (chrome.browserAction && chrome.browserAction.openPopup);
+        if (open) await open.call(chrome.action || chrome.browserAction, tab && tab.windowId != null ? { windowId: tab.windowId } : undefined);
+        diagPush('Opened the popup for the remaining grant.');
+      } catch { diagPush('Could not open the popup automatically — open it and tap Grant access.'); }
       const gateErr = new Error(
         `Pictures on ${label} need permission — open the extension popup and tap "Grant access", then run translate again. (${missingHosts.length} host${missingHosts.length > 1 ? 's' : ''} missing permission)`,
       );
