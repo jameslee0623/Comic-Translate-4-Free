@@ -1198,10 +1198,10 @@ async function copyDiagLogImages(count, btn, idleLabel) {
 // else. Debug section is English only (James is the only user), so the
 // labels are hardcoded on purpose — no locale keys for debug text.
 async function copyDiagLog() {
-  return copyDiagLogImages(1, $('copyDiagLog'), 'Copy log (1 image)');
+  return copyDiagLogImages(1, $('copyDiagLog'), 'Copy 1 image');
 }
 async function copyDiagLogFull() {
-  return copyDiagLogImages(10, $('copyDiagLogFull'), 'Copy log (10 images)');
+  return copyDiagLogImages(10, $('copyDiagLogFull'), 'Copy 10 images');
 }
 // Full copy (James, 2026-12-17): entire stored log (up to 2000 lines)
 // + runs section, for sequence issues spanning more than 10 images.
@@ -1213,7 +1213,7 @@ async function copyDiagLogAll() {
   } catch {
     text = ($('diagLog') && $('diagLog').textContent) || '';
   }
-  return writeDiagLogToClipboard(text, $('copyDiagLogAll'), 'Copy all log (2000 lines)');
+  return writeDiagLogToClipboard(text, $('copyDiagLogAll'), 'Copy all 2000 lines');
 }
 
 let refreshModelsSeq = 0;
