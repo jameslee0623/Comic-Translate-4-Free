@@ -3937,11 +3937,12 @@
     if (msg.type === 'ct/get-image-pixels') {
       mainImagePixels(msg.srcUrl).then(
         r => sendResponse({ ok: true, ...r }),
-        e => sendResponse({ ok: false, error: String((e && e.message) || e) })
+        e => { if (window.top === window.self) sendResponse({ ok: false, error: String((e && e.message) || e) }); }
       );
       return true; // async response
     }
     if (msg.type === 'ct/force-load-images') {
+      if (window.top !== window.self) return false;
       // Auto-translate only: scroll the page to load every lazy picture
       // before the inventory is taken, then jump back. Async — the reply
       // carries how many pictures loaded.
@@ -3972,6 +3973,7 @@
       return false;
     }
     if (msg.type === 'ct/list-image-hosts') {
+      if (window.top !== window.self) return false;
       // Distinct hosts of every picture's real address (src or data-src),
       // loaded or not — the access grant must cover ALL of them, not just
       // the biggest picture's host. The background-tab fallback injects
@@ -4052,6 +4054,7 @@
     }
 
     if (msg.type === 'ct/fetch-next-page-html') {
+      if (window.top !== window.self) return false;
       // Pre-translate next-page HTML from the source page context, used
       // when the guarded background tab is unavailable (no allow-all
       // grant / no Chromium LNA). Same-origin only: the next link
@@ -4106,6 +4109,7 @@
       return true;
     }
     if (msg.type === 'ct/next-page-url') {
+      if (window.top !== window.self) return false;
       // Pre-translation: what is the next page from here? Learned link
       // text first, then built-in rules, then the learned picture link
       // (the link around the biggest picture), then the +1 increment.
