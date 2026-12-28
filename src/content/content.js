@@ -1516,7 +1516,7 @@
       uid: ensureImgUid(im),
       src: wasTranslated ? im.dataset.ctOriginal : cur,
       w: Math.round(r.width), h: Math.round(r.height),
-      nw: im.naturalWidth || 0, nh: im.naturalHeight || 0,
+      nw: (cur !== live && !wasTranslated) ? 0 : (im.naturalWidth || 0), nh: (cur !== live && !wasTranslated) ? 0 : (im.naturalHeight || 0),
       translated: wasTranslated,
     };
   }
