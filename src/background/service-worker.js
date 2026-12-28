@@ -5119,6 +5119,7 @@ async function pretranslateNextPage(sourceTabId, sourceUrl, settings) {
       const r = await withTimeout(chrome.tabs.sendMessage(sourceTabId, { type: 'ct/drive-next-picture', currentId: lastDriveFileId.get(sourceTabId) || '' }, { frameId: 0 }), MSG_TIMEOUT_MS, 'drive next');
       if (r && r.url) {
         diagPush('Pre-translate: Drive next picture ' + r.url.slice(0, 100));
+        if (drivePreRunning.has(sourceTabId)) return;
         drivePreRunning.set(sourceTabId, r.url);
         try { await runPipeline(sourceTabId, { srcUrl: r.url, auto: true, drivePre: true }); } finally { drivePreRunning.delete(sourceTabId); const pend = driveSwitchPending.get(sourceTabId); if (pend) { driveSwitchPending.delete(sourceTabId); autoFired.delete(sourceTabId); maybeAutoStart(sourceTabId, pend.tab, pend.source, false); } }
       } else diagPush('Pre-translate: no Drive next picture found (' + ((r && r.diag) || 'no answer') + ').');
@@ -6759,6 +6760,7 @@ async function runPipeline(tabId, opts = {}) {
           rows: (cacheHit.blocks || []).map(b => ({ text: b.text, translation: b.translation })),
           w, h, ms: imgTimings.capture,
         });
+        if (opts.drivePre) return { ok: true, cached: true };
         return await renderFromPageCache(tabId, runId, cacheHit, settings, imgTimings, manualSrc || img.src, { fromCache: true, uid: img.uid, onProgress: imgSetProgress });
       }
 
