@@ -5641,7 +5641,7 @@ async function pretranslateNextPage(sourceTabId, sourceUrl, settings) {
       const r = await withTimeout(chrome.tabs.sendMessage(sourceTabId, { type: 'ct/drive-next-picture', currentId: lastDriveFileId.get(sourceTabId) || '' }, { frameId: 0 }), MSG_TIMEOUT_MS, 'drive next');
       if (r && r.url) {
         diagPush('Pre-translate: Drive next picture ' + r.url.slice(0, 100));
-        await runPipeline(sourceTabId, { srcUrl: r.url, auto: true });
+        await runPipeline(sourceTabId, { srcUrl: r.url, auto: true, drivePre: true });
       } else diagPush('Pre-translate: no Drive next picture found (' + ((r && r.diag) || 'no answer') + ').');
     } catch (e) { diagPush('Pre-translate Drive next failed: ' + String((e && e.message) || e).slice(0, 120)); }
     return;
@@ -7141,7 +7141,7 @@ async function runPipeline(tabId, opts = {}) {
             if (settings.debugMode) await sendDiagLog(tabId, runId);
             // 2.4.22 (SW-B-5): the normal success path pre-translates the
             // next page — this early return used to skip it entirely.
-            try { pretranslateNextPage(tabId, tabUrl, settings); } catch {}
+            try { if (!opts.drivePre) pretranslateNextPage(tabId, tabUrl, settings); } catch {}
             result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], ...(forceLoadPartial ? { partial: true } : {}), resumed: !!opts.resume, alreadyDone };
             return result;
           }
@@ -7170,7 +7170,7 @@ async function runPipeline(tabId, opts = {}) {
         } catch {}
         if (settings.debugMode) await sendDiagLog(tabId, runId);
         // 2.4.22 (SW-B-5): same as the pipelined branch above.
-        try { pretranslateNextPage(tabId, tabUrl, settings); } catch {}
+        try { if (!opts.drivePre) pretranslateNextPage(tabId, tabUrl, settings); } catch {}
         result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], ...(forceLoadPartial ? { partial: true } : {}), resumed: !!opts.resume, alreadyDone };
         return result;
       }
@@ -8628,7 +8628,7 @@ async function runPipeline(tabId, opts = {}) {
     } catch { /* content script may have been removed mid-run */ }
     // Pre-translate the next page (best-effort, fire-and-forget — the job
     // handles its own errors and never touches this run's result).
-    try { pretranslateNextPage(tabId, tabUrl, settings); } catch {}
+    try { if (!opts.drivePre) pretranslateNextPage(tabId, tabUrl, settings); } catch {}
     if (settings.debugMode) await sendDiagLog(tabId, runId);
     result = { runId, ok: true, images: doneImgs.length, imageSrcs: doneSrcs, failed: failedImgs, ...(forceLoadPartial ? { partial: true } : {}), ...(opts.resume ? { resumed: true, alreadyDone } : {}) };
     // Freemium: auto-translate finished pictures count toward the free
