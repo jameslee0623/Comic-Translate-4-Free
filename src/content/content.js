@@ -3792,14 +3792,14 @@
       const thumbs = allImages().filter(im => /drive-usercontent\//.test(realSrc(im) || ''));
       let idx = msg.currentId ? thumbs.findIndex(im => (realSrc(im) || '').includes('/' + msg.currentId + '=')) : -1;
       if (idx < 0) idx = thumbs.findIndex(im => im.closest('[aria-selected="true"]'));
-      if (idx < 0) { sendResponse({ ok: true, url: '' }); return false; }
+      if (idx < 0) { sendResponse({ ok: true, url: '', diag: 'thumbs=' + thumbs.length + ' idx=-1 current=' + (msg.currentId || 'none') + ' first=' + ((thumbs[0] && realSrc(thumbs[0])) || '').slice(0, 120) }); return false; }
       const next = thumbs[idx + 1];
       let url = '';
       if (next) {
         const m = /drive-usercontent\/([A-Za-z0-9_-]{10,})/.exec(realSrc(next) || '');
         if (m) url = 'https://lh3.google.com/u/0/d/' + m[1] + '=w1920-h963-iv1?auditContext=forDisplay';
       }
-      sendResponse({ ok: true, url });
+      sendResponse({ ok: true, url, diag: 'thumbs=' + thumbs.length + ' idx=' + idx + ' current=' + (msg.currentId || 'none') });
       return false;
     }
     if (msg.type === 'ct/list-images') {
