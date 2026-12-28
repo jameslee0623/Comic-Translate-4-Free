@@ -3909,7 +3909,7 @@
       invalidateImageCache();
     }
     if (msg.type === 'ct/find-image') {
-      try { sendResponse({ ok: true, image: findMainImage() }); }
+      try { const image = findMainImage(); if (image || window.top === window.self) sendResponse({ ok: true, image }); }
       catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
       return false;
     }
@@ -3928,7 +3928,9 @@
             .map(({ im }) => String(realSrc(im) || im.currentSrc || im.src || '').slice(0, 110));
           diag = 'find-image miss: ' + imgs.length + ' img(s) on page, biggest: ' + (big.join(' | ') || 'none');
         }
-        sendResponse({ ok: true, image, diag });
+        // All-frames: empty iframe must not win response race over
+        // top frame thumbnail (Drive, James 2026-12-28: 0 imgs miss).
+        if (image || window.top === window.self) sendResponse({ ok: true, image, diag });
       } catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
       return false;
     }
@@ -3961,8 +3963,9 @@
     // firePageNav, autoWatchCheck, maybeAutoStart's claim and its
     // live re-verify; the page-load/tab-activated callers pass the
     // URL into maybeAutoStart, which normalizes it there.
-    if (msg.type === 'ct/get-url') { sendResponse({ url: location.href }); return false; }
+    if (msg.type === 'ct/get-url') { if (window.top === window.self) sendResponse({ url: location.href }); return false; }
     if (msg.type === 'ct/list-images') {
+      if (window.top !== window.self) return false;
       // Multi-pic inventory: every qualifying picture, top to bottom.
       try { const images = collectPageImages(); sendResponse({ ok: true, images, total: allImages().length, unresolved: lastInventoryUnresolved, diag: lastInventoryDiag, bigSrcs: lastBigSrcs }); }
       catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
@@ -4492,7 +4495,7 @@
             if (pill) pill.style.display = 'none';
             renderDebugTab('render');
           }
-          sendResponse({ ok: true, replaced, renderMs: allTimings.render, ...(renderMissDiag ? { diag: renderMissDiag } : {}) });
+          if (replaced || window.top === window.self) sendResponse({ ok: true, replaced, renderMs: allTimings.render, ...(renderMissDiag ? { diag: renderMissDiag } : {}) });
           // The keep-alive stays open: a multi-pic run renders once per
           // picture, and closing here killed the tab-held port after the
           // first render, leaving the rest of the run on the worker-side
