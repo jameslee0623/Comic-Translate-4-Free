@@ -2072,7 +2072,12 @@
       // Identity ignores the query, so two different pictures whose
       // ids live in the query share an identity — only trust it when
       // every match is the same URL modulo auditContext/size suffix.
-      const distinct = new Set(idMatches.map(im => String(realSrc(im) || im.currentSrc || im.src || '').replace(/([?&])auditContext=[^&]*/, '$1').replace(/=[^/?#]*(?=[?#]|$)/, '')));
+      const distinct = new Set(idMatches.map(im => {
+        const u = String(realSrc(im) || im.currentSrc || im.src || '').replace(/([?&])auditContext=[^&]*/, '$1');
+        // Size-suffix strip only for Google URLs — on other sites an
+        // =... path tail can be the picture id itself.
+        return /google(usercontent)?\.com/i.test(u) ? u.replace(/=[^/?#]*(?=[?#]|$)/, '') : u;
+      }));
       if (distinct.size <= 1) im = pickVisibleCopy(idMatches);
     }
     if (!im) return null;
