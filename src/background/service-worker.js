@@ -5647,7 +5647,10 @@ async function pretranslateNextPage(sourceTabId, sourceUrl, settings) {
       const r = await withTimeout(chrome.tabs.sendMessage(sourceTabId, { type: 'ct/drive-next-picture', currentId: lastDriveFileId.get(sourceTabId) || '' }, { frameId: 0 }), MSG_TIMEOUT_MS, 'drive next');
       if (r && r.url) {
         diagPush('Pre-translate: Drive next picture ' + r.url.slice(0, 100));
+        drivePreRunning.set(sourceTabId, r.url);
         await runPipeline(sourceTabId, { srcUrl: r.url, auto: true, drivePre: true });
+        drivePreRunning.delete(sourceTabId);
+        const pend = driveSwitchPending.get(sourceTabId); if (pend) { driveSwitchPending.delete(sourceTabId); autoFired.delete(sourceTabId); maybeAutoStart(sourceTabId, pend.tab, pend.source, false); }
       } else diagPush('Pre-translate: no Drive next picture found (' + ((r && r.diag) || 'no answer') + ').');
     } catch (e) { diagPush('Pre-translate Drive next failed: ' + String((e && e.message) || e).slice(0, 120)); }
     return;
@@ -9556,6 +9559,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
           if (currentRun && currentRun.runId === inFlightId) {
             try { setProgress(inFlightId, currentRun.stage, currentRun.progress); } catch {}
           }
+          if (String(source).includes('drive-viewer')) driveSwitchPending.set(tabId, { tab, source });
           return { skipped: 'live-own' };
         }
       }
@@ -9627,6 +9631,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
           if (liveOwnId && currentRun && currentRun.runId === liveOwnId) {
             try { setProgress(liveOwnId, currentRun.stage, currentRun.progress); } catch {}
           }
+          if (String(source).includes('drive-viewer')) driveSwitchPending.set(tabId, { tab, source });
           return { skipped: 'live-own' };
         }
         if (foregroundRunState(tabId).other) {
@@ -9664,6 +9669,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
         const curClaim = autoFired.get(tabId);
         if (curClaim && curClaim.url === url && curClaim.at > ownAt) {
           diagPush('Auto-translate skipped — orphan recovery claimed this page after our trigger: ' + url.slice(0, 120) + srcTag);
+          if (String(source).includes('drive-viewer')) driveSwitchPending.set(tabId, { tab, source });
           return { skipped: 'live-own' };
         }
         const liveOwnId = findLiveRunOnTab(tabId, url.slice(0, 120) + srcTag);
@@ -9678,6 +9684,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
           if (liveOwnId && currentRun && currentRun.runId === liveOwnId) {
             try { setProgress(liveOwnId, currentRun.stage, currentRun.progress); } catch {}
           }
+          if (String(source).includes('drive-viewer')) driveSwitchPending.set(tabId, { tab, source });
           return { skipped: 'live-own' };
         }
         if (foregroundRunState(tabId).other) {
@@ -9826,7 +9833,8 @@ const CTX_MENU_ID = 'ct-send-image';
 // are keyed by tab and expire by timestamp, so a stale press never
 // hijacks a later menu click on a different image.
 const driveViewerFrames = new Map();
-const lastDriveFileId = new Map(); // tabId -> frameId
+const lastDriveFileId = new Map();
+const drivePreRunning = new Map(); const driveSwitchPending = new Map(); // tabId -> frameId
 const lastLongPressSrc = new Map(); // tabId -> { srcUrl, uid, at }
 function menuPatternsFor(settings) {
   if (settings.allowAllSites) return null;
