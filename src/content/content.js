@@ -62,7 +62,9 @@
       const src = imgs[0] ? (imgs[0].currentSrc || imgs[0].src || '') : '';
       if (!src || src === lastPic || /^data:/i.test(src)) return;
       lastPic = src;
-      try { chrome.runtime.sendMessage({ type: 'ct/auto-start', reason: 'drive-viewer', url: location.href + '#pic=' + encodeURIComponent(src) }, () => { void chrome.runtime.lastError; }); } catch {}
+      const idm = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(location.href)) || /[?&]id=([A-Za-z0-9_-]{10,})/.exec(location.href);
+      const picUrl = idm ? ('https://lh3.googleusercontent.com/u/0/d/' + idm[1]) : src;
+      try { chrome.runtime.sendMessage({ type: 'ct/auto-start', reason: 'drive-viewer', url: location.href + '#pic=' + encodeURIComponent(picUrl) }, () => { void chrome.runtime.lastError; }); } catch {}
     };
     fireViewer();
     setInterval(fireViewer, 1000);
@@ -1291,11 +1293,26 @@
   // an honest srcset/token/relative URL change of the same picture
   // passes while a different picture still refuses. No srcUrl (old
   // worker / auto path) = no check, old behavior.
+  function identityAmbiguous(srcUrl) {
+    const id = imageIdentity(srcUrl);
+    if (!id || id.startsWith('google-file:') || id.startsWith('nhentai-cdn:')) return false;
+    const exact = new Set();
+    for (const im of allImages()) {
+      const cur = elementIdentitySrc(im);
+      if (cur && imageIdentity(cur) === id) exact.add(cur.split('#')[0]);
+    }
+    return exact.size > 1;
+  }
+  function identityMatch(cur, srcUrl) {
+    if (!cur || !srcUrl) return false;
+    if (sameSrcUrl(cur, srcUrl)) return true;
+    return imageIdentity(cur) === imageIdentity(srcUrl) && !identityAmbiguous(srcUrl);
+  }
   function uidIdentityMatches(im, srcUrl) {
     if (!srcUrl) return true;
     const cur = elementIdentitySrc(im);
     if (!cur) return false;
-    return cur === srcUrl || imageIdentity(cur) === imageIdentity(srcUrl);
+    return cur === srcUrl || identityMatch(cur, srcUrl);
   }
   // Last uid-identity miss, for the render reply diag: a fallback
   // re-find by src can still succeed, and that success must not be
@@ -1312,7 +1329,14 @@
   function pageIdentity(url) {
     try {
       const u = new URL(String(url || ''), location.href);
-      return u.origin + u.pathname;
+      let q = '';
+      for (const k of ['page','chapter','ch','episode','ep','p']) {
+        const v = u.searchParams.get(k);
+        if (v && /^\d+$/.test(v)) q += '&' + k + '=' + v;
+      }
+      const h = u.hash.slice(1);
+      const route = h && (h.includes('/') || /^\d+$/.test(h) || /^[a-z_-]+=\d+/i.test(h) || /^(page|chapter|ch|episode|ep|p)[-_/=]?\d+/i.test(h)) ? '#' + h : '';
+      return u.origin + u.pathname + (q ? '?' + q.slice(1) : '') + route;
     } catch { return String(url || '').split('#')[0].split('?')[0]; }
   }
 
@@ -2739,10 +2763,8 @@
     for (const im of allImages()) {
       if (!im.isConnected || im === except) continue;
       const cur = im.currentSrc || im.src || '';
-      if (sameSrcUrl(cur, srcUrl) || sameSrcUrl(realSrc(im), srcUrl) ||
-          sameSrcUrl(elementIdentitySrc(im), srcUrl) ||
-          imageIdentity(cur) === imageIdentity(srcUrl) ||
-          imageIdentity(realSrc(im)) === imageIdentity(srcUrl)) {
+      if (identityMatch(cur, srcUrl) || identityMatch(realSrc(im), srcUrl) ||
+          identityMatch(elementIdentitySrc(im), srcUrl)) {
         storeOriginal(im, srcUrl);
         stickReplacedImage(im, dataUrl);
       }
@@ -2765,7 +2787,7 @@
       const cur = im.currentSrc || im.src || '';
       // Match by realSrc too: for a lazy image the live src is the
       // placeholder while srcUrl is the real data-src URL.
-      return sameSrcUrl(cur, srcUrl) || sameSrcUrl(realSrc(im), srcUrl) || sameSrcUrl(elementIdentitySrc(im), srcUrl) || (imageIdentity(srcUrl) && (imageIdentity(cur) === imageIdentity(srcUrl) || imageIdentity(realSrc(im)) === imageIdentity(srcUrl)));
+      return identityMatch(cur, srcUrl) || identityMatch(realSrc(im), srcUrl) || identityMatch(elementIdentitySrc(im), srcUrl);
     }));
     if (!im) return null;
     // Always refresh the marker to this render's original (srcUrl): on
@@ -3564,6 +3586,7 @@
   let currentRunId = null;
   let latestRunId = null;   // run the service worker last started for this tab
   let latestRunPageUrl = null; // page identity (origin+path) the current run started on — renders for it must not paint after an SPA navigation
+  let latestRunMainSrc = ''; // Drive viewer: main picture src at run start, render fallback proof
   let debugPanelSuppressed = false; // user hid the panel with X; auto-show stays off until a new run or a pill tap
 
   // FIX3: content-script-held keep-alive Port. FIX2's self-connect Port
@@ -4222,6 +4245,7 @@
       latestRunPageUrl = (typeof msg.pageUrl === 'string' && msg.pageUrl)
         ? pageIdentity(msg.pageUrl)
         : pageIdentity(location.href);
+      try { const m0 = findMainImage(); latestRunMainSrc = m0 ? elementIdentitySrc(m0) : ''; } catch { latestRunMainSrc = ''; }
       openTabKeepAlive(msg.runId); // FIX3: tab-held keep-alive for this run.
       // Clear stale original-image markers from a previous run (SPA
       // navigation can leave them behind; a new run must not resolve
@@ -4296,8 +4320,8 @@
       // Origin+path compare: a query-only change (tracking params,
       // reader state) during the run is the same page and must not
       // refuse the render (re-audit 2026-12-14 M6).
-      const queueModelRender = () => !!(msg.srcUrl && allImages().some(im => { try { return imageIdentity(elementIdentitySrc(im)) === imageIdentity(msg.srcUrl); } catch { return false; } }));
-      const renderPageChanged = () => !queueModelRender() && !/drive\.google\.com\/viewer\//.test(runPageUrl || '') && !!(runPageUrl && pageIdentity(location.href) !== runPageUrl);
+      const queueModelRender = () => !!(msg.srcUrl && allImages().some(im => { try { return im.isConnected && !copyHidden(im) && identityMatch(elementIdentitySrc(im), msg.srcUrl); } catch { return false; } }));
+      const renderPageChanged = () => !queueModelRender() && !!(runPageUrl && pageIdentity(location.href) !== runPageUrl);
       if (renderPageChanged()) {
         const diag = 'Render skipped: page changed since the run started (' + runPageUrl +
           ' -> ' + location.href.split('#')[0] + '), translation not painted onto the new page.';
@@ -4408,7 +4432,12 @@
               if (!replacedEl && window.top !== window.self &&
                   /(^|\.)drive\.google\.com$/i.test(location.hostname) &&
                   /^\/viewer\//.test(location.pathname)) {
-                replacedEl = replaceMainImage(dataUrl);
+                const mainNow = findMainImage();
+                const mainSrcNow = mainNow ? elementIdentitySrc(mainNow) : '';
+                if (mainNow && ((latestRunMainSrc && (sameSrcUrl(mainSrcNow, latestRunMainSrc) || identityMatch(mainSrcNow, latestRunMainSrc))) ||
+                    (msg.srcUrl && identityMatch(mainSrcNow, msg.srcUrl)))) {
+                  replacedEl = replaceMainImage(dataUrl);
+                }
               }
             }
             replaced = !!replacedEl;

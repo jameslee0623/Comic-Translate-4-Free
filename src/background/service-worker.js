@@ -2135,7 +2135,7 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
   // header — not as a separate inventory line.
   let inventoryHosts = [], inventoryMissing = [];
   try {
-    const viewerFrame = opts.drivePre ? null : driveViewerFrames.get(tabId);
+    const viewerFrame = (opts.drivePre || !String(tabUrl || '').includes('#pic=')) ? null : driveViewerFrames.get(tabId);
     const r = await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/list-images' }, viewerFrame != null ? { frameId: viewerFrame } : undefined), DATA_TIMEOUT_MS, 'list-images');
     if (!r || r.ok !== true || !Array.isArray(r.images)) throw new Error('malformed inventory reply');
     list = r.images;
@@ -3282,7 +3282,7 @@ async function sendRender(tabId, runId, mode, imageDataUrl, w, h, blocks, timing
     // navigation. Absent when the trigger had no live URL; the page
     // then falls back to its RUN_STARTED record.
     const pageUrl = extra.pageUrl || runs.get(runId)?.pageUrl || '';
-    const viewerFrame = extra.noViewer ? null : driveViewerFrames.get(tabId);
+    const viewerFrame = (extra.noViewer || !String(pageUrl || '').includes('#pic=')) ? null : driveViewerFrames.get(tabId);
     renderRes = await withTimeout(chrome.tabs.sendMessage(tabId, {
       type: MSG.RENDER, runId, mode,
       imageDataUrl, width: w, height: h,
@@ -4910,8 +4910,11 @@ async function lookupPageCache(rgba, w, h, settings, tabId, tier) {
       // failure), so it falls through to a full miss and re-OCRs.
       // A usable legacy full entry (older build) still beats a
       // partial, so check it before returning the partial.
-      if (hasBlocks && !tier1Entry.imageDataUrl) {
-        if (!tier1Entry.blocks.some(b => b && typeof b.text === 'string' && b.text.trim())) {
+      if (hasBlocks && !tier1Entry.blocks.some(b => b && typeof b.text === 'string' && b.text.trim())) {
+        diagPush('  Cached OCR entry is empty (no text) — running the full pipeline instead.');
+        tier1Entry = null;
+      } else if (hasBlocks && !tier1Entry.imageDataUrl) {
+        if (false) {
           diagPush('  Cached OCR entry is empty (no text) — running the full pipeline instead.');
           tier1Entry = null;
         } else {
@@ -5022,6 +5025,7 @@ async function writeInpaintCache(tier1Key, w, h, finalDataUrl, blocks, effSettin
   try {
     if (await isIncognitoTab(tabId)) return true;
     if (!Array.isArray(blocks) || !blocks.length) return true;
+    if (!blocks.some(b => b && typeof b.text === 'string' && b.text.trim())) return true;
     await pageCachePut(tier1Key, {
       imageDataUrl: finalDataUrl, width: w, height: h,
       blocks: blocksNoTranslations(blocks), mode,
@@ -5128,13 +5132,14 @@ function notePretranslateSoftFail(nextUrl) {
 const PRETRANSLATE_BACKOFF_RESET_KEYS = [
   'translationBackend', 'backendFailover', 'geminiApiKey',
   'lmStudioUrl', 'lmStudioKey', 'lmStudioApi', 'lmStudioModelId',
-  'localLlmModel', 'sourceLang', 'targetLang',
+  'localLlmModel', 'sourceLang', 'targetLang', 'minImageSize', 'pretranslateNextPage',
 ];
 function maybeClearPretranslateBackoff(newValue, oldValue) {
   const nv = newValue || {};
   const ov = oldValue || {};
   if (PRETRANSLATE_BACKOFF_RESET_KEYS.some(k => nv[k] !== ov[k])) {
     pretranslateSoftFails.clear();
+    if (typeof pretranslateDoneUrls !== 'undefined') pretranslateDoneUrls.clear();
   }
 }
 
@@ -5371,6 +5376,20 @@ function samePageUrl(a, b) {
   } catch { return identity(a) === identity(b); }
 }
 
+function preJobCancelled(job) {
+  if (!job) return true;
+  const r = runs.get(job.runId);
+  return !r || !!r.cancelled;
+}
+function queuePreRestart(job, restart) {
+  if (!job || job.restartQueued) return job;
+  job.restartQueued = true;
+  Promise.resolve(job.done).catch(() => {}).finally(() => {
+    if (!pretranslateJob) { try { restart(); } catch {} }
+  });
+  return job;
+}
+
 // Exactly one qualifying picture -> translate it; zero or more than one
 // -> do nothing. Pure (tested).
 function pickSingleQualifying(withSize, minSize) {
@@ -5493,7 +5512,7 @@ function pretranslateResumeDecision(rec, tab, settingsOn) {
   if (!rec || !rec.nextUrl) return ['drop', 'no pending job'];
   if (!settingsOn) return ['drop', 'pre-translate off'];
   if ((rec.attempts || 0) >= MAX_PRETRANSLATE_RESUMES) return ['drop', 'attempts ' + (rec.attempts || 0) + ' of ' + MAX_PRETRANSLATE_RESUMES];
-  if (!tab || tab.url !== rec.sourceUrl) return ['drop', 'source tab gone or page changed'];
+  if (!tab || navIdentityOf(tab.url) !== navIdentityOf(rec.sourceUrl)) return ['drop', 'source tab gone or page changed'];
   return ['resume', ''];
 }
 // Start one pre-translate job for a known next page: fresh runId, runs
@@ -5502,7 +5521,10 @@ function pretranslateResumeDecision(rec, tab, settingsOn) {
 // (pretranslateNextPage) and the restart resume (recoverPretranslateJob)
 // start jobs here, so there is one copy of the lifecycle.
 function startPretranslateJob(nextUrl, sourceTabId, sourceUrl, settings, learnedKey, attempts = 0, startedAt = Date.now()) {
-  if (pretranslateJob && !pretranslateJob.drive && samePageUrl(pretranslateJob.url, nextUrl)) return pretranslateJob;
+  if (pretranslateJob && !pretranslateJob.drive && samePageUrl(pretranslateJob.url, nextUrl)) {
+    if (!preJobCancelled(pretranslateJob)) return pretranslateJob;
+    return queuePreRestart(pretranslateJob, () => startPretranslateJob(nextUrl, sourceTabId, sourceUrl, settings, learnedKey, attempts, startedAt));
+  }
   cancelPretranslate(); // global max 1: starting supersedes any existing job
   const runId = 'pre-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
   const job = { url: nextUrl, runId, done: null, learnedKey: learnedKey || null, sourceUrl: sourceUrl || '' };
@@ -5524,6 +5546,8 @@ function startPretranslateJob(nextUrl, sourceTabId, sourceUrl, settings, learned
         pretranslateDoneUrls.add(nextUrl);
         if (pretranslateDoneUrls.size > 20) pretranslateDoneUrls.delete(pretranslateDoneUrls.values().next().value);
         pretranslateSoftFails.delete(nextUrl); // success resets the backoff
+      } else if (runs.get(runId)?.cancelled) {
+        diagPush('Pre-translate cancelled for ' + nextUrl);
       } else {
         // Soft failure (403/no picture/all-empty/...): back off instead
         // of re-fetching + re-translating on every later trigger.
@@ -5572,6 +5596,7 @@ async function drainDriveSwitchPending(tabId) {
   const pend = driveSwitchPending.get(tabId);
   if (!pend) return;
   driveSwitchPending.delete(tabId);
+  if (pend.at && Date.now() - pend.at > 10 * 60 * 1000) return;
   // Stale pending re-read: fresh tab, still Drive, still same picture.
   const tab = await chrome.tabs.get(tabId).catch(() => null);
   if (!tab || !/drive\.google\.com/.test(tab.url || '')) return;
@@ -5586,7 +5611,10 @@ async function drainDriveSwitchPending(tabId) {
   maybeAutoStart(tabId, { ...tab, url: pend.claimUrl }, pend.source, false, true);
 }
 function startDrivePretranslateJob(picUrl, sourceTabId, sourceUrl, settings, attempts = 0, startedAt = Date.now()) {
-  if (pretranslateJob && pretranslateJob.drive && sameDrivePic(pretranslateJob.url, picUrl)) return pretranslateJob;
+  if (pretranslateJob && pretranslateJob.drive && sameDrivePic(pretranslateJob.url, picUrl)) {
+    if (!preJobCancelled(pretranslateJob)) return pretranslateJob;
+    return queuePreRestart(pretranslateJob, () => startDrivePretranslateJob(picUrl, sourceTabId, sourceUrl, settings, attempts, startedAt));
+  }
   cancelPretranslate(); // global max 1: different job superseded, same as general
   const runId = 'pre-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
   const job = { url: picUrl, runId, done: null, drive: true, sourceTabId };
@@ -5600,7 +5628,7 @@ function startDrivePretranslateJob(picUrl, sourceTabId, sourceUrl, settings, att
         if (pretranslateDoneUrls.size > 20) pretranslateDoneUrls.delete(pretranslateDoneUrls.values().next().value);
         pretranslateSoftFails.delete(picUrl);
         diagPush('Pre-translate: done ' + picUrl.slice(0, 100));
-      } else if (r && r.cancelled) {
+      } else if ((r && r.cancelled) || runs.get(runId)?.cancelled) {
         diagPush('Pre-translate cancelled for ' + picUrl);
       } else {
         diagPush('Pre-translate Drive next failed: ' + String((r && r.error) || 'unknown').slice(0, 120));
@@ -5637,7 +5665,7 @@ function joinOrCancelDecision(jobUrl, tabUrl, isAuto = true) {
 // went elsewhere); a manual run for another page leaves it alone.
 async function joinOrCancelPretranslate(runId, tabUrl, isAuto = true, tabId = null, keepDriveNext = false) {
   const job = pretranslateJob;
-  if (!job) return;
+  if (!job || preJobCancelled(job)) return;
   let decision;
   if (job.drive) {
     const pic = drivePicFromClaimUrl(tabUrl);
@@ -5675,7 +5703,8 @@ async function joinOrCancelPretranslate(runId, tabUrl, isAuto = true, tabId = nu
     } catch (e) {
       if (e && e.cancelled) throw e;
       if (/timed out/.test(String((e && e.message) || ''))) {
-        diagPush('Pre-translate join timed out after 60s — proceeding with this run instead of waiting.');
+        diagPush('Pre-translate join timed out after 60s — cancelling pre, foreground owns picture.');
+        cancelPretranslate();
       }
       // a failed job just means this run does the work
     } finally {
@@ -5711,11 +5740,22 @@ async function pretranslateNextPage(sourceTabId, sourceUrl, settings) {
   pretranslateDiscovery = true;
   try {
     let cur = { sourceTabId, sourceUrl, settings };
-    while (cur) { await pretranslateNextPageInner(cur.sourceTabId, cur.sourceUrl, cur.settings); cur = pretranslateDiscoveryPending; pretranslateDiscoveryPending = null; }
+    while (cur) {
+      const thisCur = cur; cur = null;
+      try { await pretranslateNextPageInner(thisCur.sourceTabId, thisCur.sourceUrl, thisCur.settings); }
+      catch (e) { diagPush('Pre-translate discovery failed: ' + String((e && e.message) || e).slice(0, 120)); }
+      cur = pretranslateDiscoveryPending; pretranslateDiscoveryPending = null;
+    }
   } finally { pretranslateDiscovery = false; }
 }
 async function pretranslateNextPageInner(sourceTabId, sourceUrl, settings) {
   if (!settings || settings.pretranslateNextPage === false) return;
+  { const fresh = await getSettings().catch(() => null);
+    if (fresh && (fresh.extensionEnabled === false || fresh.pretranslateNextPage === false)) { diagPush('Extension/pre-translate off — skipping pre-translate.'); return; }
+    if (fresh) settings = fresh;
+    const t0 = await chrome.tabs.get(sourceTabId).catch(() => null);
+    if (t0 && sourceUrl && !/drive\.google\.com/.test(sourceUrl) && navIdentityOf(t0.url || '') !== navIdentityOf(sourceUrl)) { diagPush('Pre-translate: source page changed — skipping stale discovery.'); return; }
+    if (t0 && /drive\.google\.com/.test(sourceUrl || '') && !/drive\.google\.com/.test(t0.url || '')) return; }
   if (await extensionOffFresh()) { diagPush('Extension off — skipping pre-translate.'); return; }
   // Freemium gate: pre-translate counts against the 40/day free limit
   // unless Pro is active. A stale Pro validation re-checks in the background.
@@ -5742,7 +5782,13 @@ async function pretranslateNextPageInner(sourceTabId, sourceUrl, settings) {
         if (pretranslateDoneUrls.has(r.url)) return;
         const sf = pretranslateSoftFails.get(r.url);
         if (sf && Date.now() < sf.retryAt) { diagPush('Pre-translate: skipping Drive picture — soft-failure backoff (' + sf.fails + ' failure(s)).'); return; }
-        if (pretranslateJob && pretranslateJob.drive && sameDrivePic(pretranslateJob.url, r.url)) return;
+        if (pretranslateJob && pretranslateJob.drive && sameDrivePic(pretranslateJob.url, r.url)) {
+          if (preJobCancelled(pretranslateJob)) queuePreRestart(pretranslateJob, () => pretranslateNextPage(sourceTabId, sourceUrl, settings));
+          return;
+        }
+        { const fresh2 = await getSettings().catch(() => null);
+          if (fresh2 && (fresh2.extensionEnabled === false || fresh2.pretranslateNextPage === false)) return;
+          if (fresh2) settings = fresh2; }
         diagPush('Pre-translate: Drive next picture ' + r.url.slice(0, 100));
         startDrivePretranslateJob(r.url, sourceTabId, sourceUrl, settings);
       } else diagPush('Pre-translate: no Drive next picture found (' + ((r && r.diag) || 'no answer') + ').');
@@ -5815,7 +5861,10 @@ async function pretranslateNextPageInner(sourceTabId, sourceUrl, settings) {
   if (await extensionOffFresh()) { diagPush('Extension off during discovery — skipping pre-translate.'); return; }
   // A job already translating this exact next page keeps running —
   // restarting it would redo finished work.
-  if (pretranslateJob && samePageUrl(pretranslateJob.url, nextUrl)) return;
+  if (pretranslateJob && samePageUrl(pretranslateJob.url, nextUrl)) {
+    if (preJobCancelled(pretranslateJob)) queuePreRestart(pretranslateJob, () => pretranslateNextPage(sourceTabId, sourceUrl, settings));
+    return;
+  }
   // A different next page supersedes the old job.
   cancelPretranslate();
   // Remember the prediction so the next navigation can score it.
@@ -5848,7 +5897,10 @@ async function recoverPretranslateJob() {
     }
     const tab = await chrome.tabs.get(rec.sourceTabId).catch(() => null);
     if (rec.drive) {
-      if (settings.pretranslateNextPage === false || (rec.attempts || 0) >= MAX_PRETRANSLATE_RESUMES || !tab || !/drive\.google\.com/.test(tab.url || '')) { await clearPretranslateJob(rec.nextUrl); return; }
+      const srcPic = drivePicFromClaimUrl(rec.sourceUrl || '');
+      const srcId = drivePicId(srcPic);
+      const curId = (typeof lastDriveFileId !== 'undefined') ? lastDriveFileId.get(rec.sourceTabId) : '';
+      if (settings.pretranslateNextPage === false || (rec.attempts || 0) >= MAX_PRETRANSLATE_RESUMES || !tab || !/drive\.google\.com/.test(tab.url || '') || (srcId && curId && srcId !== curId)) { await clearPretranslateJob(rec.nextUrl); return; }
       const gate2 = await canAutoOrPre(settings);
       if (!gate2.ok) { await clearPretranslateJob(rec.nextUrl); return; }
       if (pretranslateJob) return;
@@ -6586,7 +6638,7 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
     // height (long strips are 1:1). Pre-translate only runs when it is
     // on, so a Pro feature is always on here, but the gate keeps the
     // rule in one place (anyProFeatureOn).
-    await countQuotaLogged([{ key: imageUrl, w, h }], settings, 'pre-translate');
+    if ((await countQuotaLogged([{ key: imageUrl, w, h }], settings, 'pre-translate')) < 0) return false;
     return true;
   } finally {
     for (const k of pxKeys.splice(0)) await pixelDrop(k);
@@ -6649,6 +6701,7 @@ async function pretranslateTier1Only(job, tier1Entry, tier1Key, settings, imageU
   // 1 of the free 40 for no translation. Count only a real result,
   // and report not-done so the page stays retryable.
   const hasTranslation = Array.isArray(translated) && translated.some(t => typeof t === 'string' && t.trim());
+  let tier2Saved = !hasTranslation;
   try {
     // 2.3.6: never store an all-empty tier-2 entry — it would count as
     // a hit (an empty array is truthy) and re-render the original.
@@ -6663,17 +6716,19 @@ async function pretranslateTier1Only(job, tier1Entry, tier1Key, settings, imageU
         backend: actualBackend || settings.translationBackend,
         intendedBackend: settings.translationBackend,
       });
+      tier2Saved = true;
     }
   } catch (e) {
     diagPush('Pre-translate tier-2 cache write failed: ' + String((e && e.message) || e).slice(0, 120));
   }
+  if (hasTranslation && !tier2Saved) return false;
   if (!hasTranslation) {
     diagPush('Pre-translate: all translations empty, not counting quota: ' + imageUrl.slice(0, 80));
     return false;
   }
   // Freemium: one newly translated image against the free daily limit
   // (SC-7) — same as the full pre-translate path. Distinct images only.
-  await countQuotaLogged([{ key: imageUrl, w: tier1Entry.width, h: tier1Entry.height }], settings, 'pre-translate');
+  if ((await countQuotaLogged([{ key: imageUrl, w: tier1Entry.width, h: tier1Entry.height }], settings, 'pre-translate')) < 0) return false;
   return true;
 }
 
@@ -6787,12 +6842,13 @@ async function runPipeline(tabId, opts = {}) {
     // failure is logged, and the run result is untouched.
     const entries = doneCountEntries.slice();
     try {
-      await addProUsageForImages(entries, (r) => {
+      const counted = await addProUsageForImages(entries, (r) => {
         if (r.added > 0) diagPush('Quota: +' + r.added + ' counted (auto), today ' + r.total + '/' + PRO_FREE_DAILY_LIMIT + '.');
         else diagPush('Quota: not counted (auto) — ' + (r.reason || 'unknown')
           + (Number.isFinite(r.total) ? ', today ' + r.total + '/' + PRO_FREE_DAILY_LIMIT : '') + '.');
       });
-      doneCountEntries.splice(0, entries.length);
+      if (counted >= 0) doneCountEntries.splice(0, entries.length);
+      else diagPush('Quota count write failed — entries kept for retry.');
     } catch (e) {
       diagPush('Quota count write failed (' + entries.length + ' picture(s) not counted yet): ' + String((e && e.message) || e).slice(0, 120));
     }
@@ -7253,7 +7309,7 @@ async function runPipeline(tabId, opts = {}) {
             if (settings.debugMode) await sendDiagLog(tabId, runId);
             // 2.4.22 (SW-B-5): the normal success path pre-translates the
             // next page — this early return used to skip it entirely.
-            try { if (!opts.drivePre) pretranslateNextPage(tabId, tabUrl, settings); } catch {}
+            try { if (opts.auto && !manualSrc && !opts.drivePre) pretranslateNextPage(tabId, tabUrl, settings); } catch {}
             result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], ...(forceLoadPartial ? { partial: true } : {}), resumed: !!opts.resume, alreadyDone };
             return result;
           }
@@ -7282,7 +7338,7 @@ async function runPipeline(tabId, opts = {}) {
         } catch {}
         if (settings.debugMode) await sendDiagLog(tabId, runId);
         // 2.4.22 (SW-B-5): same as the pipelined branch above.
-        try { if (!opts.drivePre) pretranslateNextPage(tabId, tabUrl, settings); } catch {}
+        try { if (opts.auto && !manualSrc && !opts.drivePre) pretranslateNextPage(tabId, tabUrl, settings); } catch {}
         result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], ...(forceLoadPartial ? { partial: true } : {}), resumed: !!opts.resume, alreadyDone };
         return result;
       }
@@ -7363,7 +7419,7 @@ async function runPipeline(tabId, opts = {}) {
       for (const h of missingHosts) await recordMissingHost('https://' + h + '/');
       diagPush('Host permission missing for ' + missingHosts.join(', ') + ' — open the popup and tap Grant access.');
       const label = displayHost(missingHosts[0]);
-      try {
+      if (!opts.drivePre) try {
         await withTimeout(chrome.tabs.sendMessage(tabId, {
           type: MSG.PILL_NOTICE,
           text: `Pictures on ${label} need permission — open the popup and tap Grant access, then run translate again.`,
@@ -7377,7 +7433,7 @@ async function runPipeline(tabId, opts = {}) {
       // the second grant must at least present itself instead of
       // hiding behind a pill notice. Best-effort: some browsers
       // refuse programmatic popup opening.
-      try {
+      if (!opts.drivePre) try {
         const tab = await chrome.tabs.get(tabId).catch(() => null);
         const open = (chrome.action && chrome.action.openPopup) || (chrome.browserAction && chrome.browserAction.openPopup);
         if (open) await open.call(chrome.action || chrome.browserAction, tab && tab.windowId != null ? { windowId: tab.windowId } : undefined);
@@ -8358,7 +8414,7 @@ async function runPipeline(tabId, opts = {}) {
             // but don't settle the promise.
             if (e.data && e.data.type === 'failover-notice') {
               logFailoverLine(e.data);
-              chrome.tabs.sendMessage(tabId, {
+              if (!opts.drivePre) chrome.tabs.sendMessage(tabId, {
                 type: MSG.PILL_NOTICE,
                 text: `Engine ${e.data.failoverFrom} failed — retrying with ${e.data.failoverTo}`,
                 sticky: false,
@@ -8700,7 +8756,7 @@ async function runPipeline(tabId, opts = {}) {
         // dedupe window and the visible trigger never re-ran to find
         // the pictures force-load could not scroll to.
         result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], noText: true, ...(forceLoadPartial ? { partial: true } : {}), ...(opts.resume ? { resumed: true, alreadyDone } : {}) };
-        try { if (!opts.drivePre) pretranslateNextPage(tabId, tabUrl, settings); } catch {}
+        try { if (opts.auto && !manualSrc && !opts.drivePre) pretranslateNextPage(tabId, tabUrl, settings); } catch {}
         return result;
       }
       const err = new Error('no picture could be translated (' + failedImgs.join('; ').slice(0, 400) + ')');
@@ -8743,7 +8799,7 @@ async function runPipeline(tabId, opts = {}) {
     } catch { /* content script may have been removed mid-run */ }
     // Pre-translate the next page (best-effort, fire-and-forget — the job
     // handles its own errors and never touches this run's result).
-    try { if (!opts.drivePre) pretranslateNextPage(tabId, tabUrl, settings); } catch {}
+    try { if (opts.auto && !manualSrc && !opts.drivePre) pretranslateNextPage(tabId, tabUrl, settings); } catch {}
     if (settings.debugMode) await sendDiagLog(tabId, runId);
     result = { runId, ok: true, images: doneImgs.length, imageSrcs: doneSrcs, failed: failedImgs, ...(forceLoadPartial ? { partial: true } : {}), ...(opts.resume ? { resumed: true, alreadyDone } : {}) };
     // Freemium: auto-translate finished pictures count toward the free
@@ -8808,8 +8864,8 @@ async function runPipeline(tabId, opts = {}) {
         setProgress(runId, 'cancelled', 0);
         msg = 'cancelled';
       } else {
-        broadcastError(runId, msg, err && err.grantHost ? { host: err.grantHost, label: displayHost(err.grantHost), hosts: err.grantHosts || null } : null);
-        try {
+        if (!opts.drivePre) broadcastError(runId, msg, err && err.grantHost ? { host: err.grantHost, label: displayHost(err.grantHost), hosts: err.grantHosts || null } : null);
+        if (!opts.drivePre) try {
           await withTimeout(chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection');
           // Show the debug panel on failure too (emitDebug sets debug:true and
           // respects debugMode) — otherwise a capture-stage failure leaves
@@ -8839,7 +8895,7 @@ async function runPipeline(tabId, opts = {}) {
     // panel log includes it. Error runs only (not user cancels), and only
     // when debug mode is on — otherwise the panel pops up even though the
     // user turned it off.
-    if (!quietCancel && settings && settings.debugMode) await sendDiagLog(tabId, runId);
+    if (!quietCancel && !opts.drivePre && settings && settings.debugMode) await sendDiagLog(tabId, runId);
     // Partial run: pictures that finished before the throw/cancel are
     // real auto-translate work and count (manual still never counts).
     // Best-effort — a quota write failure must not mask the run error.
@@ -9583,11 +9639,20 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
   // a wedged trigger must not block the page forever.
   const driveJob0 = (typeof pretranslateJob !== 'undefined') ? pretranslateJob : null;
   if (!fromDrivePending && driveJob0 && driveJob0.drive && driveJob0.sourceTabId === tabId && drivePicFromClaimUrl(claimUrl) && (!autoFired.get(tabId) || autoFired.get(tabId).url !== claimUrl)) {
-    if (sameDrivePic(driveJob0.url, drivePicFromClaimUrl(claimUrl))) {
-      driveSwitchPending.set(tabId, { source, claimUrl, picId: drivePicId(drivePicFromClaimUrl(claimUrl)), at: Date.now() });
-    } else if (String(source).includes('drive-viewer')) {
+    const pic0 = drivePicFromClaimUrl(claimUrl);
+    const picId0 = drivePicId(pic0) || drivePicId(String(claimUrl).split('#pic=')[0]) || ((typeof lastDriveFileId !== 'undefined') ? lastDriveFileId.get(tabId) || '' : '');
+    const picNorm = picId0 ? ('https://lh3.googleusercontent.com/u/0/d/' + picId0) : pic0;
+    if (sameDrivePic(driveJob0.url, picNorm)) {
+      driveSwitchPending.set(tabId, { source, claimUrl, picId: picId0 || drivePicId(driveJob0.url), at: Date.now() });
+      diagPush('Auto-translate queued — waiting for pre-translate of this Drive picture.');
+      return { skipped: 'drive-pending' };
+    } else if (String(source).includes('drive-viewer') && picId0) {
       driveSwitchPending.delete(tabId);
       cancelPretranslate(); // switch to non-queued picture: queued pre no longer wanted
+    } else if (String(source).includes('drive-viewer')) {
+      // Unknown identity is not proof of non-queued: pending, never cancel.
+      driveSwitchPending.set(tabId, { source, claimUrl, picId: '', at: Date.now() });
+      return { skipped: 'drive-pending' };
     }
   }
   if (pendingClaim && pendingClaim.url === claimUrl && Date.now() - (pendingClaim.at || 0) < 120000) {
@@ -9675,7 +9740,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
           if (currentRun && currentRun.runId === inFlightId) {
             try { setProgress(inFlightId, currentRun.stage, currentRun.progress); } catch {}
           }
-          if (pretranslateJob && pretranslateJob.drive && pretranslateJob.sourceTabId === tabId && drivePicFromClaimUrl(claimUrl)) driveSwitchPending.set(tabId, { source, claimUrl, picId: drivePicId(drivePicFromClaimUrl(claimUrl)) || ((typeof lastDriveFileId !== 'undefined') ? lastDriveFileId.get(tabId) || '' : ''), at: Date.now() });
+          if (pretranslateJob && pretranslateJob.drive && pretranslateJob.sourceTabId === tabId && drivePicFromClaimUrl(claimUrl) && sameDrivePic(pretranslateJob.url, drivePicFromClaimUrl(claimUrl))) driveSwitchPending.set(tabId, { source, claimUrl, picId: drivePicId(drivePicFromClaimUrl(claimUrl)) || ((typeof lastDriveFileId !== 'undefined') ? lastDriveFileId.get(tabId) || '' : ''), at: Date.now() });
           return { skipped: 'live-own' };
         }
       }
@@ -9747,7 +9812,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
           if (liveOwnId && currentRun && currentRun.runId === liveOwnId) {
             try { setProgress(liveOwnId, currentRun.stage, currentRun.progress); } catch {}
           }
-          if (pretranslateJob && pretranslateJob.drive && pretranslateJob.sourceTabId === tabId && drivePicFromClaimUrl(claimUrl)) driveSwitchPending.set(tabId, { source, claimUrl, picId: drivePicId(drivePicFromClaimUrl(claimUrl)) || ((typeof lastDriveFileId !== 'undefined') ? lastDriveFileId.get(tabId) || '' : ''), at: Date.now() });
+          if (pretranslateJob && pretranslateJob.drive && pretranslateJob.sourceTabId === tabId && drivePicFromClaimUrl(claimUrl) && sameDrivePic(pretranslateJob.url, drivePicFromClaimUrl(claimUrl))) driveSwitchPending.set(tabId, { source, claimUrl, picId: drivePicId(drivePicFromClaimUrl(claimUrl)) || ((typeof lastDriveFileId !== 'undefined') ? lastDriveFileId.get(tabId) || '' : ''), at: Date.now() });
           return { skipped: 'live-own' };
         }
         if (foregroundRunState(tabId).other) {
@@ -9785,7 +9850,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
         const curClaim = autoFired.get(tabId);
         if (curClaim && curClaim.url === url && curClaim.at > ownAt) {
           diagPush('Auto-translate skipped — orphan recovery claimed this page after our trigger: ' + url.slice(0, 120) + srcTag);
-          if (pretranslateJob && pretranslateJob.drive && pretranslateJob.sourceTabId === tabId && drivePicFromClaimUrl(claimUrl)) driveSwitchPending.set(tabId, { source, claimUrl, picId: drivePicId(drivePicFromClaimUrl(claimUrl)) || ((typeof lastDriveFileId !== 'undefined') ? lastDriveFileId.get(tabId) || '' : ''), at: Date.now() });
+          if (pretranslateJob && pretranslateJob.drive && pretranslateJob.sourceTabId === tabId && drivePicFromClaimUrl(claimUrl) && sameDrivePic(pretranslateJob.url, drivePicFromClaimUrl(claimUrl))) driveSwitchPending.set(tabId, { source, claimUrl, picId: drivePicId(drivePicFromClaimUrl(claimUrl)) || ((typeof lastDriveFileId !== 'undefined') ? lastDriveFileId.get(tabId) || '' : ''), at: Date.now() });
           return { skipped: 'live-own' };
         }
         const liveOwnId = findLiveRunOnTab(tabId, url.slice(0, 120) + srcTag);
@@ -9800,7 +9865,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
           if (liveOwnId && currentRun && currentRun.runId === liveOwnId) {
             try { setProgress(liveOwnId, currentRun.stage, currentRun.progress); } catch {}
           }
-          if (pretranslateJob && pretranslateJob.drive && pretranslateJob.sourceTabId === tabId && drivePicFromClaimUrl(claimUrl)) driveSwitchPending.set(tabId, { source, claimUrl, picId: drivePicId(drivePicFromClaimUrl(claimUrl)) || ((typeof lastDriveFileId !== 'undefined') ? lastDriveFileId.get(tabId) || '' : ''), at: Date.now() });
+          if (pretranslateJob && pretranslateJob.drive && pretranslateJob.sourceTabId === tabId && drivePicFromClaimUrl(claimUrl) && sameDrivePic(pretranslateJob.url, drivePicFromClaimUrl(claimUrl))) driveSwitchPending.set(tabId, { source, claimUrl, picId: drivePicId(drivePicFromClaimUrl(claimUrl)) || ((typeof lastDriveFileId !== 'undefined') ? lastDriveFileId.get(tabId) || '' : ''), at: Date.now() });
           return { skipped: 'live-own' };
         }
         if (foregroundRunState(tabId).other) {
@@ -10531,6 +10596,11 @@ chrome.storage.onChanged.addListener((changes, area) => {
       // Backend/language fix clears the pre-translate soft-failure
       // backoff so the next trigger retries the next page at once.
       maybeClearPretranslateBackoff(nv, ov);
+      if ((nv.extensionEnabled === false && ov.extensionEnabled !== false) || (nv.pretranslateNextPage === false && ov.pretranslateNextPage !== false)) {
+        try { cancelPretranslate(); } catch {}
+        try { pretranslateDiscoveryPending = null; } catch {}
+        try { driveSwitchPending.clear(); } catch {}
+      }
     } catch {}
   }
 });
@@ -10587,6 +10657,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         // fired on Vivaldi. Absent for older content scripts.
         const reason = (msg && typeof msg.reason === 'string' && msg.reason) || '';
         if (reason === 'drive-viewer' && sender.frameId != null) driveViewerFrames.set(tab.id, sender.frameId);
+        else if (!/drive\.google\.com/.test(liveUrl || '')) { driveViewerFrames.delete(tab.id); lastDriveFileId.delete(tab.id); }
         { const m = /\/d\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(liveUrl || '')); if (m) lastDriveFileId.set(tab.id, m[1]); }
         // 2.4.28: log the receipt, so the log proves whether the message
         // arrived (Case A: lost message) or never sent (Case B: no event
@@ -10924,6 +10995,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         case MSG.CLEAR_PAGE_CACHE: {
           const st = await pageCacheStats();
           await clearPageCache();
+          try { pretranslateDoneUrls.clear(); pretranslateSoftFails.clear(); } catch {}
           sendResponse({ ok: true, count: st.count, bytes: st.bytes });
           break;
         }

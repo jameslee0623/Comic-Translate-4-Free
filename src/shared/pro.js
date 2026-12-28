@@ -239,7 +239,7 @@ export function addProUsageForImages(entries, onResult) {
     // is visible instead of quota quietly not applying.
     try { console.warn('[ct] pro usage write failed:', String((e && e.message) || e).slice(0, 120)); } catch {}
     report({ added: 0, reason: 'count write failed: ' + String((e && e.message) || e).slice(0, 120) });
-    return 0;
+    return -1; // distinguishable failure: caller keeps entries / not done
   }
   });
   proUsageChain = w.then(() => {}, () => {});
