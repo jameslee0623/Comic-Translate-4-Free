@@ -1139,10 +1139,16 @@ function diagLogLastImages(trace, count) {
   const starts = [];
   lines.forEach((l, i) => {
     const s = String(l);
-    if (/Picture \d+:/.test(s) || /Pre-translate: picture /.test(s)) {
+    // One attempt = one picture/page try. A failed manual send never
+    // reaches a Picture line (Drive find miss, James 2026-12-27), so
+    // anchoring only on Picture copied everything since the last
+    // successful picture — hundreds of lines. Manual/Menu send and
+    // auto starts are attempt anchors too.
+    if (/Picture \d+:/.test(s) || /Pre-translate: picture /.test(s) ||
+        /Manual send/.test(s) || /Auto-translate starting/.test(s)) {
       let j = i;
-      while (j > 0 && /(Auto-translate|Manual send|Menu send|Run:|Force-load|Pre-translate: (starting|next|target)|Auto-start)/.test(String(lines[j - 1]))) j--;
-      starts.push(j);
+      while (j > 0 && /(Auto-translate|Manual send|Menu send|Run:|Run \(|Force-load|Pre-translate: (starting|next|target)|Auto-start)/.test(String(lines[j - 1]))) j--;
+      if (!starts.length || starts[starts.length - 1] !== j) starts.push(j);
     }
   });
   if (!starts.length) return lines;
