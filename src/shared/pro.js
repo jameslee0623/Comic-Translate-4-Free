@@ -82,7 +82,8 @@ export const PRO_ACTIVATION_CLAIM_TTL_MS =
 // How long a successful validation stays trusted before re-checking (24h).
 export const PRO_VALID_TTL_MS = 24 * 60 * 60 * 1000;
 
-const USAGE_KEY = 'ct-pro-usage'; // { date: 'YYYY-MM-DD', count: N }
+const USAGE_KEY = 'ct-pro-usage'; // { date: 'YYYY-MM-DD', count: N, keys: [] }
+const USAGE_PENDING_KEY = 'ct-pro-usage-pending'; // { date, keys: [] } quota debt after a failed count write
 
 // Local date, YYYY-MM-DD. Pure function of a Date, so the harness can test it.
 export function dateStr(d = new Date()) {
@@ -127,6 +128,12 @@ export function proUsageKey(raw) {
   return 'h:' + (h2 >>> 0).toString(36) + (h1 >>> 0).toString(36) + ':' + key.length;
 }
 
+// In-memory copy of today's pending quota keys. The persisted
+// record below is the durable copy; this covers a storage failure
+// that also blocks the pending write, for this worker's lifetime.
+let proUsagePendingMemory = new Map(); // key -> pages
+let proUsagePendingDate = '';
+
 // Today's free usage count (0 when the stored date is not today).
 // A storage READ failure fails CLOSED (2026-12-14 audit M2): the old
 // catch returned 0, so broken storage meant unlimited free auto/pre
@@ -134,13 +141,40 @@ export function proUsageKey(raw) {
 // works again, and the failure is logged, never silent.
 export async function getProUsageCount() {
   try {
-    const stored = await chrome.storage.local.get(USAGE_KEY);
+    const stored = await chrome.storage.local.get([USAGE_KEY, USAGE_PENDING_KEY]);
     const rec = stored[USAGE_KEY];
-    if (!rec || rec.date !== dateStr()) return 0;
+    const today = dateStr();
+    const count = (rec && rec.date === today && Number.isFinite(rec.count))
+      ? Math.max(0, rec.count) : 0;
+    // Quota debt from a failed count write still counts at the gate:
+    // the picture finished, so a later cache serve must not make it
+    // free forever just because the first write failed. Pending keys
+    // already in the main record are not added twice.
+    const counted = new Set((rec && rec.date === today && Array.isArray(rec.keys) ? rec.keys : [])
+      .map(k => proUsageKey(k)).filter(Boolean));
+    const pend = stored[USAGE_PENDING_KEY];
+    const pendingMap = new Map();
+    const notePending = (rawKey, rawPages) => {
+      const key = proUsageKey(rawKey);
+      if (!key) return;
+      const pages = Number.isFinite(rawPages) && rawPages > 0 ? rawPages : 1;
+      pendingMap.set(key, Math.max(pendingMap.get(key) || 0, pages));
+    };
+    if (pend && pend.date === today && Array.isArray(pend.keys)) {
+      for (const item of pend.keys) {
+        if (Array.isArray(item)) notePending(item[0], item[1]);
+        else notePending(item, 1);
+      }
+    }
+    if (proUsagePendingDate === today) {
+      for (const [key, pages] of proUsagePendingMemory) notePending(key, pages);
+    }
+    let debt = 0;
+    for (const [k, pages] of pendingMap) if (!counted.has(k)) debt += pages;
     // Cap the display at the daily limit: a count stored before the
     // 1.7.52 write cap can already be over 50 (54/50), and the display
     // must never show an impossible number.
-    return Number.isFinite(rec.count) ? Math.min(Math.max(0, rec.count), PRO_FREE_DAILY_LIMIT) : 0;
+    return Math.min(count + debt, PRO_FREE_DAILY_LIMIT);
   } catch (e) {
     try { console.warn('[ct] pro usage read failed, failing closed:', String((e && e.message) || e).slice(0, 120)); } catch {}
     return PRO_FREE_DAILY_LIMIT;
@@ -220,48 +254,115 @@ export function addProUsageForImages(entries, onResult) {
       return null;
     })
     .filter(Boolean);
-  if (!list.length) { report({ added: 0, reason: 'nothing countable (cache serve or empty)' }); return Promise.resolve(0); }
-  const w = proUsageChain.then(async () => {
+  const w = proUsageChain.then(() => countProUsageKeysLocked(list, report));
+  proUsageChain = w.then(() => {}, () => {});
+  return w;
+}
+
+// Persist / clear today's pending quota keys. Memory is updated first,
+// so even when storage itself is the failure, this worker keeps the
+// debt and the gate counts it (getProUsageCount). The persisted copy
+// survives a worker restart and is retried distinct-once: keys already
+// in the main record never add again.
+async function writeProUsagePending(today, entries) {
+  proUsagePendingDate = today;
+  proUsagePendingMemory = new Map(entries);
+  try {
+    if (proUsagePendingMemory.size) {
+      await chrome.storage.local.set({ [USAGE_PENDING_KEY]: { date: today, keys: [...proUsagePendingMemory].slice(-200) } });
+    } else {
+      await chrome.storage.local.remove(USAGE_PENDING_KEY);
+    }
+  } catch { /* memory copy above still holds the debt for this worker */ }
+}
+async function readProUsagePending(today) {
+  const entries = new Map(proUsagePendingDate === today ? proUsagePendingMemory : []);
+  try {
+    const stored = await chrome.storage.local.get(USAGE_PENDING_KEY);
+    const pend = stored[USAGE_PENDING_KEY];
+    if (pend && pend.date === today && Array.isArray(pend.keys)) {
+      for (const item of pend.keys) {
+        const rawKey = Array.isArray(item) ? item[0] : item;
+        const rawPages = Array.isArray(item) ? item[1] : 1;
+        const key = proUsageKey(rawKey);
+        if (!key) continue;
+        const pages = Number.isFinite(rawPages) && rawPages > 0 ? rawPages : 1;
+        entries.set(key, Math.max(entries.get(key) || 0, pages));
+      }
+    }
+  } catch { /* memory copy is the fallback */ }
+  return entries;
+}
+// One count attempt, chain held by the caller. New entries merge with
+// pending debt from an earlier failed write, so a retry that arrives
+// as a cache serve (no new entries) still lands the old count exactly
+// once instead of the picture becoming free forever.
+async function countProUsageKeysLocked(list, report) {
+  const today = dateStr();
+  const pending = await readProUsagePending(today);
+  const all = new Map();
+  for (const [key, pages] of pending) all.set(key, pages);
+  for (const { key, pages } of list) all.set(key, Math.max(all.get(key) || 0, pages || 1));
+  let rec = null;
   try {
     const stored = await chrome.storage.local.get(USAGE_KEY);
-    const rec = stored[USAGE_KEY];
-    const today = dateStr();
-    let count = 0;
-    let keySet = new Set();
-    if (rec && rec.date === today) {
-      count = Number.isFinite(rec.count) ? Math.max(0, rec.count) : 0;
-      // Self-heal a poisoned record (2026-12-14 audit M2): keys stored
-      // before proUsageKey existed can be multi-MB data: URLs that make
-      // every write fail. Re-normalize stored keys on read so the next
-      // write is bounded and succeeds again.
-      keySet = new Set((Array.isArray(rec.keys) ? rec.keys : [])
-        .map(k => proUsageKey(k)).filter(Boolean));
-    }
-    let added = 0;
-    for (const { key, pages } of list) {
-      if (keySet.has(key)) continue;
-      keySet.add(key);
-      added += pages;
-    }
-    if (!added) { report({ added: 0, total: Math.min(count, PRO_FREE_DAILY_LIMIT), reason: 'already counted today (same picture)' }); return 0; }
-    // Bound the stored keys (the daily limit is 50, so 200 is generous).
-    // Cap the stored count at the daily limit too: a run that finishes
-    // past the limit (manual runs are not gated) used to push it to
-    // 51/50, 52/50, ... and the display showed an impossible number.
-    const keysArr = [...keySet].slice(-200);
-    const total = Math.min(count + added, PRO_FREE_DAILY_LIMIT);
-    await chrome.storage.local.set({ [USAGE_KEY]: { date: today, count: total, keys: keysArr } });
-    report({ added, total });
-    return added;
+    rec = stored[USAGE_KEY];
   } catch (e) {
-    // Never silent (2026-12-14 audit M2): a failed count write means
-    // the gate keeps passing on a stale count — log it so the failure
-    // is visible instead of quota quietly not applying.
+    await writeProUsagePending(today, all);
+    try { console.warn('[ct] pro usage write failed:', String((e && e.message) || e).slice(0, 120)); } catch {}
+    report({ added: 0, reason: 'count write failed: ' + String((e && e.message) || e).slice(0, 120) });
+    return -1;
+  }
+  let count = 0;
+  let keySet = new Set();
+  if (rec && rec.date === today) {
+    count = Number.isFinite(rec.count) ? Math.max(0, rec.count) : 0;
+    // Self-heal a poisoned record (2026-12-14 audit M2): keys stored
+    // before proUsageKey existed can be multi-MB data: URLs that make
+    // every write fail. Re-normalize stored keys on read so the next
+    // write is bounded and succeeds again.
+    keySet = new Set((Array.isArray(rec.keys) ? rec.keys : [])
+      .map(k => proUsageKey(k)).filter(Boolean));
+  }
+  const fresh = [...all.entries()].filter(([key]) => !keySet.has(key));
+  if (!fresh.length) {
+    if (pending.size) await writeProUsagePending(today, []);
+    report({ added: 0, total: Math.min(count, PRO_FREE_DAILY_LIMIT),
+      reason: list.length || pending.size ? 'already counted today (same picture)' : 'nothing countable (cache serve or empty)' });
+    return 0;
+  }
+  let added = 0;
+  for (const [key, pages] of fresh) { keySet.add(key); added += pages; }
+  // Bound the stored keys (the daily limit is 40, so 200 is generous).
+  // Cap the stored count at the daily limit too: a run that finishes
+  // past the limit used to push it to 41/40, 42/40, ... and the
+  // display showed an impossible number.
+  const keysArr = [...keySet].slice(-200);
+  const total = Math.min(count + added, PRO_FREE_DAILY_LIMIT);
+  try {
+    await chrome.storage.local.set({ [USAGE_KEY]: { date: today, count: total, keys: keysArr } });
+  } catch (e) {
+    // Never silent, and never lost: the uncounted keys persist as
+    // pending debt and the next gate / count / cache serve retries
+    // them. The old code returned -1 into run memory only; the retry
+    // cache-served, counted nothing, and the picture was free forever.
+    await writeProUsagePending(today, fresh);
     try { console.warn('[ct] pro usage write failed:', String((e && e.message) || e).slice(0, 120)); } catch {}
     report({ added: 0, reason: 'count write failed: ' + String((e && e.message) || e).slice(0, 120) });
     return -1; // distinguishable failure: caller keeps entries / not done
   }
-  });
+  if (pending.size) await writeProUsagePending(today, []);
+  report({ added, total });
+  return added;
+}
+// Retry pending quota debt without new work (cache serve, manual run,
+// gate check). Manual pictures themselves never count; this only lands
+// debt an earlier finished auto/pre picture already owed. Pro active
+// or both features off: debt waits, it is not forgiven or charged.
+export function flushPendingProUsage(settings, onResult) {
+  const report = (r) => { try { if (onResult) onResult(r); } catch {} };
+  if (!settings || proIsActive(settings) || !anyProFeatureOn(settings)) return Promise.resolve(0);
+  const w = proUsageChain.then(() => countProUsageKeysLocked([], report));
   proUsageChain = w.then(() => {}, () => {});
   return w;
 }
@@ -301,6 +402,9 @@ export function proCheckDue(settings) {
 // the daily limit. Returns { ok, pro, used, limit }.
 export async function canAutoOrPre(settings) {
   if (proIsActive(settings)) return { ok: true, pro: true };
+  // Land pending quota debt before gating, so a failed count write
+  // cannot keep passing the gate on a stale zero.
+  await flushPendingProUsage(settings).catch(() => -1);
   const used = await getProUsageCount();
   if (used < PRO_FREE_DAILY_LIMIT) return { ok: true, pro: false, used, limit: PRO_FREE_DAILY_LIMIT };
   return { ok: false, pro: false, used, limit: PRO_FREE_DAILY_LIMIT };
