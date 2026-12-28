@@ -542,7 +542,7 @@
     "message": "OCR（測試中）"
   },
   "model_hayai": {
-    "message": "OCR（韓語）"
+    "message": "Korean OCR (optional)"
   },
   "ocr_distil_test": {
     "message": "OCR（測試中）"

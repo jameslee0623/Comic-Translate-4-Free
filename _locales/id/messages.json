@@ -542,7 +542,7 @@
     "message": "OCR (pengujian)"
   },
   "model_hayai": {
-    "message": "OCR (Korea)"
+    "message": "Korean OCR (optional)"
   },
   "ocr_distil_test": {
     "message": "OCR (pengujian)"

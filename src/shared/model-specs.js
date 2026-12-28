@@ -74,7 +74,7 @@ export const MODEL_GROUPS = [
     // Apache-2.0 (hayai-ocr-v2.7-supernova card); ONNX export repo has
     // no card/license file of its own. Sizes/hashes from HF resolver
     // X-Linked-Size/X-Linked-ETag, 2026-12-22.
-    id: 'ocr-hayai', labelKey: 'model_hayai', label: 'OCR (Korean)',
+    id: 'ocr-hayai', labelKey: 'model_hayai', label: 'Korean OCR (optional)',
     files: [
       { id: 'ocr-hayai-prefill-int4', file: 'hayai_prefill_int4.onnx', bytes: 112231104,
         sha256: 'bd20e4da252c473cff866669c336bbb65918db5abea467c03fb5ebfb32eaa91d',
