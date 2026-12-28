@@ -5633,6 +5633,19 @@ async function pretranslateNextPage(sourceTabId, sourceUrl, settings) {
   // Learned rule first: if this site has an active learned rule, build the
   // next URL from it directly — no link needed. Otherwise ask the page
   // (built-in rules: rel=next, link text, +1, dash+1, ?page=).
+  // Drive preview: right-arrow next file pre-translate (James,
+  // 2026-12-28). Translate next grid file now; cache/render thumbnail,
+  // preview auto on open reuses pipeline.
+  if (/drive\.google\.com/.test(sourceUrl || '')) {
+    try {
+      const r = await withTimeout(chrome.tabs.sendMessage(sourceTabId, { type: 'ct/drive-next-picture' }, { frameId: 0 }), MSG_TIMEOUT_MS, 'drive next');
+      if (r && r.url) {
+        diagPush('Pre-translate: Drive next picture ' + r.url.slice(0, 100));
+        await runPipeline(sourceTabId, { srcUrl: r.url, auto: true });
+      } else diagPush('Pre-translate: no Drive next picture found.');
+    } catch (e) { diagPush('Pre-translate Drive next failed: ' + String((e && e.message) || e).slice(0, 120)); }
+    return;
+  }
   let nextUrl = null;
   let learned = null;
   try {

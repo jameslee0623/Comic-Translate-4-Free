@@ -3981,6 +3981,21 @@
     // live re-verify; the page-load/tab-activated callers pass the
     // URL into maybeAutoStart, which normalizes it there.
     if (msg.type === 'ct/get-url') { if (window.top === window.self) sendResponse({ url: location.href }); return false; }
+    if (msg.type === 'ct/drive-next-picture') {
+      if (window.top !== window.self) return false;
+      // Next file in grid order = right-arrow next preview.
+      const thumbs = allImages().filter(im => /drive-usercontent\//.test(realSrc(im) || ''));
+      let idx = thumbs.findIndex(im => im.closest('[aria-selected="true"]'));
+      if (idx < 0) idx = 0;
+      const next = thumbs[idx + 1];
+      let url = '';
+      if (next) {
+        const m = /drive-usercontent\/([A-Za-z0-9_-]{10,})/.exec(realSrc(next) || '');
+        if (m) url = 'https://lh3.google.com/u/0/d/' + m[1] + '=w1920-h963-iv1?auditContext=forDisplay';
+      }
+      sendResponse({ ok: true, url });
+      return false;
+    }
     if (msg.type === 'ct/list-images') {
       if (window.top !== window.self && !(/drive\.google\.com$/i.test(location.hostname) && /^\/viewer\//.test(location.pathname))) return false;
       // Multi-pic inventory: every qualifying picture, top to bottom.
