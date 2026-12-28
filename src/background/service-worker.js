@@ -5705,11 +5705,14 @@ async function extensionOffFresh() {
 // job for the next page, or does nothing (setting off, no next page,
 // incognito, already done).
 let pretranslateDiscovery = false; // global max-1 discovery lock
+let pretranslateDiscoveryPending = null; // latest-wins queued discovery
 async function pretranslateNextPage(sourceTabId, sourceUrl, settings) {
-  if (pretranslateDiscovery) return;
+  if (pretranslateDiscovery) { pretranslateDiscoveryPending = { sourceTabId, sourceUrl, settings }; return; }
   pretranslateDiscovery = true;
-  try { return await pretranslateNextPageInner(sourceTabId, sourceUrl, settings); }
-  finally { pretranslateDiscovery = false; }
+  try {
+    let cur = { sourceTabId, sourceUrl, settings };
+    while (cur) { await pretranslateNextPageInner(cur.sourceTabId, cur.sourceUrl, cur.settings); cur = pretranslateDiscoveryPending; pretranslateDiscoveryPending = null; }
+  } finally { pretranslateDiscovery = false; }
 }
 async function pretranslateNextPageInner(sourceTabId, sourceUrl, settings) {
   if (!settings || settings.pretranslateNextPage === false) return;
