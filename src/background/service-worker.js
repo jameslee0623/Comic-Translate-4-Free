@@ -886,6 +886,7 @@ async function syncAutoStartRegistrationsInner() {
         id: AUTO_START_SCRIPT_ID,
         matches: uniqueMatches,
         js: ['src/content/content.js'],
+        allFrames: true, // Drive preview iframe (James, 2026-12-28)
         // document_end, not document_idle: the auto-start must fire as soon
         // as the DOM is parsed, not after the browser goes idle (on an
         // image-heavy reader page 'idle' can be seconds after the main
@@ -6150,7 +6151,7 @@ async function runPipeline(tabId, opts = {}) {
       // — the 5s MSG_TIMEOUT_MS race is the only guard. The ping above
       // already proved the script is absent, so waiting here is correct.
       try {
-        await withTimeout(chrome.scripting.executeScript({ target: { tabId }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection');
+        await withTimeout(chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection');
       } catch (e) {
         const msg = String((e && e.message) || e);
         if (/host permission/i.test(msg) && tabHost) throw hostAccessError(tabHost);
@@ -7783,7 +7784,7 @@ async function runPipeline(tabId, opts = {}) {
       } else {
         broadcastError(runId, msg, err && err.grantHost ? { host: err.grantHost, label: displayHost(err.grantHost), hosts: err.grantHosts || null } : null);
         try {
-          await withTimeout(chrome.scripting.executeScript({ target: { tabId }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection');
+          await withTimeout(chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection');
           // Show the debug panel on failure too (emitDebug sets debug:true and
           // respects debugMode) — otherwise a capture-stage failure leaves
           // James with only the error text and no stage/tier diagnostics.
@@ -8120,7 +8121,7 @@ async function askLiveUrl(tabId, allowInject = true) {
   } catch {}
   if (!allowInject) return null;
   try {
-    await withTimeout(chrome.scripting.executeScript({ target: { tabId }, files: CONTENT_SCRIPT_FILES }), 1500, 'content script injection');
+    await withTimeout(chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: CONTENT_SCRIPT_FILES }), 1500, 'content script injection');
     const r = await ask();
     if (r && r.url) return r.url;
   } catch {}
@@ -8586,7 +8587,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
       // no-op — but awaiting it stalled the run start by up to 5s on a
       // busy tab, and a failed inject here never blocks auto-translate.
       if (injectFirst) {
-        withTimeout(chrome.scripting.executeScript({ target: { tabId }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection').catch(() => {});
+        withTimeout(chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection').catch(() => {});
       }
       // AUTO DIAGNOSTIC (2.3.3): log every auto decision for an allowed
       // site — on Vivaldi a trigger may never arrive (the worker wakes
@@ -8947,7 +8948,7 @@ async function showTapPill(tabId, text) {
     await withTimeout(chrome.tabs.sendMessage(tabId, notice), MSG_TIMEOUT_MS, 'pill notice');
   } catch {
     try {
-      await withTimeout(chrome.scripting.executeScript({ target: { tabId }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection');
+      await withTimeout(chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection');
       await withTimeout(chrome.tabs.sendMessage(tabId, notice), MSG_TIMEOUT_MS, 'pill notice');
     } catch { /* no page access: diag line is the record */ }
   }
@@ -9283,7 +9284,7 @@ async function fallbackCaptureViaTab(origTabId, imageUrl, quiet) {
       // itself succeeds (a redirect to an error page fails below, and
       // logFailure names both URLs there too).
       if (tabUrl && tabUrl !== imageUrl) diagPush(`Background tab opened a different page than requested (final tab URL ${tabUrl.slice(0, 120)} vs requested ${imageUrl.slice(0, 120)}).`);
-      await withTimeout(chrome.scripting.executeScript({ target: { tabId: newTabId }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection');
+      await withTimeout(chrome.scripting.executeScript({ target: { tabId: newTabId, allFrames: true }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection');
       const p = await withTimeout(chrome.tabs.sendMessage(newTabId, { type: 'ct/get-image-pixels', srcUrl: imageUrl }), DATA_TIMEOUT_MS, 'get-image-pixels');
       if (!p || !p.ok || typeof p.dataUrl !== 'string') {
         throw new Error(((p && p.error) || 'could not read the image') + (tabUrl ? ` (tab showed ${tabUrl.slice(0, 120)})` : ''));
@@ -9580,7 +9581,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const host = hostOf(tab.url || '');
         if (!host) return;
         if (!settings.allowAllSites && !isSiteAllowed(host, settings.siteWhitelist || [])) return;
-        await withTimeout(chrome.scripting.executeScript({ target: { tabId: tab.id }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection');
+        await withTimeout(chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection');
       } catch {}
     })();
     return false;
@@ -10021,7 +10022,7 @@ async function failOrphanedRun(orphanRunId, rec, msg) {
   }
   const tab = await chrome.tabs.get(rec.tabId).catch(() => null);
   if (!tab) return false;
-  try { await withTimeout(chrome.scripting.executeScript({ target: { tabId: rec.tabId }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection'); } catch {}
+  try { await withTimeout(chrome.scripting.executeScript({ target: { tabId: rec.tabId, allFrames: true }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection'); } catch {}
   // RUN_STARTED first: it sets the tab's current run to this runId, so the
   // error + panel log below are not rejected as stale. pageUrl carries
   // the dead run's ORIGINAL page — without it the page re-stamps its
@@ -10094,7 +10095,7 @@ async function recoverOrphanedRuns() {
               ? navIdentityOf(tab.url || '') === recIdentity
               : ((typeof samePageUrl === 'function') ? samePageUrl(tab.url, rec.url) : tab.url === rec.url));
             if (samePage) {
-              await withTimeout(chrome.scripting.executeScript({ target: { tabId: rec.tabId }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection').catch(() => {});
+              await withTimeout(chrome.scripting.executeScript({ target: { tabId: rec.tabId, allFrames: true }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection').catch(() => {});
               const r = await withTimeout(chrome.tabs.sendMessage(rec.tabId, { type: 'ct/list-images' }), DATA_TIMEOUT_MS, 'list-images').catch(() => null);
               const list = (r && r.images) || [];
               const alreadyDone = list.filter(im => im && im.translated).length;
