@@ -9966,6 +9966,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           sendResponse({ ok: true, started, skippedGaveUp });
           break;
         }
+        case 'ct/clear-diag-log': { diagLogBuf.length = 0; diagTraceKnown = new Set(); await chrome.storage.local.set({ [DIAG_TRACE_KEY]: [], [ACTIVE_RUNS_KEY]: {} }); sendResponse({ ok: true }); break; }
         case MSG.DELETE_MODEL: {
           await deleteModelGroup(msg.id);
           clearModelDownloadStateForGroup(msg.id);
