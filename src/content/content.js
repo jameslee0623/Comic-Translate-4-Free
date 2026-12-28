@@ -3797,7 +3797,7 @@
       let url = '';
       if (next) {
         const m = /drive-usercontent\/([A-Za-z0-9_-]{10,})/.exec(realSrc(next) || '');
-        if (m) url = 'https://lh3.google.com/u/0/d/' + m[1] + '=w1920-h963-iv1?auditContext=forDisplay';
+        if (m) url = 'https://lh3.google.com/u/0/d/' + m[1] + '=w1920-iv1?auditContext=forDisplay';
       }
       sendResponse({ ok: true, url, diag: 'thumbs=' + thumbs.length + ' idx=' + idx + ' current=' + (msg.currentId || 'none') });
       return false;
