@@ -3767,7 +3767,7 @@
     // chrome.tabs.get can still hold the previous page's URL right after
     // a navigation on Vivaldi, and the worker must not gate or dedupe
     // the switch on a stale address.
-    if (msg.type === 'ct/get-url') { sendResponse({ url: location.href.split('#')[0] }); return false; }
+    if (msg.type === 'ct/get-url') { if (window.top === window.self) sendResponse({ url: location.href.split('#')[0] }); return false; }
     if (msg.type === 'ct/list-images') {
       if (window.top !== window.self) return false;
       // Multi-pic inventory: every qualifying picture, top to bottom.
