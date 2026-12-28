@@ -83,6 +83,14 @@ export const PRO_ACTIVATION_CLAIM_TTL_MS =
 export const PRO_VALID_TTL_MS = 24 * 60 * 60 * 1000;
 
 const USAGE_KEY = 'ct-pro-usage'; // { date: 'YYYY-MM-DD', count: N }
+// Finished pictures whose quota write FAILED, persisted for retry:
+// { date, keys }. Without this the -1 entries lived only in the
+// finishing run's memory; the retry served from cache (never counts)
+// and the picture counted zero forever. Distinct-once: pending keys
+// merge into the usage key set on the next count/gate flush, and a
+// key already counted is dropped, never double-counted.
+const PENDING_USAGE_KEY = 'ct-pro-usage-pending';
+let pendingUsageMemory = { date: '', keys: new Set() };
 
 // Local date, YYYY-MM-DD. Pure function of a Date, so the harness can test it.
 export function dateStr(d = new Date()) {
@@ -134,8 +142,32 @@ export function proUsageKey(raw) {
 // works again, and the failure is logged, never silent.
 export async function getProUsageCount() {
   try {
-    const stored = await chrome.storage.local.get(USAGE_KEY);
+    let stored = await chrome.storage.local.get([USAGE_KEY, PENDING_USAGE_KEY]);
+    const pend = stored[PENDING_USAGE_KEY];
+    const hasPending = (pend && pend.date === dateStr() && Array.isArray(pend.keys) && pend.keys.length) ||
+      (pendingUsageMemory.date === dateStr() && pendingUsageMemory.keys.size);
+    // UI pages (popup/options) must not flush-write: the usage chain
+    // is per-context, so a UI write could race the worker's count and
+    // lose one. UI reads count pending distinct keys in the total
+    // instead; the worker flushes on its next gate/count.
+    const uiContext = typeof location !== 'undefined' && /\/src\/ui\//.test(location.pathname || '');
+    if (hasPending && !uiContext) {
+      // Retry the failed count before reporting/gating. Still failing
+      // = storage writes are broken: fail closed like a read failure,
+      // or auto/pre keeps passing on a stale count forever.
+      if ((await flushPendingProUsage()) < 0) return PRO_FREE_DAILY_LIMIT;
+      stored = await chrome.storage.local.get(USAGE_KEY);
+    }
     const rec = stored[USAGE_KEY];
+    if (hasPending && uiContext) {
+      const counted = new Set(((rec && rec.date === dateStr() && Array.isArray(rec.keys)) ? rec.keys : []).map(k => proUsageKey(k)));
+      const pendingDistinct = [...new Set([
+        ...((pend && pend.date === dateStr() && Array.isArray(pend.keys)) ? pend.keys.map(k => proUsageKey(k)).filter(Boolean) : []),
+        ...(pendingUsageMemory.date === dateStr() ? [...pendingUsageMemory.keys] : []),
+      ])].filter(k => !counted.has(k)).length;
+      const base = (rec && rec.date === dateStr() && Number.isFinite(rec.count)) ? Math.max(0, rec.count) : 0;
+      return Math.min(base + pendingDistinct, PRO_FREE_DAILY_LIMIT);
+    }
     if (!rec || rec.date !== dateStr()) return 0;
     // Cap the display at the daily limit: a count stored before the
     // 1.7.52 write cap can already be over 50 (54/50), and the display
@@ -202,12 +234,18 @@ export function addProUsageForImages(entries, onResult) {
       return null;
     })
     .filter(Boolean);
-  if (!list.length) { report({ added: 0, reason: 'nothing countable (cache serve or empty)' }); return Promise.resolve(0); }
   const w = proUsageChain.then(async () => {
+  const today = dateStr();
+  let combinedKeys = list.map(e => e.key);
   try {
-    const stored = await chrome.storage.local.get(USAGE_KEY);
+    const stored = await chrome.storage.local.get([USAGE_KEY, PENDING_USAGE_KEY]);
     const rec = stored[USAGE_KEY];
-    const today = dateStr();
+    const pend = stored[PENDING_USAGE_KEY];
+    const pendingKeys = [
+      ...((pend && pend.date === today && Array.isArray(pend.keys)) ? pend.keys.map(k => proUsageKey(k)).filter(Boolean) : []),
+      ...(pendingUsageMemory.date === today ? [...pendingUsageMemory.keys] : []),
+    ];
+    combinedKeys = [...new Set([...pendingKeys, ...combinedKeys])];
     let count = 0;
     let keySet = new Set();
     if (rec && rec.date === today) {
@@ -220,12 +258,19 @@ export function addProUsageForImages(entries, onResult) {
         .map(k => proUsageKey(k)).filter(Boolean));
     }
     let added = 0;
-    for (const { key, pages } of list) {
+    for (const key of combinedKeys) {
       if (keySet.has(key)) continue;
       keySet.add(key);
-      added += pages;
+      added += 1;
     }
-    if (!added) { report({ added: 0, total: Math.min(count, PRO_FREE_DAILY_LIMIT), reason: 'already counted today (same picture)' }); return 0; }
+    if (!added) {
+      // Pending keys (if any) are already counted: clear them so the
+      // flush does not re-run forever. Distinct-once holds either way.
+      pendingUsageMemory = { date: '', keys: new Set() };
+      if (pend) { try { await chrome.storage.local.remove(PENDING_USAGE_KEY); } catch {} }
+      report({ added: 0, total: Math.min(count, PRO_FREE_DAILY_LIMIT), reason: list.length || combinedKeys.length ? 'already counted today (same picture)' : 'nothing countable (cache serve or empty)' });
+      return 0;
+    }
     // Bound the stored keys (the daily limit is 50, so 200 is generous).
     // Cap the stored count at the daily limit too: a run that finishes
     // past the limit (manual runs are not gated) used to push it to
@@ -233,6 +278,8 @@ export function addProUsageForImages(entries, onResult) {
     const keysArr = [...keySet].slice(-200);
     const total = Math.min(count + added, PRO_FREE_DAILY_LIMIT);
     await chrome.storage.local.set({ [USAGE_KEY]: { date: today, count: total, keys: keysArr } });
+    pendingUsageMemory = { date: '', keys: new Set() };
+    if (pend) { try { await chrome.storage.local.remove(PENDING_USAGE_KEY); } catch {} }
     report({ added, total });
     return added;
   } catch (e) {
@@ -240,12 +287,29 @@ export function addProUsageForImages(entries, onResult) {
     // the gate keeps passing on a stale count — log it so the failure
     // is visible instead of quota quietly not applying.
     try { console.warn('[ct] pro usage write failed:', String((e && e.message) || e).slice(0, 120)); } catch {}
+    // Persist the uncounted keys for retry (memory too, in case this
+    // write is the one that fails): the next count, gate check, or
+    // usage read flushes them distinct-once, even if the retry of
+    // the picture itself is a cache serve that never counts.
+    const keep = [...new Set([
+      ...(pendingUsageMemory.date === today ? [...pendingUsageMemory.keys] : []),
+      ...combinedKeys,
+    ])].slice(-200);
+    pendingUsageMemory = { date: today, keys: new Set(keep) };
+    try { await chrome.storage.local.set({ [PENDING_USAGE_KEY]: { date: today, keys: keep } }); } catch {}
     report({ added: 0, reason: 'count write failed: ' + String((e && e.message) || e).slice(0, 120) });
     return -1; // distinguishable failure: caller keeps entries / not done
   }
   });
   proUsageChain = w.then(() => {}, () => {});
   return w;
+}
+
+// Retry quota keys whose write failed earlier (see PENDING_USAGE_KEY).
+// Returns pictures newly counted, 0 when nothing was pending, -1 when
+// the write still fails (keys stay pending for the next retry).
+export function flushPendingProUsage(onResult) {
+  return addProUsageForImages([], onResult);
 }
 
 // Pro is active when a license key + instance are stored and the last
@@ -282,6 +346,11 @@ export function proCheckDue(settings) {
 // Can auto-translate / pre-translate run now? Pro always; free while under
 // the daily limit. Returns { ok, pro, used, limit }.
 export async function canAutoOrPre(settings) {
+  // A failed quota write from a finished picture retries here, before
+  // the gate decides — including a cache-serve retry run, which never
+  // counts on its own. Pro too: the pending work was free-period work.
+  const uiContext = typeof location !== 'undefined' && /\/src\/ui\//.test(location.pathname || '');
+  if (!uiContext) await flushPendingProUsage().catch(() => -1);
   if (proIsActive(settings)) return { ok: true, pro: true };
   const used = await getProUsageCount();
   if (used < PRO_FREE_DAILY_LIMIT) return { ok: true, pro: false, used, limit: PRO_FREE_DAILY_LIMIT };

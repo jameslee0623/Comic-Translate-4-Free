@@ -12,6 +12,10 @@
       window.__ctEarlyPingListener = true;
       chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         if (msg && msg.type === 'ct/ping') {
+          // Top frame only: an iframe reply winning the broadcast race
+          // told the worker the page script was ready when the top
+          // frame (the one inventory/render use) had none.
+          if (window.top !== window.self) return false;
           sendResponse({ ok: true, loading: !window.__ctContentLoaded });
           return false;
         }
@@ -57,6 +61,20 @@
   if (window.top !== window.self && /(^|\.)drive\.google\.com$/i.test(location.hostname) && /^\/viewer\//.test(location.pathname)) {
     let lastPic = ''; let viewerRetryAt = 0; let viewerFiredAt = 0;
     let viewerServed = false; let viewerAttemptSrc = ''; let viewerAttempts = 0;
+    // Claim answered live-other/drive-pending/off: this picture is NOT
+    // handled yet, however long the other run / pending queue / toggle
+    // lasts. lastPic must not latch it (flip during a live run, or
+    // auto toggled off/on while pending, left it untranslated forever).
+    let viewerPendingRetry = false;
+    try {
+      chrome.storage.onChanged.addListener((changes, area) => {
+        if (area !== 'local' || !changes.settings) return;
+        const nv = changes.settings.newValue || {}, ov = changes.settings.oldValue || {};
+        const turnedOn = (nv.autoTranslateOnLoad && !ov.autoTranslateOnLoad) ||
+          (nv.extensionEnabled !== false && ov.extensionEnabled === false);
+        if (turnedOn && viewerPendingRetry) { viewerRetryAt = 0; lastPic = ''; }
+      });
+    } catch {}
     const fireViewer = () => {
       const imgs = [...document.images].filter(im => im.isConnected && im.naturalWidth > 0);
       imgs.sort((a,b)=>(b.getBoundingClientRect().width*b.getBoundingClientRect().height)-(a.getBoundingClientRect().width*a.getBoundingClientRect().height));
@@ -87,8 +105,23 @@
       lastPic = src; viewerFiredAt = Date.now(); viewerServed = false;
       const idm = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(location.href)) || /[?&]id=([A-Za-z0-9_-]{10,})/.exec(location.href);
       const picUrl = idm ? ('https://lh3.googleusercontent.com/u/0/d/' + idm[1]) : src;
-      const fail = (soft) => { if (lastPic === src) { lastPic = ''; if (!soft) viewerAttempts++; viewerRetryAt = Date.now() + (soft ? 60000 : 15000); } };
-      try { chrome.runtime.sendMessage({ type: 'ct/auto-start', reason: 'drive-viewer', url: location.href + '#pic=' + encodeURIComponent(picUrl) }, (resp) => { void chrome.runtime.lastError; if (!resp || (!resp.ok && !['dedupe','live-own','drive-pending'].includes(resp.reason))) fail(resp && ['off','disabled','host','drive-folder'].includes(resp.reason)); }); } catch { fail(false); }
+      const fail = (soft) => { if (lastPic === src) { lastPic = ''; viewerPendingRetry = !!soft; if (!soft) viewerAttempts++; viewerRetryAt = Date.now() + (soft ? 60000 : 15000); } };
+      try { chrome.runtime.sendMessage({ type: 'ct/auto-start', reason: 'drive-viewer', url: location.href + '#pic=' + encodeURIComponent(picUrl) }, (resp) => { void chrome.runtime.lastError;
+        if (resp && resp.ok) { viewerPendingRetry = false; return; }
+        // live-other: a run for a DIFFERENT picture owns the tab; the
+        // worker queues this claim and drains it when that run ends.
+        // drive-pending: queued behind pre-translate. Neither is
+        // handled yet — retry (bounded rate, no attempt burn) instead
+        // of latching lastPic, so a cleared queue (toggle off/on)
+        // still refires. live-own/dedupe mean THIS picture is the
+        // one already running/handled: latch as before.
+        if (resp && ['live-other','drive-pending'].includes(resp.reason)) {
+          if (lastPic === src) { lastPic = ''; viewerPendingRetry = true; viewerRetryAt = Date.now() + 15000; }
+          return;
+        }
+        if (resp && ['dedupe','live-own'].includes(resp.reason)) { viewerPendingRetry = false; return; }
+        fail(resp && ['off','disabled','host','drive-folder'].includes(resp.reason));
+      }); } catch { fail(false); }
     };
     fireViewer();
     setInterval(fireViewer, 1000);
@@ -1324,8 +1357,15 @@
     const id = imageIdentity(url);
     if (!id || id.startsWith('google-file:') || id.startsWith('nhentai-cdn:')) return id;
     try { const u = new URL(String(url || ''), location.href);
-      for (const k of [...u.searchParams.keys()]) if (['w','h','width','height','size','quality','auditcontext'].includes(k.toLowerCase()) || k.toLowerCase().startsWith('utm_')) u.searchParams.delete(k);
-      u.hash = ''; return u.href;
+      // Same volatile set imageIdentity strips (token/expires/
+      // signature/...): a signed-URL rotation or size variant of the
+      // visible copy must not read as a different, ambiguous picture
+      // while a hidden exact-URL preload matches — that painted the
+      // hidden copy and reported done with the screen unchanged.
+      for (const k of [...u.searchParams.keys()]) if (VOLATILE_Q.has(k.toLowerCase()) || k.toLowerCase().startsWith('utm_')) u.searchParams.delete(k);
+      u.hash = '';
+      u.pathname = u.pathname.replace(/[-_](?:\d{2,5}x\d{2,5}|w\d{2,5}|h\d{2,5}|small|medium|large|thumb|thumbnail|original|full)(?=\.[a-z0-9]+$)/i, '');
+      return u.href;
     } catch { return id; }
   }
   function identityAmbiguous(srcUrl) {
@@ -1375,6 +1415,27 @@
     } catch { return String(url || '').split('#')[0].split('?')[0]; }
   }
 
+  // Stale original marker: stored on a different page (SPA reuse of
+  // the <img>). The marker must go even when the element still shows
+  // our stamped translation — gating the clear on !stamped kept the
+  // old picture's original, so inventory reported the NEW picture as
+  // already translated (old src) and it never translated. Keep
+  // ctRendered while the live src is that stamped data URL: inventory
+  // then excludes the old translation itself, while a real lazy URL
+  // for the new picture (data-src) still inventories as untranslated.
+  function clearStaleOriginalMarker(im) {
+    try {
+      if (!im.dataset.ctPage) return false;
+      if (pageIdentity(im.dataset.ctPage) === pageIdentity(location.href)) return false;
+      const cur = im.currentSrc || im.src || '';
+      const stamped = /^data:/i.test(cur) && im.dataset.ctRendered === dataStamp(cur);
+      delete im.dataset.ctOriginal;
+      delete im.dataset.ctPage;
+      if (!stamped) delete im.dataset.ctRendered;
+      return true;
+    } catch { return false; }
+  }
+
   function findMainImage() {
     const imgs = allImages().filter(im => {
       if (!im.isConnected || !im.complete || !im.naturalWidth) return false;
@@ -1391,6 +1452,7 @@
     });
     const im = imgs[0];
     mainImgEl = im;
+    clearStaleOriginalMarker(im);
     const cur = realSrc(im);
     // Already translated in place: the <img> now shows our rendered data URL
     // (the real url was kept in dataset.ctOriginal). Report the ORIGINAL url:
@@ -1568,6 +1630,7 @@
   // (2.1.28), so w/h are on-screen, not file size. Already translated in
   // place? Report the ORIGINAL url (same reason as findMainImage).
   function describeImage(im) {
+    clearStaleOriginalMarker(im);
     const cur = realSrc(im);
     // Live src, not realSrc(), for the data: test — see findMainImage.
     const live = im.currentSrc || im.src || '';
@@ -1931,6 +1994,7 @@
   }
   function collectPageImages() {
     const all = allImages();
+    for (const im of all) clearStaleOriginalMarker(im);
     let diagLeftOut = 0, diagWhy = [], bigSrcsCapped = false;
     // Diagnostic — best-effort only. It must NEVER break the inventory:
     // if any read throws, the diag is replaced by an error note and the
@@ -2012,7 +2076,14 @@
     }
     const imgs = all.filter(im => {
       if (!im.isConnected || !im.complete || !im.naturalWidth) return false;
-      { const lv = im.currentSrc || im.src || ''; if (/^data:/i.test(lv) && !im.dataset.ctOriginal && im.dataset.ctRendered === dataStamp(lv)) return false; }
+      { const lv = im.currentSrc || im.src || '';
+        // Our stamped translation with no original marker is not a
+        // picture to translate — unless a real lazy URL names a NEW
+        // picture on this reused element (stale marker just cleared):
+        // then it inventories untranslated and capture fetches by URL
+        // (page-canvas refuses the data: live src).
+        if (/^data:/i.test(lv) && !im.dataset.ctOriginal && im.dataset.ctRendered === dataStamp(lv) &&
+            !/^https?:\/\//i.test(realSrc(im) || '')) return false; }
       const r = im.getBoundingClientRect();
       return r.width >= 120 && r.height >= 120;
     });
@@ -2156,6 +2227,7 @@
   function findImageBySrc(srcUrl, uid) {
     if (uid) {
       const byUid = imgElByUid(uid);
+      if (byUid) clearStaleOriginalMarker(byUid);
       if (byUid && (!srcUrl || uidIdentityMatches(byUid, srcUrl))) {
         const cur = realSrc(byUid);
         const live = byUid.currentSrc || byUid.src || '';
@@ -2172,7 +2244,13 @@
     }
     if (!srcUrl) return null;
     const imgs = allImages().filter(im => im.isConnected);
-    let im = pickVisibleCopy(imgs.filter(im => sameSrcUrl(realSrc(im), srcUrl) || sameSrcUrl(elementIdentitySrc(im), srcUrl)));
+    for (const cand of imgs) clearStaleOriginalMarker(cand);
+    // Exact and identity (token/size variant) matches in ONE pool,
+    // visible copy wins: exact-only first let a hidden preload with
+    // the exact URL beat the visible variant on screen.
+    const wantKey = dedupeKey(srcUrl);
+    let im = pickVisibleCopy(imgs.filter(im => sameSrcUrl(realSrc(im), srcUrl) || sameSrcUrl(elementIdentitySrc(im), srcUrl) ||
+      (wantKey && (dedupeKey(elementIdentitySrc(im)) === wantKey || dedupeKey(realSrc(im)) === wantKey))));
     if (!im) im = pickVisibleCopy(imgs.filter(im => sameSrcUrl(im.currentSrc || im.src || '', srcUrl)));
     // Identity fallback: same origin+path, query/size suffix ignored
     // (Drive manual send, James 2026-12-27 — exact URL never matched).
@@ -3986,6 +4064,14 @@
   }, true);
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (!msg || typeof msg.type !== 'string' || !msg.type.startsWith('ct/')) return false;
+    // Reply-race guard: broadcast messages reach every frame with the
+    // script; only the frame the worker means may answer. viewerOnly
+    // means the Drive viewer frame specifically (not any iframe — an
+    // ad frame's fast error/success used to win over the real frame);
+    // everything else that replies is top-frame only.
+    const isViewerFrame = window.top !== window.self &&
+      /(^|\.)drive\.google\.com$/i.test(location.hostname) && /^\/viewer\//.test(location.pathname);
+    const frameAllowed = msg.viewerOnly ? isViewerFrame : window.top === window.self;
     // Fresh image scan per image-reading message ("run"): the DOM
     // may have changed since the last scan (lazy-load, SPA
     // navigation). Broadcast/progress/pill messages do not read
@@ -3999,12 +4085,13 @@
       invalidateImageCache();
     }
     if (msg.type === 'ct/find-image') {
-      try { const image = findMainImage(); if (image || window.top === window.self) sendResponse({ ok: true, image }); }
+      if (!frameAllowed) return false;
+      try { const image = findMainImage(); sendResponse({ ok: true, image }); }
       catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
       return false;
     }
     if (msg.type === 'ct/find-image-by-src') {
-      if (msg.viewerOnly ? window.top === window.self : window.top !== window.self) return false;
+      if (!frameAllowed) return false;
       try {
         const image = findImageBySrc(msg.srcUrl, msg.uid);
         // Miss diag (Drive manual send, James 2026-12-27): name what
@@ -4026,7 +4113,7 @@
       return false;
     }
     if (msg.type === 'ct/get-image-pixels') {
-      if (msg.viewerOnly ? window.top === window.self : window.top !== window.self) return false;
+      if (!frameAllowed) return false;
       mainImagePixels(msg.srcUrl).then(
         r => sendResponse({ ok: true, ...r }),
         e => { if (window.top === window.self) sendResponse({ ok: false, error: String((e && e.message) || e) }); }
@@ -4059,15 +4146,24 @@
     if (msg.type === 'ct/get-url') { if (window.top === window.self) sendResponse({ url: location.href }); return false; }
     if (msg.type === 'ct/drive-current-picture') {
       let id = '';
-      if (window.top !== window.self && /(^|\.)drive\.google\.com$/i.test(location.hostname) && /^\/viewer\//.test(location.pathname)) {
+      if (isViewerFrame) {
         const m = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(location.href)) || /[?&]id=([A-Za-z0-9_-]{10,})/.exec(location.href);
         id = m ? m[1] : '';
-        if (id) sendResponse({ ok: true, id, viewer: true, visible: window.innerWidth > 0 && window.innerHeight > 0 && document.visibilityState === 'visible' });
-      } else if (window.top === window.self && /drive\.google\.com$/i.test(location.hostname) &&
-                 !document.querySelector('iframe[src*="/viewer/"]')) {
-        const sel = allImages().find(im => im.closest && im.closest('[aria-selected="true"]'));
-        const m = sel && /drive-usercontent\/([A-Za-z0-9_-]{10,})/.exec(realSrc(sel) || '');
-        if (m) sendResponse({ ok: true, id: m[1], viewer: false, visible: true });
+        // open = preview has layout size (closed preview iframe is
+        // removed or zero-size), independent of tab visibility: a
+        // background tab's preview is still open.
+        if (id) sendResponse({ ok: true, id, viewer: true, open: window.innerWidth > 0 && window.innerHeight > 0, visible: window.innerWidth > 0 && window.innerHeight > 0 && document.visibilityState === 'visible' });
+      } else if (window.top === window.self && /drive\.google\.com$/i.test(location.hostname)) {
+        const frame = document.querySelector('iframe[src*="/viewer/"]');
+        if (frame) {
+          const r = frame.getBoundingClientRect();
+          const m = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(frame.src || '')) || /[?&]id=([A-Za-z0-9_-]{10,})/.exec(frame.src || '');
+          sendResponse({ ok: true, id: m ? m[1] : '', viewer: true, open: r.width > 0 && r.height > 0, visible: r.width > 0 && r.height > 0 && document.visibilityState === 'visible' });
+        } else {
+          const sel = allImages().find(im => im.closest && im.closest('[aria-selected="true"]'));
+          const m = sel && /drive-usercontent\/([A-Za-z0-9_-]{10,})/.exec(realSrc(sel) || '');
+          if (m) sendResponse({ ok: true, id: m[1], viewer: false, open: false, visible: true });
+        }
       }
       return false;
     }
@@ -4089,7 +4185,7 @@
       return false;
     }
     if (msg.type === 'ct/list-images') {
-      if (msg.viewerOnly ? window.top === window.self : window.top !== window.self) return false;
+      if (!frameAllowed) return false;
       if (window.top !== window.self && !(/drive\.google\.com$/i.test(location.hostname) && /^\/viewer\//.test(location.pathname))) return false;
       // Multi-pic inventory: every qualifying picture, top to bottom.
       try { const images = collectPageImages(); const vm = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(location.href)) || /[?&]id=([A-Za-z0-9_-]{10,})/.exec(location.href); sendResponse({ ok: true, images, total: allImages().length, unresolved: lastInventoryUnresolved, diag: lastInventoryDiag, bigSrcs: lastBigSrcs, viewerPicId: (window.top !== window.self && vm) ? vm[1] : '', viewerVisible: window.top === window.self || (window.innerWidth > 0 && window.innerHeight > 0 && document.visibilityState === 'visible') }); }
@@ -4116,7 +4212,7 @@
       return false;
     }
     if (msg.type === 'ct/get-image-pixels-by-uid') {
-      if (msg.viewerOnly ? window.top === window.self : window.top !== window.self) return false;
+      if (!frameAllowed) return false;
       imagePixelsByUid(msg.uid, msg.srcUrl).then(
         r => sendResponse({ ok: true, ...r }),
         e => sendResponse({ ok: false, error: String((e && e.message) || e) })
@@ -4146,6 +4242,7 @@
       return false;
     }
     if (msg.type === 'ct/fetch-image-bytes') {
+      if (!frameAllowed) return false;
       // Download the image inside the PAGE (not the service worker): the
       // browser applies the page's real referrer policy and cookies, exactly
       // like the page's own <img> load. Some image hosts / WAFs 403 the
@@ -4216,6 +4313,7 @@
       return false;
     }
     if (msg.type === 'ct/show-support') {
+      if (window.top !== window.self) return false;
       // Daily support popup (SW sends it the first time the free daily
       // limit is hit each day). 2.2.12: report whether the modal actually rendered
       // — the old code sent ok:true even when showSupportModal threw, so
@@ -4335,23 +4433,25 @@
           const cur = im.currentSrc || im.src || '';
           // 2.4.30 (E-E10): a marker is only valid for the page it was
           // stored on — clear it when the page URL differs, even when
-          // the element still shows a data URL (SPA navigation reused
-          // the element, so its original belongs to the old page). A
-          // marker with no stored page (older version) keeps the old
-          // data-URL rule.
+          // the element still shows our stamped translation (SPA
+          // navigation reused the element, so its original belongs to
+          // the old page; the !stamped gate here defeated E-E10 and
+          // the new picture inventoried as the old one, already done).
+          if (clearStaleOriginalMarker(im)) return;
           const stamped = /^data:/i.test(cur) && im.dataset.ctRendered === dataStamp(cur);
-          if (!stamped && ((im.dataset.ctPage && pageIdentity(im.dataset.ctPage) !== pageIdentity(location.href)) || !/^data:/i.test(cur))) {
+          if (!stamped && !/^data:/i.test(cur)) {
             delete im.dataset.ctOriginal;
             delete im.dataset.ctPage;
             delete im.dataset.ctRendered;
           }
         });
       } catch { /* best-effort */ }
-      sendResponse({ ok: true });
+      if (window.top === window.self) sendResponse({ ok: true });
       return false;
     }
     if (msg.type === 'ct/debug-stage') {
-      if (msg.runId !== latestRunId) { if (window.top === window.self) sendResponse({ ok: false, error: 'stale run' }); return false; }
+      if (window.top !== window.self) return false;
+      if (msg.runId !== latestRunId) { sendResponse({ ok: false, error: 'stale run' }); return false; }
       noteKeepAliveProgress(msg.runId);
       ensureOverlay();
       // New run: drop the previous run's stage payloads (each holds a data
@@ -4374,7 +4474,7 @@
       return false;
     }
     if (msg.type === 'ct/render') {
-      if (msg.viewerOnly ? window.top === window.self : window.top !== window.self) return false;
+      if (!frameAllowed) return false;
       const isDriveViewerFrame = window.top !== window.self && /(^|\.)drive\.google\.com$/i.test(location.hostname) && /^\/viewer\//.test(location.pathname);
       const canRefuse = window.top === window.self || isDriveViewerFrame;
       if (msg.runId !== latestRunId) { if (canRefuse && !isDriveViewerFrame) sendResponse({ ok: false, error: 'stale run' }); return false; }
@@ -4590,6 +4690,19 @@
             // reports the miss instead of "Run done".
             if (replaced && replacedEl) {
               replaced = await confirmReplaced(replacedEl, dataUrl, msg.srcUrl);
+              // Hidden copy painted while a visible copy of the same
+              // picture still shows the original is NOT done (screen
+              // unchanged, run said done). Identity copies above paint
+              // every identityMatch copy, so a visible identity copy
+              // left unpainted here is one identity could not prove
+              // (ambiguous query) — report the miss, never done.
+              if (replaced && msg.srcUrl && copyHidden(replacedEl)) {
+                const wantId = imageIdentity(msg.srcUrl);
+                const visibleCopy = wantId && allImages().find(c => c !== replacedEl && c.isConnected &&
+                  !copyHidden(c) && imageIdentity(elementIdentitySrc(c)) === wantId &&
+                  (c.currentSrc || c.src || '') !== dataUrl);
+                if (visibleCopy) { replaced = false; renderMissDiag += ' Visible copy of the picture did not confirm.'; }
+              }
               if (replaced && typeof lastIdentityCopies !== 'undefined' && lastIdentityCopies.length) {
                 const copies = lastIdentityCopies.filter(c => c !== replacedEl && c.isConnected && !copyHidden(c));
                 if (copies.length) {
