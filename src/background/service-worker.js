@@ -362,7 +362,7 @@ async function replayDiagTraceInner() {
     // first line of the new log). Same-version restarts replay as before.
     // Follows the gpuInpaintDead version pattern: compare the stored
     // version to the manifest version, reset on mismatch.
-    const cur = (() => { try { return chrome.runtime.getManifest().version; } catch { return ''; } })();
+    const cur = (() => { try { return chrome.runtime.getManifest().version + '+' + COMMIT; } catch { return ''; } })();
     if (cur) {
       const verSaved = await chrome.storage.local.get('diagLogVersion');
       const storedVersion = verSaved && typeof verSaved.diagLogVersion === 'string' ? verSaved.diagLogVersion : '';
@@ -458,7 +458,7 @@ async function loadGpuInpaintDeadInner() {
     const saved = await chrome.storage.local.get('gpuInpaintDead');
     const rec = saved && saved.gpuInpaintDead;
     if (!rec) return;
-    const cur = (() => { try { return chrome.runtime.getManifest().version; } catch { return ''; } })();
+    const cur = (() => { try { return chrome.runtime.getManifest().version + '+' + COMMIT; } catch { return ''; } })();
     // A record with no version (getManifest failed when it was
     // written) used to stay in force across every future version:
     // the cleanup only ran on a non-empty mismatch. An empty stored
