@@ -62,7 +62,8 @@ build_one() {
   # BUILD in this copy = this browser's manifest version (footer + cache key).
   # Portable in-place edit: BSD sed (macOS) requires an argument to -i,
   # GNU sed does not; -i.bak works on both.
-  sed -i.bak "s/const BUILD = '[^']*'/const BUILD = '$version'/" "$outdir/src/shared/version.js"
+  commit=$(git -C "$SRC" rev-parse --short HEAD 2>/dev/null || echo dev)
+  sed -i.bak "s/const BUILD = '[^']*'/const BUILD = '$version'/; s/const COMMIT = '[^']*'/const COMMIT = '$commit'/" "$outdir/src/shared/version.js"
   rm -f "$outdir/src/shared/version.js.bak"
   python3 - <<EOF
 import json

@@ -2,6 +2,7 @@
 // translation APIs, capture, debug emission. ML inference itself lives in
 // the offscreen document; pure-JS stages (blocks, mask) run here.
 import { MSG, STORE_URLS, FEEDBACK_URL } from '../shared/contracts.js';
+import { BUILD, COMMIT } from '../shared/version.js';
 import { MODEL_GROUPS, getModelStatus, getModelDownloadState, deleteModelGroup, computeModelFingerprint, verifyDownloadedModelFiles } from '../shared/model-specs.js';
 import { getSettings, updateSettingsField } from '../shared/settings.js';
 import { canAutoOrPre, addProUsageForImages, anyProFeatureOn, proIsActive, proCheckDue, validateProLicense, DODO_CHECKOUT_URL, dateStr, PRO_FREE_DAILY_LIMIT } from '../shared/pro.js';
@@ -6526,7 +6527,7 @@ async function runPipeline(tabId, opts = {}) {
       if (inventoryMissing && inventoryMissing.length) diagPush('Host permission missing for ' + inventoryMissing.join(', ') + ' (pictures not in this run).');
       // Pipelined: more pictures may still load, so the header count
       // is "so far", not the final total (SW-C M5).
-      diagPush(`Run: ${runTotal} picture${runTotal === 1 ? '' : 's'}${pipe ? ' so far' : ''} on ${headerHosts}, ${runAlreadyDone} already translated, all hosts allowed`);
+      diagPush(`Run (v${BUILD} ${COMMIT}): ${runTotal} picture${runTotal === 1 ? '' : 's'}${pipe ? ' so far' : ''} on ${headerHosts}, ${runAlreadyDone} already translated, all hosts allowed`);
     }
     // Pipelined: the gate above covered exactly these pictures. Pictures
     // appended to `images` later were never seen by it, so the loop
@@ -8948,7 +8949,7 @@ async function handleTranslateImage(tabId, srcUrl, uid, tabUrl) {
   // the pipeline starts must leave a log line, or the failure is
   // invisible (the old code returned silently when the tab URL was
   // missing, so a tap on Vivaldi left no trace at all).
-  diagPush('Manual send: ' + String(srcUrl || '').slice(0, 120));
+  diagPush('Manual send (v' + BUILD + ' ' + COMMIT + '): ' + String(srcUrl || '').slice(0, 120));
   try {
     // 2.4.31: do not depend on tabs.get for the URL — on Vivaldi it can
     // return a tab with no URL yet, and the old code then returned
