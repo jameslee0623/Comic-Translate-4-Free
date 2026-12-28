@@ -298,7 +298,7 @@ $('allowAllSites').onchange = e => {
   try {
     p = on
       ? chrome.permissions.request({ origins: ['<all_urls>'] })
-      : chrome.permissions.remove({ origins: ['<all_urls>'] });
+      : Promise.resolve(true); // grant-once: never revoke <all_urls>
   } catch {
     p = Promise.resolve(false);
   }
