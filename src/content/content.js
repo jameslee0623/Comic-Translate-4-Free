@@ -1368,7 +1368,7 @@
       let el = im;
       for (let depth = 0; el && depth < 10; depth++) {
         if (parseFloat(getComputedStyle(el).opacity) === 0) return true;
-        el = el.parentElement;
+        el = el.parentElement || (el.getRootNode && el.getRootNode().host);
       }
       return false;
     } catch { return false; }
@@ -2061,7 +2061,7 @@
   function findImageBySrc(srcUrl, uid) {
     if (uid) {
       const byUid = imgElByUid(uid);
-      if (byUid) {
+      if (byUid && (!srcUrl || uidIdentityMatches(byUid, srcUrl))) {
         const cur = realSrc(byUid);
         const live = byUid.currentSrc || byUid.src || '';
         const wasTranslated = !!byUid.dataset.ctOriginal && /^data:/i.test(live);
@@ -2077,7 +2077,7 @@
     }
     if (!srcUrl) return null;
     const imgs = allImages().filter(im => im.isConnected);
-    let im = pickVisibleCopy(imgs.filter(im => sameSrcUrl(realSrc(im), srcUrl) || sameSrcUrl(im.dataset.ctOriginal, srcUrl)));
+    let im = pickVisibleCopy(imgs.filter(im => sameSrcUrl(realSrc(im), srcUrl) || sameSrcUrl(elementIdentitySrc(im), srcUrl)));
     if (!im) im = pickVisibleCopy(imgs.filter(im => sameSrcUrl(im.currentSrc || im.src || '', srcUrl)));
     // Identity fallback: same origin+path, query/size suffix ignored
     // (Drive manual send, James 2026-12-27 — exact URL never matched).
@@ -2284,7 +2284,7 @@
         // match failed to find it, so the page-canvas tier was silently
         // unavailable for lazy images.
         const cur = im.currentSrc || im.src || '';
-        return sameSrcUrl(realSrc(im), srcUrl) || sameSrcUrl(cur, srcUrl) || sameSrcUrl(im.dataset.ctOriginal, srcUrl) || (imageIdentity(srcUrl) && (imageIdentity(realSrc(im)) === imageIdentity(srcUrl) || imageIdentity(cur) === imageIdentity(srcUrl)));
+        return sameSrcUrl(realSrc(im), srcUrl) || sameSrcUrl(cur, srcUrl) || sameSrcUrl(elementIdentitySrc(im), srcUrl) || (imageIdentity(srcUrl) && (imageIdentity(realSrc(im)) === imageIdentity(srcUrl) || imageIdentity(cur) === imageIdentity(srcUrl)));
       }));
       // Background-tab fallback: the tab IS the image (a single <img>).
       // If the image URL redirected, the exact match above fails even
@@ -2566,7 +2566,7 @@
       if (!im.isConnected || im === except) continue;
       const cur = im.currentSrc || im.src || '';
       if (sameSrcUrl(cur, srcUrl) || sameSrcUrl(realSrc(im), srcUrl) ||
-          sameSrcUrl(im.dataset.ctOriginal, srcUrl) ||
+          sameSrcUrl(elementIdentitySrc(im), srcUrl) ||
           imageIdentity(cur) === imageIdentity(srcUrl) ||
           imageIdentity(realSrc(im)) === imageIdentity(srcUrl)) {
         storeOriginal(im, srcUrl);
@@ -2591,7 +2591,7 @@
       const cur = im.currentSrc || im.src || '';
       // Match by realSrc too: for a lazy image the live src is the
       // placeholder while srcUrl is the real data-src URL.
-      return sameSrcUrl(cur, srcUrl) || sameSrcUrl(realSrc(im), srcUrl) || sameSrcUrl(im.dataset.ctOriginal, srcUrl) || (imageIdentity(srcUrl) && (imageIdentity(cur) === imageIdentity(srcUrl) || imageIdentity(realSrc(im)) === imageIdentity(srcUrl)));
+      return sameSrcUrl(cur, srcUrl) || sameSrcUrl(realSrc(im), srcUrl) || sameSrcUrl(elementIdentitySrc(im), srcUrl) || (imageIdentity(srcUrl) && (imageIdentity(cur) === imageIdentity(srcUrl) || imageIdentity(realSrc(im)) === imageIdentity(srcUrl)));
     }));
     if (!im) return null;
     // Always refresh the marker to this render's original (srcUrl): on
@@ -2609,7 +2609,7 @@
   // data URL and the image decoded (naturalWidth > 0), then re-check once
   // after ~500ms. Returns true only when the element is still showing
   // the translation after the re-check.
-  async function confirmReplaced(el, dataUrl) {
+  async function confirmReplaced(el, dataUrl, srcUrl) {
     if (!el || !el.isConnected) return false;
     const shows = () => {
       if (!el.isConnected) return false;
@@ -2663,6 +2663,7 @@
       // One re-assign: the page may have swapped the src back between
       // the replace and this check. If it still does not stick, report
       // the miss.
+      if (srcUrl && !uidIdentityMatches(el, srcUrl) && !/^data:/i.test(el.currentSrc || el.src || '')) return false;
       try { el.removeAttribute('srcset'); el.src = dataUrl; } catch {}
       await new Promise(r => setTimeout(r, 500));
       return shows();
@@ -4066,8 +4067,8 @@
       // Origin+path compare: a query-only change (tracking params,
       // reader state) during the run is the same page and must not
       // refuse the render (re-audit 2026-12-14 M6).
-      const queueModelRender = !!(msg.srcUrl && allImages().some(im => { try { return imageIdentity(elementIdentitySrc(im)) === imageIdentity(msg.srcUrl); } catch { return false; } }));
-      const renderPageChanged = () => !queueModelRender && !/drive\.google\.com\/viewer\//.test(runPageUrl || '') && !!(runPageUrl && pageIdentity(location.href) !== runPageUrl);
+      const queueModelRender = () => !!(msg.srcUrl && allImages().some(im => { try { return imageIdentity(elementIdentitySrc(im)) === imageIdentity(msg.srcUrl); } catch { return false; } }));
+      const renderPageChanged = () => !queueModelRender() && !/drive\.google\.com\/viewer\//.test(runPageUrl || '') && !!(runPageUrl && pageIdentity(location.href) !== runPageUrl);
       if (renderPageChanged()) {
         const diag = 'Render skipped: page changed since the run started (' + runPageUrl +
           ' -> ' + location.href.split('#')[0] + '), translation not painted onto the new page.';
@@ -4225,7 +4226,7 @@
                     (replacedEl && (replacedEl.dataset.ctOriginal || realSrc(replacedEl))) || '';
                   const isRenderEl = mainEl === replacedEl ||
                     (!!renderOrig && realSrc(mainEl) === renderOrig) ||
-                    (!!msg.uid && !!mainUid && msg.uid === mainUid);
+                    (!!msg.uid && !!mainUid && msg.uid === mainUid && uidIdentityMatches(mainEl, msg.srcUrl));
                   if (forMain && isRenderEl && !/^data:/i.test(mainCur)) {
                     // 2.4.30 (E-E10): prefer the render message's srcUrl,
                     // else the real src — never the live src, which can
@@ -4249,7 +4250,7 @@
             // If the element no longer shows the translation, the run
             // reports the miss instead of "Run done".
             if (replaced && replacedEl) {
-              replaced = await confirmReplaced(replacedEl, dataUrl);
+              replaced = await confirmReplaced(replacedEl, dataUrl, msg.srcUrl);
             }
             if (replaced) {
               if (overlay) overlay.style.display = 'none';

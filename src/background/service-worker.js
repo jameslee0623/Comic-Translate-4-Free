@@ -2980,6 +2980,7 @@ async function renderFromTier1(tabId, runId, tier1Entry, tier1Key, settings, tim
   } catch (e) {
     diagPush('Tier-2 cache write failed: ' + String((e && e.message) || e).slice(0, 120));
   }
+  if (!Array.isArray(translated) || !translated.some(t => typeof t === 'string' && t.trim())) { checkCancelled(runId); diagPush('  All translations empty — not counting quota.'); return { runId, ok: true, noText: true }; }
   if (typeof onWorkDone === 'function') onWorkDone();
   checkCancelled(runId);
   // Render with the translated blocks.
@@ -5170,11 +5171,14 @@ async function joinOrCancelPretranslate(runId, tabUrl, isAuto = true, tabId = nu
 // job for the next page, or does nothing (setting off, no next page,
 // incognito, already done).
 let pretranslateDiscovery = false; // global max-1 discovery lock
+let pretranslateDiscoveryPending = null; // latest-wins queued discovery
 async function pretranslateNextPage(sourceTabId, sourceUrl, settings) {
-  if (pretranslateDiscovery) return;
+  if (pretranslateDiscovery) { pretranslateDiscoveryPending = { sourceTabId, sourceUrl, settings }; return; }
   pretranslateDiscovery = true;
-  try { return await pretranslateNextPageInner(sourceTabId, sourceUrl, settings); }
-  finally { pretranslateDiscovery = false; }
+  try {
+    let cur = { sourceTabId, sourceUrl, settings };
+    while (cur) { await pretranslateNextPageInner(cur.sourceTabId, cur.sourceUrl, cur.settings); cur = pretranslateDiscoveryPending; pretranslateDiscoveryPending = null; }
+  } finally { pretranslateDiscovery = false; }
 }
 async function pretranslateNextPageInner(sourceTabId, sourceUrl, settings) {
   if (!settings || settings.pretranslateNextPage === false) return;
@@ -7589,6 +7593,7 @@ async function runPipeline(tabId, opts = {}) {
       // completes counts once, its retry full-hits and counts zero,
       // and same-URL-per-day dedupe covers a counted-then-partial
       // retry. Heartbeat: IDB round trip with no bound of its own.
+      if (!blocks.some(b => b && typeof b.translation === 'string' && b.translation.trim())) { diagPush('  No translation in this picture (all translations empty) — not rendered, not counted.'); return { ok: true, noText: true, emptyTranslation: true }; }
       imgSetProgress('render', 0.96);
       const finalDataUrl = inpaintOut.finalDataUrl || await rgbaToDataURL(inpainted, w, h, Math.max(w, h));
       if (!stageSaved.inpaint || !stageSaved.translate) {

@@ -108,7 +108,8 @@ export function proUsageKey(raw) {
   if (/^https?:\/\//i.test(s)) {
     try {
       const u = new URL(s);
-      key = u.origin + u.pathname;
+      const fid = /(?:^|\.)google(?:usercontent)?\.com$/i.test(u.hostname) && /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(u.pathname);
+      key = fid ? 'drive:' + fid[1] : u.origin + u.pathname;
     } catch { /* unparsable: fall through to the length bound */ }
   }
   if (key.length <= 512) return key;
