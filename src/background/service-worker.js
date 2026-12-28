@@ -2103,7 +2103,11 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
   if (manualSrc) {
     let info = null;
     let findFailed = false;
-    try { info = (await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/find-image-by-src', srcUrl: manualSrc, uid: manualUid }), MSG_TIMEOUT_MS, 'find-image-by-src'))?.image || null; }
+    try {
+      const r = await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/find-image-by-src', srcUrl: manualSrc, uid: manualUid }), MSG_TIMEOUT_MS, 'find-image-by-src');
+      info = r?.image || null;
+      if (!info && r?.diag) diagPush(String(r.diag).slice(0, 700));
+    }
     catch { info = null; findFailed = true; }
     if (!info || !info.src) {
       // A dead/timed-out content script is not "image removed" — name

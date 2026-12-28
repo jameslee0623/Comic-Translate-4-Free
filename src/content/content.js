@@ -3862,8 +3862,22 @@
       return false;
     }
     if (msg.type === 'ct/find-image-by-src') {
-      try { sendResponse({ ok: true, image: findImageBySrc(msg.srcUrl, msg.uid) }); }
-      catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
+      try {
+        const image = findImageBySrc(msg.srcUrl, msg.uid);
+        // Miss diag (Drive manual send, James 2026-12-27): name what
+        // pictures the page actually holds, so the log shows why the
+        // menu URL matched none of them instead of guessing.
+        let diag = '';
+        if (!image) {
+          const imgs = allImages().filter(im => im.isConnected);
+          const big = imgs
+            .map(im => ({ im, area: (im.getBoundingClientRect().width || 0) * (im.getBoundingClientRect().height || 0) }))
+            .sort((a, b) => b.area - a.area).slice(0, 5)
+            .map(({ im }) => String(realSrc(im) || im.currentSrc || im.src || '').slice(0, 110));
+          diag = 'find-image miss: ' + imgs.length + ' img(s) on page, biggest: ' + (big.join(' | ') || 'none');
+        }
+        sendResponse({ ok: true, image, diag });
+      } catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
       return false;
     }
     if (msg.type === 'ct/get-image-pixels') {
