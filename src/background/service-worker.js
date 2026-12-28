@@ -3288,6 +3288,11 @@ async function sendRender(tabId, runId, mode, imageDataUrl, w, h, blocks, timing
       ...(pageUrl ? { pageUrl } : {}),
     }, viewerFrame != null ? { frameId: viewerFrame } : undefined), DATA_TIMEOUT_MS, 'render');
   } catch (e) {
+    if (driveViewerFrames.get(tabId) != null) {
+      driveViewerFrames.delete(tabId);
+      diagPush('Drive viewer frame stale — viewer render retry to page.');
+      return sendRender(tabId, runId, mode, imageDataUrl, w, h, blocks, timings, debug, extra);
+    }
     diagPush('Could not send the finished picture to the page: ' + String((e && e.message) || e).slice(0, 120));
     throw e;
   }
