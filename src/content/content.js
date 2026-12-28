@@ -24,6 +24,7 @@
   // failed (or never reported) re-fires auto-start; a successful
   // run's translated DOM is preserved by bfcache and needs nothing.
   let ctLastRunOutcome = null;
+  let ctLastRunOutcomeAt = 0;
   let ctLatestRunActive = false;
 
   // 2.3.15/1.7.15: Vivaldi auto-translate trigger. This script is
@@ -40,6 +41,8 @@
   // Worker gates auto/pre/master/allow/quota as usual.
   if (window.top !== window.self && /(^|\.)drive\.google\.com$/i.test(location.hostname) && /^\/viewer\//.test(location.pathname)) {
     let lastPic = ''; let viewerRetryAt = 0;
+    let viewerSeenSrc = ''; let viewerFiredAt = 0;
+    let viewerAttempts = 0; let viewerDedupeRetryAt = 0;
     const fireViewer = () => {
       const imgs = [...document.images].filter(im => {
         if (!im.isConnected || !(im.naturalWidth > 0)) return false;
@@ -56,12 +59,68 @@
       // this same viewer document must fire again — a latched lastPic
       // with the worker's pending entry dropped (closed preview,
       // toggle off) left the current picture never auto-translated.
-      if (!src) { lastPic = ''; viewerRetryAt = 0; return; }
-      if (src === lastPic || /^data:/i.test(src) || Date.now() < viewerRetryAt) return;
-      lastPic = src;
+      if (!src) { lastPic = ''; viewerRetryAt = 0; viewerSeenSrc = ''; viewerFiredAt = 0; viewerAttempts = 0; viewerDedupeRetryAt = 0; return; }
+      // A different picture on screen resets the per-picture state:
+      // outcomes/attempts of the previous picture must not latch or
+      // burn retries for this one (flip away and back re-fires).
+      if (src !== viewerSeenSrc) { viewerSeenSrc = src; viewerFiredAt = 0; viewerAttempts = 0; viewerDedupeRetryAt = 0; if (lastPic && lastPic !== src) lastPic = ''; }
+      const served = viewerFiredAt && ctLastRunOutcome === 'done' && ctLastRunOutcomeAt > viewerFiredAt;
+      if (src === lastPic) {
+        if (served) { viewerAttempts = 0; viewerDedupeRetryAt = 0; return; }
+        // The run this fire started (or joined) failed: retry,
+        // bounded — a latched lastPic left the picture untranslated
+        // until a settings change or reopen.
+        if (viewerFiredAt && ['error', 'cancelled'].includes(ctLastRunOutcome) &&
+            ctLastRunOutcomeAt > viewerFiredAt && viewerAttempts < 3) {
+          viewerAttempts++; lastPic = ''; viewerDedupeRetryAt = 0;
+          viewerRetryAt = Date.now() + 15000; return;
+        }
+        // Dedupe only proved a claim existed inside the worker's
+        // 2-min window; that claim may have skipped/failed without
+        // serving this picture. Retry after the window, no burn.
+        if (viewerDedupeRetryAt && Date.now() >= viewerDedupeRetryAt) {
+          lastPic = ''; viewerDedupeRetryAt = 0; viewerRetryAt = 0;
+        } else return;
+      }
+      if (/^data:/i.test(src) || Date.now() < viewerRetryAt) return;
+      // A queued claim (drive-pending) served this picture while the
+      // retry waited: latch instead of a duplicate cache serve.
+      if (served) { lastPic = src; viewerAttempts = 0; return; }
+      lastPic = src; viewerFiredAt = Date.now(); viewerDedupeRetryAt = 0;
       const idm = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(location.href)) || /[?&]id=([A-Za-z0-9_-]{10,})/.exec(location.href);
       const picUrl = idm ? ('https://lh3.googleusercontent.com/u/0/d/' + idm[1]) : src;
-      try { chrome.runtime.sendMessage({ type: 'ct/auto-start', reason: 'drive-viewer', url: location.href + '#pic=' + encodeURIComponent(picUrl) }, (resp) => { void chrome.runtime.lastError; if (resp && resp.ok && resp.cacheOnly) { if (lastPic === src) lastPic = ''; const now = new Date(); const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1); viewerRetryAt = Date.now() + Math.min(5 * 60 * 1000, (midnight - now) + 1000); } else if (!resp || (!resp.ok && !['dedupe','live-own','drive-pending'].includes(resp.reason))) { if (lastPic === src) lastPic = ''; viewerRetryAt = Date.now() + 15000; } }); } catch {}
+      try { chrome.runtime.sendMessage({ type: 'ct/auto-start', reason: 'drive-viewer', url: location.href + '#pic=' + encodeURIComponent(picUrl) }, (resp) => {
+        void chrome.runtime.lastError;
+        if (resp && resp.ok && resp.cacheOnly) {
+          // Cache-only serve is not the full run: clear firedAt so
+          // its done outcome cannot latch away the midnight/Pro
+          // refire scheduled below.
+          if (lastPic === src) { lastPic = ''; viewerFiredAt = 0; }
+          const now = new Date(); const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+          viewerRetryAt = Date.now() + Math.min(5 * 60 * 1000, (midnight - now) + 1000);
+          return;
+        }
+        if (resp && resp.ok) return; // started: outcome logic above owns retry/served
+        // Dedupe: keep the latch (served detection needs it) and
+        // retry after the worker's 2-min window if not served.
+        if (resp && resp.reason === 'dedupe') { if (lastPic === src) viewerDedupeRetryAt = Date.now() + 125000; return; }
+        // Live-own: this picture's run is going; outcome logic above
+        // retries a failure and latches a done.
+        if (resp && resp.reason === 'live-own') return;
+        // Drive-pending: queued behind pre-translate in the worker,
+        // whose drain normally serves it — but a dropped/expired
+        // pending must not latch this picture forever. Re-ask at a
+        // bounded rate; the served check above stops a duplicate.
+        if (resp && resp.reason === 'drive-pending') {
+          if (lastPic === src) { lastPic = ''; viewerRetryAt = Date.now() + 60000; }
+          return;
+        }
+        // Transient skips (other-tab / inactive / manual-preempt /
+        // navigated / off / disabled / host / drive-folder / limit /
+        // error / no reply): not handled yet, retry at a bounded
+        // rate, never an attempt burn.
+        if (lastPic === src) { lastPic = ''; viewerRetryAt = Date.now() + 15000; }
+      }); } catch { if (lastPic === src) { lastPic = ''; viewerRetryAt = Date.now() + 15000; } }
     };
     fireViewer();
     setInterval(fireViewer, 1000);
@@ -79,7 +138,7 @@
             nv.pretranslateNextPage === ov.pretranslateNextPage &&
             nv.allowAllSites === ov.allowAllSites &&
             JSON.stringify(nv.siteWhitelist || []) === JSON.stringify(ov.siteWhitelist || [])) return;
-        lastPic = ''; viewerRetryAt = 0;
+        lastPic = ''; viewerRetryAt = 0; viewerDedupeRetryAt = 0; viewerFiredAt = 0; viewerAttempts = 0;
         if (nv.extensionEnabled !== false && nv.autoTranslateOnLoad) fireViewer();
       });
     } catch {}
@@ -3959,17 +4018,63 @@
       invalidateImageCache();
       if (window.top !== window.self) return false;
       // Next file in grid order = right-arrow next preview.
-      const thumbs = allImages().filter(im => /drive-usercontent\//.test(realSrc(im) || ''));
-      let idx = msg.currentId ? thumbs.findIndex(im => (realSrc(im) || '').includes('/' + msg.currentId + '=')) : -1;
-      if (idx < 0) idx = thumbs.findIndex(im => im.closest('[aria-selected="true"]'));
+      const thumbId = (im) => { const m = /drive-usercontent\/([A-Za-z0-9_-]{10,})/.exec(realSrc(im) || ''); return m ? m[1] : ''; };
+      const seenThumbIds = new Set();
+      const thumbs = allImages().filter(im => {
+        const id = thumbId(im);
+        if (!id || seenThumbIds.has(id)) return false;
+        seenThumbIds.add(id); return true;
+      });
+      let idx = msg.currentId ? thumbs.findIndex(im => thumbId(im) === msg.currentId) : -1;
+      // aria-selected is the grid SELECTION, not proof of the preview's
+      // current file: when the current id is known but its thumbnail
+      // is not in the grid (virtualized out), falling back to the
+      // selection pre-translated the successor of a different file.
+      // Only an unknown current id may use the selection.
+      if (idx < 0 && !msg.currentId) idx = thumbs.findIndex(im => im.closest('[aria-selected="true"]'));
       if (idx < 0) { sendResponse({ ok: true, url: '', diag: 'thumbs=' + thumbs.length + ' idx=-1 current=' + (msg.currentId || 'none') + ' first=' + ((thumbs[0] && realSrc(thumbs[0])) || '').slice(0, 120) }); return false; }
       const next = thumbs[idx + 1];
+      // A non-image file (PDF/video/doc) also has a drive-usercontent
+      // thumbnail; pre-translating it burns quota on a preview that
+      // will never serve as a picture. The item's own label/name
+      // carries the filename/type — proven non-image means no pre.
+      // Unknown type stays eligible (names without extensions are
+      // normal comic pages; refusing them would kill pre entirely).
+      const nextIsNonImage = (im) => {
+        if (!im) return false;
+        const texts = [];
+        let el = im;
+        for (let i = 0; el && i < 7; i++, el = el.parentElement) {
+          for (const a of ['aria-label', 'title', 'alt']) {
+            const v = el.getAttribute && el.getAttribute(a);
+            if (v) texts.push(v);
+          }
+          const t = (el.textContent || '').trim();
+          if (t && t.length <= 200) texts.push(t);
+          if (el.getAttribute && (el.getAttribute('aria-selected') != null ||
+              ['gridcell', 'row', 'listitem', 'option'].includes(el.getAttribute('role') || '') ||
+              el.getAttribute('data-id'))) break;
+        }
+        const IMG_EXT = new Set(['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'avif', 'heic', 'heif', 'tif', 'tiff', 'svg']);
+        const NON_EXT = new Set(['pdf', 'mp4', 'mov', 'mkv', 'avi', 'webm', 'mp3', 'wav', 'flac', 'ogg', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'rtf', 'zip', 'rar', '7z', 'epub', 'csv', 'odt', 'ods', 'odp']);
+        for (const t of texts) {
+          const exts = [...String(t).matchAll(/\.([a-z0-9]{2,5})(?=$|[\s"')\]])/gi)].map(m => m[1].toLowerCase());
+          const ext = exts[exts.length - 1];
+          if (ext && IMG_EXT.has(ext)) return false;
+          if (ext && NON_EXT.has(ext)) return true;
+        }
+        const joined = texts.join(' ');
+        if (/\b(pdf|video|audio|folder|google docs|google sheets|google slides|spreadsheet|presentation)\b/i.test(joined)) return true;
+        return false;
+      };
       let url = '';
-      if (next) {
-        const m = /drive-usercontent\/([A-Za-z0-9_-]{10,})/.exec(realSrc(next) || '');
-        if (m) url = 'https://lh3.google.com/u/0/d/' + m[1] + '=h963-iv1?auditContext=forDisplay';
+      let nextDiag = '';
+      if (next && nextIsNonImage(next)) nextDiag = ' next-non-image';
+      else if (next) {
+        const id = thumbId(next);
+        if (id) url = 'https://lh3.google.com/u/0/d/' + id + '=h963-iv1?auditContext=forDisplay';
       }
-      sendResponse({ ok: true, url, diag: 'thumbs=' + thumbs.length + ' idx=' + idx + ' current=' + (msg.currentId || 'none') });
+      sendResponse({ ok: true, url, diag: 'thumbs=' + thumbs.length + ' idx=' + idx + ' current=' + (msg.currentId || 'none') + nextDiag });
       return false;
     }
     if (msg.type === 'ct/list-images') {
@@ -4124,6 +4229,7 @@
       if (msg.runId && msg.runId === latestRunId) {
         if (st === 'error' || st === 'done' || st === 'cancelled') {
           ctLastRunOutcome = st;
+          ctLastRunOutcomeAt = Date.now();
           ctLatestRunActive = false;
         } else if (st && st !== 'idle') {
           ctLatestRunActive = true;
@@ -4163,6 +4269,7 @@
       // must never touch this page's DOM.
       latestRunId = msg.runId;
       ctLastRunOutcome = null;
+      ctLastRunOutcomeAt = 0;
       ctLatestRunActive = true;
       // Remember which page this run belongs to, as origin+path
       // (pageIdentity — query/hash changes are the same page, same
