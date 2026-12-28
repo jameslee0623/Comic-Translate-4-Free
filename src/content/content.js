@@ -55,13 +55,14 @@
   // shows one picture; opening/changing preview fires auto-start.
   // Worker gates auto/pre/master/allow/quota as usual.
   if (window.top !== window.self && /(^|\.)drive\.google\.com$/i.test(location.hostname) && /^\/viewer\//.test(location.pathname)) {
-    let lastPic = '';
+    let lastPic = ''; let lastFire = 0;
     const fireViewer = () => {
       const imgs = [...document.images].filter(im => im.isConnected && im.naturalWidth > 0);
       imgs.sort((a,b)=>(b.getBoundingClientRect().width*b.getBoundingClientRect().height)-(a.getBoundingClientRect().width*a.getBoundingClientRect().height));
       const src = imgs[0] ? (imgs[0].currentSrc || imgs[0].src || '') : '';
-      if (!src || src === lastPic || /^data:/i.test(src)) return;
-      lastPic = src;
+      if (!src || /^data:/i.test(src)) return;
+      if (src === lastPic && Date.now() - lastFire < 5000) return;
+      lastPic = src; lastFire = Date.now();
       try { chrome.runtime.sendMessage({ type: 'ct/auto-start', reason: 'drive-viewer', url: location.href + '#pic=' + encodeURIComponent(src) }, () => { void chrome.runtime.lastError; }); } catch {}
     };
     fireViewer();
@@ -3993,7 +3994,7 @@
       let url = '';
       if (next) {
         const m = /drive-usercontent\/([A-Za-z0-9_-]{10,})/.exec(realSrc(next) || '');
-        if (m) url = 'https://lh3.google.com/u/0/d/' + m[1] + '=w1920-iv1?auditContext=forDisplay';
+        if (m) url = 'https://lh3.google.com/u/0/d/' + m[1] + '=h963-iv1?auditContext=forDisplay';
       }
       sendResponse({ ok: true, url, diag: 'thumbs=' + thumbs.length + ' idx=' + idx + ' current=' + (msg.currentId || 'none') });
       return false;
