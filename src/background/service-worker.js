@@ -812,7 +812,7 @@ function ensureContent(tabId, opts = {}) {
       }
     } catch {}
     try {
-      await withTimeout(chrome.scripting.executeScript({ target: { tabId }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection');
+      await withTimeout(chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection');
       diagPush('Content script injected on tab ' + tabId + '.');
       return true;
     } catch (e) {
@@ -975,6 +975,10 @@ async function syncAutoStartRegistrationsInner() {
         id: AUTO_START_SCRIPT_ID,
         matches: uniqueMatches,
         js: ['src/content/content.js'],
+        // Drive preview picture lives in viewer iframe; top-frame
+        // only script replaced thumbnail behind it, preview unchanged
+        // (James, 2026-12-28). Auto-start stays top-frame guarded.
+        allFrames: true,
         // document_end, not document_idle: the auto-start must fire as soon
         // as the DOM is parsed, not after the browser goes idle (on an
         // image-heavy reader page 'idle' can be seconds after the main
@@ -8676,7 +8680,7 @@ async function runPipeline(tabId, opts = {}) {
       } else {
         broadcastError(runId, msg, err && err.grantHost ? { host: err.grantHost, label: displayHost(err.grantHost), hosts: err.grantHosts || null } : null);
         try {
-          await withTimeout(chrome.scripting.executeScript({ target: { tabId }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection');
+          await withTimeout(chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection');
           // Show the debug panel on failure too (emitDebug sets debug:true and
           // respects debugMode) — otherwise a capture-stage failure leaves
           // James with only the error text and no stage/tier diagnostics.
@@ -9019,7 +9023,7 @@ async function askLiveUrl(tabId, allowInject = true) {
   } catch {}
   if (!allowInject) return null;
   try {
-    await withTimeout(chrome.scripting.executeScript({ target: { tabId }, files: CONTENT_SCRIPT_FILES }), 1500, 'content script injection');
+    await withTimeout(chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: CONTENT_SCRIPT_FILES }), 1500, 'content script injection');
     const r = await ask();
     if (r && r.url) return r.url;
   } catch {}
@@ -9900,7 +9904,7 @@ async function showTapPill(tabId, text) {
     await withTimeout(chrome.tabs.sendMessage(tabId, notice), MSG_TIMEOUT_MS, 'pill notice');
   } catch {
     try {
-      await withTimeout(chrome.scripting.executeScript({ target: { tabId }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection');
+      await withTimeout(chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection');
       await withTimeout(chrome.tabs.sendMessage(tabId, notice), MSG_TIMEOUT_MS, 'pill notice');
     } catch { /* no page access: diag line is the record */ }
   }
