@@ -1224,9 +1224,11 @@
   // when the live src is our rendered data URL or a placeholder does
   // identity fall back to realSrc's lazy/marker resolution (re-render
   // of an already-translated picture, lazy picture not yet swapped in).
+  function dataStamp(s){let h=5381;for(let i=0;i<s.length;i++)h=((h<<5)+h+s.charCodeAt(i))|0;return s.length+':'+(h>>>0).toString(36);}
   function elementIdentitySrc(im) {
     const live = im.currentSrc || im.src || '';
     if (live && !/^data:/i.test(live) && !isPlaceholderUrl(live)) return live;
+    if (/^data:/i.test(live) && live.length>4096 && im.dataset.ctRendered!==dataStamp(live)) return live; // site canvas picture, not our render
     return realSrc(im) || live;
   }
   // Picture identity for URL comparison: origin + path, query and
@@ -1242,6 +1244,7 @@
   // still refuses. data: URLs compare exactly (the payload IS the
   // identity). Unparseable URLs fall back to query/hash-stripped
   // string comparison.
+  const VOLATILE_Q=new Set(['w','h','width','height','size','quality','q','token','expires','signature','sig','auth','policy','key-pair-id','auditcontext','utm_source','utm_medium','utm_campaign']); function stableQuery(u){const p=[...u.searchParams].filter(([k])=>!VOLATILE_Q.has(k.toLowerCase())).sort();return p.length?'?'+new URLSearchParams(p).toString():'';}
   function imageIdentity(url) {
     const s = String(url || '');
     if (!s) return '';
@@ -1265,7 +1268,7 @@
         const fid = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(path);
         if (fid) return 'google-file:' + fid[1];
       }
-      return origin + path;
+      return origin + path + stableQuery(u);
     } catch { return s.split('#')[0].split('?')[0]; }
   }
   // Uid identity check (re-audit 2026-12-14 H2): the worker sends the
@@ -2419,6 +2422,7 @@
         if (src.hasAttribute('data-srcset')) src.setAttribute('data-srcset', dataUrl);
       }
     }
+    im.dataset.ctRendered = dataStamp(dataUrl);
     im.src = dataUrl;
     // Swap-back guard. The old guard disconnected after 5s — a lazy
     // observer that fires when the picture scrolls into view minutes
@@ -3812,6 +3816,7 @@
     // the switch on a stale address.
     if (msg.type === 'ct/get-url') { if (window.top === window.self) sendResponse({ url: location.href.split('#')[0] }); return false; }
     if (msg.type === 'ct/drive-next-picture') {
+      invalidateImageCache();
       if (window.top !== window.self) return false;
       // Next file in grid order = right-arrow next preview.
       const thumbs = allImages().filter(im => /drive-usercontent\//.test(realSrc(im) || ''));

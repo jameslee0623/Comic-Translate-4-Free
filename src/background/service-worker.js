@@ -2959,8 +2959,10 @@ async function renderFromTier1(tabId, runId, tier1Entry, tier1Key, settings, tim
   // re-translating. onWorkDone records the quota entry at the same
   // moment, so the finished picture counts exactly once and the
   // retry's cache serve counts zero.
+  let tier2Saved = false;
   try {
-    if (!(await isIncognitoTab(tabId))) {
+    if (await isIncognitoTab(tabId)) tier2Saved = true;
+    else {
       // 2.3.6: never store an all-empty tier-2 entry — it would count
       // as a hit (an empty array is truthy) and re-render the original.
       if (Array.isArray(translated) && translated.some(t => typeof t === 'string' && t.trim())) {
@@ -2975,17 +2977,19 @@ async function renderFromTier1(tabId, runId, tier1Entry, tier1Key, settings, tim
           backend: actualBackend || settings.translationBackend,
           intendedBackend: settings.translationBackend,
         });
+        tier2Saved = true;
       }
     }
   } catch (e) {
     diagPush('Tier-2 cache write failed: ' + String((e && e.message) || e).slice(0, 120));
   }
   if (!Array.isArray(translated) || !translated.some(t => typeof t === 'string' && t.trim())) { checkCancelled(runId); diagPush('  All translations empty — not counting quota.'); return { runId, ok: true, noText: true }; }
-  if (typeof onWorkDone === 'function') onWorkDone();
   checkCancelled(runId);
-  // Render with the translated blocks.
-  const entry = { ...tier1Entry, blocks };
-  return await renderFromPageCache(tabId, runId, entry, settings, timings, srcUrl, { uid, onProgress: progress });
+  try {
+    const renderRes = await renderFromPageCache(tabId, runId, { ...tier1Entry, blocks }, settings, timings, srcUrl, { uid, onProgress: progress });
+    if (tier2Saved || (renderRes && renderRes.ok !== false)) { if (typeof onWorkDone === 'function') onWorkDone(); }
+    return renderRes;
+  } catch (e) { if (tier2Saved && typeof onWorkDone === 'function') onWorkDone(); throw e; }
 }
 
 async function renderFromPageCache(tabId, runId, entry, settings, timings, srcUrl, opts = {}) {
@@ -4580,10 +4584,12 @@ async function writePageCache(rgba, w, h, finalDataUrl, blocks, effSettings, set
   let t1Key;
   try { t1Key = await buildCacheKeyTier1(rgba, w, h, settings); } catch (e) {
     diagPush('Cache write failed: ' + String((e && e.message) || e).slice(0, 120));
-    return;
+    return false;
   }
-  if (need.inpaint) await writeInpaintCache(t1Key, w, h, finalDataUrl, blocks, effSettings, settings, tabId, mode);
-  if (need.translate) await writeTranslateCache(t1Key, blocks, settings, tabId);
+  let ok = true;
+  if (need.inpaint) ok = (await writeInpaintCache(t1Key, w, h, finalDataUrl, blocks, effSettings, settings, tabId, mode)) && ok;
+  if (need.translate) ok = (await writeTranslateCache(t1Key, blocks, settings, tabId)) && ok;
+  return ok;
 }
 
 // ---------------------------------------------------------------- pre-translate the next page (2.2.5)
@@ -5067,20 +5073,20 @@ let driveSwitchPending = new Map(); // tabId -> {source, claimUrl, picId, at}
 async function drainDriveSwitchPending(tabId) {
   const pend = driveSwitchPending.get(tabId);
   if (!pend) return;
-  driveSwitchPending.delete(tabId);
-  if (pend.at && Date.now() - pend.at > 10 * 60 * 1000) return;
+  if (pend.at && Date.now() - pend.at > 10 * 60 * 1000) { driveSwitchPending.delete(tabId); return; }
   // Stale pending re-read: fresh tab, still Drive, still same picture.
   const tab = await chrome.tabs.get(tabId).catch(() => null);
-  if (!tab || !/drive\.google\.com/.test(tab.url || '')) return;
+  if (!tab || !/drive\.google\.com/.test(tab.url || '')) { driveSwitchPending.delete(tabId); return; }
   const curId = (typeof lastDriveFileId !== 'undefined') ? lastDriveFileId.get(tabId) : '';
-  if (pend.picId && curId && pend.picId !== curId) return; // user switched elsewhere; that switch owns auto
+  if (pend.picId && curId && pend.picId !== curId) { driveSwitchPending.delete(tabId); return; }
   // Next pre already started (duplicate auto for pend pic finished first):
   // pending is served — draining now would cancel that next pre.
   const jobNow = (typeof pretranslateJob !== 'undefined') ? pretranslateJob : null;
   if (jobNow && jobNow.drive && jobNow.sourceTabId === tabId && pend.picId && drivePicId(jobNow.url) && drivePicId(jobNow.url) !== pend.picId) return;
   const cur = autoFired.get(tabId);
   if (cur && cur.url === pend.claimUrl) autoFired.delete(tabId); // only our pending claim
-  maybeAutoStart(tabId, { ...tab, url: pend.claimUrl }, pend.source, false, true);
+  const started = await maybeAutoStart(tabId, { ...tab, url: pend.claimUrl }, pend.source, false, true).catch(() => null);
+  if (started && started.started) driveSwitchPending.delete(tabId);
 }
 function startDrivePretranslateJob(picUrl, sourceTabId, sourceUrl, settings, attempts = 0, startedAt = Date.now()) {
   if (pretranslateJob && pretranslateJob.drive && sameDrivePic(pretranslateJob.url, picUrl)) {
@@ -5094,6 +5100,7 @@ function startDrivePretranslateJob(picUrl, sourceTabId, sourceUrl, settings, att
   persistPretranslateJob({ nextUrl: picUrl, sourceUrl, sourceTabId, drive: true, startedAt, attempts });
   job.done = (async () => {
     try {
+      const fresh = await getSettings().catch(() => null); if (fresh && (fresh.extensionEnabled === false || fresh.pretranslateNextPage === false)) return;
       const r = await runPipeline(sourceTabId, { srcUrl: picUrl, auto: true, drivePre: true, runId });
       if (r && r.ok) {
         pretranslateDoneUrls.add(picUrl);
@@ -5243,7 +5250,7 @@ async function pretranslateNextPageInner(sourceTabId, sourceUrl, settings) {
   // preview auto on open reuses pipeline.
   if (/drive\.google\.com/.test(sourceUrl || '')) {
     try {
-      const r = await withTimeout(chrome.tabs.sendMessage(sourceTabId, { type: 'ct/drive-next-picture', currentId: lastDriveFileId.get(sourceTabId) || '' }, { frameId: 0 }), MSG_TIMEOUT_MS, 'drive next');
+      const srcPicId = drivePicId(drivePicFromClaimUrl(sourceUrl)); if (srcPicId && lastDriveFileId.get(sourceTabId) && lastDriveFileId.get(sourceTabId) !== srcPicId) return; const r = await withTimeout(chrome.tabs.sendMessage(sourceTabId, { type: 'ct/drive-next-picture', currentId: srcPicId || lastDriveFileId.get(sourceTabId) || '' }, { frameId: 0 }), MSG_TIMEOUT_MS, 'drive next');
       if (r && r.url) {
         if (pretranslateDoneUrls.has(r.url)) return;
         const sf = pretranslateSoftFails.get(r.url);
@@ -5910,6 +5917,8 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
     // Charging quota for it took 1 of the free 40 for work that produced
     // nothing, and marking the page done blocked the retry. Neither.
     const hasTranslation = blocks.some(b => typeof b.translation === 'string' && b.translation.trim());
+    let quotaCountedPre = false;
+    if (hasTranslation && stageSaved.inpaint && stageSaved.translate) { quotaCountedPre = (await countQuotaLogged([{ key: imageUrl, w, h }], settings, 'pre-translate')) >= 0; if (!quotaCountedPre) return false; }
     if (!hasTranslation) {
       diagPush('Pre-translate: all translations empty, not counting quota: ' + imageUrl.slice(0, 80));
       return false;
@@ -5928,7 +5937,7 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
     // height (long strips are 1:1). Pre-translate only runs when it is
     // on, so a Pro feature is always on here, but the gate keeps the
     // rule in one place (anyProFeatureOn).
-    if ((await countQuotaLogged([{ key: imageUrl, w, h }], settings, 'pre-translate')) < 0) return false;
+    if (!quotaCountedPre && (await countQuotaLogged([{ key: imageUrl, w, h }], settings, 'pre-translate')) < 0) return false;
     return true;
   } finally {
     for (const k of pxKeys.splice(0)) await pixelDrop(k);
@@ -6887,7 +6896,7 @@ async function runPipeline(tabId, opts = {}) {
         if (cacheHit.tier1Only) {
           // Translate-only path: Tier-1 gave us inpainted base + OCR blocks.
           // Translate to the new targetLang, store Tier-2, render.
-          if (opts.drivePre) return { ok: true, cached: true };
+          if (opts.drivePre) { const ok = await pretranslateTier1Only({ runId }, cacheHit.entry, cacheHit.tier1Key, settings, manualSrc || img.src); return { ok, cached: ok }; }
           const tier1Res = await renderFromTier1(tabId, runId, cacheHit.entry, cacheHit.tier1Key,
             settings, imgTimings, manualSrc || img.src, rgba, w, h, mode, tier, img.uid, imgSetProgress, noteWorkDone);
           if (tier1Res) tier1Res.quotaCounted = quotaEntryPushed;
@@ -7645,11 +7654,12 @@ async function runPipeline(tabId, opts = {}) {
       if (!blocks.some(b => b && typeof b.translation === 'string' && b.translation.trim())) { diagPush('  No translation in this picture (all translations empty) — not rendered, not counted.'); return { ok: true, noText: true, emptyTranslation: true }; }
       imgSetProgress('render', 0.96);
       const finalDataUrl = inpaintOut.finalDataUrl || await rgbaToDataURL(inpainted, w, h, Math.max(w, h));
-      if (!stageSaved.inpaint || !stageSaved.translate) {
-        await withLivenessBeat(() => imgSetProgress('render', 0.96), () => writePageCache(rgba, w, h, finalDataUrl, blocks, effSettings, settings, tabId, mode,
-          { inpaint: !stageSaved.inpaint, translate: !stageSaved.translate }));
+      let cacheProven = !!(stageSaved.inpaint && stageSaved.translate);
+      if (!cacheProven) {
+        cacheProven = !!(await withLivenessBeat(() => imgSetProgress('render', 0.96), () => writePageCache(rgba, w, h, finalDataUrl, blocks, effSettings, settings, tabId, mode,
+          { inpaint: !stageSaved.inpaint, translate: !stageSaved.translate })));
       }
-      noteWorkDone();
+      if (cacheProven) noteWorkDone();
       // Render: translated text composited onto the image.
       // mode 'replace' swaps the page's original <img>; 'overlay' shows it in the overlay.
       // NOTE: the finished picture travels as a WebP data URL — raw pixel buffers
@@ -7664,6 +7674,7 @@ async function runPipeline(tabId, opts = {}) {
       const renderRes = opts.drivePre ? { renderMs: 0 } : await withLivenessBeat(() => imgSetProgress('render', 0.96), () => sendRender(tabId, runId, mode, finalDataUrl, w, h, blocks, imgTimings, settings.debugMode, { srcUrl: manualSrc || img.src, uid: img.uid, noViewer: !!opts.drivePre }));
       // The content script measures the render (canvas compose + text draw)
       // and returns it on the RENDER reply; the benchmark log needs it.
+      if (!cacheProven) noteWorkDone(); // render succeeded (sendRender throws on failure)
       imgTimings.render = (renderRes && Number.isFinite(renderRes.renderMs)) ? Math.round(renderRes.renderMs) : 0;
       // 2.4.5 fix 2: total was set before the render, so the bench log's
       // total left render out while the panel breakdown included it.
@@ -8198,7 +8209,7 @@ async function detectSliced(rgba, w, h, threshold, runId, pxKeys, onSlice) {
 // Fires the pipeline automatically when an allowed page finishes loading —
 // no button click needed. One run per page load; only for the active tab.
 const autoFired = new Map(); // tabId -> {url, at}
-chrome.tabs.onRemoved.addListener(tabId => { autoFired.delete(tabId); autoWatchLastByTab.delete(tabId); autoWatchLimitByTab.delete(tabId); lastTabUrl.delete(tabId); predictedNext.delete(tabId); lastLinkClick.delete(tabId); lastLongPressSrc.delete(tabId); pageNavLoops.delete(tabId); pageNavLastWant.delete(tabId); saveLastTabUrl(); });
+chrome.tabs.onRemoved.addListener(tabId => { autoFired.delete(tabId); autoWatchLastByTab.delete(tabId); autoWatchLimitByTab.delete(tabId); lastTabUrl.delete(tabId); predictedNext.delete(tabId); lastLinkClick.delete(tabId); lastLongPressSrc.delete(tabId); pageNavLoops.delete(tabId); pageNavLastWant.delete(tabId); saveLastTabUrl();  if (typeof driveSwitchPending !== 'undefined') driveSwitchPending.delete(tabId); if (typeof driveViewerFrames !== 'undefined') driveViewerFrames.delete(tabId); if (typeof lastDriveFileId !== 'undefined') lastDriveFileId.delete(tabId); if (pretranslateJob && pretranslateJob.sourceTabId === tabId) cancelPretranslate(); cancelRunsForTab(tabId).catch(() => {}); });
 
 // Auto-download on install (2.2.2): start fetching missing models in the
 // background right after install, so the first run usually finds them
