@@ -2116,7 +2116,12 @@
     const wasTranslated = !!im.dataset.ctOriginal && /^data:/i.test(live);
     return {
       uid: ensureImgUid(im),
-      src: wasTranslated ? im.dataset.ctOriginal : cur,
+      // Capture the clicked URL, not the page element's copy: Drive's
+      // element is a w200 thumbnail while the menu URL is w1920 —
+      // capturing the thumbnail would OCR a tiny picture. Identity
+      // already proved they are the same picture; uid renders back
+      // onto the element.
+      src: wasTranslated ? im.dataset.ctOriginal : (imageIdentity(srcUrl) === imageIdentity(cur) ? srcUrl : cur),
       w: Math.round(im.getBoundingClientRect().width), h: Math.round(im.getBoundingClientRect().height),
       nw: im.naturalWidth || 0, nh: im.naturalHeight || 0,
       translated: wasTranslated,
