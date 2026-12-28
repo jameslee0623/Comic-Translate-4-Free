@@ -100,7 +100,7 @@ export const MODEL_GROUPS = [
 // PP-OCRv6 small removed 2026-09-29: Baberu covers Traditional Chinese.
 // PP-OCRv5 Korean removed 2026-09-29: OCR quality too low for translation.)
 export function ocrEngineForLang(lang) {
-  return lang === 'ko' ? 'ocr-hayai' : 'ocr-baberu';
+  return (lang === 'ko' || lang === 'auto') ? 'ocr-hayai' : 'ocr-baberu';
 }
 
 // Baberu character vocab, bundled (JSON array; id>=4 -> charset[id-4]).
