@@ -5140,7 +5140,7 @@ const PRETRANSLATE_BACKOFF_RESET_KEYS = [
   'lmStudioUrl', 'lmStudioKey', 'lmStudioApi', 'lmStudioModelId',
   'localLlmModel', 'sourceLang', 'targetLang', 'minImageSize', 'pretranslateNextPage',
 ];
-function maybeClearPretranslateBackoff(newValue, oldValue) {
+function maybeClearPretranslateBackoff(newValue, oldValue) { if (newValue && oldValue && PRETRANSLATE_BACKOFF_RESET_KEYS.some(k => newValue[k] !== oldValue[k])) preSettingsGeneration++;
   const nv = newValue || {};
   const ov = oldValue || {};
   if (PRETRANSLATE_BACKOFF_RESET_KEYS.some(k => nv[k] !== ov[k])) {
@@ -5538,7 +5538,7 @@ function startPretranslateJob(nextUrl, sourceTabId, sourceUrl, settings, learned
   }
   cancelPretranslate(); // global max 1: starting supersedes any existing job
   const runId = 'pre-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
-  const job = { url: nextUrl, runId, done: null, learnedKey: learnedKey || null, sourceUrl: sourceUrl || '' };
+  const job = { url: nextUrl, runId, done: null, learnedKey: learnedKey || null, sourceUrl: sourceUrl || '', settingsGen: preSettingsGeneration };
   pretranslateJob = job; preJobGeneration++;
   const abortController = new AbortController();
   runs.set(runId, { cancelled: false, tabId: null, stage: 'pretranslate', abortController, startedAt: Date.now(), lastProgressAt: Date.now(), seq: ++runSeq });
@@ -5553,12 +5553,15 @@ function startPretranslateJob(nextUrl, sourceTabId, sourceUrl, settings, learned
       // of the worker's lifetime, so one transient 403 permanently
       // killed pre-translate for that page.
       const doneOk = await runPretranslate(job, sourceTabId, settings);
-      if (doneOk) {
+      if (doneOk === 'off') { /* pre turned off: no done, no backoff */ }
+      else if (doneOk && job.settingsGen === preSettingsGeneration) {
         pretranslateDoneUrls.add(nextUrl);
         if (pretranslateDoneUrls.size > 20) pretranslateDoneUrls.delete(pretranslateDoneUrls.values().next().value);
         pretranslateSoftFails.delete(nextUrl); // success resets the backoff
       } else if (runs.get(runId)?.cancelled) {
         diagPush('Pre-translate cancelled for ' + nextUrl);
+      } else if (job.settingsGen !== preSettingsGeneration) {
+        diagPush('Pre-translate: settings changed during job — not marking done/backoff.');
       } else {
         // Soft failure (403/no picture/all-empty/...): back off instead
         // of re-fetching + re-translating on every later trigger.
@@ -5571,7 +5574,7 @@ function startPretranslateJob(nextUrl, sourceTabId, sourceUrl, settings, learned
         // A thrown failure (next-page 403/404/429, fetch error) is the
         // same retry-storm shape as a soft false — same backoff. A
         // cancel is not a failure: the user navigated, retry stays free.
-        notePretranslateSoftFail(nextUrl);
+        if (job.settingsGen === preSettingsGeneration) notePretranslateSoftFail(nextUrl);
       }
     } finally {
       runs.delete(runId);
@@ -5603,10 +5606,12 @@ function sameDrivePic(a, b) {
   try { return new URL(a).pathname === new URL(b).pathname; } catch { return a === b; }
 }
 let driveSwitchPending = new Map(); // tabId -> {source, claimUrl, picId, at}
+let preSettingsGeneration = 0;
+let manualStartGeneration = 0; // latest manual/grant/popup start wins; earlier claim aborts after cancels
+const drivePendingTimers = new Map();
 async function drainDriveSwitchPending(tabId) {
   const pend = driveSwitchPending.get(tabId);
   if (!pend) return;
-  if (!pend.picId) { driveSwitchPending.delete(tabId); return; }
   if (pend.at && Date.now() - pend.at > 10 * 60 * 1000) { driveSwitchPending.delete(tabId); return; }
   // Stale pending re-read: fresh tab, still Drive, still same picture.
   const tab = await chrome.tabs.get(tabId).catch(() => null);
@@ -5620,7 +5625,11 @@ async function drainDriveSwitchPending(tabId) {
   const cur = autoFired.get(tabId);
   if (cur && cur.url === pend.claimUrl) autoFired.delete(tabId); // only our pending claim
   const started = await maybeAutoStart(tabId, { ...tab, url: pend.claimUrl }, pend.source, false, true).catch(() => null);
-  if (started && (started.started || ['off','disabled','host','inactive','navigated','limit'].includes(started.skipped))) driveSwitchPending.delete(tabId);
+  if (started && (started.started || ['off','disabled','host','inactive','navigated','limit','dedupe','live-own','manual-preempt'].includes(started.skipped))) { driveSwitchPending.delete(tabId); return; }
+  if (driveSwitchPending.get(tabId) === pend && !drivePendingTimers.has(tabId)) {
+    const t = setTimeout(() => { drivePendingTimers.delete(tabId); drainDriveSwitchPending(tabId).catch(() => {}); }, 5000);
+    drivePendingTimers.set(tabId, t);
+  }
 }
 function startDrivePretranslateJob(picUrl, sourceTabId, sourceUrl, settings, attempts = 0, startedAt = Date.now()) {
   if (pretranslateJob && pretranslateJob.drive && sameDrivePic(pretranslateJob.url, picUrl)) {
@@ -5629,7 +5638,7 @@ function startDrivePretranslateJob(picUrl, sourceTabId, sourceUrl, settings, att
   }
   cancelPretranslate(); // global max 1: different job superseded, same as general
   const runId = 'pre-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
-  const job = { url: picUrl, runId, done: null, drive: true, sourceTabId };
+  const job = { url: picUrl, runId, done: null, drive: true, sourceTabId, settingsGen: preSettingsGeneration };
   pretranslateJob = job; preJobGeneration++;
   runs.set(runId, { cancelled: false, tabId: null, sourceTabId, drivePre: true, stage: 'pretranslate', abortController: new AbortController(), startedAt: Date.now(), lastProgressAt: Date.now(), seq: ++runSeq, auto: true });
   keepAliveStart(runId);
@@ -5638,20 +5647,22 @@ function startDrivePretranslateJob(picUrl, sourceTabId, sourceUrl, settings, att
     try {
       const fresh = await getSettings().catch(() => null); if (fresh && (fresh.extensionEnabled === false || fresh.pretranslateNextPage === false)) return;
       const r = await runPipeline(sourceTabId, { srcUrl: picUrl, auto: true, drivePre: true, runId });
-      if (r && r.ok) {
+      if (r && r.ok && r.noText) { diagPush('Pre-translate Drive: no usable translation — retryable.'); if (job.settingsGen === preSettingsGeneration) notePretranslateSoftFail(picUrl); }
+      else if (r && r.ok && job.settingsGen === preSettingsGeneration) {
         pretranslateDoneUrls.add(picUrl);
         if (pretranslateDoneUrls.size > 20) pretranslateDoneUrls.delete(pretranslateDoneUrls.values().next().value);
         pretranslateSoftFails.delete(picUrl);
         diagPush('Pre-translate: done ' + picUrl.slice(0, 100));
       } else if ((r && r.cancelled) || runs.get(runId)?.cancelled) {
         diagPush('Pre-translate cancelled for ' + picUrl);
-      } else {
+      } else if (r && r.ok) { diagPush('Pre-translate: settings changed during Drive job — not marking done.'); }
+      else {
         diagPush('Pre-translate Drive next failed: ' + String((r && r.error) || 'unknown').slice(0, 120));
-        notePretranslateSoftFail(picUrl);
+        if (job.settingsGen === preSettingsGeneration) notePretranslateSoftFail(picUrl);
       }
     } catch (e) {
       if (e && e.cancelled) diagPush('Pre-translate cancelled for ' + picUrl);
-      else { diagPush('Pre-translate Drive next failed: ' + String((e && e.message) || e).slice(0, 120)); notePretranslateSoftFail(picUrl); }
+      else { diagPush('Pre-translate Drive next failed: ' + String((e && e.message) || e).slice(0, 120)); if (job.settingsGen === preSettingsGeneration) notePretranslateSoftFail(picUrl); }
     } finally {
       runs.delete(runId); keepAliveStop(runId);
       if (pretranslateJob === job) pretranslateJob = null;
@@ -5805,6 +5816,10 @@ async function pretranslateNextPageInner(sourceTabId, sourceUrl, settings) {
         { const fresh2 = await getSettings().catch(() => null);
           if (fresh2 && (fresh2.extensionEnabled === false || fresh2.pretranslateNextPage === false)) return;
           if (fresh2) settings = fresh2; }
+        { const t1 = await chrome.tabs.get(sourceTabId).catch(() => null);
+          if (!t1 || !/drive\.google\.com/.test(t1.url || '')) return;
+          const srcId1 = drivePicId(drivePicFromClaimUrl(sourceUrl));
+          if (srcId1 && lastDriveFileId.get(sourceTabId) && lastDriveFileId.get(sourceTabId) !== srcId1) return; }
         diagPush('Pre-translate: Drive next picture ' + r.url.slice(0, 100));
         startDrivePretranslateJob(r.url, sourceTabId, sourceUrl, settings);
       } else diagPush('Pre-translate: no Drive next picture found (' + ((r && r.diag) || 'no answer') + ').');
@@ -5881,6 +5896,11 @@ async function pretranslateNextPageInner(sourceTabId, sourceUrl, settings) {
     if (preJobCancelled(pretranslateJob)) queuePreRestart(pretranslateJob, () => pretranslateNextPage(sourceTabId, sourceUrl, settings));
     return;
   }
+  { const fresh3 = await getSettings().catch(() => null);
+    if (fresh3 && (fresh3.extensionEnabled === false || fresh3.pretranslateNextPage === false)) return;
+    if (fresh3) settings = fresh3;
+    const t2 = await chrome.tabs.get(sourceTabId).catch(() => null);
+    if (t2 && navIdentityOf(t2.url || '') !== navIdentityOf(sourceUrl)) { diagPush('Pre-translate: source page changed during discovery — skipping.'); return; } }
   // A different next page supersedes the old job.
   cancelPretranslate();
   // Remember the prediction so the next navigation can score it.
@@ -5948,6 +5968,8 @@ async function recoverPretranslateJob() {
       await clearPretranslateJob(rec.nextUrl);
       return;
     }
+    if (await extensionOffFresh()) { await clearPretranslateJob(rec.nextUrl); return; }
+    if (pretranslateJob) return;
     const attempts = (rec.attempts || 0) + 1;
     diagPush('Pre-translate: resuming ' + rec.nextUrl + ' after background restart (attempt ' + attempts + ' of ' + MAX_PRETRANSLATE_RESUMES + ').');
     startPretranslateJob(rec.nextUrl, rec.sourceTabId, rec.sourceUrl, settings, rec.learnedKey, attempts, rec.startedAt);
@@ -6047,8 +6069,8 @@ async function fetchNextPageHtmlViaTab(nextUrl, sourceTabId, { signal = null, so
 
 async function runPretranslate(job, sourceTabId, settings) {
   const runId = job.runId;
+  { const freshOff = await getSettings().catch(() => null); if (freshOff && (freshOff.extensionEnabled === false || freshOff.pretranslateNextPage === false)) return 'off'; if (freshOff) settings = freshOff; }
   // Last gate before any fetch/work, whatever path started the job.
-  { const f=await getSettings().catch(()=>null); if (f && (f.extensionEnabled===false || f.pretranslateNextPage===false)) { diagPush('Extension/pre off — pre-translate job not started.'); return false; } }
   try { await loadGpuInpaintDead(); } catch {}
   const nextUrl = job.url;
   // ---- fetch the next page (15s cap; credentials 'include' so the
@@ -6629,9 +6651,10 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
     // ---- backstop cache write (no render): stages already saved
     // themselves; retry only a failed stage save.
     const finalDataUrl = inpaintOut.finalDataUrl || await rgbaToDataURL(inpainted, w, h, Math.max(w, h));
-    if (!stageSaved.inpaint || !stageSaved.translate) {
-      await writePageCache(rgba, w, h, finalDataUrl, blocks, effSettings, settings, sourceTabId, 'replace',
-        { inpaint: !stageSaved.inpaint, translate: !stageSaved.translate });
+    let cacheProvenPre = !!(stageSaved.inpaint && stageSaved.translate);
+    if (!cacheProvenPre) {
+      cacheProvenPre = !!(await writePageCache(rgba, w, h, finalDataUrl, blocks, effSettings, settings, sourceTabId, 'replace',
+        { inpaint: !stageSaved.inpaint, translate: !stageSaved.translate }));
     }
     // All-empty translations are not a usable translation: writePageCache
     // kept Tier-1 but stored no Tier-2, so the next visit re-translates.
@@ -6639,7 +6662,8 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
     // nothing, and marking the page done blocked the retry. Neither.
     const hasTranslation = blocks.some(b => typeof b.translation === 'string' && b.translation.trim());
     let quotaCountedPre = false;
-    if (hasTranslation && stageSaved.inpaint && stageSaved.translate) { quotaCountedPre = (await countQuotaLogged([{ key: imageUrl, w, h }], settings, 'pre-translate')) >= 0; if (!quotaCountedPre) return false; }
+    if (hasTranslation && !cacheProvenPre) { diagPush('Pre-translate: cache write not proven, not counting quota: ' + imageUrl.slice(0, 80)); return false; }
+    if (hasTranslation && cacheProvenPre) { quotaCountedPre = (await countQuotaLogged([{ key: imageUrl, w, h }], settings, 'pre-translate')) >= 0; if (!quotaCountedPre) return false; }
     if (!hasTranslation) {
       diagPush('Pre-translate: all translations empty, not counting quota: ' + imageUrl.slice(0, 80));
       return false;
@@ -8571,6 +8595,7 @@ async function runPipeline(tabId, opts = {}) {
       const renderRes = opts.drivePre ? { renderMs: 0 } : await withLivenessBeat(() => imgSetProgress('render', 0.96), () => sendRender(tabId, runId, mode, finalDataUrl, w, h, blocks, imgTimings, settings.debugMode, { srcUrl: manualSrc || img.src, uid: img.uid, noViewer: !!opts.drivePre }));
       // The content script measures the render (canvas compose + text draw)
       // and returns it on the RENDER reply; the benchmark log needs it.
+      if (!cacheProven && opts.drivePre) return { ok: false, cached: false, error: 'cache write not proven' };
       if (!cacheProven) noteWorkDone(); // render succeeded (sendRender throws on failure)
       imgTimings.render = (renderRes && Number.isFinite(renderRes.renderMs)) ? Math.round(renderRes.renderMs) : 0;
       // 2.4.5 fix 2: total was set before the render, so the bench log's
@@ -8638,7 +8663,8 @@ async function runPipeline(tabId, opts = {}) {
         // No text in this picture: nothing was translated, nothing was
         // cached, so it counts as neither translated nor quota. It is
         // not a failure either — it just has no text.
-        if (!r || !r.noText) {
+        if (r && r.ok === false) { failedImgs.push('image ' + (imgIdx + 1) + ': ' + (r.error || 'translation failed')); }
+        else if (!r || !r.noText) {
           doneImgs.push(imgIdx + 1);
           if (img.src) {
             doneSrcs.push(img.src);
@@ -8867,9 +8893,10 @@ async function runPipeline(tabId, opts = {}) {
     // it was not cancelled by the user, and the distinction matters to
     // the branch-error logic. The record itself stays until the finally,
     // so setProgress/broadcastError below still find its tabId.
-    try { if (opts.auto && !opts.drivePre && !quietCancel && settings && runTabUrl) pretranslateNextPage(tabId, runTabUrl, settings); } catch {}
     const deadEntry = runs.get(runId);
     if (deadEntry) deadEntry.cancelled = true;
+    try { await countFinishedQuota(); } catch {}
+    try { if (opts.auto && !opts.drivePre && !quietCancel && settings && runTabUrl) pretranslateNextPage(tabId, runTabUrl, settings); } catch {}
     if (quietCancel) {
       setProgress(runId, (deadEntry && deadEntry.quietCancelPill) ? 'idle' : 'cancelled', 0);
       msg = 'cancelled';
@@ -8919,10 +8946,6 @@ async function runPipeline(tabId, opts = {}) {
     // when debug mode is on — otherwise the panel pops up even though the
     // user turned it off.
     if (!quietCancel && !opts.drivePre && settings && settings.debugMode) await sendDiagLog(tabId, runId);
-    // Partial run: pictures that finished before the throw/cancel are
-    // real auto-translate work and count (manual still never counts).
-    // Best-effort — a quota write failure must not mask the run error.
-    try { await countFinishedQuota(); } catch {}
     result = { runId, ok: false, error: msg, cancelled: !!quietCancel,
       ...(e && e.fallbackUrl ? { fallbackUrl: e.fallbackUrl } : {}) };
   } finally {
@@ -9674,7 +9697,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
       cancelPretranslate(); // switch to non-queued picture: queued pre no longer wanted
     } else if (String(source).includes('drive-viewer')) {
       // Unknown identity is not proof of non-queued: pending, never cancel.
-      driveSwitchPending.set(tabId, { source, claimUrl, picId: '', at: Date.now() });
+      driveSwitchPending.set(tabId, { source, claimUrl, picId: drivePicId(driveJob0.url) || '', at: Date.now() });
       return { skipped: 'drive-pending' };
     }
   }
@@ -10213,11 +10236,12 @@ async function handleTranslateImage(tabId, srcUrl, uid, tabUrl) {
     // yet updated), cancel the other tab's job first, then start this one.
     // The new translate wins. Pre-translate is never touched
     // (cancelRunsForOtherTabs skips tabId null).
+    const manualGen = ++manualStartGeneration;
     if (foregroundRunState(tabId).other) {
       await cancelRunsForOtherTabs(tabId);
     }
-    // Any in-flight run for this tab is dropped first — the new request wins.
     await cancelRunsForTab(tabId);
+    if (manualGen !== manualStartGeneration) return;
     const r = await runPipeline(tabId, { srcUrl, uid });
     // 403 fallback: the image server refused our download, but opening the
     // image URL directly makes it same-origin, so the canvas tier can read it
@@ -10922,9 +10946,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           // tab's in-flight run first, or two foreground runs share
           // the ML worker and interleave on the same tab. Failures
           // surface through the normal pill.
+          const manualGen = ++manualStartGeneration;
           if (foregroundRunState(tabId).other) await cancelRunsForOtherTabs(tabId);
           await cancelRunsForTab(tabId);
-          runPipeline(tabId).catch(() => {});
+          if (manualGen === manualStartGeneration) runPipeline(tabId).catch(() => {});
         }
       }
       sendResponse({ ok: !!granted });
@@ -10992,12 +11017,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             // one. The new translate wins. The popup button gray-out is the
             // first line; this is the last resort behind it. Pre-translate
             // is never touched (cancelRunsForOtherTabs skips tabId null).
+            const manualGen = ++manualStartGeneration;
             if (foregroundRunState(tab.id).other) {
               await cancelRunsForOtherTabs(tab.id);
             }
-            // Any in-flight run for this tab is dropped first — the new request wins.
             await cancelRunsForTab(tab.id);
-            runPipeline(tab.id).catch(() => {});
+            if (manualGen === manualStartGeneration) runPipeline(tab.id).catch(() => {});
             sendResponse({ ok: true });
           }
           break;

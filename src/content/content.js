@@ -1296,13 +1296,21 @@
   // an honest srcset/token/relative URL change of the same picture
   // passes while a different picture still refuses. No srcUrl (old
   // worker / auto path) = no check, old behavior.
+  function dedupeKey(url) {
+    const id = imageIdentity(url);
+    if (!id || id.startsWith('google-file:') || id.startsWith('nhentai-cdn:')) return id;
+    try { const u = new URL(String(url || ''), location.href);
+      for (const k of [...u.searchParams.keys()]) if (['w','h','width','height','size','quality','auditcontext'].includes(k.toLowerCase()) || k.toLowerCase().startsWith('utm_')) u.searchParams.delete(k);
+      u.hash = ''; return u.href;
+    } catch { return id; }
+  }
   function identityAmbiguous(srcUrl) {
     const id = imageIdentity(srcUrl);
     if (!id || id.startsWith('google-file:') || id.startsWith('nhentai-cdn:')) return false;
     const exact = new Set();
     for (const im of allImages()) {
       const cur = elementIdentitySrc(im);
-      if (cur && imageIdentity(cur) === id) exact.add(cur.split('#')[0]);
+      if (cur && imageIdentity(cur) === id) exact.add(dedupeKey(cur));
     }
     return exact.size > 1;
   }
@@ -1371,10 +1379,10 @@
     // returns the retained data-src (http) instead of the shown data URL,
     // so a lazy translated image was reported as untranslated and re-run.
     const live = im.currentSrc || im.src || '';
-    const wasTranslated = !!im.dataset.ctOriginal && /^data:/i.test(live);
+    const wasTranslated = /^data:/i.test(live) && (!!im.dataset.ctOriginal || im.dataset.ctRendered === dataStamp(live));
     const r = im.getBoundingClientRect();
     return {
-      src: wasTranslated ? im.dataset.ctOriginal : cur,
+      src: wasTranslated ? (im.dataset.ctOriginal || '') : cur,
       w: Math.round(r.width), h: Math.round(r.height),
       translated: wasTranslated,
     };
@@ -1513,8 +1521,9 @@
             // the clone as an already-translated copy of the picture.
             // A re-stamped duplicate is a fresh element — clear both
             // marker fields (re-audit 2026-12-14 M5).
-            delete d.dataset.ctOriginal;
-            delete d.dataset.ctPage;
+            if (!(/^data:/i.test(d.currentSrc || d.src || '') && d.dataset.ctRendered === dataStamp(d.currentSrc || d.src || ''))) {
+              delete d.dataset.ctOriginal; delete d.dataset.ctPage; delete d.dataset.ctRendered;
+            }
           }
         }
       }
@@ -1542,7 +1551,7 @@
     const r = im.getBoundingClientRect();
     return {
       uid: ensureImgUid(im),
-      src: wasTranslated ? im.dataset.ctOriginal : cur,
+      src: wasTranslated ? (im.dataset.ctOriginal || '') : cur,
       w: Math.round(r.width), h: Math.round(r.height),
       nw: (cur !== live && !wasTranslated) ? 0 : (im.naturalWidth || 0), nh: (cur !== live && !wasTranslated) ? 0 : (im.naturalHeight || 0),
       translated: wasTranslated,
@@ -1979,6 +1988,7 @@
     }
     const imgs = all.filter(im => {
       if (!im.isConnected || !im.complete || !im.naturalWidth) return false;
+      { const lv = im.currentSrc || im.src || ''; if (/^data:/i.test(lv) && !im.dataset.ctOriginal && im.dataset.ctRendered === dataStamp(lv)) return false; }
       const r = im.getBoundingClientRect();
       return r.width >= 120 && r.height >= 120;
     });
@@ -2011,7 +2021,7 @@
     const dedupeScore = (im) => [copyUsable(im) ? 1 : 0, ...copyScore(im)];
     for (const im of imgs) {
       const live = im.currentSrc || im.src || '';
-      const key = (im.dataset.ctOriginal && /^data:/i.test(live)) ? im.dataset.ctOriginal : realSrc(im);
+      const key = dedupeKey((im.dataset.ctOriginal && /^data:/i.test(live)) ? im.dataset.ctOriginal : realSrc(im));
       if (!key || /^data:/i.test(key) || isPlaceholderUrl(key)) {
         deduped.push(im);
         continue;
@@ -2709,9 +2719,12 @@
         if (reapplies >= MAX_REAPPLIES) { obs.disconnect(); return; }
         reapplies++;
         im.removeAttribute('srcset');
+        for (const attr of ['data-src','data-srcset','data-original','data-lazy-src','data-lazy-srcset']) if (im.hasAttribute(attr)) im.setAttribute(attr, dataUrl);
+        { const pic2 = im.parentElement; if (pic2 && pic2.tagName === 'PICTURE') for (const src2 of pic2.querySelectorAll('source')) { if (src2.hasAttribute('srcset')) src2.setAttribute('srcset', dataUrl); if (src2.hasAttribute('data-srcset')) src2.setAttribute('data-srcset', dataUrl); } }
         im.src = dataUrl;
       });
       obs.observe(im, { attributes: true, attributeFilter: ['src', 'srcset'] });
+      { const pic3 = im.parentElement; if (pic3 && pic3.tagName === 'PICTURE') for (const src3 of pic3.querySelectorAll('source')) obs.observe(src3, { attributes: true, attributeFilter: ['srcset', 'data-srcset'] }); }
       if (guards) guards.set(im, obs);
     } catch { /* MutationObserver unavailable — the attribute fixes above still hold */ }
   }
@@ -2762,8 +2775,10 @@
   // replacing only the matched element leaves the copy user is
   // looking at unchanged (James, 2026-12-28). Replace every
   // identity-matching copy too.
+  let lastIdentityCopies = [];
   function replaceIdentityCopies(srcUrl, dataUrl, except) {
-    if (!srcUrl || !imageIdentity(srcUrl)) return;
+    lastIdentityCopies = [];
+    if (!srcUrl || !imageIdentity(srcUrl)) return lastIdentityCopies;
     for (const im of allImages()) {
       if (!im.isConnected || im === except) continue;
       const cur = im.currentSrc || im.src || '';
@@ -2771,8 +2786,10 @@
           identityMatch(elementIdentitySrc(im), srcUrl)) {
         storeOriginal(im, srcUrl);
         stickReplacedImage(im, dataUrl);
+        lastIdentityCopies.push(im);
       }
     }
+    return lastIdentityCopies;
   }
 
   // In-place replace for the manual-send path: swap the <img> matching
@@ -2863,8 +2880,12 @@
       // One re-assign: the page may have swapped the src back between
       // the replace and this check. If it still does not stick, report
       // the miss.
-      if (srcUrl && !uidIdentityMatches(el, srcUrl) && !/^data:/i.test(el.currentSrc || el.src || '')) return false;
-      try { el.removeAttribute('srcset'); el.src = dataUrl; } catch {}
+      { const lv2 = el.currentSrc || el.src || '';
+        if (/^data:/i.test(lv2) && lv2.length > 512 && lv2 !== dataUrl && el.dataset.ctRendered !== dataStamp(lv2)) return false;
+        if (srcUrl && !uidIdentityMatches(el, srcUrl) && !/^data:/i.test(lv2)) return false; }
+      try { el.removeAttribute('srcset');
+        const pic4 = el.parentElement; if (pic4 && pic4.tagName === 'PICTURE') for (const src4 of pic4.querySelectorAll('source')) { if (src4.hasAttribute('srcset')) src4.setAttribute('srcset', dataUrl); if (src4.hasAttribute('data-srcset')) src4.setAttribute('data-srcset', dataUrl); }
+        el.src = dataUrl; } catch {}
       await new Promise(r => setTimeout(r, 500));
       return shows();
     }
@@ -4250,7 +4271,7 @@
       latestRunPageUrl = (typeof msg.pageUrl === 'string' && msg.pageUrl)
         ? pageIdentity(msg.pageUrl)
         : pageIdentity(location.href);
-      try { const m0 = findMainImage(); latestRunMainSrc = m0 ? elementIdentitySrc(m0) : ''; } catch { latestRunMainSrc = ''; }
+      try { const m0 = findMainImage(); latestRunMainSrc = m0 ? (m0.src || '') : ''; } catch { latestRunMainSrc = ''; }
       openTabKeepAlive(msg.runId); // FIX3: tab-held keep-alive for this run.
       // Clear stale original-image markers from a previous run (SPA
       // navigation can leave them behind; a new run must not resolve
@@ -4277,9 +4298,11 @@
           // the element, so its original belongs to the old page). A
           // marker with no stored page (older version) keeps the old
           // data-URL rule.
-          if ((im.dataset.ctPage && pageIdentity(im.dataset.ctPage) !== pageIdentity(location.href)) || !/^data:/i.test(cur)) {
+          const stamped = /^data:/i.test(cur) && im.dataset.ctRendered === dataStamp(cur);
+          if (!stamped && ((im.dataset.ctPage && pageIdentity(im.dataset.ctPage) !== pageIdentity(location.href)) || !/^data:/i.test(cur))) {
             delete im.dataset.ctOriginal;
             delete im.dataset.ctPage;
+            delete im.dataset.ctRendered;
           }
         });
       } catch { /* best-effort */ }
@@ -4287,7 +4310,7 @@
       return false;
     }
     if (msg.type === 'ct/debug-stage') {
-      if (msg.runId !== latestRunId) { sendResponse({ ok: false, error: 'stale run' }); return false; }
+      if (msg.runId !== latestRunId) { if (window.top === window.self) sendResponse({ ok: false, error: 'stale run' }); return false; }
       noteKeepAliveProgress(msg.runId);
       ensureOverlay();
       // New run: drop the previous run's stage payloads (each holds a data
@@ -4310,9 +4333,9 @@
       return false;
     }
     if (msg.type === 'ct/render') {
-      // A render from a run that is no longer current (user changed page and
-      // a new run started, or this run was cancelled) must never touch the page.
-      if (msg.runId !== latestRunId) { sendResponse({ ok: false, error: 'stale run' }); return false; }
+      const isDriveViewerFrame = window.top !== window.self && /(^|\.)drive\.google\.com$/i.test(location.hostname) && /^\/viewer\//.test(location.pathname);
+      const canRefuse = window.top === window.self || isDriveViewerFrame;
+      if (msg.runId !== latestRunId) { if (canRefuse) sendResponse({ ok: false, error: 'stale run' }); return false; }
       noteKeepAliveProgress(msg.runId);
       // Same run, different page: the user SPA-navigated while this run
       // was in flight and the reader reused the <img>/uid for the next
@@ -4331,7 +4354,7 @@
         const diag = 'Render skipped: page changed since the run started (' + runPageUrl +
           ' -> ' + location.href.split('#')[0] + '), translation not painted onto the new page.';
         try { console.warn('[ct] ' + diag); } catch {}
-        sendResponse({ ok: false, error: 'page changed since run started', diag });
+        if (canRefuse) sendResponse({ ok: false, error: 'page changed since run started', diag });
         return false;
       }
       (async () => {
@@ -4423,7 +4446,7 @@
             // awaits above are long enough for an SPA navigation, and
             // the entry check cannot see it. On mismatch replacedEl
             // stays null and the miss path below reports it.
-            const pageChangedMidRender = renderPageChanged();
+            const pageChangedMidRender = renderPageChanged() || msg.runId !== latestRunId;
             if (pageChangedMidRender) {
               try { console.warn('[ct] Render skipped: page changed during compose (' + runPageUrl + ' -> ' + location.href.split('#')[0] + ').'); } catch {}
             } else {
@@ -4438,7 +4461,7 @@
                   /(^|\.)drive\.google\.com$/i.test(location.hostname) &&
                   /^\/viewer\//.test(location.pathname)) {
                 const mainNow = findMainImage();
-                const mainSrcNow = mainNow ? elementIdentitySrc(mainNow) : '';
+                const mainSrcNow = mainNow ? (mainNow.src || '') : '';
                 if (mainNow && ((latestRunMainSrc && (sameSrcUrl(mainSrcNow, latestRunMainSrc) || identityMatch(mainSrcNow, latestRunMainSrc))) ||
                     (msg.srcUrl && identityMatch(mainSrcNow, msg.srcUrl)))) {
                   replacedEl = replaceMainImage(dataUrl);
@@ -4514,6 +4537,13 @@
             // reports the miss instead of "Run done".
             if (replaced && replacedEl) {
               replaced = await confirmReplaced(replacedEl, dataUrl, msg.srcUrl);
+              if (replaced && typeof lastIdentityCopies !== 'undefined' && lastIdentityCopies.length) {
+                const copies = lastIdentityCopies.filter(c => c !== replacedEl && c.isConnected && !copyHidden(c));
+                if (copies.length) {
+                  copies.sort((a,b) => { const ra=a.getBoundingClientRect(), rb=b.getBoundingClientRect(); return (rb.width*rb.height)-(ra.width*ra.height); });
+                  if (!(await confirmReplaced(copies[0], dataUrl, msg.srcUrl))) { replaced = false; renderMissDiag += ' Identity copy did not confirm.'; }
+                }
+              }
             }
             if (replaced) {
               if (overlay) overlay.style.display = 'none';
@@ -4585,7 +4615,7 @@
           // keep-alive alone. The ct/run-progress handler closes it on the
           // terminal stage (done/error/cancelled) instead.
         } catch (e) {
-          sendResponse({ ok: false, error: String((e && e.message) || e) });
+          if (canRefuse) sendResponse({ ok: false, error: String((e && e.message) || e) });
         }
       })();
       return true;
