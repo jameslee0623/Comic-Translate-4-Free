@@ -39,7 +39,7 @@
   // The bfcache-restore trigger reads it: a restored page whose run
   // failed (or never reported) re-fires auto-start; a successful
   // run's translated DOM is preserved by bfcache and needs nothing.
-  let ctLastRunOutcome = null;
+  let ctLastRunOutcome = null; let ctLastRunOutcomeAt = 0;
   let ctLatestRunActive = false;
 
   // 2.3.15/1.7.15: Vivaldi auto-translate trigger. This script is
@@ -55,16 +55,40 @@
   // shows one picture; opening/changing preview fires auto-start.
   // Worker gates auto/pre/master/allow/quota as usual.
   if (window.top !== window.self && /(^|\.)drive\.google\.com$/i.test(location.hostname) && /^\/viewer\//.test(location.pathname)) {
-    let lastPic = ''; let viewerRetryAt = 0;
+    let lastPic = ''; let viewerRetryAt = 0; let viewerFiredAt = 0;
+    let viewerServed = false; let viewerAttemptSrc = ''; let viewerAttempts = 0;
     const fireViewer = () => {
       const imgs = [...document.images].filter(im => im.isConnected && im.naturalWidth > 0);
       imgs.sort((a,b)=>(b.getBoundingClientRect().width*b.getBoundingClientRect().height)-(a.getBoundingClientRect().width*a.getBoundingClientRect().height));
       const src = imgs[0] ? (imgs[0].currentSrc || imgs[0].src || '') : '';
-      if (!src || src === lastPic || /^data:/i.test(src) || Date.now() < viewerRetryAt) return;
-      lastPic = src;
+      if (/^data:/i.test(src)) { if (lastPic) viewerServed = true; return; }
+      if (src && src === lastPic) {
+        // Transient failure / stale dedupe / dead pending must not latch
+        // this picture forever: refire (bounded) after a failed outcome,
+        // after the worker dedupe window with no done outcome, or when a
+        // served picture reappears as the original (reopen/reload).
+        const hardFailed = viewerFiredAt && ctLastRunOutcomeAt > viewerFiredAt &&
+          ['error','cancelled'].includes(ctLastRunOutcome);
+        const idle = viewerFiredAt && ctLastRunOutcomeAt > viewerFiredAt && ctLastRunOutcome === 'idle';
+        const stale = viewerFiredAt && Date.now() - viewerFiredAt > 125000 &&
+          ctLastRunOutcome !== 'done';
+        if (viewerServed) { lastPic = ''; viewerServed = false; viewerAttempts = 0; viewerAttemptSrc = ''; }
+        else if (hardFailed && viewerAttempts < 3) {
+          viewerAttempts++; lastPic = ''; viewerRetryAt = Date.now() + 15000;
+        } else if (idle || stale) {
+          // Cache-only miss / dead dedupe: refire at dedupe-window rate,
+          // not hard-capped (limit may clear while preview stays open).
+          lastPic = ''; viewerRetryAt = Date.now() + (idle ? 125000 : 0);
+        } else return;
+      }
+      if (!src || Date.now() < viewerRetryAt) return;
+      if (viewerAttemptSrc !== src) { viewerAttemptSrc = src; viewerAttempts = 0; }
+      if (viewerAttempts >= 3) return;
+      lastPic = src; viewerFiredAt = Date.now(); viewerServed = false;
       const idm = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(location.href)) || /[?&]id=([A-Za-z0-9_-]{10,})/.exec(location.href);
       const picUrl = idm ? ('https://lh3.googleusercontent.com/u/0/d/' + idm[1]) : src;
-      try { chrome.runtime.sendMessage({ type: 'ct/auto-start', reason: 'drive-viewer', url: location.href + '#pic=' + encodeURIComponent(picUrl) }, (resp) => { void chrome.runtime.lastError; if (!resp || (!resp.ok && !['dedupe','live-own','drive-pending'].includes(resp.reason))) { if (lastPic === src) lastPic = ''; viewerRetryAt = Date.now() + 15000; } }); } catch {}
+      const fail = (soft) => { if (lastPic === src) { lastPic = ''; if (!soft) viewerAttempts++; viewerRetryAt = Date.now() + (soft ? 60000 : 15000); } };
+      try { chrome.runtime.sendMessage({ type: 'ct/auto-start', reason: 'drive-viewer', url: location.href + '#pic=' + encodeURIComponent(picUrl) }, (resp) => { void chrome.runtime.lastError; if (!resp || (!resp.ok && !['dedupe','live-own','drive-pending'].includes(resp.reason))) fail(resp && ['off','disabled','host','drive-folder'].includes(resp.reason)); }); } catch { fail(false); }
     };
     fireViewer();
     setInterval(fireViewer, 1000);
@@ -1296,7 +1320,14 @@
   // an honest srcset/token/relative URL change of the same picture
   // passes while a different picture still refuses. No srcUrl (old
   // worker / auto path) = no check, old behavior.
-  function dedupeKey(url) { return imageIdentity(url); } // variants (size/token) are same picture
+  function dedupeKey(url) {
+    const id = imageIdentity(url);
+    if (!id || id.startsWith('google-file:') || id.startsWith('nhentai-cdn:')) return id;
+    try { const u = new URL(String(url || ''), location.href);
+      for (const k of [...u.searchParams.keys()]) if (['w','h','width','height','size','quality','auditcontext'].includes(k.toLowerCase()) || k.toLowerCase().startsWith('utm_')) u.searchParams.delete(k);
+      u.hash = ''; return u.href;
+    } catch { return id; }
+  }
   function identityAmbiguous(srcUrl) {
     const id = imageIdentity(srcUrl);
     if (!id || id.startsWith('google-file:') || id.startsWith('nhentai-cdn:')) return false;
@@ -3963,7 +3994,7 @@
     if (msg.type === 'ct/find-image' || msg.type === 'ct/find-image-by-src' ||
         msg.type === 'ct/get-image-pixels' || msg.type === 'ct/force-load-images' ||
         msg.type === 'ct/list-images' || msg.type === 'ct/list-image-hosts' ||
-        msg.type === 'ct/get-image-pixels-by-uid' || msg.type === 'ct/run-started' ||
+        msg.type === 'ct/get-image-pixels-by-uid' || msg.type === 'ct/run-started' || msg.type === 'ct/drive-current-picture' ||
         msg.type === 'ct/render') {
       invalidateImageCache();
     }
@@ -3973,6 +4004,7 @@
       return false;
     }
     if (msg.type === 'ct/find-image-by-src') {
+      if (msg.viewerOnly ? window.top === window.self : window.top !== window.self) return false;
       try {
         const image = findImageBySrc(msg.srcUrl, msg.uid);
         // Miss diag (Drive manual send, James 2026-12-27): name what
@@ -3989,11 +4021,12 @@
         }
         // All-frames: empty iframe must not win response race over
         // top frame thumbnail (Drive, James 2026-12-28: 0 imgs miss).
-        if (image || window.top === window.self) sendResponse({ ok: true, image, diag });
+        if (image || window.top === window.self) sendResponse({ ok: true, image, diag, viewerVisible: window.top === window.self || (window.innerWidth > 0 && window.innerHeight > 0 && document.visibilityState === 'visible') });
       } catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
       return false;
     }
     if (msg.type === 'ct/get-image-pixels') {
+      if (msg.viewerOnly ? window.top === window.self : window.top !== window.self) return false;
       mainImagePixels(msg.srcUrl).then(
         r => sendResponse({ ok: true, ...r }),
         e => { if (window.top === window.self) sendResponse({ ok: false, error: String((e && e.message) || e) }); }
@@ -4024,6 +4057,20 @@
     // live re-verify; the page-load/tab-activated callers pass the
     // URL into maybeAutoStart, which normalizes it there.
     if (msg.type === 'ct/get-url') { if (window.top === window.self) sendResponse({ url: location.href }); return false; }
+    if (msg.type === 'ct/drive-current-picture') {
+      let id = '';
+      if (window.top !== window.self && /(^|\.)drive\.google\.com$/i.test(location.hostname) && /^\/viewer\//.test(location.pathname)) {
+        const m = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(location.href)) || /[?&]id=([A-Za-z0-9_-]{10,})/.exec(location.href);
+        id = m ? m[1] : '';
+        if (id) sendResponse({ ok: true, id, viewer: true, visible: window.innerWidth > 0 && window.innerHeight > 0 && document.visibilityState === 'visible' });
+      } else if (window.top === window.self && /drive\.google\.com$/i.test(location.hostname) &&
+                 !document.querySelector('iframe[src*="/viewer/"]')) {
+        const sel = allImages().find(im => im.closest && im.closest('[aria-selected="true"]'));
+        const m = sel && /drive-usercontent\/([A-Za-z0-9_-]{10,})/.exec(realSrc(sel) || '');
+        if (m) sendResponse({ ok: true, id: m[1], viewer: false, visible: true });
+      }
+      return false;
+    }
     if (msg.type === 'ct/drive-next-picture') {
       invalidateImageCache();
       if (window.top !== window.self) return false;
@@ -4042,9 +4089,10 @@
       return false;
     }
     if (msg.type === 'ct/list-images') {
+      if (msg.viewerOnly ? window.top === window.self : window.top !== window.self) return false;
       if (window.top !== window.self && !(/drive\.google\.com$/i.test(location.hostname) && /^\/viewer\//.test(location.pathname))) return false;
       // Multi-pic inventory: every qualifying picture, top to bottom.
-      try { const images = collectPageImages(); sendResponse({ ok: true, images, total: allImages().length, unresolved: lastInventoryUnresolved, diag: lastInventoryDiag, bigSrcs: lastBigSrcs }); }
+      try { const images = collectPageImages(); const vm = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(location.href)) || /[?&]id=([A-Za-z0-9_-]{10,})/.exec(location.href); sendResponse({ ok: true, images, total: allImages().length, unresolved: lastInventoryUnresolved, diag: lastInventoryDiag, bigSrcs: lastBigSrcs, viewerPicId: (window.top !== window.self && vm) ? vm[1] : '', viewerVisible: window.top === window.self || (window.innerWidth > 0 && window.innerHeight > 0 && document.visibilityState === 'visible') }); }
       catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
       return false;
     }
@@ -4068,6 +4116,7 @@
       return false;
     }
     if (msg.type === 'ct/get-image-pixels-by-uid') {
+      if (msg.viewerOnly ? window.top === window.self : window.top !== window.self) return false;
       imagePixelsByUid(msg.uid, msg.srcUrl).then(
         r => sendResponse({ ok: true, ...r }),
         e => sendResponse({ ok: false, error: String((e && e.message) || e) })
@@ -4210,7 +4259,7 @@
       // re-trigger and the stale-error rule below.
       if (msg.runId && msg.runId === latestRunId) {
         if (st === 'error' || st === 'done' || st === 'cancelled' || st === 'idle') {
-          ctLastRunOutcome = st === 'idle' ? 'done' : st; // idle = quiet terminal (no-pictures auto)
+          ctLastRunOutcome = st; ctLastRunOutcomeAt = Date.now(); // idle = quiet terminal (no-pictures / cache-only miss)
           ctLatestRunActive = false;
         } else if (st && st !== 'idle') {
           ctLatestRunActive = true;
@@ -4325,9 +4374,20 @@
       return false;
     }
     if (msg.type === 'ct/render') {
+      if (msg.viewerOnly ? window.top === window.self : window.top !== window.self) return false;
       const isDriveViewerFrame = window.top !== window.self && /(^|\.)drive\.google\.com$/i.test(location.hostname) && /^\/viewer\//.test(location.pathname);
       const canRefuse = window.top === window.self || isDriveViewerFrame;
-      if (msg.runId !== latestRunId) { if (canRefuse) sendResponse({ ok: false, error: 'stale run' }); return false; }
+      if (msg.runId !== latestRunId) { if (canRefuse && !isDriveViewerFrame) sendResponse({ ok: false, error: 'stale run' }); return false; }
+      if (isDriveViewerFrame) {
+        const vm = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(location.href)) || /[?&]id=([A-Za-z0-9_-]{10,})/.exec(location.href);
+        const want = /#pic=([^&]+)/.exec(String(msg.pageUrl || ''));
+        let wantId = '';
+        try { const wm = want && /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(want[1])); wantId = wm ? wm[1] : ''; } catch {}
+        if (!wantId && msg.srcUrl) { const sm = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(String(msg.srcUrl)); wantId = sm ? sm[1] : ''; }
+        if ((wantId && vm && wantId !== vm[1]) || window.innerWidth <= 0 || window.innerHeight <= 0 || document.visibilityState !== 'visible') {
+          return false; // silent: worker falls back to page copy
+        }
+      }
       noteKeepAliveProgress(msg.runId);
       // Same run, different page: the user SPA-navigated while this run
       // was in flight and the reader reused the <img>/uid for the next
