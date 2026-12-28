@@ -1745,7 +1745,7 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
   // header — not as a separate inventory line.
   let inventoryHosts = [], inventoryMissing = [];
   try {
-    const viewerFrame = driveViewerFrames.get(tabId);
+    const viewerFrame = extra.noViewer ? null : driveViewerFrames.get(tabId);
     const r = await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/list-images' }, viewerFrame != null ? { frameId: viewerFrame } : undefined), DATA_TIMEOUT_MS, 'list-images');
     list = r?.images || [];
     total = r?.total || list.length;
@@ -2852,7 +2852,7 @@ async function sendRender(tabId, runId, mode, imageDataUrl, w, h, blocks, timing
     // navigation. Absent when the trigger had no live URL; the page
     // then falls back to its RUN_STARTED record.
     const pageUrl = extra.pageUrl || runs.get(runId)?.pageUrl || '';
-    const viewerFrame = driveViewerFrames.get(tabId);
+    const viewerFrame = extra.noViewer ? null : driveViewerFrames.get(tabId);
     renderRes = await withTimeout(chrome.tabs.sendMessage(tabId, {
       type: MSG.RENDER, runId, mode,
       imageDataUrl, width: w, height: h,
@@ -7502,7 +7502,7 @@ async function runPipeline(tabId, opts = {}) {
       // 2.4.35 (T1-17): heartbeat — same render round-trip silence as
       // renderFromPageCache above (a dead content script that never
       // replies keeps the run silent past the staleness bound).
-      const renderRes = await withLivenessBeat(() => imgSetProgress('render', 0.96), () => sendRender(tabId, runId, mode, finalDataUrl, w, h, blocks, imgTimings, settings.debugMode, { srcUrl: manualSrc || img.src, uid: img.uid }));
+      const renderRes = await withLivenessBeat(() => imgSetProgress('render', 0.96), () => sendRender(tabId, runId, mode, finalDataUrl, w, h, blocks, imgTimings, settings.debugMode, { srcUrl: manualSrc || img.src, uid: img.uid, noViewer: !!opts.drivePre }));
       // The content script measures the render (canvas compose + text draw)
       // and returns it on the RENDER reply; the benchmark log needs it.
       imgTimings.render = (renderRes && Number.isFinite(renderRes.renderMs)) ? Math.round(renderRes.renderMs) : 0;
