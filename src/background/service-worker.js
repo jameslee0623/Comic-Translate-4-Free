@@ -1933,6 +1933,8 @@ function decodedSizeMismatch(w, h, info) {
   // 1280x1655 picture): a legit resized variant keeps at least a
   // quarter of each dimension; below that in BOTH, it is not the
   // picture the page shows at readable size.
+  const displayAspectBad = !!(info && info.w && info.h && Math.max((info.w/info.h)/(w/h),(w/h)/(info.w/info.h)) > 2);
+  if (displayAspectBad) return 'decoded ' + w + 'x' + h + ' aspect unlike displayed ' + info.w + 'x' + info.h + ' (placeholder?)';
   const expMin = Math.min(ew, eh), decMin = Math.min(w, h);
   const tinyBoth = decMax < expMax * 0.25 && decMin < expMin * 0.25;
   if (decMax <= 2 || (decMax < expMax * 0.1 && areaRatio < 0.001) || aspectBad || tinyBoth) {
