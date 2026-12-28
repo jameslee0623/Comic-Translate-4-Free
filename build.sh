@@ -67,7 +67,10 @@ build_one() {
       -o -name 'package.json' -o -name 'package-lock.json' \) \
     -exec rm -rf {} + 2>/dev/null || true
   # BUILD in this copy = this browser's manifest version (footer + cache key).
-  sed -i "s/const BUILD = '[^']*'/const BUILD = '$version'/" "$outdir/src/shared/version.js"
+  # Portable in-place edit: BSD sed (macOS) requires an argument to -i,
+  # GNU sed does not; -i.bak works on both.
+  sed -i.bak "s/const BUILD = '[^']*'/const BUILD = '$version'/" "$outdir/src/shared/version.js"
+  rm -f "$outdir/src/shared/version.js.bak"
   python3 - <<EOF
 import json
 m = json.load(open('$outdir/manifest.json'))
