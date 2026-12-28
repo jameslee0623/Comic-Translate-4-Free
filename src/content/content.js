@@ -4064,7 +4064,7 @@
       // Origin+path compare: a query-only change (tracking params,
       // reader state) during the run is the same page and must not
       // refuse the render (re-audit 2026-12-14 M6).
-      const renderPageChanged = () => !!(runPageUrl && pageIdentity(location.href) !== runPageUrl);
+      const renderPageChanged = () => !/drive\.google\.com\/viewer\//.test(runPageUrl || '') && !!(runPageUrl && pageIdentity(location.href) !== runPageUrl);
       if (renderPageChanged()) {
         const diag = 'Render skipped: page changed since the run started (' + runPageUrl +
           ' -> ' + location.href.split('#')[0] + '), translation not painted onto the new page.';
