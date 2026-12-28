@@ -2065,10 +2065,11 @@
     // Identity fallback: same origin+path, query/size suffix ignored
     // (Drive manual send, James 2026-12-27 — exact URL never matched).
     if (!im) {
-      const idMatches = imgs.filter(im =>
-        imageIdentity(realSrc(im)) === imageIdentity(srcUrl) ||
-        imageIdentity(im.currentSrc || im.src || '') === imageIdentity(srcUrl) ||
-        (im.dataset.ctOriginal && imageIdentity(im.dataset.ctOriginal) === imageIdentity(srcUrl)));
+      const wantId = imageIdentity(srcUrl);
+      const idMatches = !wantId ? [] : imgs.filter(im =>
+        (imageIdentity(realSrc(im)) && imageIdentity(realSrc(im)) === wantId) ||
+        (imageIdentity(im.currentSrc || im.src || '') && imageIdentity(im.currentSrc || im.src || '') === wantId) ||
+        (im.dataset.ctOriginal && imageIdentity(im.dataset.ctOriginal) === wantId));
       // Identity ignores the query, so two different pictures whose
       // ids live in the query share an identity — only trust it when
       // every match is the same URL modulo auditContext/size suffix.
@@ -2261,7 +2262,7 @@
         // match failed to find it, so the page-canvas tier was silently
         // unavailable for lazy images.
         const cur = im.currentSrc || im.src || '';
-        return sameSrcUrl(realSrc(im), srcUrl) || sameSrcUrl(cur, srcUrl) || sameSrcUrl(im.dataset.ctOriginal, srcUrl) || imageIdentity(realSrc(im)) === imageIdentity(srcUrl) || imageIdentity(cur) === imageIdentity(srcUrl);
+        return sameSrcUrl(realSrc(im), srcUrl) || sameSrcUrl(cur, srcUrl) || sameSrcUrl(im.dataset.ctOriginal, srcUrl) || (imageIdentity(srcUrl) && (imageIdentity(realSrc(im)) === imageIdentity(srcUrl) || imageIdentity(cur) === imageIdentity(srcUrl)));
       }));
       // Background-tab fallback: the tab IS the image (a single <img>).
       // If the image URL redirected, the exact match above fails even
@@ -2548,7 +2549,7 @@
       const cur = im.currentSrc || im.src || '';
       // Match by realSrc too: for a lazy image the live src is the
       // placeholder while srcUrl is the real data-src URL.
-      return sameSrcUrl(cur, srcUrl) || sameSrcUrl(realSrc(im), srcUrl) || sameSrcUrl(im.dataset.ctOriginal, srcUrl) || imageIdentity(cur) === imageIdentity(srcUrl) || imageIdentity(realSrc(im)) === imageIdentity(srcUrl);
+      return sameSrcUrl(cur, srcUrl) || sameSrcUrl(realSrc(im), srcUrl) || sameSrcUrl(im.dataset.ctOriginal, srcUrl) || (imageIdentity(srcUrl) && (imageIdentity(cur) === imageIdentity(srcUrl) || imageIdentity(realSrc(im)) === imageIdentity(srcUrl)));
     }));
     if (!im) return null;
     // Always refresh the marker to this render's original (srcUrl): on
