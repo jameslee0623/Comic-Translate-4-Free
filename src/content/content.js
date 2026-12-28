@@ -1345,7 +1345,7 @@
   // path is a different picture and still refuses. data: URLs
   // compare exactly (the payload IS the identity). Unparseable
   // URLs fall back to query/hash-stripped string comparison.
-  const VOLATILE_Q=new Set(['w','h','width','height','size','quality','q','token','expires','signature','sig','auth','policy','key-pair-id','auditcontext','utm_source','utm_medium','utm_campaign']); function stableQuery(u){const p=[...u.searchParams].filter(([k])=>!VOLATILE_Q.has(k.toLowerCase())).sort();return p.length?'?'+new URLSearchParams(p).toString():'';}
+  const VOLATILE_Q=new Set(['w','h','width','height','size','quality','q','token','expires','signature','sig','auth','policy','key-pair-id','auditcontext','utm_source','utm_medium','utm_campaign','awsaccesskeyid','googleaccessid']); function stableQuery(u){const p=[...u.searchParams].filter(([k])=>{const lk=k.toLowerCase();return !VOLATILE_Q.has(lk)&&!lk.startsWith('x-amz-')&&!lk.startsWith('x-goog-');}).sort();return p.length?'?'+new URLSearchParams(p).toString():'';}
   function imageIdentity(url) {
     const s = String(url || '');
     if (!s) return '';
@@ -1389,7 +1389,7 @@
       // visible copy must not read as a different, ambiguous picture
       // while a hidden exact-URL preload matches — that painted the
       // hidden copy and reported done with the screen unchanged.
-      for (const k of [...u.searchParams.keys()]) if (VOLATILE_Q.has(k.toLowerCase()) || k.toLowerCase().startsWith('utm_')) u.searchParams.delete(k);
+      for (const k of [...u.searchParams.keys()]) { const lk=k.toLowerCase(); if (VOLATILE_Q.has(lk) || lk.startsWith('utm_') || lk.startsWith('x-amz-') || lk.startsWith('x-goog-')) u.searchParams.delete(k); }
       u.hash = '';
       return u.href;
     } catch { return id; }
@@ -4779,7 +4779,18 @@
                 const copies = lastIdentityCopies.filter(c => c !== replacedEl && c.isConnected && !copyHidden(c));
                 if (copies.length) {
                   copies.sort((a,b) => { const ra=a.getBoundingClientRect(), rb=b.getBoundingClientRect(); return (rb.width*rb.height)-(ra.width*ra.height); });
-                  if (!(await confirmReplaced(copies[0], dataUrl, msg.srcUrl))) { replaced = false; renderMissDiag += ' Identity copy did not confirm.'; }
+                  // A secondary copy must not veto a confirmed main
+                  // render: the translation IS on screen, and failing
+                  // the run here reported an error + redid finished
+                  // work over a duplicate element. Repair the copy
+                  // once (site may have swapped it back), re-confirm,
+                  // and let any remaining failure ride as diag only.
+                  if (!(await confirmReplaced(copies[0], dataUrl, msg.srcUrl))) {
+                    try { stickReplacedImage(copies[0], dataUrl); } catch {}
+                    if (!(await confirmReplaced(copies[0], dataUrl, msg.srcUrl))) {
+                      renderMissDiag += ' Identity copy did not confirm (main render confirmed).';
+                    }
+                  }
                 }
               }
             }

@@ -109,7 +109,7 @@ export function dateStr(d = new Date()) {
 // distinguishing images only by query counts them once, in the user's
 // favour), and anything still long (data:/blob:/huge path) counts by
 // a short content hash. Stored keys are therefore always bounded.
-const VOLATILE_Q=new Set(['w','h','width','height','size','quality','q','token','expires','signature','sig','auth','policy','key-pair-id','auditcontext','utm_source','utm_medium','utm_campaign']); function stableQuery(u){const p=[...u.searchParams].filter(([k])=>!VOLATILE_Q.has(k.toLowerCase())).sort();return p.length?'?'+new URLSearchParams(p).toString():'';}
+const VOLATILE_Q=new Set(['w','h','width','height','size','quality','q','token','expires','signature','sig','auth','policy','key-pair-id','auditcontext','utm_source','utm_medium','utm_campaign','awsaccesskeyid','googleaccessid']); function stableQuery(u){const p=[...u.searchParams].filter(([k])=>{const lk=k.toLowerCase();return !VOLATILE_Q.has(lk)&&!lk.startsWith('x-amz-')&&!lk.startsWith('x-goog-');}).sort();return p.length?'?'+new URLSearchParams(p).toString():'';}
 export function proUsageKey(raw) {
   const s = String(raw || '');
   if (!s) return '';
