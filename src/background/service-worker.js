@@ -2108,7 +2108,9 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
     let info = null;
     let findFailed = false;
     try {
-      const r = await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/find-image-by-src', srcUrl: manualSrc, uid: manualUid }), MSG_TIMEOUT_MS, 'find-image-by-src');
+      const vf = (typeof driveViewerFrames!=='undefined') ? driveViewerFrames.get(tabId) : null;
+      let r = vf != null ? await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/find-image-by-src', srcUrl: manualSrc, uid: manualUid }, { frameId: vf }), MSG_TIMEOUT_MS, 'find-image-by-src').catch(()=>null) : null;
+      if (!r || !r.image) r = await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/find-image-by-src', srcUrl: manualSrc, uid: manualUid }), MSG_TIMEOUT_MS, 'find-image-by-src');
       info = r?.image || null;
       if (!info && r?.diag) diagPush(String(r.diag).slice(0, 700));
     }
@@ -2135,8 +2137,9 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
   // header — not as a separate inventory line.
   let inventoryHosts = [], inventoryMissing = [];
   try {
-    const viewerFrame = (opts.drivePre || !String(tabUrl || '').includes('#pic=')) ? null : driveViewerFrames.get(tabId);
-    const r = await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/list-images' }, viewerFrame != null ? { frameId: viewerFrame } : undefined), DATA_TIMEOUT_MS, 'list-images');
+    const viewerFrame = opts.drivePre ? null : driveViewerFrames.get(tabId);
+    let r = viewerFrame != null ? await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/list-images' }, { frameId: viewerFrame }), DATA_TIMEOUT_MS, 'list-images').catch(()=>null) : null;
+    if (!r || r.ok !== true || !Array.isArray(r.images)) { if (viewerFrame != null) driveViewerFrames.delete(tabId); r = await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/list-images' }), DATA_TIMEOUT_MS, 'list-images'); }
     if (!r || r.ok !== true || !Array.isArray(r.images)) throw new Error('malformed inventory reply');
     list = r.images;
     total = r?.total || list.length;
@@ -2403,7 +2406,7 @@ async function loadPipelineImagePixels(tabId, info, settings, tabUrl, opts = {})
           // an SPA reader can recycle the <img> for a different picture
           // between inventory and capture, and uid alone would then
           // capture the wrong picture under this picture's name.
-          info.uid ? { type: 'ct/get-image-pixels-by-uid', uid: info.uid, srcUrl: info.src } : { type: 'ct/get-image-pixels', srcUrl: info.src }),
+          info.uid ? { type: 'ct/get-image-pixels-by-uid', uid: info.uid, srcUrl: info.src } : { type: 'ct/get-image-pixels', srcUrl: info.src }, (typeof driveViewerFrames!=='undefined' && driveViewerFrames.get(tabId)!=null) ? { frameId: driveViewerFrames.get(tabId) } : undefined),
         new Promise((_, rej) => setTimeout(() => rej(new Error('page canvas timed out after ' + CAPTURE_CANVAS_TIMEOUT_MS + 'ms')), CAPTURE_CANVAS_TIMEOUT_MS)),
       ]));
       if (p && p.ok && typeof p.dataUrl === 'string') {
@@ -2413,7 +2416,7 @@ async function loadPipelineImagePixels(tabId, info, settings, tabUrl, opts = {})
         // element was recycled — fall through to the download tiers,
         // which fetch by URL and cannot read the wrong element.
         const readSrc = (typeof p.src === 'string' && p.src) || (typeof p.original === 'string' && p.original) || '';
-        if (readSrc && info.src && readSrc !== info.src) {
+        if (readSrc && info.src && picIdentityKey(readSrc) !== picIdentityKey(info.src)) {
           failures.push('page canvas element now shows a different picture (identity check)');
           diagPush('  Page canvas skipped: the picture element was reused for a different picture; downloading by URL instead.');
         } else {
@@ -3282,7 +3285,7 @@ async function sendRender(tabId, runId, mode, imageDataUrl, w, h, blocks, timing
     // navigation. Absent when the trigger had no live URL; the page
     // then falls back to its RUN_STARTED record.
     const pageUrl = extra.pageUrl || runs.get(runId)?.pageUrl || '';
-    const viewerFrame = (extra.noViewer || !String(pageUrl || '').includes('#pic=')) ? null : driveViewerFrames.get(tabId);
+    const viewerFrame = extra.noViewer ? null : driveViewerFrames.get(tabId);
     renderRes = await withTimeout(chrome.tabs.sendMessage(tabId, {
       type: MSG.RENDER, runId, mode,
       imageDataUrl, width: w, height: h,
@@ -5346,14 +5349,15 @@ function extractNextPageImages(html, baseUrl) {
     let src = attr('data-src') || attr('data-original') || attr('data-lazy-src') || attr('src');
     if (!src) {
       const srcset = attr('srcset');
-      if (srcset) src = srcset.split(',')[0].trim().split(/\s+/)[0];
+      if (srcset) { const cands = srcset.split(',').map(x=>x.trim().split(/\s+/)).filter(x=>x[0]); cands.sort((a,b)=>((parseFloat((b[1]||'').replace(/[^0-9.]/g,''))||0)-(parseFloat((a[1]||'').replace(/[^0-9.]/g,''))||0))); src = cands.length ? cands[0][0] : ''; }
     }
     if (!src || /^data:/i.test(src)) continue;
     let abs;
     try { abs = new URL(src, baseUrl).href; } catch { continue; }
     if (/\.svg(\?|#|$)/i.test(abs)) continue;
-    if (seen.has(abs)) continue;
-    seen.add(abs);
+    const seenKey = (typeof picIdentityKey==='function') ? picIdentityKey(abs) : abs;
+    if (seen.has(seenKey)) continue;
+    seen.add(seenKey);
     out.push({ url: abs, w: parseInt(attr('width'), 10) || 0, h: parseInt(attr('height'), 10) || 0 });
   }
   return out;
@@ -5365,6 +5369,7 @@ function extractNextPageImages(html, baseUrl) {
 // the chapter-5 page (join waited on the wrong job, discovery skipped
 // the real next page as already running). Route test mirrors
 // routeHashOf/navIdentityOf below.
+function picIdentityKey(url){try{const u=new URL(String(url||''));const fid=/(?:^|\.)google(?:usercontent)?\.com$/i.test(u.hostname)&&/\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(u.pathname);if(fid)return 'drive:'+fid[1];let path=u.pathname.replace(/[-_](?:\d{2,5}x\d{2,5}|w\d{2,5}|h\d{2,5}|small|medium|large|thumb|thumbnail|original|full)(?=\.[a-z0-9]+$)/i,'');if(/^i\d+\.nhentai\.net$/i.test(u.hostname))return 'nhentai-cdn:'+path;const vol=new Set(['w','h','width','height','size','quality','q','token','expires','signature','sig','auth','policy','key-pair-id','auditcontext']);const q=[...u.searchParams].filter(([k])=>!vol.has(k.toLowerCase())&&!k.toLowerCase().startsWith('utm_')).sort();return u.origin+path+(q.length?'?'+new URLSearchParams(q).toString():'');}catch{return String(url||'').split('#')[0].split('?')[0];}}
 function samePageUrl(a, b) {
   const identity = (href) => {
     const s = String(href || '');
@@ -5612,7 +5617,6 @@ const drivePendingTimers = new Map();
 async function drainDriveSwitchPending(tabId) {
   const pend = driveSwitchPending.get(tabId);
   if (!pend) return;
-  if (pend.at && Date.now() - pend.at > 10 * 60 * 1000) { driveSwitchPending.delete(tabId); return; }
   // Stale pending re-read: fresh tab, still Drive, still same picture.
   const tab = await chrome.tabs.get(tabId).catch(() => null);
   if (!tab || !/drive\.google\.com/.test(tab.url || '')) { driveSwitchPending.delete(tabId); return; }
@@ -5701,7 +5705,7 @@ async function joinOrCancelPretranslate(runId, tabUrl, isAuto = true, tabId = nu
     else if (keepDriveNext && tabId != null && job.sourceTabId === tabId) decision = 'keep'; // pending-drain auto: next pre already queued, never cancel it
     else if (!pic && tabId != null && job.sourceTabId === tabId && /drive\.google\.com/.test(tabUrl || '')) decision = 'keep'; // duplicate/current rerun, not a switch
     else decision = 'cancel'; // auto switch to non-queued picture / other page
-  } else decision = joinOrCancelDecision(job.url, tabUrl, isAuto);
+  } else decision = (job.aliases && job.aliases.some(a=>samePageUrl(a, tabUrl))) ? 'join' : joinOrCancelDecision(job.url, tabUrl, isAuto);
   if (decision === 'join') {
     try { setProgress(runId, 'capture', 0.01); } catch { /* pill is best-effort */ }
     // 2.4.30 (Defect 6): the join waits for the background job, but the
@@ -5936,7 +5940,7 @@ async function recoverPretranslateJob() {
       const srcPic = drivePicFromClaimUrl(rec.sourceUrl || '');
       const srcId = drivePicId(srcPic);
       const curId = (typeof lastDriveFileId !== 'undefined') ? lastDriveFileId.get(rec.sourceTabId) : '';
-      if (settings.pretranslateNextPage === false || (rec.attempts || 0) >= MAX_PRETRANSLATE_RESUMES || !tab || !/drive\.google\.com/.test(tab.url || '') || (srcId && curId && srcId !== curId)) { await clearPretranslateJob(rec.nextUrl); return; }
+      if (settings.pretranslateNextPage === false || (rec.attempts || 0) >= MAX_PRETRANSLATE_RESUMES || !tab || !/drive\.google\.com/.test(tab.url || '') || (srcId && srcId !== curId)) { await clearPretranslateJob(rec.nextUrl); return; }
       const gate2 = await canAutoOrPre(settings);
       if (!gate2.ok) { await clearPretranslateJob(rec.nextUrl); return; }
       if (pretranslateJob) return;
@@ -6164,6 +6168,7 @@ async function runPretranslate(job, sourceTabId, settings) {
   }
   checkCancelled(runId);
   // ---- find the one picture. A next link that IS an image counts directly.
+  if (htmlBaseUrl && htmlBaseUrl !== nextUrl) { job.aliases = [...(job.aliases||[]), htmlBaseUrl]; }
   let candidates = extractNextPageImages(html, htmlBaseUrl);
   if (!candidates.length && /\.(jpe?g|png|webp|avif|gif)(\?|#|$)/i.test(nextUrl)) {
     candidates = [{ url: nextUrl, w: 0, h: 0 }];
@@ -6404,6 +6409,7 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
       return cachedOk;
     }
     checkCancelled(runId);
+    await waitForModels(runId, !!settings.ocrDistilTest && settings.sourceLang==='ja', !settings.bypassInpaint);
     // ---- detection (+ tall-image slicing). Skipped on partial resume.
     let blocks = null;
     let effSettings = settings;
@@ -6837,8 +6843,9 @@ async function runPipeline(tabId, opts = {}) {
   } catch {}
   // Auto-resume needs the page address (same-page check) and the resume
   // count (loop guard) in the run record. Read the tab URL now, at run start.
-  let runTabUrl = '';
-  try { const t0 = await chrome.tabs.get(tabId).catch(() => null); runTabUrl = runPageUrl || (t0 && t0.url) || ''; } catch {}
+  let runTabUrl = ''; let runIncognito = false;
+  try { const t0 = await chrome.tabs.get(tabId).catch(() => null); runTabUrl = runPageUrl || (t0 && t0.url) || ''; runIncognito = !!(t0 && t0.incognito); } catch {}
+  const quotaKeyFor = (img) => { const fid = (typeof drivePicId==='function') ? (drivePicId(manualSrc||'') || drivePicId(drivePicFromClaimUrl(runPageUrl||'')) || drivePicId((img&&img.src)||'')) : ''; return fid ? ('https://lh3.googleusercontent.com/u/0/d/'+fid) : ((img&&img.src)||''); };
   if (!opts.drivePre) persistRunRecord(runId, tabId, 'capture', {
     resumes: opts.resume ? (opts.resumeCount || 0) + 1 : 0,
     degraded: !!opts.degraded,
@@ -7225,7 +7232,7 @@ async function runPipeline(tabId, opts = {}) {
       }
       if (typeof r.ignored === 'number') pipe.ignored = r.ignored;
       for (const im of r.images || []) {
-        const key = im.uid ? 'uid:' + im.uid : 'src:' + (im.src || '');
+        const key = (im.uid ? 'uid:' + im.uid + '|' : '') + 'src:' + (im.src || '');
         if (pipe.seen.has(key)) continue;
         pipe.seen.add(key);
         if (pipe.pickedCount >= MAX_IMAGES_PER_PAGE) {
@@ -7555,7 +7562,7 @@ async function runPipeline(tabId, opts = {}) {
       const noteWorkDone = () => {
         if (quotaEntryPushed || !opts.auto || !img.src) return;
         quotaEntryPushed = true;
-        doneCountEntries.push({ key: img.src, w: img.w, h: img.h });
+        doneCountEntries.push({ key: quotaKeyFor(img), w: img.w, h: img.h, incognito: runIncognito });
       };
       // ---- 1. capture: the page's own picture (min-size gated), else viewport
       imgSetProgress('capture', 0.02);
@@ -7640,6 +7647,7 @@ async function runPipeline(tabId, opts = {}) {
       // dropping staged pixel payloads), so cleanup is unchanged.
       checkCancelled(runId);
       const cacheHit = await lookupPageCache(rgba, w, h, settings, tabId, tier);
+      if (opts.cacheOnlyAuto && !(cacheHit && !cacheHit.partial && !cacheHit.tier1Only)) return { ok: true, noText: true, cached: false };
       // Incremental per-stage caching (2026-12-17): a partial hit
       // (OCR saved, inpaint not done; translations too when translate
       // finished) resumes the pipeline below with those stages
@@ -8668,7 +8676,7 @@ async function runPipeline(tabId, opts = {}) {
           doneImgs.push(imgIdx + 1);
           if (img.src) {
             doneSrcs.push(img.src);
-            if ((!r || !r.cached) && !(r && r.quotaCounted)) doneCountEntries.push({ key: img.src, w: img.w, h: img.h });
+            if ((!r || !r.cached) && !(r && r.quotaCounted)) doneCountEntries.push({ key: quotaKeyFor(img), w: img.w, h: img.h, incognito: runIncognito });
           }
         } else noTextImgs++;
         if (r && r.doneExtra) lastDoneExtra = r.doneExtra;
@@ -8729,7 +8737,7 @@ async function runPipeline(tabId, opts = {}) {
               doneImgs.push(imgIdx + 1);
               if (img.src) {
                 doneSrcs.push(img.src);
-                if ((!r2 || !r2.cached) && !(r2 && r2.quotaCounted)) doneCountEntries.push({ key: img.src, w: img.w, h: img.h });
+                if ((!r2 || !r2.cached) && !(r2 && r2.quotaCounted)) doneCountEntries.push({ key: quotaKeyFor(img), w: img.w, h: img.h, incognito: runIncognito });
               }
             } else noTextImgs++;
             if (r2 && r2.doneExtra) lastDoneExtra = r2.doneExtra;
@@ -8848,13 +8856,13 @@ async function runPipeline(tabId, opts = {}) {
     } catch { /* content script may have been removed mid-run */ }
     // Pre-translate the next page (best-effort, fire-and-forget — the job
     // handles its own errors and never touches this run's result).
-    try { if (opts.auto && !manualSrc && !opts.drivePre) pretranslateNextPage(tabId, tabUrl, settings); } catch {}
     if (settings.debugMode) await sendDiagLog(tabId, runId);
     result = { runId, ok: true, images: doneImgs.length, imageSrcs: doneSrcs, failed: failedImgs, ...(forceLoadPartial ? { partial: true } : {}), ...(opts.resume ? { resumed: true, alreadyDone } : {}) };
     // Freemium: auto-translate finished pictures count toward the free
     // daily quota; manual translate never counts (see
     // countFinishedQuota). A partial run counts in the catch below.
     await countFinishedQuota();
+    try { if (opts.auto && !manualSrc && !opts.drivePre) pretranslateNextPage(tabId, tabUrl, settings); } catch {}
   } catch (e) {
     // No-pictures / all-below-minimum on an AUTO run is quiet
     // (ad/landing pages). No negative cache: it blocked SPA pages
@@ -9684,7 +9692,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
   // A claim older than the 2-min dedupe window is expired (SW-C L6):
   // a wedged trigger must not block the page forever.
   const driveJob0 = (typeof pretranslateJob !== 'undefined') ? pretranslateJob : null;
-  if (!fromDrivePending && driveJob0 && driveJob0.drive && driveJob0.sourceTabId === tabId && drivePicFromClaimUrl(claimUrl) && (!autoFired.get(tabId) || autoFired.get(tabId).url !== claimUrl)) {
+  if (!fromDrivePending && driveJob0 && driveJob0.drive && driveJob0.sourceTabId === tabId && drivePicFromClaimUrl(claimUrl) && (!autoFired.get(tabId) || autoFired.get(tabId).url !== claimUrl || driveSwitchPending.has(tabId))) {
     const pic0 = drivePicFromClaimUrl(claimUrl);
     const picId0 = drivePicId(pic0) || drivePicId(String(claimUrl).split('#pic=')[0]) || ((typeof lastDriveFileId !== 'undefined') ? lastDriveFileId.get(tabId) || '' : '');
     const picNorm = picId0 ? ('https://lh3.googleusercontent.com/u/0/d/' + picId0) : pic0;
@@ -9694,6 +9702,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
       return { skipped: 'drive-pending' };
     } else if (String(source).includes('drive-viewer') && picId0) {
       driveSwitchPending.delete(tabId);
+      const af0 = autoFired.get(tabId); if (af0 && af0.url === claimUrl) autoFired.delete(tabId); // switch-back: cache-serve current
       cancelPretranslate(); // switch to non-queued picture: queued pre no longer wanted
     } else if (String(source).includes('drive-viewer')) {
       // Unknown identity is not proof of non-queued: pending, never cancel.
@@ -9759,6 +9768,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
       // anti-right-click override, which is not translation.)
       if (settings.extensionEnabled === false) { diagPush('Extension off — skipping ' + url.slice(0, 120) + srcTag); return { skipped: 'disabled' }; }
       if (!settings.autoTranslateOnLoad) { diagPush('Auto-translate off — skipping ' + url.slice(0, 120) + srcTag); return { skipped: 'off' }; }
+      if (/drive\.google\.com/.test(url) && !String(source).includes('drive-viewer') && !url.includes('#pic=')) { diagPush('Auto-translate skipped — Drive folder page (preview only): ' + url.slice(0,120) + srcTag); return { skipped: 'drive-folder' }; }
       if (!tab || !tab.active) { diagPush('Auto-translate skipped — tab not active: ' + url.slice(0, 120) + srcTag); return { skipped: 'inactive' }; }
       const prev = autoFired.get(tabId);
       const now = Date.now();
@@ -9821,13 +9831,13 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
       // unless Pro is active. Manual translate is always free and never gated.
       // A stale Pro validation re-checks in the background (never blocks the run).
       const gate = await canAutoOrPre(settings);
+      let cacheOnlyAuto = false;
       if (!gate.ok) {
         // The gate failed, so no run starts: delete the record we just set,
         // so a gate failure does not consume the 2-min dedupe window. Only
         // clear our own record (same url), so a newer fire's record survives.
-        const cur = autoFired.get(tabId);
-        if (cur && cur.url === url) autoFired.delete(tabId);
-        diagPush('Auto-translate skipped — free limit reached (' + gate.used + '/' + gate.limit + ' images today).');
+        cacheOnlyAuto = true; // already-counted cached picture must still serve free
+        diagPush('Auto-translate free limit reached — cache-only serve check.');
         // No error is shown on the page (James, 2026-11-26): the daily
         // support popup below is the only limit notice.
         // First time the free limit is hit today, show the daily support popup
@@ -9836,7 +9846,6 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
         // been shown today. The pre-translate limit skip does not trigger it — the
         // user never sees that one, so a popup there would surprise them.
         try { maybeShowSupportPopupAtLimit(tabId).catch(() => {}); } catch {}
-        return { skipped: 'limit' };
       }
       if (gate.pro && proCheckDue(settings)) validateProLicense(settings).then(r => { if (r && r.ok === false) diagPush('Pro license check failed: ' + (r.error || 'unknown') + ' — keeping Pro state.'); }).catch(() => {});
       // 2.4.22 (SW-B-2/SW-B-6): re-check the live runs map unconditionally
@@ -10001,7 +10010,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
       // ack the content script with the outcome instead of acking blind
       // on receipt. The failure handling below is unchanged, just moved
       // into the run's own continuation. No caller awaits the run.
-      runPipeline(tabId, { auto: true, pageUrl: url, drivePending: !!fromDrivePending }).then((r) => {
+      runPipeline(tabId, { auto: true, pageUrl: url, drivePending: !!fromDrivePending, cacheOnlyAuto }).then((r) => {
         // Freemium counting lives inside runPipeline (auto finished
         // pictures count, manual never does, cache serves do not
         // recount, a partial run counts what finished), so nothing to
@@ -10251,6 +10260,8 @@ async function handleTranslateImage(tabId, srcUrl, uid, tabUrl) {
     if (!r.ok && r.fallbackUrl) {
       try {
         const preCaptured = await fallbackCaptureViaTab(tabId, r.fallbackUrl, false, url);
+        if (manualGen !== manualStartGeneration) return;
+        const fg = foregroundRunState(tabId); if (fg.own || fg.other) { diagPush('Manual fallback skipped — a newer run owns the tab.'); return; }
         await runPipeline(tabId, { srcUrl, uid, preCaptured });
       } catch (e) {
         // Fallback failed — the 403 error pill from the first attempt is
