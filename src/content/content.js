@@ -1226,6 +1226,7 @@
   // string comparison.
   function imageIdentity(url) {
     const s = String(url || '');
+    if (!s) return '';
     if (/^data:/i.test(s)) return s;
     try {
       const u = new URL(s, location.href);
@@ -2057,10 +2058,17 @@
     if (!im) im = pickVisibleCopy(imgs.filter(im => sameSrcUrl(im.currentSrc || im.src || '', srcUrl)));
     // Identity fallback: same origin+path, query/size suffix ignored
     // (Drive manual send, James 2026-12-27 — exact URL never matched).
-    if (!im) im = pickVisibleCopy(imgs.filter(im =>
-      imageIdentity(realSrc(im)) === imageIdentity(srcUrl) ||
-      imageIdentity(im.currentSrc || im.src || '') === imageIdentity(srcUrl) ||
-      (im.dataset.ctOriginal && imageIdentity(im.dataset.ctOriginal) === imageIdentity(srcUrl))));
+    if (!im) {
+      const idMatches = imgs.filter(im =>
+        imageIdentity(realSrc(im)) === imageIdentity(srcUrl) ||
+        imageIdentity(im.currentSrc || im.src || '') === imageIdentity(srcUrl) ||
+        (im.dataset.ctOriginal && imageIdentity(im.dataset.ctOriginal) === imageIdentity(srcUrl)));
+      // Identity ignores the query, so two different pictures whose
+      // ids live in the query share an identity — only trust it when
+      // every match is the same URL modulo auditContext/size suffix.
+      const distinct = new Set(idMatches.map(im => String(realSrc(im) || im.currentSrc || im.src || '').replace(/([?&])auditContext=[^&]*/, '$1')));
+      if (distinct.size <= 1) im = pickVisibleCopy(idMatches);
+    }
     if (!im) return null;
     const cur = realSrc(im);
     // Live src, not realSrc(), for the data: test — see findMainImage.
