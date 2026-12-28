@@ -3790,7 +3790,7 @@
       // Next file in grid order = right-arrow next preview.
       const thumbs = allImages().filter(im => /drive-usercontent\//.test(realSrc(im) || ''));
       let idx = thumbs.findIndex(im => im.closest('[aria-selected="true"]'));
-      if (idx < 0) idx = 0;
+      if (idx < 0) { sendResponse({ ok: true, url: '' }); return false; }
       const next = thumbs[idx + 1];
       let url = '';
       if (next) {
