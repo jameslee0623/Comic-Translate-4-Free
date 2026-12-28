@@ -39,14 +39,13 @@
   // shows one picture; opening/changing preview fires auto-start.
   // Worker gates auto/pre/master/allow/quota as usual.
   if (window.top !== window.self && /(^|\.)drive\.google\.com$/i.test(location.hostname) && /^\/viewer\//.test(location.pathname)) {
-    let lastPic = ''; let lastFire = 0;
+    let lastPic = '';
     const fireViewer = () => {
       const imgs = [...document.images].filter(im => im.isConnected && im.naturalWidth > 0);
       imgs.sort((a,b)=>(b.getBoundingClientRect().width*b.getBoundingClientRect().height)-(a.getBoundingClientRect().width*a.getBoundingClientRect().height));
       const src = imgs[0] ? (imgs[0].currentSrc || imgs[0].src || '') : '';
-      if (!src || /^data:/i.test(src)) return;
-      if (src === lastPic && Date.now() - lastFire < 5000) return;
-      lastPic = src; lastFire = Date.now();
+      if (!src || src === lastPic || /^data:/i.test(src)) return;
+      lastPic = src;
       try { chrome.runtime.sendMessage({ type: 'ct/auto-start', reason: 'drive-viewer', url: location.href + '#pic=' + encodeURIComponent(src) }, () => { void chrome.runtime.lastError; }); } catch {}
     };
     fireViewer();
