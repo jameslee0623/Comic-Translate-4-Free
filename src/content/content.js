@@ -1122,7 +1122,7 @@
     // capture tier and inventory identity.
     const GENERIC = /^(image|img|photo|pic|picture|thumb|thumbnail|small|medium|large|full|original|gif|png|jpe?g|webp|svg|\d+|\d+x\d+)$/;
     const restGeneric = tokens.slice(1).every(t => GENERIC.test(t));
-    if (['placeholder', 'blank', 'spacer', 'transparent', 'empty'].includes(tokens[0])) return restGeneric;
+    if (['placeholder', 'blank', 'spacer', 'transparent', 'empty', 'sprite'].includes(tokens[0])) return restGeneric;
     // pixel.gif / pixel-1.png are spacers; pixel-art is a genre.
     if (tokens[0] === 'pixel') return tokens.slice(1).every(t => /^(\d+|\d+x\d+)$/.test(t));
     return false;
