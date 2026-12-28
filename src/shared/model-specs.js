@@ -83,7 +83,7 @@ export const MODEL_GROUPS = [
         sha256: '0169f02a68678fe0e180c75faef9e5f57fa63c179ea3d368f1aa8db59d0436e5',
         url: hf('JustANormalTinkerer/hayai-ocr-v2.7-supernova-onnx', 'hayai_decode_int4.onnx') },
       { id: 'ocr-hayai-tokenizer', file: 'tokenizer.json', bytes: 1247253,
-        sha256: '7188177cd68a86f7df18c32fa564f5a9587c64f2',
+        sha256: 'f8a0a909c628a684fe463094614e236a8b1d3609e7770f77e7beafaf1056bf13',
         url: hf('JustANormalTinkerer/hayai-ocr-v2.7-supernova-onnx', 'tokenizer.json') },
       { id: 'ocr-hayai-pos-embedding', file: 'pos_embedding.npy', bytes: 786560,
         sha256: '1f17badc2e3b79ce56ba095ea1b9b3cd1ed4edbeaffd03f9c230a5b4d803394f',
