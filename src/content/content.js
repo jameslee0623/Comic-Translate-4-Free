@@ -4361,6 +4361,15 @@
               if (msg.uid) replacedEl = replaceImageByUid(msg.uid, dataUrl, msg.srcUrl);
               if (!replacedEl && msg.srcUrl) replacedEl = replaceImageBySrc(msg.srcUrl, dataUrl);
               if (!replacedEl && !msg.uid && !msg.srcUrl) replacedEl = replaceMainImage(dataUrl);
+              // Drive viewer iframe: preview img src is a redirected
+              // rd-d token URL, identity never matches menu file id.
+              // This frame exists to show one picture; replace its
+              // main picture (James, 2026-12-28).
+              if (!replacedEl && window.top !== window.self &&
+                  /(^|\.)drive\.google\.com$/i.test(location.hostname) &&
+                  /^\/viewer\//.test(location.pathname)) {
+                replacedEl = replaceMainImage(dataUrl);
+              }
             }
             replaced = !!replacedEl;
             // 2.4.10: verify the visible main picture actually shows the
