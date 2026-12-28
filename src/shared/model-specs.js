@@ -1063,7 +1063,9 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
     const contentType = resp.headers.get('content-type');
     if (contentType != null) {
       const mediaType = String(contentType).split(';')[0].trim().toLowerCase();
-      if (mediaType !== 'application/octet-stream') {
+      // HF serves .onnx as octet-stream but tokenizer.json as
+      // text/plain; exact size + sha256 below are the real check.
+      if (!['application/octet-stream', 'text/plain', 'application/json'].includes(mediaType)) {
         stopInactivity();
         throw new Error(`unexpected response from Hugging Face (got ${mediaType})`);
       }
