@@ -195,7 +195,25 @@ export function addProUsageForImages(entries, onResult) {
         // future caller passing cache hits cannot charge quota.
         if (e.cached) return null;
         let key = proUsageKey(e.key || e.url || e.src || '');
-        if (e.incognito && key) { let h=5381; for (let i=0;i<key.length;i++) h=((h<<5)+h+key.charCodeAt(i))|0; key='incog:'+(h>>>0).toString(36)+':'+key.length; }
+        if (e.incognito && key) {
+          // Incognito pictures never store their URL: cyrb53 hash
+          // (same strength as the long-key hash above — the old
+          // 32-bit djb2 collided across distinct pictures, making
+          // later ones free). The incog2: namespace cannot collide
+          // with a normal key (origin+path, drive:, nhentai-cdn:,
+          // h:) or a crafted data: key. Old incog: keys stay in
+          // the set untouched; an incognito picture counted under
+          // the old hash may count once more today.
+          let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+          for (let i = 0; i < key.length; i++) {
+            const ch = key.charCodeAt(i);
+            h1 = Math.imul(h1 ^ ch, 2654435761);
+            h2 = Math.imul(h2 ^ ch, 1597334677);
+          }
+          h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+          h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+          key = 'incog2:' + (h2 >>> 0).toString(36) + (h1 >>> 0).toString(36) + ':' + key.length;
+        }
         if (!key) return null;
         return { key, pages: pagesForImage(e.w, e.h) };
       }

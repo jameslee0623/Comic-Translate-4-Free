@@ -48,7 +48,7 @@
       lastPic = src;
       const idm = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(location.href)) || /[?&]id=([A-Za-z0-9_-]{10,})/.exec(location.href);
       const picUrl = idm ? ('https://lh3.googleusercontent.com/u/0/d/' + idm[1]) : src;
-      try { chrome.runtime.sendMessage({ type: 'ct/auto-start', reason: 'drive-viewer', url: location.href + '#pic=' + encodeURIComponent(picUrl) }, (resp) => { void chrome.runtime.lastError; if (!resp || (!resp.ok && !['dedupe','live-own','drive-pending'].includes(resp.reason))) { if (lastPic === src) lastPic = ''; viewerRetryAt = Date.now() + 15000; } }); } catch {}
+      try { chrome.runtime.sendMessage({ type: 'ct/auto-start', reason: 'drive-viewer', url: location.href + '#pic=' + encodeURIComponent(picUrl) }, (resp) => { void chrome.runtime.lastError; if (resp && resp.ok && resp.cacheOnly) { if (lastPic === src) lastPic = ''; const now = new Date(); const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1); viewerRetryAt = Date.now() + Math.min(5 * 60 * 1000, (midnight - now) + 1000); } else if (!resp || (!resp.ok && !['dedupe','live-own','drive-pending'].includes(resp.reason))) { if (lastPic === src) lastPic = ''; viewerRetryAt = Date.now() + 15000; } }); } catch {}
     };
     fireViewer();
     setInterval(fireViewer, 1000);
@@ -236,6 +236,16 @@
               autoStartPollTerminal = true;
               autoStartSoftSkip = null;
               clearAutoStartSlowTimer();
+            } else if (resp && resp.ok && resp.cacheOnly) {
+              // Cache-only serve at the free limit: a run started, but
+              // uncached pictures were skipped. Keep the limit soft
+              // skip armed so midnight / Pro activation re-triggers
+              // a full run on this page instead of acking forever.
+              autoStartAcked = false;
+              autoStartInFlight = false;
+              autoStartFiredReason = null;
+              autoStartSoftSkip = 'limit';
+              scheduleAutoStartSlowRecheck();
             } else if (resp && resp.ok) {
               autoStartAcked = true;
               autoStartInFlight = false;
@@ -262,8 +272,11 @@
                 autoStartSoftSkip = resp.reason;
                 scheduleAutoStartSlowRecheck();
               } else if (resp.reason === 'dedupe' || resp.reason === 'live-own') {
-                autoStartSoftSkip = null;
-                clearAutoStartSlowTimer();
+                // A limit soft skip survives dedupe/live-own: the live
+                // run may be the cache-only serve itself, and clearing
+                // here would lose the midnight/Pro re-trigger.
+                if (autoStartSoftSkip === 'limit') scheduleAutoStartSlowRecheck();
+                else { autoStartSoftSkip = null; clearAutoStartSlowTimer(); }
               } else if (autoStartSoftSkip) {
                 scheduleAutoStartSlowRecheck();
               }
@@ -1287,7 +1300,11 @@
     const exact = new Set();
     for (const im of allImages()) {
       const cur = elementIdentitySrc(im);
-      if (cur && imageIdentity(cur) === id) exact.add(dedupeKey(cur));
+      // Raw URL, not dedupeKey(cur): that equals id for every match,
+      // so the set could never exceed 1 and ambiguity was dead code.
+      // Two different raw URLs collapsing to one identity (size/token
+      // variants) is exactly the ambiguous case.
+      if (cur && imageIdentity(cur) === id) exact.add(cur);
     }
     return exact.size > 1;
   }
@@ -3828,6 +3845,20 @@
     // a navigation on Vivaldi, and the worker must not gate or dedupe
     // the switch on a stale address.
     if (msg.type === 'ct/get-url') { if (window.top === window.self) sendResponse({ url: location.href.split('#')[0] }); return false; }
+    if (msg.type === 'ct/drive-viewer-live') {
+      // Live proof the Drive preview is still open on a picture:
+      // only the viewer iframe answers. The worker uses it before
+      // draining a queued Drive auto-start (preview may have closed
+      // while pre-translate ran) and after a restart, when its
+      // frame map is empty — the here message re-registers this
+      // frame (sender.frameId) with the worker.
+      if (window.top === window.self || !/(^|\.)drive\.google\.com$/i.test(location.hostname) || !/^\/viewer\//.test(location.pathname)) return false;
+      const idm = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(location.href)) || /[?&]id=([A-Za-z0-9_-]{10,})/.exec(location.href);
+      const picId = idm ? idm[1] : '';
+      try { chrome.runtime.sendMessage({ type: 'ct/drive-viewer-here', picId }, () => { void chrome.runtime.lastError; }); } catch {}
+      sendResponse({ ok: true, picId, url: location.href });
+      return false;
+    }
     if (msg.type === 'ct/drive-next-picture') {
       invalidateImageCache();
       if (window.top !== window.self) return false;

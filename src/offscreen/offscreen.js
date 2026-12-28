@@ -779,6 +779,15 @@ async function ensureModel(kind) {
       if (kind === 'ocr-baberu' || kind === 'ocr-distil' || kind === 'ocr-hayai') await resetGroup('detector');
       else if (kind === 'inpaint') { await resetGroup('ocr-baberu'); await resetGroup('ocr-distil'); await resetGroup('ocr-hayai'); }
     }
+    // One OCR engine resident at a time, every device: Hayai +
+    // Baberu together (~300MB sessions) is the auto-Korean OOM
+    // shape. Loading/using one engine drops the others; they
+    // reload on demand when their language comes back.
+    if (kind.startsWith('ocr-')) {
+      for (const g of ['ocr-baberu', 'ocr-distil', 'ocr-hayai']) {
+        if (g !== kind) await resetGroup(g);
+      }
+    }
     if (kind === 'detector' && !detector.loaded) {
       await detector.load(await modelBuffer('detector'), ['wasm']);
       sessionLoadedAt[kind] = loadStartAt;
@@ -1405,7 +1414,16 @@ const handlers = {
     // and is invisible in r.ms, so the SW split can tell load from run
     // (same as inpaint loadMs in 2.0.5).
     const loadT0 = performance.now();
-    await ensureModel(engine);
+    try {
+      await ensureModel(engine);
+    } catch (e) {
+      // OOM loading the OCR engine with detector/inpaint resident:
+      // drop both (they reload on demand) and retry once.
+      if (!isOom(e)) throw e;
+      await resetGroup('inpaint');
+      await resetGroup('detector');
+      await ensureModel(engine);
+    }
     const loadMs = Math.round(performance.now() - loadT0);
     throwIfCancelled(runId);
     const t0 = performance.now();
@@ -1431,6 +1449,14 @@ const handlers = {
     // Reverted to sequential in 2.0.11; do not re-add concurrency here
     // without a new measurement.
     const results = [];
+    // Auto-Korean deferred fallback: guard-bad Hayai crops are not
+    // re-OCR'd with Baberu inline (double OCR + both engines
+    // resident). The page-level decision after the loop uses the
+    // Hangul/Kana totals: a Korean page drops bad crops like
+    // explicit ko; a non-Korean page swaps engines (Hayai reset
+    // by ensureModel) and re-reads only the bad crops.
+    const hayaiBad = []; // {c, at} into results
+    let hangulTotal = 0, kanaTotal = 0;
     try {
       for (const c of crops) {
         throwIfCancelled(runId);
@@ -1471,24 +1497,26 @@ const handlers = {
               throw new Error('ocr crop ' + c.id + ' (' + c.width + 'x' + c.height + '): ' + String((e && e.message) || e));
             }
             await resetGroup('inpaint');
+            await resetGroup('detector');
             c._oomRetried = true;
             r = await hayai.ocr(u8, c.width, c.height, {
               shouldAbort: () => cancelledRuns.has(runId),
             });
           }
+          hangulTotal += (r.text.match(/[가-힯]/g) || []).length;
+          kanaTotal += (r.text.match(/[぀-ヿㇰ-ㇿ]/g) || []).length;
           // Guard: Hayai garbles some system/SFX boxes into kana/CJK
           // (2026-12-22 real test crop 11). Drop only clearly-garbled
           // blocks (kana present, Hangul minority); SW logs badText.
           const g = koreanGuard(r.text);
           if (g.bad) {
-            if (sourceLang === 'ko') { r = { ...r, text: '' }; } // explicit Korean: never substitute Japanese text
-            else {
-              await ensureModel('ocr-baberu');
-              const fb = await baberu.ocrChunked(u8, c.width, c.height, { lang: 'ja', shouldAbort: () => cancelledRuns.has(runId) });
-              if (fb && fb.text && fb.text.trim()) r = fb;
-            }
+            if (sourceLang === 'ko') { r = { ...r, text: '', bad: true, badText: g.reason }; } // explicit Korean: never substitute Japanese text
+            else { r = { ...r, bad: true, badText: g.reason }; hayaiBad.push({ c, at: results.length }); }
           }
         } else if (engine === 'ocr-distil') {
+          // A truncated crop's Baberu fallback resets Distil (one
+          // OCR resident), so re-ensure per crop.
+          await ensureModel('ocr-distil');
           // OOM recovery, same as Baberu below: drop the inpainter first
           // to free memory, then retry this crop once.
           let d;
@@ -1548,6 +1576,52 @@ const handlers = {
           }
         }
         results.push({ id: c.id, text: r.text, chars: r.text.length, chunks: r.chunks, hitCeiling: r.hitCeiling, stopped: r.stopped, ...(r.bad ? { bad: true, badText: r.badText } : {}), ms: Math.round(performance.now() - cT0) });
+      }
+      if (hayaiBad.length) {
+        if (hangulTotal > 0 && hangulTotal >= kanaTotal) {
+          // Korean page: bad crops are garble, drop them like
+          // explicit ko. No Baberu load, no double OCR.
+          for (const { at } of hayaiBad) { results[at].text = ''; results[at].chars = 0; }
+        } else {
+          // Non-Korean page: swap engines — ensureModel resets
+          // Hayai before Baberu loads, so both are never resident.
+          // Any fallback failure (incl. OOM after one recovery
+          // retry) keeps the Hayai text instead of failing OCR.
+          let baberuReady = false;
+          try { await ensureModel('ocr-baberu'); baberuReady = true; } catch (e) {
+            if (e && e.cancelled) throw e;
+            for (const { at } of hayaiBad) { results[at].bad = false; results[at].fallbackKept = true; }
+          }
+          if (baberuReady) {
+            for (const { c, at } of hayaiBad) {
+              throwIfCancelled(runId);
+              try {
+                const u8 = new Uint8ClampedArray(await pixelPeek(c.key));
+                let fb;
+                try {
+                  fb = await baberu.ocrChunked(u8, c.width, c.height, { lang: 'ja', shouldAbort: () => cancelledRuns.has(runId) });
+                } catch (e) {
+                  if (!isOom(e)) throw e;
+                  await resetGroup('inpaint');
+                  await resetGroup('detector');
+                  fb = await baberu.ocrChunked(u8, c.width, c.height, { lang: 'ja', shouldAbort: () => cancelledRuns.has(runId) });
+                }
+                if (fb && fb.text && fb.text.trim()) {
+                  results[at].text = fb.text;
+                  results[at].chars = fb.text.length;
+                  results[at].chunks = fb.chunks;
+                  results[at].hitCeiling = fb.hitCeiling;
+                  results[at].stopped = fb.stopped;
+                  results[at].bad = false;
+                } else { results[at].bad = false; results[at].fallbackKept = true; }
+              } catch (e) {
+                if (e && e.cancelled) throw e;
+                results[at].bad = false;
+                results[at].fallbackKept = true; // keep Hayai text
+              }
+            }
+          }
+        }
       }
     } finally {
       releaseRun(runId);

@@ -2580,6 +2580,13 @@ async function persistRunRecord(runId, tabId, stage, extra) {
         url: (extra && extra.url) || (prev && prev.url) || '',
         auto: (extra && extra.auto != null) ? !!extra.auto : (prev && prev.auto != null ? !!prev.auto : undefined),
         pageUrl: (extra && extra.pageUrl) || (prev && prev.pageUrl) || '',
+        // Manual scope: a single-picture send must resume as that
+        // picture, never widen to the whole page. scope 'page' is
+        // the popup whole-page manual run; legacy records have
+        // neither and are not resumed as manual (see recovery).
+        srcUrl: (extra && extra.srcUrl) || (prev && prev.srcUrl) || '',
+        uid: (extra && extra.uid) || (prev && prev.uid) || '',
+        scope: (extra && extra.scope) || (prev && prev.scope) || '',
       };
       await chrome.storage.local.set({ [ACTIVE_RUNS_KEY]: all });
       persistedStageByRun.set(runId, stage);
@@ -5008,14 +5015,33 @@ function pretranslateResumeDecision(rec, tab, settingsOn) {
 // clears the pending record when it settles. Both the fresh trigger
 // (pretranslateNextPage) and the restart resume (recoverPretranslateJob)
 // start jobs here, so there is one copy of the lifecycle.
+// Max-1 pre-translate: a superseding job occupies the slot at once
+// (so join/dedupe see the new target), but its work waits for the
+// cancelled old job to fully settle. Starting immediately ran two
+// jobs concurrently while the old one unwound (ML + quota races).
+async function awaitOldPreJob(oldJob, runId) {
+  if (!oldJob || !oldJob.done) return;
+  let settled = false;
+  Promise.resolve(oldJob.done).then(() => { settled = true; }, () => { settled = true; });
+  while (!settled) {
+    checkCancelled(runId);
+    touchRun(runId);
+    await Promise.race([
+      Promise.resolve(oldJob.done).catch(() => {}),
+      new Promise(res => setTimeout(res, 30000)),
+    ]);
+  }
+  checkCancelled(runId);
+}
 function startPretranslateJob(nextUrl, sourceTabId, sourceUrl, settings, learnedKey, attempts = 0, startedAt = Date.now()) {
   if (pretranslateJob && !pretranslateJob.drive && samePageUrl(pretranslateJob.url, nextUrl)) {
     if (!preJobCancelled(pretranslateJob)) return pretranslateJob;
     return queuePreRestart(pretranslateJob, () => startPretranslateJob(nextUrl, sourceTabId, sourceUrl, settings, learnedKey, attempts, startedAt));
   }
+  const oldJob = pretranslateJob;
   cancelPretranslate(); // global max 1: starting supersedes any existing job
   const runId = 'pre-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
-  const job = { url: nextUrl, runId, done: null, learnedKey: learnedKey || null, settingsGen: preSettingsGeneration };
+  const job = { url: nextUrl, runId, done: null, sourceTabId, learnedKey: learnedKey || null, settingsGen: preSettingsGeneration };
   pretranslateJob = job; preJobGeneration++;
   const abortController = new AbortController();
   runs.set(runId, { cancelled: false, tabId: null, stage: 'pretranslate', abortController, startedAt: Date.now(), lastProgressAt: Date.now(), seq: ++runSeq });
@@ -5023,6 +5049,7 @@ function startPretranslateJob(nextUrl, sourceTabId, sourceUrl, settings, learned
   persistPretranslateJob({ nextUrl, sourceUrl, sourceTabId, learnedKey: job.learnedKey, startedAt, attempts });
   job.done = (async () => {
     try {
+      await awaitOldPreJob(oldJob, runId);
       // Only a real success (translated and cached, or already cached)
       // marks the page done. Soft failures resolve too — no picture,
       // not exactly one, download failed, blank, no text, extension
@@ -5086,6 +5113,29 @@ let driveSwitchPending = new Map(); // tabId -> {source, claimUrl, picId, at}
 let preSettingsGeneration = 0;
 let manualStartGeneration = 0; // latest manual/grant/popup start wins; earlier claim aborts after cancels
 const drivePendingTimers = new Map();
+// A queued Drive auto-start whose preview closed must never fire
+// later. Live proof (viewer iframe answers, or the tab URL still
+// names the picture) keeps it; unconfirmed pending expires.
+const DRIVE_PENDING_MAX_MS = 10 * 60 * 1000;
+async function drivePreviewLive(tabId, tab, picId) {
+  const tabIdInUrl = drivePicId(tab && tab.url);
+  if (picId && tabIdInUrl) return tabIdInUrl === picId;
+  const frameId = (typeof driveViewerFrames !== 'undefined') ? driveViewerFrames.get(tabId) : null;
+  if (frameId != null) {
+    const r = await withTimeout(
+      chrome.tabs.sendMessage(tabId, { type: 'ct/drive-viewer-live' }, { frameId }),
+      2000, 'drive viewer live').catch(() => null);
+    if (r && r.ok) return !picId || !r.picId || r.picId === picId;
+    return null; // unconfirmed: expiry bounds it
+  }
+  // No frame recorded (worker restart emptied the map): broadcast —
+  // only the viewer iframe answers, and it re-registers its frame.
+  const r = await withTimeout(
+    chrome.tabs.sendMessage(tabId, { type: 'ct/drive-viewer-live' }),
+    2000, 'drive viewer live').catch(() => null);
+  if (r && r.ok) return !picId || !r.picId || r.picId === picId;
+  return null;
+}
 async function drainDriveSwitchPending(tabId) {
   const pend = driveSwitchPending.get(tabId);
   if (!pend) return;
@@ -5094,6 +5144,10 @@ async function drainDriveSwitchPending(tabId) {
   if (!tab || !/drive\.google\.com/.test(tab.url || '')) { driveSwitchPending.delete(tabId); return; }
   const curId = (typeof lastDriveFileId !== 'undefined') ? lastDriveFileId.get(tabId) : '';
   if (pend.picId && curId && pend.picId !== curId) { driveSwitchPending.delete(tabId); return; }
+  const live = await drivePreviewLive(tabId, tab, pend.picId);
+  if (driveSwitchPending.get(tabId) !== pend) return; // superseded while checking
+  if (live === false) { driveSwitchPending.delete(tabId); diagPush('Drive pending auto dropped — preview closed or picture changed.'); return; }
+  if (live !== true && Date.now() - (pend.at || 0) > DRIVE_PENDING_MAX_MS) { driveSwitchPending.delete(tabId); diagPush('Drive pending auto dropped — expired without live preview proof.'); return; }
   // Next pre already started (duplicate auto for pend pic finished first):
   // pending is served — draining now would cancel that next pre.
   const jobNow = (typeof pretranslateJob !== 'undefined') ? pretranslateJob : null;
@@ -5112,6 +5166,7 @@ function startDrivePretranslateJob(picUrl, sourceTabId, sourceUrl, settings, att
     if (!preJobCancelled(pretranslateJob)) return pretranslateJob;
     return queuePreRestart(pretranslateJob, () => startDrivePretranslateJob(picUrl, sourceTabId, sourceUrl, settings, attempts, startedAt));
   }
+  const oldJob = pretranslateJob;
   cancelPretranslate(); // global max 1: different job superseded, same as general
   const runId = 'pre-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
   const job = { url: picUrl, runId, done: null, drive: true, sourceTabId, settingsGen: preSettingsGeneration };
@@ -5121,6 +5176,7 @@ function startDrivePretranslateJob(picUrl, sourceTabId, sourceUrl, settings, att
   persistPretranslateJob({ nextUrl: picUrl, sourceUrl, sourceTabId, drive: true, startedAt, attempts });
   job.done = (async () => {
     try {
+      await awaitOldPreJob(oldJob, runId);
       const fresh = await getSettings().catch(() => null); if (fresh && (fresh.extensionEnabled === false || fresh.pretranslateNextPage === false)) return;
       const r = await runPipeline(sourceTabId, { srcUrl: picUrl, auto: true, drivePre: true, runId });
       if (r && r.ok && r.noText) { diagPush('Pre-translate Drive: no usable translation — retryable.'); if (job.settingsGen === preSettingsGeneration) notePretranslateSoftFail(picUrl); }
@@ -5400,11 +5456,26 @@ async function recoverPretranslateJob() {
       return;
     }
     const tab = await chrome.tabs.get(rec.sourceTabId).catch(() => null);
+    // Incognito source: pre-translate never runs there (fresh path
+    // checks isIncognitoTab) — a resumed job must not either, or
+    // its quota key would store the incognito picture URL raw.
+    if (tab && tab.incognito) { await clearPretranslateJob(rec.nextUrl); return; }
     if (rec.drive) {
       const srcPic = drivePicFromClaimUrl(rec.sourceUrl || '');
       const srcId = drivePicId(srcPic);
-      const curId = (typeof lastDriveFileId !== 'undefined') ? lastDriveFileId.get(rec.sourceTabId) : '';
-      if (settings.pretranslateNextPage === false || (rec.attempts || 0) >= MAX_PRETRANSLATE_RESUMES || !tab || !/drive\.google\.com/.test(tab.url || '') || (srcId && srcId !== curId)) { await clearPretranslateJob(rec.nextUrl); return; }
+      if (settings.pretranslateNextPage === false || (rec.attempts || 0) >= MAX_PRETRANSLATE_RESUMES || !tab || !/drive\.google\.com/.test(tab.url || '')) { await clearPretranslateJob(rec.nextUrl); return; }
+      // Still on the source picture? lastDriveFileId is in-memory
+      // and empty after the restart this recovery exists for, so
+      // it cannot be the proof. Live proof instead: the viewer
+      // iframe answers for srcId (grid selection is not proof —
+      // it persists after the preview closes).
+      let stillSource = !srcId;
+      if (srcId) {
+        await withTimeout(chrome.scripting.executeScript({ target: { tabId: rec.sourceTabId, allFrames: true }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection').catch(() => {});
+        stillSource = (await drivePreviewLive(rec.sourceTabId, tab, srcId)) === true;
+      }
+      if (!stillSource) { diagPush('Pre-translate: Drive resume skipped — source picture no longer open.'); await clearPretranslateJob(rec.nextUrl); return; }
+      if (pretranslateJob) return;
       const gate2 = await canAutoOrPre(settings);
       if (!gate2.ok) { await clearPretranslateJob(rec.nextUrl); return; }
       if (pretranslateJob) return;
@@ -5752,7 +5823,7 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
       });
       for (const res of r.results) {
         blocks[res.id].text = res.text;
-        if (res.bad) diagPush('OCR bad block dropped (crop ' + res.id + '): ' + String(res.badText || '').slice(0, 80));
+        if (res.bad) diagPush('OCR bad block dropped (crop ' + res.id + '): ' + String(res.badText || '').slice(0, 80)); else if (res.fallbackKept) diagPush('OCR fallback failed — kept Hayai text (crop ' + res.id + ').');
       }
     }
     checkCancelled(runId);
@@ -6129,12 +6200,19 @@ async function runPipeline(tabId, opts = {}) {
   // count (loop guard) in the run record. Read the tab URL now, at run start.
   let runTabUrl = ''; let runIncognito = false;
   try { const t0 = await chrome.tabs.get(tabId).catch(() => null); runTabUrl = runPageUrl || (t0 && t0.url) || ''; runIncognito = !!(t0 && t0.incognito); } catch {}
-  const quotaKeyFor = (img) => { const fid = (typeof drivePicId==='function') ? (drivePicId(manualSrc||'') || drivePicId(drivePicFromClaimUrl(runPageUrl||'')) || drivePicId((img&&img.src)||'')) : ''; return fid ? ('https://lh3.googleusercontent.com/u/0/d/'+fid) : ((img&&img.src)||''); };
+  // The picture's OWN Drive id wins: manual/claim id first made
+  // every image in a Drive run share one quota key, so distinct
+  // pictures counted once. Manual/claim is only the fallback for
+  // an image with no Drive id of its own (data:/blob: src).
+  const quotaKeyFor = (img) => { const fid = (typeof drivePicId==='function') ? (drivePicId((img&&img.src)||'') || drivePicId(manualSrc||'') || drivePicId(drivePicFromClaimUrl(runPageUrl||''))) : ''; return fid ? ('https://lh3.googleusercontent.com/u/0/d/'+fid) : ((img&&img.src)||''); };
   if (!opts.drivePre) persistRunRecord(runId, tabId, 'capture', {
     resumes: opts.resume ? (opts.resumeCount || 0) + 1 : 0,
     url: runTabUrl,
     auto: !!opts.auto,
     pageUrl: runPageUrl,
+    srcUrl: manualSrc || '',
+    uid: opts.uid || '',
+    scope: manualSrc ? 'image' : 'page',
   }); // FIX1: see helpers above.
   const timings = {};
   const pipelineT0 = performance.now(); // overall wall-clock for this run
@@ -6357,7 +6435,10 @@ async function runPipeline(tabId, opts = {}) {
     // a cache hit); an auto run for another page cancels the job (the user
     // went elsewhere); a manual run for another page leaves it alone.
     persistDiagStage(runId, 'pretranslate-join');
-    if (!opts.drivePre) await joinOrCancelPretranslate(runId, tabUrl, !!opts.auto, tabId, !!opts.drivePending);
+    // Cache-only auto (free limit) never cancels pre-translate: it
+    // does no new work, and the pre job may be the next picture's
+    // already-counted cache serve. Join same page/pic still applies.
+    if (!opts.drivePre) await joinOrCancelPretranslate(runId, tabUrl, !!opts.auto && !opts.cacheOnlyAuto, tabId, !!opts.drivePending);
     // Ping the content script first: if it answers, it is already in the
     // page and the injection is skipped — on Orion the injection can hang
     // forever (neither resolve nor reject), so a run must never wait on it
@@ -6418,7 +6499,12 @@ async function runPipeline(tabId, opts = {}) {
     // is empty AND a final poll finds nothing new. Manual runs do not
     // force-load at all and are untouched by everything below.
     const isPipelined = !!(opts.auto && !manualSrc);
-    let forceLoadSettled = false;
+    // Cache-only auto serves already-loaded cached pictures only:
+    // force-loading (scrolling the whole page) for work the limit
+    // forbids is pure disruption. Settled from the start, so the
+    // pipeline polls once and finishes.
+    let forceLoadSettled = !!opts.cacheOnlyAuto;
+    if (opts.cacheOnlyAuto) diagPush('Cache-only auto: force-load skipped (free limit).');
     // Queue state for the pipelined auto run (null on the manual path).
     // pickedCount counts every eligible picture ever picked (including
     // already-translated ones — the per-run cap is applied before that
@@ -6433,7 +6519,7 @@ async function runPipeline(tabId, opts = {}) {
       pipe = { seen: new Set(), pickedCount: 0, skippedDetail: [], skippedSeen: new Set(), alreadyDone: 0, ignored: 0, lastProgress: 0, gatedCount: 0, pillSent: false };
       pipeRef = pipe;
     }
-    if (opts.auto && !manualSrc) {
+    if (opts.auto && !manualSrc && !opts.cacheOnlyAuto) {
       // TODO: the 20s cap has no measured origin in the code — scroll time
       // grows with page length, so a very long chapter may always time out
       // here. Best-effort only (a timeout never blocks the run), so the
@@ -7123,7 +7209,7 @@ async function runPipeline(tabId, opts = {}) {
           imgTimings.ocrEngine = r.engine || '';
           for (const res of r.results) {
             blocks[res.id].text = res.text;
-            if (res.bad) diagPush('OCR bad block dropped (crop ' + res.id + '): ' + String(res.badText || '').slice(0, 80));
+            if (res.bad) diagPush('OCR bad block dropped (crop ' + res.id + '): ' + String(res.badText || '').slice(0, 80)); else if (res.fallbackKept) diagPush('OCR fallback failed — kept Hayai text (crop ' + res.id + ').');
             ocrStats.set(res.id, { chars: res.chars, chunks: res.chunks, hitCeiling: res.hitCeiling, stopped: res.stopped, skipped: !!res.skipped });
           }
           // DIAG (2.0.9): OCR split + slowest crops, so one Mac run shows
@@ -8794,7 +8880,10 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
       cancelPretranslate(); // switch to non-queued picture: queued pre no longer wanted
     } else if (String(source).includes('drive-viewer')) {
       // Unknown identity is not proof of non-queued: pending, never cancel.
-      driveSwitchPending.set(tabId, { source, claimUrl, picId: drivePicId(driveJob0.url) || '', at: Date.now() });
+      // picId stays empty: the pre job's pic is not the claim pic,
+      // and drain's live/cur checks would drop this pending as
+      // "picture changed" when the preview is on the claim pic.
+      driveSwitchPending.set(tabId, { source, claimUrl, picId: '', at: Date.now() });
       return { skipped: 'drive-pending' };
     }
   }
@@ -9066,6 +9155,10 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
         // recount, a partial run counts what finished), so nothing to
         // add here.
         if (r.partial) { const cur = autoFired.get(tabId); if (cur && cur.url === url) autoFired.delete(tabId); }
+        // Cache-only serve at the limit must not consume the dedupe
+        // window: midnight / Pro activation re-triggers a full run,
+        // and a dedupe skip there would lose it.
+        if (cacheOnlyAuto) { const cur = autoFired.get(tabId); if (cur && cur.url === url && cur.at === ownAt) autoFired.delete(tabId); }
         if (!r.ok && !r.cancelled) {
           console.warn('[ct] auto-translate failed:', String(r.error).slice(0, 160));
           // 2.3.5: a failed auto run must not consume the dedupe window.
@@ -9081,7 +9174,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
         const cur = autoFired.get(tabId);
         if (cur && cur.url === url) autoFired.delete(tabId);
       });
-      return { started: true };
+      return { started: true, cacheOnly: cacheOnlyAuto };
     } catch (e) {
       console.warn('[ct] auto-translate error:', String((e && e.message) || e).slice(0, 120));
       diagPush('Auto-translate failed: ' + String((e && e.message) || e).slice(0, 120));
@@ -9731,6 +9824,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     } catch {}
     return false;
   }
+  if (msg && msg.type === 'ct/drive-viewer-here') {
+    // Viewer iframe re-registering after a worker restart (frame
+    // map died with the old worker): sender.frameId is the proof.
+    try {
+      const tab = sender && sender.tab;
+      if (tab && tab.id != null && sender.frameId != null) {
+        driveViewerFrames.set(tab.id, sender.frameId);
+        if (msg.picId) lastDriveFileId.set(tab.id, String(msg.picId));
+      }
+    } catch {}
+    return false;
+  }
   // 2.3.15: Vivaldi auto-translate trigger. The registered content
   // script sends this on page load; the background runs the same auto
   // gates as tabs.onActivated. sender.tab carries the tab (id,
@@ -9775,7 +9880,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         // the content-script side; this shows the worker side.
         try { diagPush('Auto-start message received (' + (reason || 'content') + '): ' + (liveUrl || '').slice(0, 120)); } catch {}
         maybeAutoStart(tab.id, liveTab, reason ? 'content:' + reason : 'content', false).then((d) => {
-          if (d && d.started) { try { sendResponse({ ok: true }); } catch {} }
+          if (d && d.started) { try { sendResponse({ ok: true, cacheOnly: !!d.cacheOnly }); } catch {} }
           else { try { sendResponse({ ok: false, skipped: true, reason: (d && d.skipped) || 'unknown' }); } catch {} }
         }).catch(() => { try { sendResponse({ ok: false }); } catch {} });
       } else {
@@ -10375,13 +10480,32 @@ async function recoverOrphanedRuns() {
             // anchor the auto claim stripped, and a route-hash flip
             // is a different page samePageUrl cannot see. Claims
             // below compare/store this identity, like maybeAutoStart.
-            const recIdentity = (typeof navIdentityOf === 'function') ? navIdentityOf(rec.url) : rec.url;
-            const samePage = tab && ((typeof navIdentityOf === 'function')
-              ? navIdentityOf(tab.url || '') === recIdentity
-              : ((typeof samePageUrl === 'function') ? samePageUrl(tab.url, rec.url) : tab.url === rec.url));
+            // Drive preview run: rec.url/pageUrl is the claim URL
+            // (viewer URL + #pic=<picture>), which never equals the
+            // tab URL — identity is the picture id, claim compares
+            // the raw claim URL like maybeAutoStart's drive path.
+            const drivePicClaim = (typeof drivePicFromClaimUrl === 'function') ? drivePicFromClaimUrl(rec.pageUrl || rec.url || '') : '';
+            const driveRecPicId = (typeof drivePicId === 'function') ? drivePicId(drivePicClaim) : '';
+            const isDriveRec = !!driveRecPicId && /drive\.google\.com/.test(rec.pageUrl || rec.url || '');
+            const recIdentity = isDriveRec ? (rec.pageUrl || rec.url)
+              : ((typeof navIdentityOf === 'function') ? navIdentityOf(rec.url) : rec.url);
+            let samePage = tab && (isDriveRec
+              ? /drive\.google\.com/.test(tab.url || '')
+              : ((typeof navIdentityOf === 'function')
+                ? navIdentityOf(tab.url || '') === recIdentity
+                : ((typeof samePageUrl === 'function') ? samePageUrl(tab.url, rec.url) : tab.url === rec.url)));
+            if (samePage && isDriveRec && typeof drivePreviewLive === 'function') {
+              // Live proof the preview still shows this picture
+              // (frame map is empty after restart; the broadcast
+              // also re-registers the viewer frame for inventory).
+              await withTimeout(chrome.scripting.executeScript({ target: { tabId: rec.tabId, allFrames: true }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection').catch(() => {});
+              samePage = (await drivePreviewLive(rec.tabId, tab, driveRecPicId)) === true;
+              if (!samePage) diagPush('Dead Drive run not resumed — preview closed or picture changed.');
+            }
             if (samePage) {
               await withTimeout(chrome.scripting.executeScript({ target: { tabId: rec.tabId, allFrames: true }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection').catch(() => {});
-              const r = await withTimeout(chrome.tabs.sendMessage(rec.tabId, { type: 'ct/list-images' }), DATA_TIMEOUT_MS, 'list-images').catch(() => null);
+              const viewerFrame = (isDriveRec && typeof driveViewerFrames !== 'undefined') ? driveViewerFrames.get(rec.tabId) : null;
+              const r = await withTimeout(chrome.tabs.sendMessage(rec.tabId, { type: 'ct/list-images' }, viewerFrame != null ? { frameId: viewerFrame } : undefined), DATA_TIMEOUT_MS, 'list-images').catch(() => null);
               const list = (r && r.images) || [];
               const alreadyDone = list.filter(im => im && im.translated).length;
               // 2.4.13: resume even at 0 finished — the count is only for
@@ -10423,6 +10547,22 @@ async function recoverOrphanedRuns() {
               const pendingNow = (typeof autoStartPending !== 'undefined') ? autoStartPending.get(rec.tabId) : undefined;
               const claimedNow = !!((firedNow && firedNow.url === recIdentity && Date.now() - firedNow.at < 120000) ||
                 (pendingNow && pendingNow.url === recIdentity));
+              // Resume gates maybeAutoStart would apply: auto off
+              // stops an auto resume; at the free limit an auto
+              // resume is cache-only, never full counted work. A
+              // legacy manual record with no scope/srcUrl must not
+              // widen a single-picture send to the whole page.
+              let cacheOnlyResume = false;
+              let resumeBlock = '';
+              if (rec.auto === false && rec.scope !== 'page' && !rec.srcUrl) resumeBlock = 'manual-scope';
+              else if (rec.auto !== false && typeof getSettings === 'function') {
+                const s = await getSettings().catch(() => null);
+                if (s && s.autoTranslateOnLoad === false) resumeBlock = 'auto-off';
+                else if (s && typeof canAutoOrPre === 'function') {
+                  const g = await canAutoOrPre(s).catch(() => null);
+                  if (g && !g.ok) cacheOnlyResume = true;
+                }
+              }
               if (liveNow || claimedNow) {
                 diagPush('Dead run not resumed — a fresh run already started on this page.');
                 await clearRunRecord(orphanRunId);
@@ -10437,6 +10577,14 @@ async function recoverOrphanedRuns() {
                 diagPush('Dead run not resumed — extension off.');
                 await clearRunRecord(orphanRunId);
                 superseded = true;
+              } else if (resumeBlock === 'auto-off') {
+                diagPush('Dead run not resumed — auto-translate off.');
+                await clearRunRecord(orphanRunId);
+                superseded = true;
+              } else if (resumeBlock === 'manual-scope') {
+                // Fail path below tells the user to re-run; resuming
+                // would translate the whole page for one picture.
+                diagPush('Dead manual run not resumed — its picture scope was not recorded.');
               } else {
                 // Claim this page in autoFired BEFORE starting the resumed
                 // run, so a re-fire arriving during/after the resume is
@@ -10526,7 +10674,7 @@ async function recoverOrphanedRuns() {
                   // re-stamped away. Records written before the flag
                   // existed have no auto field — those resume as auto,
                   // the pre-flag behaviour.
-                  runPipeline(rec.tabId, { resume: true, resumeCount: resumes, auto: rec.auto !== false, pageUrl: (typeof navIdentityOf === 'function') ? navIdentityOf(rec.pageUrl || rec.url) : (rec.pageUrl || rec.url) }).catch(() => {});
+                  runPipeline(rec.tabId, { resume: true, resumeCount: resumes, auto: rec.auto !== false, cacheOnlyAuto: cacheOnlyResume, srcUrl: rec.srcUrl || undefined, uid: rec.uid || undefined, pageUrl: isDriveRec ? (rec.pageUrl || rec.url) : ((typeof navIdentityOf === 'function') ? navIdentityOf(rec.pageUrl || rec.url) : (rec.pageUrl || rec.url)) }).catch(() => {});
                   resumed = true;
                 }
               }
