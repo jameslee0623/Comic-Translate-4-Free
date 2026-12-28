@@ -5387,11 +5387,16 @@ function preJobCancelled(job) {
   const r = runs.get(job.runId);
   return !r || !!r.cancelled;
 }
-function queuePreRestart(job, restart) {
-  if (!job || job.restartQueued) return job;
+let preJobGeneration = 0;
+function queuePreRestart(job, restart) { const gen = preJobGeneration; job.restart = restart;
+  if (!job) return job;
+  if (job.restartQueued) { job.restart = restart; return job; }
   job.restartQueued = true;
-  Promise.resolve(job.done).catch(() => {}).finally(() => {
-    if (!pretranslateJob) { try { restart(); } catch {} }
+  Promise.resolve(job.done).catch(() => {}).finally(async () => {
+    if (pretranslateJob) return;
+    const fresh = await getSettings().catch(() => null);
+    if (fresh && (fresh.extensionEnabled === false || fresh.pretranslateNextPage === false)) return;
+    if (!pretranslateJob && gen === preJobGeneration && job.restart) { const r=job.restart; job.restart=null; try { r(); } catch {} }
   });
   return job;
 }
@@ -5534,7 +5539,7 @@ function startPretranslateJob(nextUrl, sourceTabId, sourceUrl, settings, learned
   cancelPretranslate(); // global max 1: starting supersedes any existing job
   const runId = 'pre-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
   const job = { url: nextUrl, runId, done: null, learnedKey: learnedKey || null, sourceUrl: sourceUrl || '' };
-  pretranslateJob = job;
+  pretranslateJob = job; preJobGeneration++;
   const abortController = new AbortController();
   runs.set(runId, { cancelled: false, tabId: null, stage: 'pretranslate', abortController, startedAt: Date.now(), lastProgressAt: Date.now(), seq: ++runSeq });
   keepAliveStart(runId);
@@ -5601,6 +5606,7 @@ let driveSwitchPending = new Map(); // tabId -> {source, claimUrl, picId, at}
 async function drainDriveSwitchPending(tabId) {
   const pend = driveSwitchPending.get(tabId);
   if (!pend) return;
+  if (!pend.picId) { driveSwitchPending.delete(tabId); return; }
   if (pend.at && Date.now() - pend.at > 10 * 60 * 1000) { driveSwitchPending.delete(tabId); return; }
   // Stale pending re-read: fresh tab, still Drive, still same picture.
   const tab = await chrome.tabs.get(tabId).catch(() => null);
@@ -5614,7 +5620,7 @@ async function drainDriveSwitchPending(tabId) {
   const cur = autoFired.get(tabId);
   if (cur && cur.url === pend.claimUrl) autoFired.delete(tabId); // only our pending claim
   const started = await maybeAutoStart(tabId, { ...tab, url: pend.claimUrl }, pend.source, false, true).catch(() => null);
-  if (started && started.started) driveSwitchPending.delete(tabId);
+  if (started && (started.started || ['off','disabled','host','inactive','navigated','limit'].includes(started.skipped))) driveSwitchPending.delete(tabId);
 }
 function startDrivePretranslateJob(picUrl, sourceTabId, sourceUrl, settings, attempts = 0, startedAt = Date.now()) {
   if (pretranslateJob && pretranslateJob.drive && sameDrivePic(pretranslateJob.url, picUrl)) {
@@ -5624,7 +5630,9 @@ function startDrivePretranslateJob(picUrl, sourceTabId, sourceUrl, settings, att
   cancelPretranslate(); // global max 1: different job superseded, same as general
   const runId = 'pre-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
   const job = { url: picUrl, runId, done: null, drive: true, sourceTabId };
-  pretranslateJob = job;
+  pretranslateJob = job; preJobGeneration++;
+  runs.set(runId, { cancelled: false, tabId: null, sourceTabId, drivePre: true, stage: 'pretranslate', abortController: new AbortController(), startedAt: Date.now(), lastProgressAt: Date.now(), seq: ++runSeq, auto: true });
+  keepAliveStart(runId);
   persistPretranslateJob({ nextUrl: picUrl, sourceUrl, sourceTabId, drive: true, startedAt, attempts });
   job.done = (async () => {
     try {
@@ -5645,6 +5653,7 @@ function startDrivePretranslateJob(picUrl, sourceTabId, sourceUrl, settings, att
       if (e && e.cancelled) diagPush('Pre-translate cancelled for ' + picUrl);
       else { diagPush('Pre-translate Drive next failed: ' + String((e && e.message) || e).slice(0, 120)); notePretranslateSoftFail(picUrl); }
     } finally {
+      runs.delete(runId); keepAliveStop(runId);
       if (pretranslateJob === job) pretranslateJob = null;
       clearPretranslateJob(picUrl);
       drainDriveSwitchPending(sourceTabId).catch(() => {});
@@ -5911,6 +5920,8 @@ async function recoverPretranslateJob() {
       const gate2 = await canAutoOrPre(settings);
       if (!gate2.ok) { await clearPretranslateJob(rec.nextUrl); return; }
       if (pretranslateJob) return;
+      if (await extensionOffFresh()) { await clearPretranslateJob(rec.nextUrl); return; }
+      if (pretranslateJob) return;
       diagPush('Pre-translate: resuming Drive picture after background restart.');
       startDrivePretranslateJob(rec.nextUrl, rec.sourceTabId, rec.sourceUrl, settings, (rec.attempts || 0) + 1, rec.startedAt);
       return;
@@ -6037,7 +6048,7 @@ async function fetchNextPageHtmlViaTab(nextUrl, sourceTabId, { signal = null, so
 async function runPretranslate(job, sourceTabId, settings) {
   const runId = job.runId;
   // Last gate before any fetch/work, whatever path started the job.
-  if (await extensionOffFresh()) { diagPush('Extension off — pre-translate job not started.'); return false; }
+  { const f=await getSettings().catch(()=>null); if (f && (f.extensionEnabled===false || f.pretranslateNextPage===false)) { diagPush('Extension/pre off — pre-translate job not started.'); return false; } }
   try { await loadGpuInpaintDead(); } catch {}
   const nextUrl = job.url;
   // ---- fetch the next page (15s cap; credentials 'include' so the
@@ -6755,7 +6766,8 @@ async function runPipeline(tabId, opts = {}) {
   // stamps its own location when RUN_STARTED arrives, which is truth;
   // a stale worker-side URL would refuse honest renders.
   const runPageUrl = (typeof opts.pageUrl === 'string' && opts.pageUrl) ? opts.pageUrl : '';
-  runs.set(runId, { cancelled: false, tabId: opts.drivePre ? null : tabId, sourceTabId: tabId, drivePre: !!opts.drivePre, abortController, startedAt: Date.now(), lastProgressAt: Date.now(), pageUrl: runPageUrl, seq: ++runSeq, auto: !!opts.auto });
+  const priorRun = runs.get(runId);
+  runs.set(runId, { cancelled: !!(priorRun && priorRun.cancelled), tabId: opts.drivePre ? null : tabId, sourceTabId: tabId, drivePre: !!opts.drivePre, abortController, startedAt: Date.now(), lastProgressAt: Date.now(), pageUrl: runPageUrl, seq: ++runSeq, auto: !!opts.auto });
   // Provisional pre-inventory claim preempt: a manual run supersedes a
   // pending auto claim on this tab before it reaches inventory.
   // maybeAutoStart re-checks its claim before starting, so deleting it
@@ -9915,10 +9927,10 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
       // this auto start then proceeded over it.
       {
         const fresh = await getSettings().catch(() => null);
-        if (fresh && fresh.extensionEnabled === false) {
+        if (fresh && (fresh.extensionEnabled === false || fresh.autoTranslateOnLoad === false)) {
           const cur = autoFired.get(tabId);
           if (cur && cur.url === url && cur.at === ownAt) autoFired.delete(tabId);
-          diagPush('Extension off — skipping ' + url.slice(0, 120) + srcTag);
+          diagPush('Extension/auto off — skipping ' + url.slice(0, 120) + srcTag);
           return { skipped: 'disabled' };
         }
       }
@@ -10607,6 +10619,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
       // Backend/language fix clears the pre-translate soft-failure
       // backoff so the next trigger retries the next page at once.
       maybeClearPretranslateBackoff(nv, ov);
+      if (nv.autoTranslateOnLoad === false && ov.autoTranslateOnLoad !== false) { try { driveSwitchPending.clear(); } catch {} try { autoStartPending.clear(); } catch {} cancelRunsWhere(r => !!r.auto && !r.drivePre).catch(() => {}); }
       if ((nv.extensionEnabled === false && ov.extensionEnabled !== false) || (nv.pretranslateNextPage === false && ov.pretranslateNextPage !== false)) {
         try { cancelPretranslate(); } catch {}
         try { pretranslateDiscoveryPending = null; } catch {}
@@ -11361,6 +11374,10 @@ async function recoverOrphanedRuns() {
                 // shows the restart message so the user can re-run. Starting
                 // a second foreground run would starve both.
                 diagPush('Dead run not resumed — a run is already going on another tab.');
+              } else if (await extensionOffFresh().catch(() => false)) {
+                diagPush('Dead run not resumed — extension off.');
+                await clearRunRecord(orphanRunId);
+                superseded = true;
               } else {
                 // Claim this page in autoFired BEFORE starting the resumed
                 // run, so a re-fire arriving during/after the resume is
