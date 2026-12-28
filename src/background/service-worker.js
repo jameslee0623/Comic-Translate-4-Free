@@ -4978,6 +4978,8 @@ function pretranslateResumeDecision(rec, tab, settingsOn) {
 // (pretranslateNextPage) and the restart resume (recoverPretranslateJob)
 // start jobs here, so there is one copy of the lifecycle.
 function startPretranslateJob(nextUrl, sourceTabId, sourceUrl, settings, learnedKey, attempts = 0, startedAt = Date.now()) {
+  if (pretranslateJob && !pretranslateJob.drive && samePageUrl(pretranslateJob.url, nextUrl)) return pretranslateJob;
+  cancelPretranslate(); // global max 1: starting supersedes any existing job
   const runId = 'pre-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
   const job = { url: nextUrl, runId, done: null, learnedKey: learnedKey || null };
   pretranslateJob = job;
@@ -5051,9 +5053,13 @@ async function drainDriveSwitchPending(tabId) {
   if (!tab || !/drive\.google\.com/.test(tab.url || '')) return;
   const curId = (typeof lastDriveFileId !== 'undefined') ? lastDriveFileId.get(tabId) : '';
   if (pend.picId && curId && pend.picId !== curId) return; // user switched elsewhere; that switch owns auto
+  // Next pre already started (duplicate auto for pend pic finished first):
+  // pending is served — draining now would cancel that next pre.
+  const jobNow = (typeof pretranslateJob !== 'undefined') ? pretranslateJob : null;
+  if (jobNow && jobNow.drive && jobNow.sourceTabId === tabId && pend.picId && drivePicId(jobNow.url) && drivePicId(jobNow.url) !== pend.picId) return;
   const cur = autoFired.get(tabId);
   if (cur && cur.url === pend.claimUrl) autoFired.delete(tabId); // only our pending claim
-  maybeAutoStart(tabId, { ...tab, url: pend.claimUrl }, pend.source, false);
+  maybeAutoStart(tabId, { ...tab, url: pend.claimUrl }, pend.source, false, true);
 }
 function startDrivePretranslateJob(picUrl, sourceTabId, sourceUrl, settings, attempts = 0, startedAt = Date.now()) {
   if (pretranslateJob && pretranslateJob.drive && sameDrivePic(pretranslateJob.url, picUrl)) return pretranslateJob;
@@ -5105,7 +5111,7 @@ function joinOrCancelDecision(jobUrl, tabUrl, isAuto = true) {
 // translating: keep the job and wait for it — its cache write makes this
 // run a cache hit. An auto run for another page cancels the job (the user
 // went elsewhere); a manual run for another page leaves it alone.
-async function joinOrCancelPretranslate(runId, tabUrl, isAuto = true, tabId = null) {
+async function joinOrCancelPretranslate(runId, tabUrl, isAuto = true, tabId = null, keepDriveNext = false) {
   const job = pretranslateJob;
   if (!job) return;
   let decision;
@@ -5113,6 +5119,7 @@ async function joinOrCancelPretranslate(runId, tabUrl, isAuto = true, tabId = nu
     const pic = drivePicFromClaimUrl(tabUrl);
     if (pic && sameDrivePic(job.url, pic)) decision = 'join';
     else if (isAuto === false) decision = 'keep';
+    else if (keepDriveNext && tabId != null && job.sourceTabId === tabId) decision = 'keep'; // pending-drain auto: next pre already queued, never cancel it
     else if (!pic && tabId != null && job.sourceTabId === tabId && /drive\.google\.com/.test(tabUrl || '')) decision = 'keep'; // duplicate/current rerun, not a switch
     else decision = 'cancel'; // auto switch to non-queued picture / other page
   } else decision = joinOrCancelDecision(job.url, tabUrl, isAuto);
@@ -5162,7 +5169,14 @@ async function joinOrCancelPretranslate(runId, tabUrl, isAuto = true, tabId = nu
 // Fire-and-forget entry: called after a run finishes. Starts a background
 // job for the next page, or does nothing (setting off, no next page,
 // incognito, already done).
+let pretranslateDiscovery = false; // global max-1 discovery lock
 async function pretranslateNextPage(sourceTabId, sourceUrl, settings) {
+  if (pretranslateDiscovery) return;
+  pretranslateDiscovery = true;
+  try { return await pretranslateNextPageInner(sourceTabId, sourceUrl, settings); }
+  finally { pretranslateDiscovery = false; }
+}
+async function pretranslateNextPageInner(sourceTabId, sourceUrl, settings) {
   if (!settings || settings.pretranslateNextPage === false) return;
   // Master switch: the run's settings snapshot may predate the flip —
   // the flip cancels this tab's run, but a run on another tab can still
@@ -6235,7 +6249,7 @@ async function runPipeline(tabId, opts = {}) {
     // a cache hit); an auto run for another page cancels the job (the user
     // went elsewhere); a manual run for another page leaves it alone.
     persistDiagStage(runId, 'pretranslate-join');
-    if (!opts.drivePre) await joinOrCancelPretranslate(runId, tabUrl, !!opts.auto, tabId);
+    if (!opts.drivePre) await joinOrCancelPretranslate(runId, tabUrl, !!opts.auto, tabId, !!opts.drivePending);
     // Ping the content script first: if it answers, it is already in the
     // page and the injection is skipped — on Orion the injection can hang
     // forever (neither resolve nor reject), so a run must never wait on it
@@ -7875,7 +7889,7 @@ async function runPipeline(tabId, opts = {}) {
     // it was not cancelled by the user, and the distinction matters to
     // the branch-error logic. The record itself stays until the finally,
     // so setProgress/broadcastError below still find its tabId.
-    try { if (opts.auto && !opts.drivePre && settings && tabUrl) pretranslateNextPage(tabId, runTabUrl, settings); } catch {}
+    try { if (opts.auto && !opts.drivePre && !quietCancel && settings && runTabUrl) pretranslateNextPage(tabId, runTabUrl, settings); } catch {}
     const deadEntry = runs.get(runId);
     if (deadEntry) deadEntry.cancelled = true;
     if (quietCancel) {
@@ -8626,7 +8640,7 @@ function findLiveRunOnTab(tabId, label) {
   }
   return null;
 }
-async function maybeAutoStart(tabId, tab, source, injectFirst) {
+async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending = false) {
   // 2.4.35 (T1-3): claim BEFORE the first await (see the map comment
   // above). No await may sit between this claim and the function entry:
   // JS runs this whole preamble synchronously, so a second trigger that
@@ -8658,7 +8672,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
   // A claim older than the 2-min dedupe window is expired (SW-C L6):
   // a wedged trigger must not block the page forever.
   const driveJob0 = (typeof pretranslateJob !== 'undefined') ? pretranslateJob : null;
-  if (driveJob0 && driveJob0.drive && driveJob0.sourceTabId === tabId && drivePicFromClaimUrl(claimUrl) && (!autoFired.get(tabId) || autoFired.get(tabId).url !== claimUrl)) {
+  if (!fromDrivePending && driveJob0 && driveJob0.drive && driveJob0.sourceTabId === tabId && drivePicFromClaimUrl(claimUrl) && (!autoFired.get(tabId) || autoFired.get(tabId).url !== claimUrl)) {
     if (sameDrivePic(driveJob0.url, drivePicFromClaimUrl(claimUrl))) {
       driveSwitchPending.set(tabId, { source, claimUrl, picId: drivePicId(drivePicFromClaimUrl(claimUrl)), at: Date.now() });
     } else if (String(source).includes('drive-viewer')) {
@@ -8923,7 +8937,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
       // ack the content script with the outcome instead of acking blind
       // on receipt. The failure handling below is unchanged, just moved
       // into the run's own continuation. No caller awaits the run.
-      runPipeline(tabId, { auto: true, pageUrl: url }).then((r) => {
+      runPipeline(tabId, { auto: true, pageUrl: url, drivePending: !!fromDrivePending }).then((r) => {
         // Freemium counting lives inside runPipeline (auto finished
         // pictures count, manual never does, cache serves do not
         // recount, a partial run counts what finished), so nothing to
