@@ -2066,7 +2066,7 @@
       // Identity ignores the query, so two different pictures whose
       // ids live in the query share an identity — only trust it when
       // every match is the same URL modulo auditContext/size suffix.
-      const distinct = new Set(idMatches.map(im => String(realSrc(im) || im.currentSrc || im.src || '').replace(/([?&])auditContext=[^&]*/, '$1')));
+      const distinct = new Set(idMatches.map(im => String(realSrc(im) || im.currentSrc || im.src || '').replace(/([?&])auditContext=[^&]*/, '$1').replace(/=[^/?#]*(?=[?#]|$)/, '')));
       if (distinct.size <= 1) im = pickVisibleCopy(idMatches);
     }
     if (!im) return null;
