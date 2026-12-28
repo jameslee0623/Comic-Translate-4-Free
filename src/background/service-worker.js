@@ -860,7 +860,7 @@ async function syncAutoStartRegistrationsInner() {
         const existing = await sc.getRegisteredContentScripts({ ids: [AUTO_START_SCRIPT_ID] });
         const cur = existing && existing[0];
         const curMatches = (cur && Array.isArray(cur.matches)) ? [...cur.matches].sort() : null;
-        if (curMatches && JSON.stringify(curMatches) === JSON.stringify([...uniqueMatches].sort())) return;
+        if (curMatches && cur.allFrames === true && JSON.stringify(curMatches) === JSON.stringify([...uniqueMatches].sort())) return;
       } catch {}
     }
     try { await sc.unregisterContentScripts({ ids: [AUTO_START_SCRIPT_ID] }); } catch {}
