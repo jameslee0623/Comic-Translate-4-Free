@@ -199,9 +199,9 @@ async function init() {
   let allowAll = !!settings.allowAllSites;
   try {
     const has = await chrome.permissions.contains({ origins: ['<all_urls>'] });
-    if (allowAll !== has) {
-      allowAll = has;
-      writeSettings({ allowAllSites: has }).catch(() => {});
+    if (allowAll && !has) {
+      allowAll = false;
+      writeSettings({ allowAllSites: false }).catch(() => {});
     }
   } catch { /* permissions API unavailable — trust storage */ }
   applyAllowAll(allowAll);
