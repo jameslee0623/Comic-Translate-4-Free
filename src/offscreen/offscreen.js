@@ -1480,7 +1480,11 @@ const handlers = {
           // (2026-12-22 real test crop 11). Drop only clearly-garbled
           // blocks (kana present, Hangul minority); SW logs badText.
           const g = koreanGuard(r.text);
-          if (g.bad) r = { ...r, text: '', bad: true, badText: r.text };
+          if (g.bad) {
+            // auto-detect fallback: kana page is Japanese, re-read Baberu
+            await ensureModel('ocr-baberu');
+            r = await baberu.ocrChunked(u8, c.width, c.height, { lang: 'ja', shouldAbort: () => cancelledRuns.has(runId) });
+          }
         } else if (engine === 'ocr-distil') {
           // OOM recovery, same as Baberu below: drop the inpainter first
           // to free memory, then retry this crop once.

@@ -3754,11 +3754,11 @@ async function includeDistilModels() {
 // every other source never fetch it.
 async function includeHayaiModels() {
   const s = await getSettings().catch(() => ({}));
-  return s.sourceLang === 'ko';
+  return s.sourceLang === 'ko' || s.sourceLang === 'auto';
 }
 async function includeOptionalModels() {
   const s = await getSettings().catch(() => ({}));
-  return { includeDistil: !!s.ocrDistilTest, includeHayai: s.sourceLang === 'ko' };
+  return { includeDistil: !!s.ocrDistilTest, includeHayai: s.sourceLang === 'ko' || s.sourceLang === 'auto' };
 }
 
 // Download-all (2.4.29): the single entry point for starting every
@@ -6002,7 +6002,7 @@ async function runPipeline(tabId, opts = {}) {
     // (settings.ocrDistilTest) is the same run-start snapshot, so
     // toggling the test mid-run cannot flip the gate.
     const runUseDistil = !!settings.ocrDistilTest;
-    const runUseHayai = settings.sourceLang === 'ko';
+    const runUseHayai = settings.sourceLang === 'ko' || settings.sourceLang === 'auto';
     // A run starting before the startup GPU-dead load landed would
     // retry a known-dead GPU (SW-A L1 remainder). The load is one
     // storage read, already in flight since worker start.
