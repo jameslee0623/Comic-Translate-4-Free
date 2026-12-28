@@ -8682,6 +8682,7 @@ async function runPipeline(tabId, opts = {}) {
     // it was not cancelled by the user, and the distinction matters to
     // the branch-error logic. The record itself stays until the finally,
     // so setProgress/broadcastError below still find its tabId.
+    try { if (opts.auto && !opts.drivePre && settings && tabUrl) pretranslateNextPage(tabId, tabUrl, settings); } catch {}
     const deadEntry = runs.get(runId);
     if (deadEntry) deadEntry.cancelled = true;
     if (quietCancel) {
