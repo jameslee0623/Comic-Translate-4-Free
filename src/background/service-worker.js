@@ -5648,7 +5648,6 @@ async function pretranslateNextPage(sourceTabId, sourceUrl, settings) {
       if (r && r.url) {
         diagPush('Pre-translate: Drive next picture ' + r.url.slice(0, 100));
         await runPipeline(sourceTabId, { srcUrl: r.url, auto: true, drivePre: true });
-        const pend = pendingDriveAuto.get(sourceTabId); if (pend) { pendingDriveAuto.delete(sourceTabId); autoFired.delete(sourceTabId); maybeAutoStart(sourceTabId, pend.tab, pend.source, false); }
       } else diagPush('Pre-translate: no Drive next picture found (' + ((r && r.diag) || 'no answer') + ').');
     } catch (e) { diagPush('Pre-translate Drive next failed: ' + String((e && e.message) || e).slice(0, 120)); }
     return;
@@ -8383,7 +8382,7 @@ async function runPipeline(tabId, opts = {}) {
       // 2.4.35 (T1-17): heartbeat — same render round-trip silence as
       // renderFromPageCache above (a dead content script that never
       // replies keeps the run silent past the staleness bound).
-      const renderRes = await withLivenessBeat(() => imgSetProgress('render', 0.96), () => sendRender(tabId, runId, mode, finalDataUrl, w, h, blocks, imgTimings, settings.debugMode, { srcUrl: manualSrc || img.src, uid: img.uid, noViewer: !!opts.drivePre }));
+      const renderRes = opts.drivePre ? { renderMs: 0 } : await withLivenessBeat(() => imgSetProgress('render', 0.96), () => sendRender(tabId, runId, mode, finalDataUrl, w, h, blocks, imgTimings, settings.debugMode, { srcUrl: manualSrc || img.src, uid: img.uid, noViewer: !!opts.drivePre }));
       // The content script measures the render (canvas compose + text draw)
       // and returns it on the RENDER reply; the benchmark log needs it.
       imgTimings.render = (renderRes && Number.isFinite(renderRes.renderMs)) ? Math.round(renderRes.renderMs) : 0;
@@ -9557,7 +9556,6 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
           if (currentRun && currentRun.runId === inFlightId) {
             try { setProgress(inFlightId, currentRun.stage, currentRun.progress); } catch {}
           }
-          if (String(source).includes('drive-viewer')) pendingDriveAuto.set(tabId, { tab, source });
           return { skipped: 'live-own' };
         }
       }
@@ -9629,7 +9627,6 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
           if (liveOwnId && currentRun && currentRun.runId === liveOwnId) {
             try { setProgress(liveOwnId, currentRun.stage, currentRun.progress); } catch {}
           }
-          if (String(source).includes('drive-viewer')) pendingDriveAuto.set(tabId, { tab, source });
           return { skipped: 'live-own' };
         }
         if (foregroundRunState(tabId).other) {
@@ -9667,7 +9664,6 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
         const curClaim = autoFired.get(tabId);
         if (curClaim && curClaim.url === url && curClaim.at > ownAt) {
           diagPush('Auto-translate skipped — orphan recovery claimed this page after our trigger: ' + url.slice(0, 120) + srcTag);
-          if (String(source).includes('drive-viewer')) pendingDriveAuto.set(tabId, { tab, source });
           return { skipped: 'live-own' };
         }
         const liveOwnId = findLiveRunOnTab(tabId, url.slice(0, 120) + srcTag);
@@ -9682,7 +9678,6 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
           if (liveOwnId && currentRun && currentRun.runId === liveOwnId) {
             try { setProgress(liveOwnId, currentRun.stage, currentRun.progress); } catch {}
           }
-          if (String(source).includes('drive-viewer')) pendingDriveAuto.set(tabId, { tab, source });
           return { skipped: 'live-own' };
         }
         if (foregroundRunState(tabId).other) {
@@ -9831,7 +9826,6 @@ const CTX_MENU_ID = 'ct-send-image';
 // are keyed by tab and expire by timestamp, so a stale press never
 // hijacks a later menu click on a different image.
 const driveViewerFrames = new Map();
-const pendingDriveAuto = new Map();
 const lastDriveFileId = new Map(); // tabId -> frameId
 const lastLongPressSrc = new Map(); // tabId -> { srcUrl, uid, at }
 function menuPatternsFor(settings) {
