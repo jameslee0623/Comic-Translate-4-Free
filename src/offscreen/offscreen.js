@@ -1483,7 +1483,8 @@ const handlers = {
           if (g.bad) {
             // auto-detect fallback: kana page is Japanese, re-read Baberu
             await ensureModel('ocr-baberu');
-            r = await baberu.ocrChunked(u8, c.width, c.height, { lang: 'ja', shouldAbort: () => cancelledRuns.has(runId) });
+            const fb = await baberu.ocrChunked(u8, c.width, c.height, { lang: 'ja', shouldAbort: () => cancelledRuns.has(runId) });
+            if (fb && fb.text && fb.text.trim()) r = fb; // empty fallback never loses Hayai text
           }
         } else if (engine === 'ocr-distil') {
           // OOM recovery, same as Baberu below: drop the inpainter first

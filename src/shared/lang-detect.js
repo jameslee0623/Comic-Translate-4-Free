@@ -101,8 +101,8 @@ export function detectPageLang(texts) {
   if (!bestN) return null;
   const tied = Object.keys(votes).filter(l => votes[l] === bestN);
   if (tied.length === 1) return tied[0];
+  if (tied.includes('ko')) return 'ko'; // hangul only Korean; kana can be Hayai garble
   if (tied.includes('ja')) return 'ja';
-  if (tied.includes('ko')) return 'ko'; // hangul is script-specific like kana
   const zhTied = tied.filter(l => l === 'zh-CN' || l === 'zh-TW');
   if (zhTied.length === 2) return simpTotal >= tradTotal ? 'zh-CN' : 'zh-TW';
   if (zhTied.length === 1) return zhTied[0];
