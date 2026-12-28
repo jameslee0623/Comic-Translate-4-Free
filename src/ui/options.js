@@ -388,6 +388,7 @@ async function load() {
   $('copyDiagLog').onclick = copyDiagLog;
   $('copyDiagLogFull').onclick = copyDiagLogFull;
   $('copyDiagLogAll').onclick = copyDiagLogAll;
+  $('clearDiagLog').onclick = async () => { await chrome.storage.local.set({ diagTrace: [], 'ct-active-runs': [] }); $('clearDiagLog').textContent = 'Cleared'; setTimeout(() => { $('clearDiagLog').textContent = 'Clear log'; }, 1500); };
   $('clearCache').onclick = onClearCacheClick;
   const s = await getSettings();
   lastSettings = s;
