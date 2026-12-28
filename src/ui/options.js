@@ -250,12 +250,15 @@ $('wlAddBtn').onclick = () => {
   // burn Firefox's transient activation, so the prompt silently never fires
   // and the site ends up "added" but unusable. Same constraint as the popup
   // grant button.
-  // The typed host's origins cover the page and its subdomains (which is
-  // where pictures usually live). A picture on an unrelated CDN host is
-  // covered by the popup's grant row or the error pill's Allow button.
-  // pageHostOrigins never wildcards a suffix/TLD/localhost/IP, and
-  // brackets IPv6 literals so the pattern is valid.
-  const origins = pageHostOrigins(h);
+  // Grant-once (James, 2026-12-28): allowing a site must cover its
+  // pictures wherever hosted, with no second grant later — picture
+  // hosts are unknowable at allow time, so the one request carries
+  // <all_urls> too, exactly like the popup grant. The allow list
+  // still decides where the extension runs; allowAllSites is never
+  // inferred from this grant, and <all_urls> is never revoked by
+  // site removal (originsToRevoke). pageHostOrigins never wildcards
+  // a suffix/TLD/localhost/IP, and brackets IPv6 literals.
+  const origins = [...pageHostOrigins(h), '<all_urls>'];
   wlAddBusy = true;
   let req;
   try { req = chrome.permissions.request({ origins }); }

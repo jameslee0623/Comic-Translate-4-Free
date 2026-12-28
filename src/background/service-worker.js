@@ -5001,7 +5001,14 @@ function extractNextPageImages(html, baseUrl) {
 }
 
 // Same page, ignoring the fragment: the next-page URL vs the tab's URL.
-function picIdentityKey(url){try{const u=new URL(String(url||''));const fid=/(?:^|\.)google(?:usercontent)?\.com$/i.test(u.hostname)&&/\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(u.pathname);if(fid)return 'drive:'+fid[1];let path=u.pathname.replace(/[-_](?:\d{2,5}x\d{2,5}|w\d{2,5}|h\d{2,5}|small|medium|large|thumb|thumbnail|original|full)(?=\.[a-z0-9]+$)/i,'');if(/^i\d+\.nhentai\.net$/i.test(u.hostname))return 'nhentai-cdn:'+path;const vol=new Set(['w','h','width','height','size','quality','q','token','expires','signature','sig','auth','policy','key-pair-id','auditcontext']);const q=[...u.searchParams].filter(([k])=>!vol.has(k.toLowerCase())&&!k.toLowerCase().startsWith('utm_')).sort();return u.origin+path+(q.length?'?'+new URLSearchParams(q).toString():'');}catch{return String(url||'').split('#')[0].split('?')[0];}}
+// Picture identity: origin + full path + stable query. A size
+// suffix in the path (-800x600, -large, _thumb) is NOT stripped:
+// distinct pictures can differ only by that suffix, and merging
+// them painted/counted one picture as another. Signed-URL params
+// (X-Amz-*/X-Goog-* and friends) rotate per visit and are dropped,
+// so the same signed picture keeps one identity (and one quota
+// count) across re-signing.
+function picIdentityKey(url){try{const u=new URL(String(url||''));const fid=/(?:^|\.)google(?:usercontent)?\.com$/i.test(u.hostname)&&/\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(u.pathname);if(fid)return 'drive:'+fid[1];const path=u.pathname;if(/^i\d+\.nhentai\.net$/i.test(u.hostname))return 'nhentai-cdn:'+path;const vol=new Set(['w','h','width','height','size','quality','q','token','expires','signature','sig','auth','policy','key-pair-id','auditcontext','awsaccesskeyid','googleaccessid']);const q=[...u.searchParams].filter(([k])=>{const lk=k.toLowerCase();return !vol.has(lk)&&!lk.startsWith('utm_')&&!lk.startsWith('x-amz-')&&!lk.startsWith('x-goog-');}).sort();return u.origin+path+(q.length?'?'+new URLSearchParams(q).toString():'');}catch{return String(url||'').split('#')[0].split('?')[0];}}
 function samePageUrl(a, b) {
   try { return navIdentityOf(a) === navIdentityOf(b); } catch { return a === b; }
 }
@@ -5368,6 +5375,72 @@ async function drainDriveSwitchPending(tabId) {
   // bounded by the expiry above. Viewer storage/visibility unlatch
   // covers toggle and reopen after a drop.
   scheduleDrivePendingDrain(tabId);
+}
+// General/nhentai page flip during a live run: the flip trigger got
+// 'live-own' and nothing queued it — the content latch treats
+// live-own as handled, so the current page was lost (or waited for a
+// stray poll) once the old run finished. Same shape as the Drive
+// queue above: one pending claim per tab, latest flip wins, drain
+// on run finish with a timer backstop, expiry bounds the retry.
+let generalSwitchPending = new Map(); // tabId -> {source, claimUrl, at}
+const generalPendingTimers = new Map();
+const GENERAL_PENDING_MAX_MS = 10 * 60 * 1000; // same bound as Drive pending
+function scheduleGeneralPendingDrain(tabId, delayMs = 5000) {
+  if (generalPendingTimers.has(tabId)) return;
+  const t = setTimeout(() => { generalPendingTimers.delete(tabId); drainGeneralSwitchPending(tabId).catch(() => {}); }, delayMs);
+  generalPendingTimers.set(tabId, t);
+}
+function queueGeneralSwitchPending(tabId, source, claimUrl) {
+  if (!claimUrl || tabId == null) return;
+  const prev = generalSwitchPending.get(tabId);
+  // Preserve the original queue time for the same page: drain
+  // retries re-queue through maybeAutoStart, and refreshing `at`
+  // each time would defeat the expiry (Drive queue, same rule).
+  const at = (prev && prev.claimUrl === claimUrl && prev.at) ? prev.at : Date.now();
+  generalSwitchPending.set(tabId, { source, claimUrl, at });
+  if (!prev || prev.claimUrl !== claimUrl) diagPush('Auto-translate queued — page flip during a live run: ' + claimUrl.slice(0, 120));
+  scheduleGeneralPendingDrain(tabId);
+}
+async function drainGeneralSwitchPending(tabId) {
+  const pend = generalSwitchPending.get(tabId);
+  if (!pend) return;
+  const drop = (why) => {
+    if (generalSwitchPending.get(tabId) === pend) generalSwitchPending.delete(tabId);
+    if (why) diagPush(why);
+  };
+  if (Date.now() - (pend.at || 0) > GENERAL_PENDING_MAX_MS) { drop('Pending auto dropped — expired behind a live run: ' + pend.claimUrl.slice(0, 120)); return; }
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab) { drop(''); return; }
+  // Still on the queued page? tab.url can lag a navigation (Vivaldi),
+  // so a mismatch asks the page itself; a live answer naming another
+  // page is a flip away — drop. No answer + stale tab.url retries
+  // until expiry instead of guessing either way.
+  const navId = (typeof navIdentityOf === 'function') ? navIdentityOf : (u) => String(u || '');
+  if (navId(tab.url || '') !== pend.claimUrl) {
+    const live = (typeof askLiveUrl === 'function') ? await askLiveUrl(tabId, false).catch(() => null) : null;
+    if (generalSwitchPending.get(tabId) !== pend) return; // superseded while checking
+    if (live && navId(live) !== pend.claimUrl) { drop(''); return; }
+    if (!live) { scheduleGeneralPendingDrain(tabId); return; }
+  }
+  if (!tab.active) { scheduleGeneralPendingDrain(tabId); return; }
+  // Blockers: live run on this tab, or another tab owns the worker.
+  // Run finish also drains; the timer is the backstop.
+  const liveRunId = (typeof findLiveRunOnTab === 'function') ? findLiveRunOnTab(tabId, 'general-pending') : null;
+  if (liveRunId) { scheduleGeneralPendingDrain(tabId); return; }
+  if ((typeof foregroundRunState === 'function') && foregroundRunState(tabId).other) { scheduleGeneralPendingDrain(tabId); return; }
+  const fired = (typeof autoFired !== 'undefined') ? autoFired.get(tabId) : null;
+  if (fired && fired.url === pend.claimUrl) {
+    // A claim newer than the queue means a fresh auto already
+    // started for this page after the flip — pending is served,
+    // draining would only re-serve cache. Our own older claim
+    // must not dedupe-block the drain.
+    if (fired.at > (pend.at || 0)) { drop(''); return; }
+    autoFired.delete(tabId);
+  }
+  const started = await maybeAutoStart(tabId, { ...tab, url: pend.claimUrl }, pend.source, false).catch(() => null);
+  if (generalSwitchPending.get(tabId) !== pend) return; // re-queued / superseded
+  if (started && (started.started || ['off','disabled','host','navigated','limit','dedupe','manual-preempt','drive-folder'].includes(started.skipped))) { drop(''); return; }
+  scheduleGeneralPendingDrain(tabId); // inactive / other-tab / live-own / error: bounded by expiry
 }
 function startDrivePretranslateJob(picUrl, sourceTabId, sourceUrl, settings, attempts = 0, startedAt = Date.now()) {
   if (pretranslateJob && pretranslateJob.drive && sameDrivePic(pretranslateJob.url, picUrl)) {
@@ -6436,6 +6509,11 @@ async function runPipeline(tabId, opts = {}) {
   // count (loop guard) in the run record. Read the tab URL now, at run start.
   let runTabUrl = ''; let runIncognito = false;
   try { const t0 = await chrome.tabs.get(tabId).catch(() => null); runTabUrl = runPageUrl || (t0 && t0.url) || ''; runIncognito = !!(t0 && t0.incognito); } catch {}
+  // Stamp the run's page on its entry (manual runs carry no
+  // pageUrl): a page flip during this run is then provable, so
+  // maybeAutoStart queues the flipped-to page instead of losing
+  // it to 'live-own' — and a same-page duplicate still never queues.
+  { const entry = runs.get(runId); if (entry && runTabUrl) entry.tabUrl = runTabUrl; }
   // The picture's OWN Drive id wins: manual/claim id first made
   // every image in a Drive run share one quota key, so distinct
   // pictures counted once. Manual/claim is only the fallback for
@@ -7020,6 +7098,11 @@ async function runPipeline(tabId, opts = {}) {
     // so the popup still offers the grant button.
     const pageHost = hostOf(tabUrl) || '';
     const allOrigins = new Set();
+    // Grant-once: the manual prompt asks <all_urls> in the same
+    // request, so a later picture on a new host never prompts a
+    // second time (James, 2026-12-28). Once held, the request
+    // resolves with no prompt. The allow list still gates runs.
+    allOrigins.add('<all_urls>');
     if (pageHost) for (const o of imageHostOrigins(pageHost)) allOrigins.add(o);
     for (const im of images || []) {
       try {
@@ -8405,6 +8488,10 @@ async function runPipeline(tabId, opts = {}) {
     if (!opts.drivePre && typeof driveSwitchPending !== 'undefined' && driveSwitchPending.has(tabId)) {
       drainDriveSwitchPending(tabId).catch(() => {});
     }
+    // Same for a general page flip queued behind this run.
+    if (!opts.drivePre && typeof generalSwitchPending !== 'undefined' && generalSwitchPending.has(tabId)) {
+      drainGeneralSwitchPending(tabId).catch(() => {});
+    }
     // Pipeline settled: the swept-run tombstone has done its job.
     if (typeof sweptRunTombstones !== 'undefined') sweptRunTombstones.delete(runId);
     emitDebugDeadRuns.delete(runId);
@@ -8600,7 +8687,7 @@ async function detectSliced(rgba, w, h, threshold, runId, pxKeys, onSlice) {
 // Fires the pipeline automatically when an allowed page finishes loading —
 // no button click needed. One run per page load; only for the active tab.
 const autoFired = new Map(); // tabId -> {url, at}
-chrome.tabs.onRemoved.addListener(tabId => { autoFired.delete(tabId); autoWatchLastByTab.delete(tabId); autoWatchLimitByTab.delete(tabId); lastTabUrl.delete(tabId); predictedNext.delete(tabId); lastLinkClick.delete(tabId); lastLongPressSrc.delete(tabId); pageNavLoops.delete(tabId); pageNavLastWant.delete(tabId); saveLastTabUrl();  if (typeof driveSwitchPending !== 'undefined') driveSwitchPending.delete(tabId); if (typeof driveViewerFrames !== 'undefined') driveViewerFrames.delete(tabId); if (typeof lastDriveFileId !== 'undefined') lastDriveFileId.delete(tabId); if (pretranslateJob && pretranslateJob.sourceTabId === tabId) cancelPretranslate(); cancelRunsForTab(tabId).catch(() => {}); });
+chrome.tabs.onRemoved.addListener(tabId => { autoFired.delete(tabId); autoWatchLastByTab.delete(tabId); autoWatchLimitByTab.delete(tabId); lastTabUrl.delete(tabId); predictedNext.delete(tabId); lastLinkClick.delete(tabId); lastLongPressSrc.delete(tabId); pageNavLoops.delete(tabId); pageNavLastWant.delete(tabId); saveLastTabUrl();  if (typeof driveSwitchPending !== 'undefined') driveSwitchPending.delete(tabId); if (typeof generalSwitchPending !== 'undefined') generalSwitchPending.delete(tabId); if (typeof driveViewerFrames !== 'undefined') driveViewerFrames.delete(tabId); if (typeof lastDriveFileId !== 'undefined') lastDriveFileId.delete(tabId); if (pretranslateJob && pretranslateJob.sourceTabId === tabId) cancelPretranslate(); cancelRunsForTab(tabId).catch(() => {}); });
 
 // Auto-download on install (2.2.2): start fetching missing models in the
 // background right after install, so the first run usually finds them
@@ -9135,6 +9222,28 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
     }
     queueDriveSwitchPending(tabId, source, claimUrl, driveClaimPicId);
   };
+  // General flip behind a live run (nhentai page flip): queue the
+  // current page instead of losing it to 'live-own'. Only a proven
+  // flip queues — the live run names a different page, or this
+  // claim differs from the tab's previous claim. A same-page
+  // duplicate (late 'complete', content retry) never queues, and
+  // an unknown-page manual run with no previous claim is not
+  // proof of a flip (queueing would re-auto the manual's page).
+  const prevClaimUrl0 = ((typeof autoFired !== 'undefined') && autoFired.get(tabId) || {}).url || '';
+  const queueIfGeneralBlocked = (liveRunId) => {
+    if (isDriveClaim || !liveRunId || typeof queueGeneralSwitchPending !== 'function') return;
+    const live = (typeof runs !== 'undefined') ? runs.get(liveRunId) : null;
+    const liveRaw = live && (live.pageUrl || live.tabUrl || '');
+    const livePage = liveRaw
+      ? ((typeof navIdentityOf === 'function') ? navIdentityOf(liveRaw) : liveRaw) : '';
+    if (livePage && livePage === claimUrl) return; // same page: true duplicate
+    if (!livePage && !(prevClaimUrl0 && prevClaimUrl0 !== claimUrl)) return;
+    queueGeneralSwitchPending(tabId, source, claimUrl);
+  };
+  const queueGeneralIfLiveFlip = () => {
+    if (typeof findLiveRunOnTab !== 'function') return;
+    queueIfGeneralBlocked(findLiveRunOnTab(tabId, claimUrl.slice(0, 120) + srcTag0));
+  };
   // Switch to a non-queued page cancels a stale GENERAL pre job even
   // when the auto gate skips (off/host/dedupe/other-tab): runPipeline
   // never starts on a gate skip, so joinOrCancel never sees the
@@ -9186,13 +9295,13 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
   }
   if (pendingClaim && pendingClaim.url === claimUrl && Date.now() - (pendingClaim.at || 0) < 120000) {
     diagPush('Auto-translate skipped — same page within 2 minutes: ' + claimUrl.slice(0, 120) + srcTag0);
-    cancelStaleGeneralPreOnSwitch();
+    cancelStaleGeneralPreOnSwitch(); queueGeneralIfLiveFlip();
     return { skipped: 'dedupe' };
   }
   const prevClaim = autoFired.get(tabId);
   if (prevClaim && prevClaim.url === claimUrl && Date.now() - prevClaim.at < 120000) {
     diagPush('Auto-translate skipped — same page within 2 minutes: ' + claimUrl.slice(0, 120) + srcTag0);
-    cancelStaleGeneralPreOnSwitch();
+    cancelStaleGeneralPreOnSwitch(); queueGeneralIfLiveFlip();
     return { skipped: 'dedupe' };
   }
   const claimStamp = Date.now();
@@ -9249,7 +9358,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
       if (!tab || !tab.active) { diagPush('Auto-translate skipped — tab not active: ' + url.slice(0, 120) + srcTag); queueIfDriveBlocked(null); return { skipped: 'inactive' }; }
       const prev = autoFired.get(tabId);
       const now = Date.now();
-      if (prev && prev.url === url && now - prev.at < 120000) { diagPush('Auto-translate skipped — same page within 2 minutes: ' + url.slice(0, 120) + srcTag); cancelStaleGeneralPreOnSwitch(); return { skipped: 'dedupe' }; } // same load, don't double-fire
+      if (prev && prev.url === url && now - prev.at < 120000) { diagPush('Auto-translate skipped — same page within 2 minutes: ' + url.slice(0, 120) + srcTag); cancelStaleGeneralPreOnSwitch(); queueGeneralIfLiveFlip(); return { skipped: 'dedupe' }; } // same load, don't double-fire
       // Same page and a run for this tab is still working: a late 'complete'
       // (slow iframe, ad slot, …) is not a new page and must not kill the run
       // and restart it from scratch. This matters more now that tiled inpaint
@@ -9273,7 +9382,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
           if (currentRun && currentRun.runId === inFlightId) {
             try { setProgress(inFlightId, currentRun.stage, currentRun.progress); } catch {}
           }
-          queueIfDriveBlocked(inFlightId);
+          queueIfDriveBlocked(inFlightId); queueIfGeneralBlocked(inFlightId);
           return { skipped: 'live-own' };
         }
       }
@@ -9345,7 +9454,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
           if (liveOwnId && currentRun && currentRun.runId === liveOwnId) {
             try { setProgress(liveOwnId, currentRun.stage, currentRun.progress); } catch {}
           }
-          queueIfDriveBlocked(liveOwnId);
+          queueIfDriveBlocked(liveOwnId); queueIfGeneralBlocked(liveOwnId);
           return { skipped: 'live-own' };
         }
         if (foregroundRunState(tabId).other) {
@@ -9399,7 +9508,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
           if (liveOwnId && currentRun && currentRun.runId === liveOwnId) {
             try { setProgress(liveOwnId, currentRun.stage, currentRun.progress); } catch {}
           }
-          queueIfDriveBlocked(liveOwnId);
+          queueIfDriveBlocked(liveOwnId); queueIfGeneralBlocked(liveOwnId);
           return { skipped: 'live-own' };
         }
         if (foregroundRunState(tabId).other) {
@@ -10387,9 +10496,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // survives one sync hop across sendMessage, so nothing may be awaited first
   // (same constraint as the popup's grant button; see requestSiteAccessNow).
   if (msg && msg.type === MSG.GRANT_IMAGE_HOST && msg.host) {
+    // Grant-once: the pill grant is the one grant — <all_urls> rides
+    // along so the next picture host never prompts again (James,
+    // 2026-12-28). Already-held <all_urls> resolves with no prompt.
+    const grantOrigins = [...imageHostOrigins(msg.host), '<all_urls>'];
     let req;
     try {
-      req = chrome.permissions.request({ origins: imageHostOrigins(msg.host) });
+      req = chrome.permissions.request({ origins: grantOrigins });
     } catch (e) {
       sendResponse({ ok: false, error: String((e && e.message) || e).slice(0, 120) });
       return false;
@@ -10400,7 +10513,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         // picture-host grant belongs to, so removing that site can
         // revoke it and no other site's grant.
         const pageHost = sender.tab && sender.tab.url ? hostOf(sender.tab.url) : null;
-        if (pageHost) recordGrantOwners(imageHostOrigins(msg.host), 'site:' + pageHost).catch(() => {});
+        if (pageHost) recordGrantOwners(grantOrigins, 'site:' + pageHost).catch(() => {});
       }
       if (granted && sender.tab && sender.tab.id != null) {
         const tabId = sender.tab.id;

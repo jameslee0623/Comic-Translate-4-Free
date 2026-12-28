@@ -1296,22 +1296,23 @@
   // params (?w=800 -> ?w=1600 on resize/DPR change), a CDN token
   // query appearing at lazy swap, a relative data-src swapped in as
   // an absolute live src — must not refuse capture/render (re-audit
-  // round 3 M4). An explicit size marker in the path (-800x600,
-  // _w1600, -thumb) is stripped for the same reason; a bare number
-  // suffix is NOT (p100.jpg vs p101.jpg are different pages). A
+  // round 3 M4). A size marker in the path (-800x600, _w1600,
+  // -thumb) is NOT stripped: distinct pictures can differ only by
+  // that suffix, and merging them painted one picture's
+  // translation over another. Signed-URL params (X-Amz-*/X-Goog-*)
+  // rotate per visit and are dropped from the query. A
   // different origin or a different path is a different picture and
   // still refuses. data: URLs compare exactly (the payload IS the
   // identity). Unparseable URLs fall back to query/hash-stripped
   // string comparison.
-  const VOLATILE_Q=new Set(['w','h','width','height','size','quality','q','token','expires','signature','sig','auth','policy','key-pair-id','auditcontext','utm_source','utm_medium','utm_campaign']); function stableQuery(u){const p=[...u.searchParams].filter(([k])=>!VOLATILE_Q.has(k.toLowerCase())).sort();return p.length?'?'+new URLSearchParams(p).toString():'';}
+  const VOLATILE_Q=new Set(['w','h','width','height','size','quality','q','token','expires','signature','sig','auth','policy','key-pair-id','auditcontext','utm_source','utm_medium','utm_campaign','awsaccesskeyid','googleaccessid']); function stableQuery(u){const p=[...u.searchParams].filter(([k])=>{const lk=k.toLowerCase();return !VOLATILE_Q.has(lk)&&!lk.startsWith('x-amz-')&&!lk.startsWith('x-goog-');}).sort();return p.length?'?'+new URLSearchParams(p).toString():'';}
   function imageIdentity(url) {
     const s = String(url || '');
     if (!s) return '';
     if (/^data:/i.test(s)) return s;
     try {
       const u = new URL(s, location.href);
-      let path = u.pathname.replace(
-        /[-_](?:\d{2,5}x\d{2,5}|w\d{2,5}|h\d{2,5}|small|medium|large|thumb|thumbnail|original|full)(?=\.[a-z0-9]+$)/i, '');
+      let path = u.pathname;
       // Google Drive / googleusercontent: the file id is in the path
       // and the size is a =w1920-h963-iv1 suffix that changes between
       // the page <img> and the context-menu URL (James, 2026-12-27).
@@ -1339,13 +1340,14 @@
   // an honest srcset/token/relative URL change of the same picture
   // passes while a different picture still refuses. No srcUrl (old
   // worker / auto path) = no check, old behavior.
-  function dedupeKey(url) { return imageIdentity(url); } // variants (size/token) are same picture
+  function dedupeKey(url) { return imageIdentity(url); } // token/query variants same picture; path size suffix is identity
   function identityMatch(cur, srcUrl) {
     if (!cur || !srcUrl) return false;
     if (sameSrcUrl(cur, srcUrl)) return true;
-    // Size/token variants collapse to one identity BY CONSTRUCTION
-    // (stable query keeps picture-distinguishing params, path keeps
-    // the picture name): they are copies of the same picture, not an
+    // Token/query variants collapse to one identity BY CONSTRUCTION
+    // (stable query keeps picture-distinguishing params, the full
+    // path incl. any size suffix is identity): copies of the same
+    // picture, not an
     // ambiguity. The old ambiguous guard refused the visible variant
     // whenever a hidden exact copy also existed — render painted the
     // hidden copy, confirm passed on it, run done, screen unchanged.
@@ -2196,7 +2198,7 @@
     const imgs = allImages().filter(im => im.isConnected);
     let im = pickVisibleCopy(imgs.filter(im => sameSrcUrl(realSrc(im), srcUrl) || sameSrcUrl(elementIdentitySrc(im), srcUrl)));
     if (!im) im = pickVisibleCopy(imgs.filter(im => sameSrcUrl(im.currentSrc || im.src || '', srcUrl)));
-    // Identity fallback: same origin+path, query/size suffix ignored
+    // Identity fallback: same origin+path, volatile query ignored
     // (Drive manual send, James 2026-12-27 — exact URL never matched).
     if (!im) {
       const wantId = imageIdentity(srcUrl);
@@ -2206,7 +2208,7 @@
         (validOriginal(im) && imageIdentity(validOriginal(im)) === wantId));
       // Identity ignores the query, so two different pictures whose
       // ids live in the query share an identity — only trust it when
-      // every match is the same URL modulo auditContext/size suffix.
+      // every match is the same URL modulo auditContext.
       const distinct = new Set(idMatches.map(im => {
         const u = String(realSrc(im) || im.currentSrc || im.src || '').replace(/([?&])auditContext=[^&]*/, '$1');
         // Size-suffix strip only for Google URLs — on other sites an
@@ -4482,7 +4484,18 @@
                 const copies = lastIdentityCopies.filter(c => c !== replacedEl && c.isConnected && !copyHidden(c));
                 if (copies.length) {
                   copies.sort((a,b) => { const ra=a.getBoundingClientRect(), rb=b.getBoundingClientRect(); return (rb.width*rb.height)-(ra.width*ra.height); });
-                  if (!(await confirmReplaced(copies[0], dataUrl, msg.srcUrl))) { replaced = false; renderMissDiag += ' Identity copy did not confirm.'; }
+                  // A secondary copy must not veto a confirmed main
+                  // render: the translation IS on screen, and failing
+                  // the run here reported an error + redid finished
+                  // work over a duplicate element. Repair the copy
+                  // once (site may have swapped it back), re-confirm,
+                  // and let any remaining failure ride as diag only.
+                  if (!(await confirmReplaced(copies[0], dataUrl, msg.srcUrl))) {
+                    try { stickReplacedImage(copies[0], dataUrl); } catch {}
+                    if (!(await confirmReplaced(copies[0], dataUrl, msg.srcUrl))) {
+                      renderMissDiag += ' Identity copy did not confirm (main render confirmed).';
+                    }
+                  }
                 }
               }
             }
