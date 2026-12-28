@@ -284,7 +284,7 @@ async function refreshSettings() {
   // re-running refreshSettings() terminates after one extra pass.
   try {
     const has = await chrome.permissions.contains({ origins: ['<all_urls>'] });
-    if (settings && !!settings.allowAllSites !== has) {
+    if (settings && settings.allowAllSites && !has) { // grant alone never turns allow-all on: per-site allow also grants <all_urls> for picture hosts (James, 2026-12-28)
       // 2.4.36 H3: route through the popup's own settings write chain
       // (updateSettings, imported as writeSettings — same path options.js
       // uses) instead of a raw whole-object set. The chain re-reads
@@ -465,6 +465,13 @@ function requestSiteAccessNow(host) {
     const clean = sanitizeHost(ih);
     if (clean && clean !== host) origins.push(...imageHostOrigins(clean));
   }
+  // Allow this site means its pictures too, wherever hosted (James,
+  // 2026-12-28): picture hosts are unknowable at allow time (Drive
+  // menu URL lh3.google.com vs page thumbnails), so the one grant is
+  // <all_urls> — once, forever, no second grant. The allow list still
+  // decides where the extension runs; allowAllSites stays a separate
+  // user choice and is never inferred from this grant.
+  origins.push('<all_urls>');
   const unique = [...new Set(origins)];
   if (!unique.length) return Promise.resolve(false);
   if (chrome.permissions && chrome.permissions.request) {

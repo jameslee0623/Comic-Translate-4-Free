@@ -398,7 +398,7 @@ async function load() {
   // switch must show OFF instead of a stale ON.
   try {
     const has = await chrome.permissions.contains({ origins: ['<all_urls>'] });
-    if (!!s.allowAllSites !== has) {
+    if (s.allowAllSites && !has) { // per-site grant holds <all_urls> too; never infer allow-all from it
       const fresh = await getSettings();
       const next = { ...(fresh || {}), allowAllSites: has };
       // A failed reconcile write is surfaced, not swallowed by the
