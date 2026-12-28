@@ -18,3 +18,8 @@
 // bug reports). build.sh still rewrites each built copy's BUILD to
 // that browser's manifest version and asserts the rewrite landed.
 export const BUILD = '2.5.17';
+// Git commit this build was made from, injected by build.sh into the
+// built copy (source tree stays 'dev'). Shown in the diagnostic log so
+// a pasted log says exactly which code was running (James, 2026-12-27:
+// same version number across branch fixes made logs unidentifiable).
+export const COMMIT = 'dev';
