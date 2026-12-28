@@ -2044,6 +2044,22 @@
   // copy on screen (style-visible, opaque, largest displayed area,
   // then visible fraction). The reply says how it matched, so the worker logs
   // it and a pasted log shows which path ran.
+  // Same picture URL, ignoring Google Drive's auditContext parameter:
+  // Drive serves one picture as ...?auditContext=forDisplay in the page
+  // and the context menu reports ...?auditContext=prefetch, so exact
+  // matching found nothing and manual send failed (James, 2026-12-27).
+  // Only that parameter is ignored — every other query difference
+  // still means a different picture.
+  function sameSrcUrl(a, b) {
+    if (!a || !b) return false;
+    if (a === b) return true;
+    try {
+      const ua = new URL(a, location.href), ub = new URL(b, location.href);
+      ua.searchParams.delete('auditContext');
+      ub.searchParams.delete('auditContext');
+      return ua.href === ub.href;
+    } catch { return false; }
+  }
   function findImageBySrc(srcUrl, uid) {
     if (uid) {
       const byUid = imgElByUid(uid);
@@ -2063,8 +2079,8 @@
     }
     if (!srcUrl) return null;
     const imgs = allImages().filter(im => im.isConnected);
-    let im = pickVisibleCopy(imgs.filter(im => realSrc(im) === srcUrl || im.dataset.ctOriginal === srcUrl));
-    if (!im) im = pickVisibleCopy(imgs.filter(im => (im.currentSrc || im.src || '') === srcUrl));
+    let im = pickVisibleCopy(imgs.filter(im => sameSrcUrl(realSrc(im), srcUrl) || sameSrcUrl(im.dataset.ctOriginal, srcUrl)));
+    if (!im) im = pickVisibleCopy(imgs.filter(im => sameSrcUrl(im.currentSrc || im.src || '', srcUrl)));
     if (!im) return null;
     const cur = realSrc(im);
     // Live src, not realSrc(), for the data: test — see findMainImage.
@@ -2381,7 +2397,7 @@
         // match failed to find it, so the page-canvas tier was silently
         // unavailable for lazy images.
         const cur = im.currentSrc || im.src || '';
-        return realSrc(im) === srcUrl || cur === srcUrl || im.dataset.ctOriginal === srcUrl;
+        return sameSrcUrl(realSrc(im), srcUrl) || sameSrcUrl(cur, srcUrl) || sameSrcUrl(im.dataset.ctOriginal, srcUrl);
       }));
       // Background-tab fallback: the tab IS the image (a single <img>).
       // If the image URL redirected, the exact match above fails even
@@ -2668,7 +2684,7 @@
       const cur = im.currentSrc || im.src || '';
       // Match by realSrc too: for a lazy image the live src is the
       // placeholder while srcUrl is the real data-src URL.
-      return cur === srcUrl || realSrc(im) === srcUrl || im.dataset.ctOriginal === srcUrl;
+      return sameSrcUrl(cur, srcUrl) || sameSrcUrl(realSrc(im), srcUrl) || sameSrcUrl(im.dataset.ctOriginal, srcUrl);
     }));
     if (!im) return null;
     // Always refresh the marker to this render's original (srcUrl): on
