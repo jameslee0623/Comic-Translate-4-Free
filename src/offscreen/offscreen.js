@@ -1399,7 +1399,7 @@ const handlers = {
     // is Japanese (or auto — his manga pages are Japanese), OCR with the
     // distil model instead of Baberu. English/Chinese sources stay on
     // Baberu (distil reads Japanese only).
-    const useDistilForRun = !!useDistil && (!sourceLang || sourceLang === 'ja' || sourceLang === 'auto');
+    const useDistilForRun = !!useDistil && sourceLang === 'ja'; // auto must Hayai-first (Korean)
     const engine = useDistilForRun ? 'ocr-distil' : ocrEngineForLang(sourceLang || 'ja');
     // DIAG (2.0.9): time the model load separately — it runs before t0
     // and is invisible in r.ms, so the SW split can tell load from run
@@ -1481,10 +1481,12 @@ const handlers = {
           // blocks (kana present, Hangul minority); SW logs badText.
           const g = koreanGuard(r.text);
           if (g.bad) {
-            // auto-detect fallback: kana page is Japanese, re-read Baberu
-            await ensureModel('ocr-baberu');
-            const fb = await baberu.ocrChunked(u8, c.width, c.height, { lang: 'ja', shouldAbort: () => cancelledRuns.has(runId) });
-            if (fb && fb.text && fb.text.trim()) r = fb; // empty fallback never loses Hayai text
+            if (sourceLang === 'ko') { r = { ...r, text: '' }; } // explicit Korean: never substitute Japanese text
+            else {
+              await ensureModel('ocr-baberu');
+              const fb = await baberu.ocrChunked(u8, c.width, c.height, { lang: 'ja', shouldAbort: () => cancelledRuns.has(runId) });
+              if (fb && fb.text && fb.text.trim()) r = fb;
+            }
           }
         } else if (engine === 'ocr-distil') {
           // OOM recovery, same as Baberu below: drop the inpainter first

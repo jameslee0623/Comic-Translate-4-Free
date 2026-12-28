@@ -194,7 +194,8 @@ export function addProUsageForImages(entries, onResult) {
         // here makes the rule part of this module's contract, so a
         // future caller passing cache hits cannot charge quota.
         if (e.cached) return null;
-        const key = proUsageKey(e.key || e.url || e.src || '');
+        let key = proUsageKey(e.key || e.url || e.src || '');
+        if (e.incognito && key) { let h=5381; for (let i=0;i<key.length;i++) h=((h<<5)+h+key.charCodeAt(i))|0; key='incog:'+(h>>>0).toString(36)+':'+key.length; }
         if (!key) return null;
         return { key, pages: pagesForImage(e.w, e.h) };
       }

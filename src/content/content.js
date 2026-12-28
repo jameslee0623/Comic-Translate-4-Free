@@ -39,16 +39,16 @@
   // shows one picture; opening/changing preview fires auto-start.
   // Worker gates auto/pre/master/allow/quota as usual.
   if (window.top !== window.self && /(^|\.)drive\.google\.com$/i.test(location.hostname) && /^\/viewer\//.test(location.pathname)) {
-    let lastPic = '';
+    let lastPic = ''; let viewerRetryAt = 0;
     const fireViewer = () => {
       const imgs = [...document.images].filter(im => im.isConnected && im.naturalWidth > 0);
       imgs.sort((a,b)=>(b.getBoundingClientRect().width*b.getBoundingClientRect().height)-(a.getBoundingClientRect().width*a.getBoundingClientRect().height));
       const src = imgs[0] ? (imgs[0].currentSrc || imgs[0].src || '') : '';
-      if (!src || src === lastPic || /^data:/i.test(src)) return;
+      if (!src || src === lastPic || /^data:/i.test(src) || Date.now() < viewerRetryAt) return;
       lastPic = src;
       const idm = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(location.href)) || /[?&]id=([A-Za-z0-9_-]{10,})/.exec(location.href);
       const picUrl = idm ? ('https://lh3.googleusercontent.com/u/0/d/' + idm[1]) : src;
-      try { chrome.runtime.sendMessage({ type: 'ct/auto-start', reason: 'drive-viewer', url: location.href + '#pic=' + encodeURIComponent(picUrl) }, () => { void chrome.runtime.lastError; }); } catch {}
+      try { chrome.runtime.sendMessage({ type: 'ct/auto-start', reason: 'drive-viewer', url: location.href + '#pic=' + encodeURIComponent(picUrl) }, (resp) => { void chrome.runtime.lastError; if (!resp || (!resp.ok && !['dedupe','live-own','drive-pending'].includes(resp.reason))) { if (lastPic === src) lastPic = ''; viewerRetryAt = Date.now() + 15000; } }); } catch {}
     };
     fireViewer();
     setInterval(fireViewer, 1000);
@@ -1280,14 +1280,7 @@
   // an honest srcset/token/relative URL change of the same picture
   // passes while a different picture still refuses. No srcUrl (old
   // worker / auto path) = no check, old behavior.
-  function dedupeKey(url) {
-    const id = imageIdentity(url);
-    if (!id || id.startsWith('google-file:') || id.startsWith('nhentai-cdn:')) return id;
-    try { const u = new URL(String(url || ''), location.href);
-      for (const k of [...u.searchParams.keys()]) if (['w','h','width','height','size','quality','auditcontext'].includes(k.toLowerCase()) || k.toLowerCase().startsWith('utm_')) u.searchParams.delete(k);
-      u.hash = ''; return u.href;
-    } catch { return id; }
-  }
+  function dedupeKey(url) { return imageIdentity(url); } // variants (size/token) are same picture
   function identityAmbiguous(srcUrl) {
     const id = imageIdentity(srcUrl);
     if (!id || id.startsWith('google-file:') || id.startsWith('nhentai-cdn:')) return false;
@@ -2608,8 +2601,7 @@
     for (const im of allImages()) {
       if (!im.isConnected || im === except) continue;
       const cur = im.currentSrc || im.src || '';
-      if (identityMatch(cur, srcUrl) || identityMatch(realSrc(im), srcUrl) ||
-          identityMatch(elementIdentitySrc(im), srcUrl)) {
+      if (identityMatch(elementIdentitySrc(im), srcUrl)) {
         storeOriginal(im, srcUrl);
         stickReplacedImage(im, dataUrl);
         lastIdentityCopies.push(im);
@@ -2634,7 +2626,7 @@
       const cur = im.currentSrc || im.src || '';
       // Match by realSrc too: for a lazy image the live src is the
       // placeholder while srcUrl is the real data-src URL.
-      return identityMatch(cur, srcUrl) || identityMatch(realSrc(im), srcUrl) || identityMatch(elementIdentitySrc(im), srcUrl);
+      return identityMatch(elementIdentitySrc(im), srcUrl);
     }));
     if (!im) return null;
     // Always refresh the marker to this render's original (srcUrl): on
@@ -4210,6 +4202,7 @@
             // the site to swap the <img>, and the entry-time cache would
             // then miss an element that is right there in the DOM.
             invalidateImageCache();
+            lastIdentityCopies = [];
             replaced = false;
             lastRenderIdentityDiag = '';
             let replacedEl = null;
