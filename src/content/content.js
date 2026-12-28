@@ -4066,7 +4066,7 @@
       // Origin+path compare: a query-only change (tracking params,
       // reader state) during the run is the same page and must not
       // refuse the render (re-audit 2026-12-14 M6).
-      const queueModelRender = !!(msg.srcUrl && [...document.images].some(im => { try { return imageIdentity(im.dataset.ctOriginal||realSrc(im)||im.currentSrc||im.src) === imageIdentity(msg.srcUrl); } catch { return false; } }));
+      const queueModelRender = !!(msg.srcUrl && allImages().some(im => { try { return imageIdentity(elementIdentitySrc(im)) === imageIdentity(msg.srcUrl); } catch { return false; } }));
       const renderPageChanged = () => !queueModelRender && !/drive\.google\.com\/viewer\//.test(runPageUrl || '') && !!(runPageUrl && pageIdentity(location.href) !== runPageUrl);
       if (renderPageChanged()) {
         const diag = 'Render skipped: page changed since the run started (' + runPageUrl +

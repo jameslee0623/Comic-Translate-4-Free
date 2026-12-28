@@ -6733,6 +6733,7 @@ async function runPipeline(tabId, opts = {}) {
         if (cacheHit.tier1Only) {
           // Translate-only path: Tier-1 gave us inpainted base + OCR blocks.
           // Translate to the new targetLang, store Tier-2, render.
+          if (opts.drivePre) return { ok: true, cached: true };
           const tier1Res = await renderFromTier1(tabId, runId, cacheHit.entry, cacheHit.tier1Key,
             settings, imgTimings, manualSrc || img.src, rgba, w, h, mode, tier, img.uid, imgSetProgress, noteWorkDone);
           if (tier1Res) tier1Res.quotaCounted = quotaEntryPushed;
@@ -7711,6 +7712,7 @@ async function runPipeline(tabId, opts = {}) {
         } catch {}
         if (settings.debugMode) await sendDiagLog(tabId, runId);
         result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], noText: true, ...(opts.resume ? { resumed: true, alreadyDone } : {}) };
+        try { if (!opts.drivePre) pretranslateNextPage(tabId, tabUrl, settings); } catch {}
         return result;
       }
       const err = new Error('no picture could be translated (' + failedImgs.join('; ').slice(0, 400) + ')');
@@ -7786,7 +7788,7 @@ async function runPipeline(tabId, opts = {}) {
     // it was not cancelled by the user, and the distinction matters to
     // the branch-error logic. The record itself stays until the finally,
     // so setProgress/broadcastError below still find its tabId.
-    try { if (opts.auto && !opts.drivePre && settings && tabUrl) pretranslateNextPage(tabId, tabUrl, settings); } catch {}
+    try { if (opts.auto && !opts.drivePre && settings && tabUrl) pretranslateNextPage(tabId, runTabUrl, settings); } catch {}
     const deadEntry = runs.get(runId);
     if (deadEntry) deadEntry.cancelled = true;
     if (quietCancel) {
