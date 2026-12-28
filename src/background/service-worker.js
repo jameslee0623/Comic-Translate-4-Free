@@ -3278,6 +3278,7 @@ async function sendRender(tabId, runId, mode, imageDataUrl, w, h, blocks, timing
     // navigation. Absent when the trigger had no live URL; the page
     // then falls back to its RUN_STARTED record.
     const pageUrl = extra.pageUrl || runs.get(runId)?.pageUrl || '';
+    const viewerFrame = driveViewerFrames.get(tabId);
     renderRes = await withTimeout(chrome.tabs.sendMessage(tabId, {
       type: MSG.RENDER, runId, mode,
       imageDataUrl, width: w, height: h,
@@ -3285,7 +3286,7 @@ async function sendRender(tabId, runId, mode, imageDataUrl, w, h, blocks, timing
       ...(extra.srcUrl ? { srcUrl: extra.srcUrl } : {}),
       ...(extra.uid ? { uid: extra.uid } : {}),
       ...(pageUrl ? { pageUrl } : {}),
-    }), DATA_TIMEOUT_MS, 'render');
+    }, viewerFrame != null ? { frameId: viewerFrame } : undefined), DATA_TIMEOUT_MS, 'render');
   } catch (e) {
     diagPush('Could not send the finished picture to the page: ' + String((e && e.message) || e).slice(0, 120));
     throw e;
