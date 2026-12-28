@@ -2135,7 +2135,7 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
   // header — not as a separate inventory line.
   let inventoryHosts = [], inventoryMissing = [];
   try {
-    const viewerFrame = extra.noViewer ? null : driveViewerFrames.get(tabId);
+    const viewerFrame = opts.drivePre ? null : driveViewerFrames.get(tabId);
     const r = await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/list-images' }, viewerFrame != null ? { frameId: viewerFrame } : undefined), DATA_TIMEOUT_MS, 'list-images');
     if (!r || r.ok !== true || !Array.isArray(r.images)) throw new Error('malformed inventory reply');
     list = r.images;
