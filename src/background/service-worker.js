@@ -1745,7 +1745,8 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
   // header — not as a separate inventory line.
   let inventoryHosts = [], inventoryMissing = [];
   try {
-    const r = await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/list-images' }), DATA_TIMEOUT_MS, 'list-images');
+    const viewerFrame = driveViewerFrames.get(tabId);
+    const r = await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/list-images' }, viewerFrame != null ? { frameId: viewerFrame } : undefined), DATA_TIMEOUT_MS, 'list-images');
     list = r?.images || [];
     total = r?.total || list.length;
     // Content-script inventory note: only present when big pictures were
@@ -8847,6 +8848,7 @@ const CTX_MENU_ID = 'ct-send-image';
 // long-press; the menu handler prefers it when it is recent. Entries
 // are keyed by tab and expire by timestamp, so a stale press never
 // hijacks a later menu click on a different image.
+const driveViewerFrames = new Map(); // tabId -> frameId
 const lastLongPressSrc = new Map(); // tabId -> { srcUrl, uid, at }
 function menuPatternsFor(settings) {
   if (settings.allowAllSites) return null;
@@ -9487,6 +9489,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         // (load-visible / url-change), so the log shows which event
         // fired on Vivaldi. Absent for older content scripts.
         const reason = (msg && typeof msg.reason === 'string' && msg.reason) || '';
+        if (reason === 'drive-viewer' && sender.frameId != null) driveViewerFrames.set(tab.id, sender.frameId);
         // 2.4.28: log the receipt, so the log proves whether the message
         // arrived (Case A: lost message) or never sent (Case B: no event
         // fired). The storage marker (ct-last-autostart-trigger) shows

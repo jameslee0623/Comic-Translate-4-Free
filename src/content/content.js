@@ -35,6 +35,22 @@
   // logs the same auto diag lines, so this and the worker's onActivated
   // can only fire once per page. Top frame only: iframes must not
   // start runs.
+  // Drive preview auto-translate (James, 2026-12-28): viewer iframe
+  // shows one picture; opening/changing preview fires auto-start.
+  // Worker gates auto/pre/master/allow/quota as usual.
+  if (window.top !== window.self && /(^|\.)drive\.google\.com$/i.test(location.hostname) && /^\/viewer\//.test(location.pathname)) {
+    let lastPic = '';
+    const fireViewer = () => {
+      const imgs = [...document.images].filter(im => im.isConnected && im.naturalWidth > 0);
+      imgs.sort((a,b)=>(b.getBoundingClientRect().width*b.getBoundingClientRect().height)-(a.getBoundingClientRect().width*a.getBoundingClientRect().height));
+      const src = imgs[0] ? (imgs[0].currentSrc || imgs[0].src || '') : '';
+      if (!src || src === lastPic || /^data:/i.test(src)) return;
+      lastPic = src;
+      try { chrome.runtime.sendMessage({ type: 'ct/auto-start', reason: 'drive-viewer', url: location.href + '#pic=' + encodeURIComponent(src) }, () => { void chrome.runtime.lastError; }); } catch {}
+    };
+    fireViewer();
+    setInterval(fireViewer, 1000);
+  }
   if (window.top === window.self) {
     // 2.4.26: reliable auto-start. The content script used to send
     // ct/auto-start once, fire-and-forget, no reply, no retry. After
@@ -3770,7 +3786,7 @@
     // the switch on a stale address.
     if (msg.type === 'ct/get-url') { if (window.top === window.self) sendResponse({ url: location.href.split('#')[0] }); return false; }
     if (msg.type === 'ct/list-images') {
-      if (window.top !== window.self) return false;
+      if (window.top !== window.self && !(/drive\.google\.com$/i.test(location.hostname) && /^\/viewer\//.test(location.pathname))) return false;
       // Multi-pic inventory: every qualifying picture, top to bottom.
       try { const images = collectPageImages(); sendResponse({ ok: true, images, total: allImages().length, diag: lastInventoryDiag, bigSrcs: lastBigSrcs }); }
       catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
