@@ -3506,10 +3506,11 @@
   function diagLogLastImages(lines, count) {
     const starts = [];
     lines.forEach((l, i) => {
-      if (/Picture \d+:/.test(l) || /Pre-translate: picture /.test(l)) {
+      if (/Picture \d+:/.test(l) || /Pre-translate: picture /.test(l) ||
+          /Manual send/.test(l) || /Auto-translate starting/.test(l)) {
         let j = i;
-        while (j > 0 && /(Auto-translate|Manual send|Menu send|Run:|Force-load|Pre-translate: (starting|next|target)|Auto-start)/.test(lines[j - 1])) j--;
-        starts.push(j);
+        while (j > 0 && /(Auto-translate|Manual send|Menu send|Run:|Run \(|Force-load|Pre-translate: (starting|next|target)|Auto-start)/.test(lines[j - 1])) j--;
+        if (!starts.length || starts[starts.length - 1] !== j) starts.push(j);
       }
     });
     if (!starts.length) return lines;
@@ -3525,7 +3526,7 @@
     // so the diaglog tab reads them from lastRunTimes.
     const times = stage === 'diaglog' ? lastRunTimes : p;
     let html = `<h3 style="margin:0 0 8px">${esc(p.title || stage)}`;
-    if (stage === 'diaglog' && p.log) html += ` <button id="ct-copy-log" style="margin-left:8px;padding:4px 8px;background:#222;border:1px solid #444;color:#ccc;border-radius:4px;cursor:pointer;font:11px sans-serif;vertical-align:middle">Copy</button>`;
+    if (stage === 'diaglog' && p.log) html += ` <button id="ct-copy-log" data-count="1" style="margin-left:8px;padding:4px 8px;background:#222;border:1px solid #444;color:#ccc;border-radius:4px;cursor:pointer;font:11px sans-serif;vertical-align:middle">Copy 1 image</button> <button id="ct-copy-log-10" data-count="10" style="margin-left:4px;padding:4px 8px;background:#222;border:1px solid #444;color:#ccc;border-radius:4px;cursor:pointer;font:11px sans-serif;vertical-align:middle">Copy 10 images</button>`;
     html += `</h3>`;
     // Capture tab (2.1.28): show the captured picture's size — dimensions
     // (after renderScale) and the download bytes when known. This is the
@@ -3601,18 +3602,18 @@
     debugBody.innerHTML = html;
     // Copy button (diaglog tab only): copies the times (total + per-stage)
     // above the log text.
-    const copyBtn = debugBody.querySelector('#ct-copy-log');
-    if (copyBtn) {
+    for (const copyBtn of debugBody.querySelectorAll('#ct-copy-log, #ct-copy-log-10')) {
+      const idleLabel = copyBtn.textContent;
       copyBtn.onclick = async () => {
         // Revert the button label 1.5s after showing "Copied" / "Copy
         // failed": a UX feedback duration, not a wait for anything — no
         // event can replace "let the user see the result, then restore
         // the label". 1.5s is a UX choice, not a measured value.
-        const done = (t) => { copyBtn.textContent = t; setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1500); };
+        const done = (t) => { copyBtn.textContent = t; setTimeout(() => { copyBtn.textContent = idleLabel; }, 1500); };
         // Single latest image's log (James, 2026-12-16) — same
         // segmentation as Settings "Copy log (1 image)": from the last
         // picture marker (plus its run-context lines) to the end.
-        let text = diagLogLastImages((p.log || '').split('\n'), 1).join('\n');
+        let text = diagLogLastImages((p.log || '').split('\n'), Number(copyBtn.dataset.count) || 1).join('\n');
         if (lastRunTimes) {
           const saved = lastRunTimes.parallelMs != null && lastRunTimes.parallelMs > 0
             ? ` (parallelism saved ${lastRunTimes.parallelMs}ms vs sequential ${lastRunTimes.seqMs}ms)` : '';
