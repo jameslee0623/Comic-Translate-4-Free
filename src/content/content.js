@@ -1229,9 +1229,17 @@
     if (/^data:/i.test(s)) return s;
     try {
       const u = new URL(s, location.href);
-      const path = u.pathname.replace(
+      let path = u.pathname.replace(
         /[-_](?:\d{2,5}x\d{2,5}|w\d{2,5}|h\d{2,5}|small|medium|large|thumb|thumbnail|original|full)(?=\.[a-z0-9]+$)/i, '');
-      return u.origin + path;
+      // Google Drive / googleusercontent: the file id is in the path
+      // and the size is a =w1920-h963-iv1 suffix that changes between
+      // the page <img> and the context-menu URL (James, 2026-12-27).
+      let origin = u.origin;
+      if (/(^|\.)google(usercontent)?\.com$/i.test(u.hostname)) {
+        path = path.replace(/=[^/]*$/, '');
+        origin = origin.replace('lh3.google.com', 'lh3.googleusercontent.com');
+      }
+      return origin + path;
     } catch { return s.split('#')[0].split('?')[0]; }
   }
   // Uid identity check (re-audit 2026-12-14 H2): the worker sends the
@@ -2047,6 +2055,12 @@
     const imgs = allImages().filter(im => im.isConnected);
     let im = pickVisibleCopy(imgs.filter(im => sameSrcUrl(realSrc(im), srcUrl) || sameSrcUrl(im.dataset.ctOriginal, srcUrl)));
     if (!im) im = pickVisibleCopy(imgs.filter(im => sameSrcUrl(im.currentSrc || im.src || '', srcUrl)));
+    // Identity fallback: same origin+path, query/size suffix ignored
+    // (Drive manual send, James 2026-12-27 — exact URL never matched).
+    if (!im) im = pickVisibleCopy(imgs.filter(im =>
+      imageIdentity(realSrc(im)) === imageIdentity(srcUrl) ||
+      imageIdentity(im.currentSrc || im.src || '') === imageIdentity(srcUrl) ||
+      (im.dataset.ctOriginal && imageIdentity(im.dataset.ctOriginal) === imageIdentity(srcUrl))));
     if (!im) return null;
     const cur = realSrc(im);
     // Live src, not realSrc(), for the data: test — see findMainImage.
@@ -2223,7 +2237,7 @@
         // match failed to find it, so the page-canvas tier was silently
         // unavailable for lazy images.
         const cur = im.currentSrc || im.src || '';
-        return sameSrcUrl(realSrc(im), srcUrl) || sameSrcUrl(cur, srcUrl) || sameSrcUrl(im.dataset.ctOriginal, srcUrl);
+        return sameSrcUrl(realSrc(im), srcUrl) || sameSrcUrl(cur, srcUrl) || sameSrcUrl(im.dataset.ctOriginal, srcUrl) || imageIdentity(realSrc(im)) === imageIdentity(srcUrl) || imageIdentity(cur) === imageIdentity(srcUrl);
       }));
       // Background-tab fallback: the tab IS the image (a single <img>).
       // If the image URL redirected, the exact match above fails even
@@ -2510,7 +2524,7 @@
       const cur = im.currentSrc || im.src || '';
       // Match by realSrc too: for a lazy image the live src is the
       // placeholder while srcUrl is the real data-src URL.
-      return sameSrcUrl(cur, srcUrl) || sameSrcUrl(realSrc(im), srcUrl) || sameSrcUrl(im.dataset.ctOriginal, srcUrl);
+      return sameSrcUrl(cur, srcUrl) || sameSrcUrl(realSrc(im), srcUrl) || sameSrcUrl(im.dataset.ctOriginal, srcUrl) || imageIdentity(cur) === imageIdentity(srcUrl) || imageIdentity(realSrc(im)) === imageIdentity(srcUrl);
     }));
     if (!im) return null;
     // Always refresh the marker to this render's original (srcUrl): on
