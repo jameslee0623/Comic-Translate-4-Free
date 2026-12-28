@@ -5642,7 +5642,7 @@ async function pretranslateNextPage(sourceTabId, sourceUrl, settings) {
       if (r && r.url) {
         diagPush('Pre-translate: Drive next picture ' + r.url.slice(0, 100));
         await runPipeline(sourceTabId, { srcUrl: r.url, auto: true });
-      } else diagPush('Pre-translate: no Drive next picture found.');
+      } else diagPush('Pre-translate: no Drive next picture found (' + ((r && r.diag) || 'no answer') + ').');
     } catch (e) { diagPush('Pre-translate Drive next failed: ' + String((e && e.message) || e).slice(0, 120)); }
     return;
   }
