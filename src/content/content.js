@@ -2709,7 +2709,27 @@
     // (the real url the worker ran on); fall back to the real src.
     storeOriginal(im, srcUrl || realSrc(im));
     stickReplacedImage(im, dataUrl);
+    replaceIdentityCopies(srcUrl, dataUrl, im);
     return im;
+  }
+
+  // Same picture can show twice (Drive grid thumbnail + preview):
+  // replacing only the matched element leaves the copy user is
+  // looking at unchanged (James, 2026-12-28). Replace every
+  // identity-matching copy too.
+  function replaceIdentityCopies(srcUrl, dataUrl, except) {
+    if (!srcUrl || !imageIdentity(srcUrl)) return;
+    for (const im of allImages()) {
+      if (!im.isConnected || im === except) continue;
+      const cur = im.currentSrc || im.src || '';
+      if (sameSrcUrl(cur, srcUrl) || sameSrcUrl(realSrc(im), srcUrl) ||
+          sameSrcUrl(im.dataset.ctOriginal, srcUrl) ||
+          imageIdentity(cur) === imageIdentity(srcUrl) ||
+          imageIdentity(realSrc(im)) === imageIdentity(srcUrl)) {
+        storeOriginal(im, srcUrl);
+        stickReplacedImage(im, dataUrl);
+      }
+    }
   }
 
   // In-place replace for the manual-send path: swap the <img> matching
@@ -2735,6 +2755,7 @@
     // SPA-reused elements the old marker points at a previous picture.
     storeOriginal(im, srcUrl);
     stickReplacedImage(im, dataUrl);
+    replaceIdentityCopies(srcUrl, dataUrl, im);
     return im;
   }
 
