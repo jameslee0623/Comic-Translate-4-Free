@@ -8652,7 +8652,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
           if (currentRun && currentRun.runId === inFlightId) {
             try { setProgress(inFlightId, currentRun.stage, currentRun.progress); } catch {}
           }
-          if (String(source).includes('drive-viewer')) driveSwitchPending.set(tabId, { tab, source });
+          if (String(source).includes('drive-viewer') && drivePreRunning.has(tabId)) driveSwitchPending.set(tabId, { tab, source });
           return { skipped: 'live-own' };
         }
       }
@@ -8724,7 +8724,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
           if (liveOwnId && currentRun && currentRun.runId === liveOwnId) {
             try { setProgress(liveOwnId, currentRun.stage, currentRun.progress); } catch {}
           }
-          if (String(source).includes('drive-viewer')) driveSwitchPending.set(tabId, { tab, source });
+          if (String(source).includes('drive-viewer') && drivePreRunning.has(tabId)) driveSwitchPending.set(tabId, { tab, source });
           return { skipped: 'live-own' };
         }
         if (foregroundRunState(tabId).other) {
@@ -8762,7 +8762,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
         const curClaim = autoFired.get(tabId);
         if (curClaim && curClaim.url === url && curClaim.at > ownAt) {
           diagPush('Auto-translate skipped — orphan recovery claimed this page after our trigger: ' + url.slice(0, 120) + srcTag);
-          if (String(source).includes('drive-viewer')) driveSwitchPending.set(tabId, { tab, source });
+          if (String(source).includes('drive-viewer') && drivePreRunning.has(tabId)) driveSwitchPending.set(tabId, { tab, source });
           return { skipped: 'live-own' };
         }
         const liveOwnId = findLiveRunOnTab(tabId, url.slice(0, 120) + srcTag);
@@ -8777,7 +8777,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
           if (liveOwnId && currentRun && currentRun.runId === liveOwnId) {
             try { setProgress(liveOwnId, currentRun.stage, currentRun.progress); } catch {}
           }
-          if (String(source).includes('drive-viewer')) driveSwitchPending.set(tabId, { tab, source });
+          if (String(source).includes('drive-viewer') && drivePreRunning.has(tabId)) driveSwitchPending.set(tabId, { tab, source });
           return { skipped: 'live-own' };
         }
         if (foregroundRunState(tabId).other) {
