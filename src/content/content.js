@@ -1252,6 +1252,7 @@
       // and the size is a =w1920-h963-iv1 suffix that changes between
       // the page <img> and the context-menu URL (James, 2026-12-27).
       let origin = u.origin;
+      if (/^i\d+\.nhentai\.net$/i.test(u.hostname)) return 'nhentai-cdn:' + path; // CDN host rotates i1-i4, same gallery path = same picture
       if (/(^|\.)google(usercontent)?\.com$/i.test(u.hostname)) {
         path = path.replace(/=[^/]*$/, '');
         origin = origin.replace('lh3.google.com', 'lh3.googleusercontent.com');
