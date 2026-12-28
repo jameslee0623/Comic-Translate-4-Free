@@ -10054,7 +10054,14 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
     } else if (String(source).includes('drive-viewer') && picId0) {
       driveSwitchPending.delete(tabId);
       const af0 = autoFired.get(tabId); if (af0 && af0.url === claimUrl) autoFired.delete(tabId); // switch-back: cache-serve current
-      cancelPretranslate(); // switch to non-queued picture: queued pre no longer wanted
+      // Rerun of the job's SOURCE picture keeps its own next pre;
+      // only a switch to a non-queued, non-source picture cancels.
+      // (joinOrCancelPretranslate already keeps it — but this gate
+      // stage runs first and cancelled before that could apply.)
+      const sourcePic0 = drivePicFromClaimUrl(driveJob0.sourceUrl || '');
+      if (!(sourcePic0 && sameDrivePic(picNorm, sourcePic0))) {
+        cancelPretranslate(); // switch to non-queued picture: queued pre no longer wanted
+      }
     } else if (String(source).includes('drive-viewer')) {
       // Unknown identity is not proof of non-queued: pending with picId
       // unknown (''), never the queued job's id, and never cancel.
