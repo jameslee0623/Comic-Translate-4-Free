@@ -5638,7 +5638,7 @@ async function pretranslateNextPage(sourceTabId, sourceUrl, settings) {
   // preview auto on open reuses pipeline.
   if (/drive\.google\.com/.test(sourceUrl || '')) {
     try {
-      const r = await withTimeout(chrome.tabs.sendMessage(sourceTabId, { type: 'ct/drive-next-picture' }, { frameId: 0 }), MSG_TIMEOUT_MS, 'drive next');
+      const r = await withTimeout(chrome.tabs.sendMessage(sourceTabId, { type: 'ct/drive-next-picture', currentId: lastDriveFileId.get(sourceTabId) || '' }, { frameId: 0 }), MSG_TIMEOUT_MS, 'drive next');
       if (r && r.url) {
         diagPush('Pre-translate: Drive next picture ' + r.url.slice(0, 100));
         await runPipeline(sourceTabId, { srcUrl: r.url, auto: true });
@@ -9450,9 +9450,11 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
   // Normalize here — claim, autoFired, log and run pageUrl all
   // carry this identity. typeof guard keeps extracted copies
   // runnable without navIdentityOf (identity = raw URL there).
-  const claimUrl = (typeof navIdentityOf === 'function')
-    ? navIdentityOf((tab && tab.url) || '')
-    : ((tab && tab.url) || '');
+  const claimUrl = String(source || '').includes('drive-viewer')
+    ? ((tab && tab.url) || '')
+    : ((typeof navIdentityOf === 'function')
+      ? navIdentityOf((tab && tab.url) || '')
+      : ((tab && tab.url) || ''));
   const srcTag0 = ' (' + source + ')';
   // NOTE on the typeof guard: one-tab-only-test.mjs extracts this
   // function into a sandbox whose dep object has no autoStartPending.
@@ -9690,7 +9692,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst) {
         // Route-aware compare (M2): an anchor change is the same
         // page, a route-hash change is a different one —
         // samePageUrl strips both and missed the route flip.
-        const liveChanged = liveNow && ((typeof navIdentityOf === 'function')
+        const liveChanged = !String(source || '').includes('drive-viewer') && liveNow && ((typeof navIdentityOf === 'function')
           ? navIdentityOf(liveNow) !== url
           : !samePageUrl(liveNow, url));
         if (liveChanged) {
@@ -9817,7 +9819,8 @@ const CTX_MENU_ID = 'ct-send-image';
 // long-press; the menu handler prefers it when it is recent. Entries
 // are keyed by tab and expire by timestamp, so a stale press never
 // hijacks a later menu click on a different image.
-const driveViewerFrames = new Map(); // tabId -> frameId
+const driveViewerFrames = new Map();
+const lastDriveFileId = new Map(); // tabId -> frameId
 const lastLongPressSrc = new Map(); // tabId -> { srcUrl, uid, at }
 function menuPatternsFor(settings) {
   if (settings.allowAllSites) return null;
@@ -10454,6 +10457,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         // fired on Vivaldi. Absent for older content scripts.
         const reason = (msg && typeof msg.reason === 'string' && msg.reason) || '';
         if (reason === 'drive-viewer' && sender.frameId != null) driveViewerFrames.set(tab.id, sender.frameId);
+        { const m = /\/d\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(liveUrl || '')); if (m) lastDriveFileId.set(tab.id, m[1]); }
         // 2.4.28: log the receipt, so the log proves whether the message
         // arrived (Case A: lost message) or never sent (Case B: no event
         // fired). The storage marker (ct-last-autostart-trigger) shows
