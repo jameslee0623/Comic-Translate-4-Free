@@ -1239,6 +1239,12 @@
       if (/(^|\.)google(usercontent)?\.com$/i.test(u.hostname)) {
         path = path.replace(/=[^/]*$/, '');
         origin = origin.replace('lh3.google.com', 'lh3.googleusercontent.com');
+        // Drive serves one file under two shapes: menu URL
+        // lh3.google.com/u/0/d/<file-id>=w1920... and page thumbnail
+        // drive.google.com/u/0/drive-usercontent/<file-id>=w200...
+        // (James, 2026-12-28 miss diag). Identity is the file id.
+        const fid = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(path);
+        if (fid) return 'google-file:' + fid[1];
       }
       return origin + path;
     } catch { return s.split('#')[0].split('?')[0]; }
