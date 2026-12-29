@@ -2141,7 +2141,7 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
   // Hosts of every big picture (for the run header) and any of them
   // missing host permission. Computed here, logged once in the run
   // header — not as a separate inventory line.
-  let inventoryHosts = [], inventoryMissing = [];
+  let inventoryHosts = [], inventoryMissing = null; // null = unchecked (quiet poll); [] = checked, none missing
   try {
     const claimPic = (typeof drivePicFromClaimUrl === 'function') ? drivePicFromClaimUrl(tabUrl || '') : '';
     const expectedDriveId = (typeof drivePicId === 'function') ? drivePicId(claimPic) : '';
@@ -2194,6 +2194,7 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
     // pictures load, and repeating the full diag + host check each time
     // would flood the log buffer. The full inventory diag runs once, on
     // the run's inventory call below.
+    if (!opts.quiet && !(Array.isArray(r?.bigSrcs) && r.bigSrcs.length)) inventoryMissing = [];
     if (!opts.quiet && Array.isArray(r?.bigSrcs) && r.bigSrcs.length) {
       try {
         inventoryMissing = await checkImageHostPermissions(r.bigSrcs.map(src => ({ src })), tabUrl);
@@ -8044,7 +8045,7 @@ async function runPipeline(tabId, opts = {}) {
         if (!opts.drivePre && !forceLoadPartial && alreadyDone > 0 &&
             !(Array.isArray(skippedDetail) && skippedDetail.some(d => String(d.reason || '').startsWith('over '))) &&
             (donePicId || (!manualSrc && invUnresolved === 0 && invBlockedBig === 0 &&
-              !(inventoryMissing && inventoryMissing.length)))) {
+              inventoryMissing && !inventoryMissing.length))) {
           notePretranslateDone(donePicId ? 'https://lh3.googleusercontent.com/u/0/d/' + donePicId : tabUrl);
         }
         timings.total = Math.round(performance.now() - pipelineT0);
