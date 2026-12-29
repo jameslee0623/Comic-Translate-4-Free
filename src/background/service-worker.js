@@ -1782,7 +1782,7 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
   // Hosts of every big picture (for the run header) and any of them
   // missing host permission. Computed here, logged once in the run
   // header — not as a separate inventory line.
-  let inventoryHosts = [], inventoryMissing = [];
+  let inventoryHosts = [], inventoryMissing = null; // null = unchecked (quiet poll); [] = checked, none missing
   let inventoryFrame = 0;
   try {
     // Viewer inventory only when the run wants a specific Drive
@@ -1855,6 +1855,7 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
     // pictures load, and repeating the full diag + host check each time
     // would flood the log buffer. The full inventory diag runs once, on
     // the run's inventory call below.
+    if (!opts.quiet && !(Array.isArray(r?.bigSrcs) && r.bigSrcs.length)) inventoryMissing = [];
     if (!opts.quiet && Array.isArray(r?.bigSrcs) && r.bigSrcs.length) {
       try {
         inventoryMissing = await checkImageHostPermissions(r.bigSrcs.map(src => ({ src })));
@@ -7476,7 +7477,7 @@ async function runPipeline(tabId, opts = {}) {
             // permission, manual single picture never proves page.
             const donePicId = drivePicId(manualSrc || '') || drivePicId(drivePicFromClaimUrl(runPageUrl || ''));
             if (!opts.drivePre && !forceLoadPartial && pipe.alreadyDone > 0 &&
-                pipe.unresolved === 0 && pipe.blockedBig === 0 && !(pipe.inventoryMissing && pipe.inventoryMissing.length) &&
+                pipe.unresolved === 0 && pipe.blockedBig === 0 && pipe.inventoryMissing && !pipe.inventoryMissing.length &&
                 (donePicId || !manualSrc) &&
                 !pipe.skippedDetail.some(d => String(d.reason || '').startsWith('over '))) {
               notePretranslateDone(donePicId ? 'https://lh3.googleusercontent.com/u/0/d/' + donePicId : tabUrl);
@@ -7514,7 +7515,7 @@ async function runPipeline(tabId, opts = {}) {
         diagPush(`All ${alreadyDone} picture${alreadyDone === 1 ? '' : 's'} already translated — nothing to do.`);
         const donePicId = drivePicId(manualSrc || '') || drivePicId(drivePicFromClaimUrl(runPageUrl || ''));
         if (!opts.drivePre && !forceLoadPartial && alreadyDone > 0 &&
-            inventoryUnresolved === 0 && inventoryBlockedBig === 0 && !(inventoryMissing && inventoryMissing.length) &&
+            inventoryUnresolved === 0 && inventoryBlockedBig === 0 && inventoryMissing && !inventoryMissing.length &&
             (donePicId || !manualSrc) &&
             !(Array.isArray(skippedDetail) && skippedDetail.some(d => String(d.reason || '').startsWith('over ')))) {
           notePretranslateDone(donePicId ? 'https://lh3.googleusercontent.com/u/0/d/' + donePicId : tabUrl);
