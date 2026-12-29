@@ -1855,11 +1855,16 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
     // pictures load, and repeating the full diag + host check each time
     // would flood the log buffer. The full inventory diag runs once, on
     // the run's inventory call below.
+    // Host list on EVERY inventory (cheap extraction): a quiet
+    // refill poll seeing a big-picture host the checked first
+    // inventory did not invalidates the missing-host proof.
+    if (Array.isArray(r?.bigSrcs) && r.bigSrcs.length) {
+      inventoryHosts = [...new Set(r.bigSrcs.map(x => { try { return new URL(x).hostname.toLowerCase(); } catch { return ''; } }).filter(Boolean))];
+    }
     if (!opts.quiet && !(Array.isArray(r?.bigSrcs) && r.bigSrcs.length)) inventoryMissing = [];
     if (!opts.quiet && Array.isArray(r?.bigSrcs) && r.bigSrcs.length) {
       try {
         inventoryMissing = await checkImageHostPermissions(r.bigSrcs.map(src => ({ src })));
-        inventoryHosts = [...new Set(r.bigSrcs.map(s => { try { return new URL(s).hostname.toLowerCase(); } catch { return ''; } }).filter(Boolean))];
       } catch (e) { diagPush('Host permission check failed: ' + String((e && e.message) || e).slice(0, 80)); }
     }
   } catch (e) {
@@ -7341,7 +7346,13 @@ async function runPipeline(tabId, opts = {}) {
       if (typeof r.ignored === 'number') pipe.ignored = r.ignored;
       if (typeof r.unresolved === 'number') pipe.unresolved = r.unresolved;
       if (typeof r.blockedBig === 'number') pipe.blockedBig = r.blockedBig;
-      if (Array.isArray(r.inventoryMissing)) pipe.inventoryMissing = r.inventoryMissing;
+      if (Array.isArray(r.inventoryMissing)) { pipe.inventoryMissing = r.inventoryMissing; pipe.inventoryHostsChecked = new Set(r.inventoryHosts || []); }
+      else if (Array.isArray(r.inventoryHosts) && pipe.inventoryHostsChecked &&
+               r.inventoryHosts.some(h => !pipe.inventoryHostsChecked.has(h))) {
+        // Big picture appended during refill on a host the checked
+        // inventory never saw: proof is stale, fail closed.
+        pipe.inventoryMissing = null;
+      }
       for (const im of r.images || []) {
         const key = (im.uid ? 'uid:' + im.uid + '|' : '') + 'src:' + (im.src || '');
         if (pipe.seen.has(key)) continue;
@@ -7407,7 +7418,7 @@ async function runPipeline(tabId, opts = {}) {
       // is known. skippedDetail here IS pipe.skippedDetail (same array),
       // so later polls keep accumulating into it.
       const firstBatch = [];
-      takeNewPipelineImages({ images, skippedDetail, ignored, unresolved: inventoryUnresolved, blockedBig: inventoryBlockedBig, inventoryMissing }, firstBatch);
+      takeNewPipelineImages({ images, skippedDetail, ignored, unresolved: inventoryUnresolved, blockedBig: inventoryBlockedBig, inventoryMissing, inventoryHosts }, firstBatch);
       images = firstBatch;
       skipped = [];
       skippedDetail = pipe.skippedDetail;
