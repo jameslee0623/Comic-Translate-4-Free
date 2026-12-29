@@ -2136,7 +2136,7 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
     if (!opts.quiet) diagPush('Manual send: picture matched by ' + (info.match === 'uid' ? 'the pressed picture (uid)' : 'URL (visible copy)') + (manualUid && info.match !== 'uid' ? ' — the uid did not match any element' : ''));
     return { images: [info], skipped: [], ignored: 0 };
   }
-  let list = [], total = 0, unresolved = null;
+  let list = [], total = 0, unresolved = null, blockedBig = null;
   let listFailed = false;
   // Hosts of every big picture (for the run header) and any of them
   // missing host permission. Computed here, logged once in the run
@@ -2176,6 +2176,11 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
     // or displayed big and still loading). Icons/spacers are resolved:
     // a page of only icons is PROVEN picture-less, not 'still loading'.
     unresolved = (typeof r.unresolved === 'number') ? r.unresolved : total;
+    // Big pictures complete-but-unusable (failed load, display:none):
+    // resolved for the quiet-auto decision, but they block the
+    // all-already-translated done record — the page is not proven
+    // fully done while one sits untranslated.
+    blockedBig = (typeof r.blockedBig === 'number') ? r.blockedBig : null;
     // Content-script inventory note: only present when big pictures were
     // left out of the inventory (e.g. still loading). Plain, one line.
     if (!opts.quiet && r?.diag) {
@@ -2250,7 +2255,7 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
   }
   // Pictures the inventory never considered (icons, spacers, hidden or
   // still-loading <img>) — reported so untranslated ones are accounted for.
-  return { images: picked, skipped, skippedDetail, ignored: Math.max(0, total - list.length), inventoryHosts, inventoryMissing, inventoryTotal: total };
+  return { images: picked, skipped, skippedDetail, ignored: Math.max(0, total - list.length), inventoryHosts, inventoryMissing, inventoryTotal: total, unresolved, blockedBig };
 }
 
 // One picture's pixels, loaded just before its stages run and released after.
@@ -3466,9 +3471,13 @@ async function renderFromTier1(tabId, runId, tier1Entry, tier1Key, settings, tim
   // re-translating. onWorkDone records the quota entry at the same
   // moment, so the finished picture counts exactly once and the
   // retry's cache serve counts zero.
+  // Cache proof for quota: true ONLY when the Tier-2 put actually
+  // stored. Incognito / cache-disabled / oversize puts store
+  // nothing, so quota then counts only after a successful render
+  // (below), never before it — same rule as the stage writers.
   let tier2Saved = false;
   try {
-    if (await isIncognitoTab(tabId)) tier2Saved = true;
+    if (await isIncognitoTab(tabId)) { /* no cache write in incognito: not proven */ }
     else {
       // 2.3.6: never store an all-empty tier-2 entry — it would count
       // as a hit (an empty array is truthy) and re-render the original.
@@ -3478,13 +3487,12 @@ async function renderFromTier1(tabId, runId, tier1Entry, tier1Key, settings, tim
         // by the selected backend cached failover output under it, to be
         // served as its work after recovery (2026-12-14 audit M13).
         const actualBackend = blocks.find(b => b && b.backendUsed)?.backendUsed;
-        await pageCachePut(buildCacheKeyTier2(tier1Key, settings, actualBackend), {
+        tier2Saved = (await pageCachePut(buildCacheKeyTier2(tier1Key, settings, actualBackend), {
           translations: translated,
           targetLang: settings.targetLang,
           backend: actualBackend || settings.translationBackend,
           intendedBackend: settings.translationBackend,
-        });
-        tier2Saved = true;
+        })) === true;
       }
     }
   } catch (e) {
@@ -5698,13 +5706,40 @@ function cancelPreOnSwitch(tabId, claimUrl, source) {
       // source picture, and an already-done target keep the job.
       const claim = String(claimUrl || '');
       if (!claim) return;
+      // Already-done target keeps the job for every claim type —
+      // a non-Drive done page included (only Drive-pic claims
+      // checked this before, so flipping to a done page cancelled
+      // the pre the model says to keep).
+      if (typeof preTargetDone === 'function' && preTargetDone(claim)) return;
       const claimPicId = drivePicId(drivePicFromClaimUrl(claim));
       if (claimPicId) {
         const sourcePicId = drivePicId(drivePicFromClaimUrl(job.sourceUrl || ''));
         if (claimPicId === drivePicId(job.url) || claimPicId === sourcePicId) return;
-        if (typeof preTargetDone === 'function' && preTargetDone(claim)) return;
       } else if (/drive\.google\.com/.test(claim)) {
+        // Folder claim: NOT proof of a switch by itself. The
+        // folder document's content script fires content:poll /
+        // visibilitychange folder claims while the preview is
+        // still open over it (tab switch back, poll tick), and
+        // cancelling on those killed the pre for the next
+        // picture while the user was still reading the source.
+        // Cancel only on proof the preview is closed: the top
+        // frame answers ct/drive-current-picture with no open
+        // viewer. No answer (dead script, timeout) is ambiguous
+        // and keeps the job — never cancel on ambiguity. A
+        // worker folder claim (stale tab URL) still never
+        // cancels, proof or not.
         if (!/^(content:|page-nav)/.test(String(source || ''))) return;
+        const jobAtClaim = job;
+        (async () => {
+          let r = null;
+          try { r = await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/drive-current-picture' }, { frameId: 0 }), MSG_TIMEOUT_MS, 'drive current'); } catch { r = null; }
+          if (!r || r.ok !== true) return; // ambiguous: keep
+          if (r.viewer && (r.open ?? r.visible)) return; // preview still open: keep
+          if (pretranslateJob !== jobAtClaim || preJobCancelled(jobAtClaim)) return;
+          diagPush('Pre-translate cancelled — Drive preview closed.');
+          cancelPretranslate();
+        })().catch(() => {});
+        return;
       }
       diagPush('Pre-translate cancelled — switched away from the Drive picture.');
       cancelPretranslate();
@@ -7268,13 +7303,15 @@ async function pretranslateTier1Only(job, tier1Entry, tier1Key, settings, imageU
       // writePageCache — failover output under the selected backend's
       // key would be served as its work after recovery (audit M13).
       const actualBackend = blocks.find(b => b && b.backendUsed)?.backendUsed;
-      await pageCachePut(buildCacheKeyTier2(tier1Key, settings, actualBackend), {
+      // Proof only when the put stored: a skipped write (cache
+      // disabled / oversize) refuses quota below, like the full
+      // pre path — counting it charged for nothing cached.
+      tier2Saved = (await pageCachePut(buildCacheKeyTier2(tier1Key, settings, actualBackend), {
         translations: translated,
         targetLang: settings.targetLang,
         backend: actualBackend || settings.translationBackend,
         intendedBackend: settings.translationBackend,
-      });
-      tier2Saved = true;
+      })) === true;
     }
   } catch (e) {
     diagPush('Pre-translate tier-2 cache write failed: ' + String((e && e.message) || e).slice(0, 120));
@@ -7737,7 +7774,7 @@ async function runPipeline(tabId, opts = {}) {
     let pipe = null;
     let refillPipelineQueue = null;
     if (isPipelined) {
-      pipe = { seen: new Set(), pickedCount: 0, skippedDetail: [], skippedSeen: new Set(), alreadyDone: 0, ignored: 0, lastProgress: 0, gatedCount: 0, pillSent: false };
+      pipe = { seen: new Set(), pickedCount: 0, skippedDetail: [], skippedSeen: new Set(), alreadyDone: 0, ignored: 0, lastProgress: 0, gatedCount: 0, pillSent: false, unresolved: null, blockedBig: null };
       pipeRef = pipe;
     }
     if (opts.auto && !manualSrc) {
@@ -7806,6 +7843,8 @@ async function runPipeline(tabId, opts = {}) {
         }
       }
       if (typeof r.ignored === 'number') pipe.ignored = r.ignored;
+      if (typeof r.unresolved === 'number') pipe.unresolved = r.unresolved;
+      if (typeof r.blockedBig === 'number') pipe.blockedBig = r.blockedBig;
       for (const im of r.images || []) {
         const key = (im.uid ? 'uid:' + im.uid + '|' : '') + 'src:' + (im.src || '');
         if (pipe.seen.has(key)) continue;
@@ -7833,7 +7872,17 @@ async function runPipeline(tabId, opts = {}) {
       for (;;) {
         checkCancelled(runId);
         let r = null;
-        try { r = await pollPipelineImages(); } catch (e) { throw e; }
+        try { r = await pollPipelineImages(); } catch (e) {
+          // Cache-only serve: an inventory failure is a quiet miss,
+          // not an error pill (the inventory call below already
+          // answers this way; this poll throw made it unreachable
+          // on the pipelined cache-only path). A cancel still throws.
+          if (!opts.cacheOnlyAuto || (e && e.cancelled)) throw e;
+          diagPush('Cache-only: no loaded picture inventory — staying quiet.');
+          try { setProgress(runId, 'idle', 0); } catch {}
+          result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], noText: true, ...(forceLoadPartial ? { partial: true } : {}) };
+          return result;
+        }
         if (r && (r.images || []).length) break;
         if (forceLoadSettled) break;
         // 2.4.35 (T1-17): heartbeat — force-load can scroll a very long
@@ -7855,10 +7904,10 @@ async function runPipeline(tabId, opts = {}) {
       if (!opts.cacheOnlyAuto) throw e;
       diagPush('Cache-only: no loaded picture inventory — staying quiet.');
       try { setProgress(runId, 'idle', 0); } catch {}
-      result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], noText: true };
+      result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], noText: true, ...(forceLoadPartial ? { partial: true } : {}) };
       return result;
     }
-    let { images, skipped, skippedDetail, ignored, inventoryHosts, inventoryMissing, inventoryTotal } = inv;
+    let { images, skipped, skippedDetail, ignored, inventoryHosts, inventoryMissing, inventoryTotal, unresolved: invUnresolved, blockedBig: invBlockedBig } = inv;
     if (isPipelined) {
       // First batch through the queue state: already-translated pictures
       // are dropped here (counted in pipe.alreadyDone) instead of by the
@@ -7941,10 +7990,17 @@ async function runPipeline(tabId, opts = {}) {
             // translated, force-load was not partial, and no picture
             // was skipped over the per-run cap. A cache-only
             // all-translated serve is proven cached and may record.
+            // Full-page proof also needs zero unresolved (still
+            // loading) and zero blocked-big (failed/hidden)
+            // pictures and no missing host permission — one such
+            // picture left untranslated poisoned the done record.
+            // A Drive picture record needs no page proof.
+            const pipeDonePicId = drivePicId(drivePicFromClaimUrl(runPageUrl || ''));
             if (!opts.drivePre && !forceLoadPartial && pipe.alreadyDone > 0 &&
-                !pipe.skippedDetail.some(d => String(d.reason || '').startsWith('over '))) {
-              const donePicId = drivePicId(drivePicFromClaimUrl(runPageUrl || ''));
-              notePretranslateDone(donePicId ? 'https://lh3.googleusercontent.com/u/0/d/' + donePicId : tabUrl);
+                !pipe.skippedDetail.some(d => String(d.reason || '').startsWith('over ')) &&
+                (pipeDonePicId || (pipe.unresolved === 0 && pipe.blockedBig === 0 &&
+                  !(inventoryMissing && inventoryMissing.length)))) {
+              notePretranslateDone(pipeDonePicId ? 'https://lh3.googleusercontent.com/u/0/d/' + pipeDonePicId : tabUrl);
             }
             ignored = pipe.ignored;
             timings.total = Math.round(performance.now() - pipelineT0);
@@ -7977,10 +8033,17 @@ async function runPipeline(tabId, opts = {}) {
       if (!images.length) {
         // Everything is already translated — nothing left to do.
         diagPush(`All ${alreadyDone} picture${alreadyDone === 1 ? '' : 's'} already translated — nothing to do.`);
-        // Same known-done record as the pipelined early return above.
+        // Same known-done record as the pipelined early return
+        // above, with the normal-finish manual gate: a manual
+        // single non-Drive picture never records the whole page;
+        // a manual Drive picture records that picture (manualSrc),
+        // never the folder tabUrl. Full-page record needs the
+        // unresolved/blocked-big/missing-host proof too.
+        const donePicId = drivePicId(manualSrc || '') || drivePicId(drivePicFromClaimUrl(runPageUrl || ''));
         if (!opts.drivePre && !forceLoadPartial && alreadyDone > 0 &&
-            !(Array.isArray(skippedDetail) && skippedDetail.some(d => String(d.reason || '').startsWith('over ')))) {
-          const donePicId = drivePicId(drivePicFromClaimUrl(runPageUrl || ''));
+            !(Array.isArray(skippedDetail) && skippedDetail.some(d => String(d.reason || '').startsWith('over '))) &&
+            (donePicId || (!manualSrc && invUnresolved === 0 && invBlockedBig === 0 &&
+              !(inventoryMissing && inventoryMissing.length)))) {
           notePretranslateDone(donePicId ? 'https://lh3.googleusercontent.com/u/0/d/' + donePicId : tabUrl);
         }
         timings.total = Math.round(performance.now() - pipelineT0);
@@ -10163,7 +10226,10 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
       // for a picture already left.
       if (!/drive\.google\.com/.test(newUrl)) {
         const job = pretranslateJob;
-        if (job && job.drive && job.sourceTabId === tabId && !preJobCancelled(job)) {
+        // Already-done destination keeps the pre (same rule as
+        // cancelPreOnSwitch): serving it needs no new work.
+        if (job && job.drive && job.sourceTabId === tabId && !preJobCancelled(job) &&
+            !(typeof preTargetDone === 'function' && preTargetDone(newUrl))) {
           diagPush('Pre-translate cancelled — navigated away from Drive.');
           cancelPretranslate();
         }
@@ -10606,7 +10672,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
       // failure below).
       if (foregroundRunState(tabId).other) {
         diagPush('Auto-translate skipped — a run is already going on another tab: ' + url.slice(0, 120) + srcTag);
-        queueGeneralIfOtherTab();
+        cancelPreIfLatest(); queueGeneralIfOtherTab();
         return { skipped: 'other-tab' };
       }
       // Record the fire SYNCHRONOUSLY here, BEFORE the gate await below.
@@ -10670,7 +10736,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
           const cur = autoFired.get(tabId);
           if (cur && cur.url === url) autoFired.delete(tabId);
           diagPush('Auto-translate skipped — a run is already going on another tab: ' + url.slice(0, 120) + srcTag);
-          queueGeneralIfOtherTab();
+          cancelPreIfLatest(); queueGeneralIfOtherTab();
           return { skipped: 'other-tab' };
         }
       }
@@ -10724,7 +10790,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
           const cur = autoFired.get(tabId);
           if (cur && cur.url === url) autoFired.delete(tabId);
           diagPush('Auto-translate skipped — a run is already going on another tab: ' + url.slice(0, 120) + srcTag);
-          queueGeneralIfOtherTab();
+          cancelPreIfLatest(); queueGeneralIfOtherTab();
           return { skipped: 'other-tab' };
         }
       }
@@ -10806,7 +10872,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
         const cur = autoFired.get(tabId);
         if (cur && cur.url === url && cur.at === ownAt) autoFired.delete(tabId);
         diagPush('Auto-translate skipped — a run started on another tab while starting: ' + url.slice(0, 120) + srcTag);
-        queueGeneralIfOtherTab();
+        cancelPreIfLatest(); queueGeneralIfOtherTab();
         return { skipped: 'other-tab' };
       }
       // 2.4.30 (D3): the run continues in the background — the decision

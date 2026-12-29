@@ -50,6 +50,11 @@
   // on return to visible so the rest loads. Cleared by the next
   // non-partial force-load.
   let ctPartialForceLoadPending = false;
+  // Bridge to the auto-start latch (top-frame block scope): set
+  // there, called from the run-progress handler when a run ends
+  // while the tab is visible and a partial is still pending.
+  let ctPartialRefire = null;
+  let ctPartialRefireCount = 0; // bounded per partial episode
   let ctLatestRunActive = false;
 
   // 2.3.15/1.7.15: Vivaldi auto-translate trigger. This script is
@@ -609,6 +614,31 @@
       autoStartPollIv = iv;
     }
     startAutoStartPoll();
+    // Partial re-fire on run finish: tab shown mid-run, worker
+    // answered dedupe/live-own, poll died before the long run
+    // ended — nothing re-fired and the unloaded pictures stayed
+    // untranslated until a tab switch. The terminal progress
+    // handler calls this; bounded per partial episode, visible
+    // only, acked runs only (unacked triggers keep their own
+    // poll/visibility paths). Worker dedupe was deleted for the
+    // partial result; if this fire lands before that delete, the
+    // dedupe skip re-arms and the restarted poll re-asks.
+    ctPartialRefire = () => {
+      if (!ctPartialForceLoadPending || ctContextDead || !autoStartAcked) return;
+      if (document.visibilityState !== 'visible') return;
+      if (ctPartialRefireCount >= 3) return;
+      ctPartialRefireCount++;
+      autoStartAcked = false;
+      autoStartInFlight = false;
+      autoStartFiredReason = null;
+      autoStartLastSkipAt = 0;
+      autoStartPollTerminal = false;
+      autoStartSoftSkip = null;
+      clearAutoStartSlowTimer();
+      autoStartGen++;
+      startAutoStartPoll();
+      fireAutoStart('partial-refire');
+    };
     // Same-document URL change (reader "next" via history.pushState):
     // the URL changes but the document never reloads, so there is no
     // tabs.onUpdated 'complete' and no fresh content-script injection.
@@ -1752,7 +1782,7 @@
     // Single-flight: overlapping force-loads share one scroll-through.
     if (forceLoadInflight) return forceLoadInflight;
     forceLoadInflight = forceLoadAllImagesInner()
-      .then((r) => { ctPartialForceLoadPending = !!(r && r.partial); return r; })
+      .then((r) => { ctPartialForceLoadPending = !!(r && r.partial); if (!ctPartialForceLoadPending) ctPartialRefireCount = 0; return r; })
       .finally(() => { forceLoadInflight = null; });
     return forceLoadInflight;
   }
@@ -2031,7 +2061,8 @@
   // worker can check host permission for ALL of them — not just the ones
   // that made the inventory.
   let lastBigSrcs = [];
-  let lastInventoryUnresolved = 0; // pictures that could still become usable (see collectPageImages)
+  let lastInventoryUnresolved = 0; // pictures still loading that could become usable (see collectPageImages)
+  let lastInventoryBlockedBig = 0; // big but complete-unusable: failed load / display:none (blocks done record, not quiet)
   // Pictures the inventory cannot see at all: inside iframes (the
   // script is top-frame only), drawn on <canvas>, or shown as CSS
   // background-image. All three used to produce the same silent
@@ -2090,7 +2121,7 @@
     try {
       const reasons = { notConn: 0, notComplete: 0, noNat: 0, dispSmall: 0 };
       lastBigSrcs = [];
-      let nBig = 0, nBigIn = 0, nUnresolved = 0;
+      let nBig = 0, nBigIn = 0, nUnresolved = 0, nBlockedBig = 0;
       for (const im of all) {
         // Big is decided FIRST, from natural size OR width/height attributes.
         // On a 403 site a picture that failed to load has natural size 0, but
@@ -2116,11 +2147,20 @@
         // Count reasons only for big pictures LEFT OUT of the list: the
         // diag reports why big pictures were left out, so tiny pictures
         // (e.g. a 16px icon) must not inflate the counts attached to it.
-        // Unresolved = could still become a usable picture: big but
-        // not in the list (unloaded/failed/too-small-on-screen), or
-        // displayed at inventory size and still loading. Loaded icons
-        // are resolved — an icons-only page is proven picture-less.
-        if (im.isConnected && !inList && (isBig || (!im.complete && r.width >= 120 && r.height >= 120))) nUnresolved++;
+        // Unresolved = still loading AND could become usable once
+        // loaded: big, or displayed at inventory size. A loaded
+        // picture displayed too thin (800x100 banner) or
+        // display:none will never become usable by waiting, and a
+        // failed load (complete, no natural size) will not load
+        // either — counting those forever made a below-minimum
+        // page error instead of staying quiet. Failed/hidden big
+        // pictures count as blockedBig instead: quiet, but they
+        // block the worker's page-done record. Loaded icons are
+        // resolved — an icons-only page is proven picture-less.
+        if (im.isConnected && !inList && !im.complete && (r.width > 0 || r.height > 0) &&
+            (isBig || (r.width >= 120 && r.height >= 120))) nUnresolved++;
+        if (im.isConnected && !inList && isBig &&
+            ((r.width === 0 && r.height === 0) || (im.complete && !im.naturalWidth))) nBlockedBig++;
         if (isBig && !inList) {
           if (!im.isConnected) reasons.notConn++;
           else if (!im.complete) reasons.notComplete++;
@@ -2153,12 +2193,14 @@
       // below so duplicate copies are named in the same line.
       diagLeftOut = nBig - nBigIn;
       lastInventoryUnresolved = nUnresolved;
+      lastInventoryBlockedBig = nBlockedBig;
       if (reasons.notConn) diagWhy.push(reasons.notConn + ' not connected');
       if (reasons.notComplete) diagWhy.push(reasons.notComplete + ' not loaded yet');
       if (reasons.noNat) diagWhy.push(reasons.noNat + ' no image data');
       if (reasons.dispSmall) diagWhy.push(reasons.dispSmall + ' too small on screen');
     } catch (e) {
       lastInventoryUnresolved = all.length; // unknown: never proven empty
+      lastInventoryBlockedBig = all.length; // unknown: never proven done
       lastInventoryDiag = 'Inventory check failed: ' + String((e && e.message) || e).slice(0, 120);
       diagLeftOut = -1; // diag already set; do not overwrite below
     }
@@ -4266,7 +4308,12 @@
         } else {
           const sel = allImages().find(im => im.closest && im.closest('[aria-selected="true"]'));
           const m = sel && /drive-usercontent\/([A-Za-z0-9_-]{10,})/.exec(realSrc(sel) || '');
-          if (m) sendResponse({ ok: true, id: m[1], viewer: false, open: false, visible: true });
+          // Always answer from the top Drive frame: no viewer
+          // iframe in a live folder document PROVES the preview
+          // is closed. Silence used to mean both "closed" and
+          // "script dead", so the worker could not tell a proven
+          // close from ambiguity (folder-claim pre cancel).
+          sendResponse({ ok: true, id: m ? m[1] : '', viewer: false, open: false, visible: document.visibilityState === 'visible' });
         }
       }
       return false;
@@ -4338,7 +4385,7 @@
       if (!frameAllowed) return false;
       if (window.top !== window.self && !(/drive\.google\.com$/i.test(location.hostname) && /^\/viewer\//.test(location.pathname))) return false;
       // Multi-pic inventory: every qualifying picture, top to bottom.
-      try { const images = collectPageImages(); const vm = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(location.href)) || /[?&]id=([A-Za-z0-9_-]{10,})/.exec(location.href); sendResponse({ ok: true, images, total: allImages().length, unresolved: lastInventoryUnresolved, diag: lastInventoryDiag, bigSrcs: lastBigSrcs, viewerPicId: (window.top !== window.self && vm) ? vm[1] : '', viewerVisible: window.top === window.self || (window.innerWidth > 0 && window.innerHeight > 0 && document.visibilityState === 'visible') }); }
+      try { const images = collectPageImages(); const vm = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(location.href)) || /[?&]id=([A-Za-z0-9_-]{10,})/.exec(location.href); sendResponse({ ok: true, images, total: allImages().length, unresolved: lastInventoryUnresolved, blockedBig: lastInventoryBlockedBig, diag: lastInventoryDiag, bigSrcs: lastBigSrcs, viewerPicId: (window.top !== window.self && vm) ? vm[1] : '', viewerVisible: window.top === window.self || (window.innerWidth > 0 && window.innerHeight > 0 && document.visibilityState === 'visible') }); }
       catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
       return false;
     }
@@ -4509,6 +4556,12 @@
         if (st === 'error' || st === 'done' || st === 'cancelled' || st === 'idle') {
           ctLastRunOutcome = st; ctLastRunOutcomeAt = Date.now(); // idle = quiet terminal (no-pictures / cache-only miss)
           ctLatestRunActive = false;
+          // Hidden partial still pending and tab now visible:
+          // finish the rest. Error/cancelled do not re-fire
+          // (no retry loop); visibility return still can.
+          if ((st === 'done' || st === 'idle') && ctPartialForceLoadPending && ctPartialRefire) {
+            try { ctPartialRefire(); } catch {}
+          }
         } else if (st && st !== 'idle') {
           ctLatestRunActive = true;
         }
