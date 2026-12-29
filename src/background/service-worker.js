@@ -1858,13 +1858,15 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
     // Host list on EVERY inventory (cheap extraction): a quiet
     // refill poll seeing a big-picture host the checked first
     // inventory did not invalidates the missing-host proof.
-    if (Array.isArray(r?.bigSrcs) && r.bigSrcs.length) {
+    if (Array.isArray(r?.bigHosts) && r.bigHosts.length) {
+      inventoryHosts = [...new Set(r.bigHosts.map(h => String(h || '').toLowerCase()).filter(Boolean))];
+    } else if (Array.isArray(r?.bigSrcs) && r.bigSrcs.length) {
       inventoryHosts = [...new Set(r.bigSrcs.map(x => { try { return new URL(x).hostname.toLowerCase(); } catch { return ''; } }).filter(Boolean))];
     }
-    if (!opts.quiet && !(Array.isArray(r?.bigSrcs) && r.bigSrcs.length)) inventoryMissing = [];
-    if (!opts.quiet && Array.isArray(r?.bigSrcs) && r.bigSrcs.length) {
+    if (!opts.quiet && !inventoryHosts.length) inventoryMissing = [];
+    if (!opts.quiet && inventoryHosts.length) {
       try {
-        inventoryMissing = await checkImageHostPermissions(r.bigSrcs.map(src => ({ src })));
+        inventoryMissing = await checkImageHostPermissions([...(Array.isArray(r.bigSrcs) ? r.bigSrcs : []).map(src => ({ src })), ...inventoryHosts.map(h => ({ src: 'https://' + h + '/' }))]);
       } catch (e) { diagPush('Host permission check failed: ' + String((e && e.message) || e).slice(0, 80)); }
     }
   } catch (e) {

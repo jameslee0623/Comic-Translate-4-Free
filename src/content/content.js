@@ -2083,6 +2083,7 @@
   // worker can check host permission for ALL of them — not just the ones
   // that made the inventory.
   let lastBigSrcs = [];
+  let lastBigHosts = []; // deduped hosts of ALL big pictures (bigSrcs caps at 200 URLs)
   let lastInventoryUnresolved = 0;
   let lastInventoryBlockedBig = 0; // big but complete-unusable: failed load / display:none (blocks done record, not quiet)
   // Pictures the inventory cannot see at all: inside iframes (the
@@ -2142,6 +2143,7 @@
     try {
       const reasons = { notConn: 0, notComplete: 0, noNat: 0, dispSmall: 0 };
       lastBigSrcs = [];
+      lastBigHosts = [];
       let nBig = 0, nBigIn = 0, nUnresolved = 0, nBlockedBig = 0;
       for (const im of all) {
         // Big is decided FIRST, from natural size OR width/height attributes.
@@ -2205,8 +2207,12 @@
           // permission; 200 = 4 runs' worth of identities, far
           // past any real chapter, and the cap is named in the
           // diag when it bites.
-          if (src && !/^data:/i.test(src) && lastBigSrcs.length < 200) lastBigSrcs.push(src);
-          else if (src && !/^data:/i.test(src)) bigSrcsCapped = true;
+          if (src && !/^data:/i.test(src)) {
+            if (lastBigSrcs.length < 200) lastBigSrcs.push(src); else bigSrcsCapped = true;
+            // Host proof must cover pictures past the URL cap:
+            // hosts dedupe naturally, so carry every host.
+            try { const h = new URL(src).hostname.toLowerCase(); if (h && !lastBigHosts.includes(h) && lastBigHosts.length < 1000) lastBigHosts.push(h); } catch {}
+          }
         }
       }
       // Only the left-out big pictures matter: a picture in the list shows
@@ -4250,7 +4256,7 @@
       // the grid (or the wanted preview picture).
       if (isDriveViewerFrame() && msg.wantPicId && driveViewerPicId() !== msg.wantPicId) return false;
       // Multi-pic inventory: every qualifying picture, top to bottom.
-      try { const images = collectPageImages(); sendResponse({ ok: true, images, total: allImages().length, unresolved: lastInventoryUnresolved, blockedBig: lastInventoryBlockedBig, diag: lastInventoryDiag, bigSrcs: lastBigSrcs }); }
+      try { const images = collectPageImages(); sendResponse({ ok: true, images, total: allImages().length, unresolved: lastInventoryUnresolved, blockedBig: lastInventoryBlockedBig, diag: lastInventoryDiag, bigSrcs: lastBigSrcs, bigHosts: lastBigHosts }); }
       catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
       return false;
     }
