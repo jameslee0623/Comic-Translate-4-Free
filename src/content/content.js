@@ -1286,6 +1286,12 @@
   // objects without getAttribute).
   function realSrc(im) {
     const cur = im.currentSrc || im.src || '';
+    // Site canvas picture reusing a translated element: a large data:
+    // live src that is not our stamped render IS the new picture.
+    // Falling through to the poisoned lazy attrs / ctOriginal marker
+    // named the OLD picture, so the new one inventoried as already
+    // translated and never ran until reload.
+    if (/^data:/i.test(cur) && cur.length > 4096 && im.dataset.ctRendered !== dataStamp(cur)) return cur;
     if (cur && !isPlaceholderUrl(cur)) return cur;
     const dsVals = [im.dataset.src, im.dataset.original, im.dataset.lazySrc];
     let lazy = dsVals.find(v => v && !/^data:/i.test(v));
@@ -1323,6 +1329,22 @@
   // identity fall back to realSrc's lazy/marker resolution (re-render
   // of an already-translated picture, lazy picture not yet swapped in).
   function dataStamp(s){let h=5381;for(let i=0;i<s.length;i++)h=((h<<5)+h+s.charCodeAt(i))|0;return s.length+':'+(h>>>0).toString(36);}
+  // Showing OUR render right now: live data: AND stamp matches. A
+  // ctOriginal marker alone is not proof — the site may have reused
+  // the element for a new canvas picture (unstamped data:).
+  function showingOurRender(im) {
+    const live = im.currentSrc || im.src || '';
+    return /^data:/i.test(live) && im.dataset.ctRendered === dataStamp(live);
+  }
+  // Already-translated test for inventory/manual: our stamped render
+  // (original known, or no real URL to run instead), or a small data:
+  // placeholder over a known original (the element is between swaps;
+  // a real canvas picture is large and unstamped, handled above).
+  function wasTranslatedEl(im, cur, orig) {
+    if (showingOurRender(im)) return !!orig || /^data:/i.test(cur || '');
+    const live = im.currentSrc || im.src || '';
+    return !!orig && /^data:/i.test(live) && live.length <= 4096;
+  }
   function elementIdentitySrc(im) {
     const live = im.currentSrc || im.src || '';
     if (live && !/^data:/i.test(live) && !isPlaceholderUrl(live)) return live;
@@ -1491,7 +1513,7 @@
     // returns the retained data-src (http) instead of the shown data URL,
     // so a lazy translated image was reported as untranslated and re-run.
     const live = im.currentSrc || im.src || '';
-    const wasTranslated = /^data:/i.test(live) && (!!im.dataset.ctOriginal || im.dataset.ctRendered === dataStamp(live));
+    const wasTranslated = wasTranslatedEl(im, cur, im.dataset.ctOriginal);
     const r = im.getBoundingClientRect();
     return {
       src: wasTranslated ? (im.dataset.ctOriginal || '') : cur,
@@ -1660,7 +1682,7 @@
     const cur = realSrc(im);
     // Live src, not realSrc(), for the data: test — see findMainImage.
     const live = im.currentSrc || im.src || '';
-    const wasTranslated = !!im.dataset.ctOriginal && /^data:/i.test(live);
+    const wasTranslated = wasTranslatedEl(im, cur, im.dataset.ctOriginal);
     const r = im.getBoundingClientRect();
     return {
       uid: ensureImgUid(im),
@@ -2142,7 +2164,7 @@
     const dedupeScore = (im) => [copyUsable(im) ? 1 : 0, ...copyScore(im)];
     for (const im of imgs) {
       const live = im.currentSrc || im.src || '';
-      const key = dedupeKey((im.dataset.ctOriginal && /^data:/i.test(live)) ? im.dataset.ctOriginal : realSrc(im));
+      const key = dedupeKey(showingOurRender(im) && im.dataset.ctOriginal ? im.dataset.ctOriginal : realSrc(im));
       if (!key || /^data:/i.test(key) || isPlaceholderUrl(key)) {
         deduped.push(im);
         continue;
@@ -2257,10 +2279,10 @@
       if (byUid && (!srcUrl || uidIdentityMatches(byUid, srcUrl))) {
         const cur = realSrc(byUid);
         const live = byUid.currentSrc || byUid.src || '';
-        const wasTranslated = !!byUid.dataset.ctOriginal && /^data:/i.test(live);
+        const wasTranslated = wasTranslatedEl(byUid, cur, byUid.dataset.ctOriginal);
         return {
           uid: ensureImgUid(byUid),
-          src: wasTranslated ? byUid.dataset.ctOriginal : cur,
+          src: wasTranslated ? (byUid.dataset.ctOriginal || '') : cur,
           w: Math.round(byUid.getBoundingClientRect().width), h: Math.round(byUid.getBoundingClientRect().height),
           nw: byUid.naturalWidth || 0, nh: byUid.naturalHeight || 0,
           translated: wasTranslated,
@@ -2301,7 +2323,7 @@
     const cur = realSrc(im);
     // Live src, not realSrc(), for the data: test — see findMainImage.
     const live = im.currentSrc || im.src || '';
-    const wasTranslated = !!im.dataset.ctOriginal && /^data:/i.test(live);
+    const wasTranslated = wasTranslatedEl(im, cur, im.dataset.ctOriginal);
     return {
       uid: ensureImgUid(im),
       // Capture the clicked URL, not the page element's copy: Drive's
