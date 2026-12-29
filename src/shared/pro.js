@@ -102,17 +102,62 @@ export function dateStr(d = new Date()) {
 // distinguishing images only by query counts them once, in the user's
 // favour), and anything still long (data:/blob:/huge path) counts by
 // a short content hash. Stored keys are therefore always bounded.
-const VOLATILE_Q=new Set(['w','h','width','height','size','quality','q','token','expires','signature','sig','auth','policy','key-pair-id','auditcontext','utm_source','utm_medium','utm_campaign','awsaccesskeyid','googleaccessid']); function stableQuery(u){const p=[...u.searchParams].filter(([k])=>{const lk=k.toLowerCase();return !VOLATILE_Q.has(lk)&&!lk.startsWith('x-amz-')&&!lk.startsWith('x-goog-');}).sort();return p.length?'?'+new URLSearchParams(p).toString():'';}
+const VOLATILE_Q = new Set(['w','h','width','height','size','quality','q','token','expires','signature','sig','auth','policy','key-pair-id','auditcontext','awsaccesskeyid','googleaccessid','hdnea','hdntl','hdnts','__gda__','__token__','imwidth','imheight','imdensity','imformat','impolicy','ixlib']);
+const AZURE_SAS_Q = new Set(['sv','ss','srt','sp','se','st','spr','sr','si','sip','ses','sdd','skoid','sktid','skt','ske','sks','skv']);
+const IMGIX_Q = new Set(['fit','crop','auto','fm','format','dpr','ar','rect','sat','bri','con','exp','gam','sharp','blur','px','palette','colors','cs','chromasub','dl','dpi','fill','fill-color','invert','mask','nr','nrs','orient','rot','flip','bg','blend','blend-mode','blend-alpha','txt','txt-size','txt-color','s','usm','usmrad','vib','high','shad','trim','trimcolor','trimtol','page','lossless','min-w','min-h','max-w','max-h','fp-x','fp-y','fp-z']);
+function stableQuery(u) {
+  const host = u.hostname.toLowerCase();
+  // Azure SAS / Akamai / imgix volatile params: SAS names are short
+  // and generic (st/se/sp), imgix rendering names too (fit/auto/s),
+  // so those sets only drop on their own hosts / signatures. Akamai
+  // token names (hdnea/__gda__/imwidth) are distinctive anywhere.
+  const azure = /(^|\.)(blob\.core\.windows\.net|azureedge\.net|azurefd\.net)$/.test(host) ||
+    (u.searchParams.has('sig') && u.searchParams.has('sv'));
+  const imgix = host.endsWith('.imgix.net') || u.searchParams.has('ixlib');
+  const p = [...u.searchParams].filter(([k]) => {
+    const lk = k.toLowerCase();
+    return !VOLATILE_Q.has(lk) && !lk.startsWith('utm_') &&
+      !lk.startsWith('x-amz-') && !lk.startsWith('x-goog-') &&
+      !(azure && AZURE_SAS_Q.has(lk)) && !(imgix && IMGIX_Q.has(lk));
+  }).sort();
+  return p.length ? '?' + new URLSearchParams(p).toString() : '';
+}
+function picIdentityKey(url) {
+  try {
+    const u = new URL(String(url || ''));
+    const host = u.hostname.toLowerCase();
+    const google = /(^|\.)google(?:usercontent)?\.com$/i.test(host);
+    const fid = google && /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(u.pathname);
+    if (fid) return 'drive:' + fid[1];
+    let path = u.pathname;
+    if (/^i\d+\.nhentai\.net$/i.test(host)) return 'nhentai-cdn:' + path;
+    if (host === 'hath.network' || host.endsWith('.hath.network')) {
+      // H@H: random per-visit subdomains + port, expiring keystamp
+      // path segment. Identity is the stable path under hath.network
+      // with keystamp removed (fileindex/xres kept).
+      path = path.split('/').map(seg => seg.split(';')
+        .filter(part => !/^keystamp=/i.test(part)).join(';')).filter(Boolean).join('/');
+      return 'hath-cdn:/' + path + stableQuery(u);
+    }
+    let origin = u.origin;
+    if (google) {
+      // googleusercontent size suffix (=s1600, =w800-h600-...) is a
+      // variant marker, not identity (content copy already strips).
+      path = path.replace(/=[^/]*$/, '');
+      origin = origin.replace('lh3.google.com', 'lh3.googleusercontent.com');
+    }
+    return origin + path + stableQuery(u);
+  } catch { return String(url || '').split('#')[0].split('?')[0]; }
+}
 export function proUsageKey(raw) {
   const s = String(raw || '');
   if (!s) return '';
   let key = s;
   if (/^https?:\/\//i.test(s)) {
-    try {
-      const u = new URL(s);
-      const fid = /(?:^|\.)google(?:usercontent)?\.com$/i.test(u.hostname) && /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(u.pathname);
-      const path=u.pathname; key = fid ? 'drive:' + fid[1] : (/^i\d+\.nhentai\.net$/i.test(u.hostname)?'nhentai-cdn:'+path:u.origin+path+stableQuery(u));
-    } catch { /* unparsable: fall through to the length bound */ }
+    // One identity function for quota + render (picIdentityKey above):
+    // hath keystamp / google size suffix / SAS / imgix variants must
+    // count once, same as they render once.
+    try { key = picIdentityKey(s); } catch { /* unparsable: length bound */ }
   }
   if (key.length <= 512) return key;
   // cyrb53: counting identity only — a collision makes one image free,

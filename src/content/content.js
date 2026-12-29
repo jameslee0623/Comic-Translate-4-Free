@@ -2151,7 +2151,12 @@
     for (const im of imgs) {
       const live = im.currentSrc || im.src || '';
       const key = dedupeKey(showingOurRender(im) && validOriginal(im) ? validOriginal(im) : realSrc(im));
-      if (!key || /^data:/i.test(key) || isPlaceholderUrl(key)) {
+      // Exact large data: = same canvas picture (payload is identity):
+      // dedupe it like a URL, or the second copy lists again and its
+      // render refuses after identity copies already painted both.
+      // Small data: stays a shared placeholder, never deduped.
+      const bigDataKey = /^data:/i.test(key) && key.length > 4096;
+      if (!key || (!bigDataKey && (/^data:/i.test(key) || isPlaceholderUrl(key)))) {
         deduped.push(im);
         continue;
       }
@@ -2164,7 +2169,7 @@
           const ra = kept.getBoundingClientRect(), rb = im.getBoundingClientRect();
           samePos = Math.abs(ra.top - rb.top) <= 1 && Math.abs(ra.left - rb.left) <= 1;
         } catch {}
-        if (samePos || copyHidden(im) || copyHidden(kept) ||
+        if (bigDataKey || samePos || copyHidden(im) || copyHidden(kept) ||
             copyUsable(im) !== copyUsable(kept)) { dupSlot = at; break; }
       }
       if (dupSlot < 0) {
@@ -2546,6 +2551,17 @@
   // Never store a data: URL — on a re-render the element shows the old
   // translation, and the existing marker is the true original.
   function storeOriginal(im, url) {
+    // Canvas picture render: url is the picture itself (large data:,
+    // live and unstamped). There is no http original to stash, and a
+    // marker left from the element's previous picture would vouch
+    // for the wrong picture — manual re-run then downloads and
+    // paints the OLD picture over this translation. Clear it.
+    // (A re-render shows our stamped data:, not this url, and keeps
+    // its true marker below.)
+    if (url && /^data:/i.test(url) && url.length > 4096 &&
+        (im.currentSrc || im.src || '') === url && !showingOurRender(im)) {
+      delete im.dataset.ctOriginal; delete im.dataset.ctPage; return;
+    }
     if (!url || /^data:/i.test(url)) return;
     // Never stash a placeholder as the "original": when the element
     // still shows its placeholder and no data attribute holds a

@@ -68,13 +68,15 @@ export const MODEL_GROUPS = [
     // Hayai OCR v2.7 Supernova int4 (Korean source, branch korean-hayai
     // 2026-12-22): manga/manhwa-trained, JA/ZH/KO/EN. Real-manhwa test
     // 24 crops: 17/24 exact, CER 0.078 (PP-OCRv5+line-det 10/24,
-    // Kemolate 0/24). OPTIONAL like Distil: 176 MB must never land on
-    // every install (disable rate) — downloaded only when the user
-    // selects Korean source (opts.includeHayai). Base model
+    // Kemolate 0/24). "Korean OCR (optional)": auto-downloads at the
+    // beginning (fresh install source is auto), user may delete it
+    // in Settings and the delete sticks until a manual Korean select
+    // or Download (SW opt-out); never auto-deleted. Row always listed
+    // (opts.includeHayai at the status call site). Base model
     // Apache-2.0 (hayai-ocr-v2.7-supernova card); ONNX export repo has
     // no card/license file of its own. Sizes/hashes from HF resolver
     // X-Linked-Size/X-Linked-ETag, 2026-12-22.
-    id: 'ocr-hayai', labelKey: 'model_hayai', label: 'Korean OCR (optional)',
+    id: 'ocr-hayai', labelKey: 'model_hayai', label: 'Korean OCR (optional)', optional: true,
     files: [
       { id: 'ocr-hayai-prefill-int4', file: 'hayai_prefill_int4.onnx', bytes: 112231104,
         sha256: 'bd20e4da252c473cff866669c336bbb65918db5abea467c03fb5ebfb32eaa91d',
@@ -237,7 +239,7 @@ export async function getModelStatus(opts = {}) {
       if (rec && !bytesOk) { done = false; sizeMismatch = true; }
       if (!downloaded) { done = false; continue; }
     }
-    out.push({ id: g.id, label: g.label, labelKey: g.labelKey, required: !!g.required, downloaded: done, sizeMismatch, files });
+    out.push({ id: g.id, label: g.label, labelKey: g.labelKey, required: !!g.required, optional: !!g.optional, downloaded: done, sizeMismatch, files });
   }
   return out;
 }
@@ -322,6 +324,7 @@ export async function getModelDownloadState(opts = {}) {
   // loadedBytes cover only the models the run actually needs. Distil
   // counts only when the test is on (opts.includeDistil).
   const gated = files.filter(f =>
+    (!Array.isArray(opts.onlyGroups) || opts.onlyGroups.includes(f.group)) &&
     (opts.includeDistil || f.group !== 'ocr-distil') &&
     (opts.includeHayai || f.group !== 'ocr-hayai'));
   const missing = gated.filter(f => !f.done);

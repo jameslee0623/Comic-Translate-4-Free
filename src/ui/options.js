@@ -1213,7 +1213,10 @@ async function refreshModels() {
     dlAll.disabled = true;
     return;
   }
-  const missing = r.models.filter(g => !g.downloaded);
+  // Download-all scope: a user-deleted optional group (Korean OCR)
+  // stays deleted — only its own Download button (or selecting
+  // Korean source) brings it back, not a Download-all for others.
+  const missing = r.models.filter(g => !g.downloaded && !g.deletedOptOut);
   for (const g of r.models) for (const f of g.files) fileToGroup[f.id] = g.id;
   // Download one or more groups; progress arrives via ct/model-progress.
   // 2.4.29: one message starts every missing file through the same

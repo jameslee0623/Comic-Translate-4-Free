@@ -84,7 +84,7 @@ async function refreshModels() {
   const r = await bgMessage({ type: 'ct/get-models' });
   if (seq !== refreshSeq) return; // a newer refresh already answered
   if (r && r.ok && Array.isArray(r.models)) {
-    modelGroups = r.models.filter(g => g.id !== 'ocr-distil');
+    modelGroups = r.models.filter(g => g.id !== 'ocr-distil' && g.requiredForRun !== false);
     // Per-file errors the worker already recorded (a download that
     // failed before this page opened sends no broadcast to us).
     const errs = (r.errors && typeof r.errors === 'object') ? r.errors : {};

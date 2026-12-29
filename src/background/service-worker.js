@@ -1777,7 +1777,7 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
     if (!opts.quiet) diagPush('Manual send: picture matched by ' + (info.match === 'uid' ? 'the pressed picture (uid)' : 'URL (visible copy)') + (manualUid && info.match !== 'uid' ? ' — the uid did not match any element' : ''));
     return { images: [info], skipped: [], ignored: 0 };
   }
-  let list = [], total = 0;
+  let list = [], total = 0, unresolved = 0;
   let listFailed = false;
   // Hosts of every big picture (for the run header) and any of them
   // missing host permission. Computed here, logged once in the run
@@ -1831,6 +1831,14 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
     }
     list = list.map(im => ({ ...im, frameId: inventoryFrame }));
     total = r?.total || list.length;
+    // Pictures that could still become usable. Content may report
+    // unresolved directly; this branch's content does not, so fall
+    // back to bigSrcs (every big picture, in or out of the list):
+    // an empty list with big pictures present is unproven (still
+    // loading), an empty list with none is proven picture-less
+    // (icons/spacers only, or no pictures at all).
+    unresolved = (typeof r?.unresolved === 'number') ? r.unresolved
+      : (Array.isArray(r?.bigSrcs) ? r.bigSrcs.length : total);
     // Content-script inventory note: only present when big pictures were
     // left out of the inventory (e.g. still loading). Plain, one line.
     if (!opts.quiet && r?.diag) {
@@ -1860,7 +1868,11 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
     if (listFailed) throw new Error('could not read the page\'s pictures — the content script did not answer the picture inventory (it may have timed out or the page reloaded)');
   }
   if (!list.length) {
-    throw new Error('no pictures found on this page — the extension translates the page\'s own pictures, not a screenshot of the page');
+    const err = new Error(unresolved > 0
+      ? 'could not read the page\'s pictures yet — ' + unresolved + ' picture(s) on the page are still loading or the content script did not finish; try Translate again'
+      : 'no pictures found on this page — the extension translates the page\'s own pictures, not a screenshot of the page');
+    err.noPicsProven = unresolved === 0;
+    throw err;
   }
   // The minimum-size gate uses the DISPLAYED size (what the user sees) —
   // collectPageImages returns the on-screen w/h. A big file shown small does
@@ -1892,7 +1904,13 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
   const picked = eligible.slice(0, MAX_IMAGES_PER_PAGE);
   for (const im of eligible.slice(MAX_IMAGES_PER_PAGE)) skippedDetail.push({ w: im.w || 0, h: im.h || 0, src: im.src || '', reason: `over ${MAX_IMAGES_PER_PAGE}-image per-run cap` });
   if (eligible.length - picked.length) skipped.push(`${eligible.length - picked.length} over the ${MAX_IMAGES_PER_PAGE}-image per-run cap`);
-  if (!picked.length) throw new Error(`no usable pictures on this page (${skipped.join('; ')}).`);
+  if (!picked.length) {
+    const err = new Error(`no usable pictures on this page (${skipped.join('; ')}).`);
+    // All pictures known and below the minimum: proven, so an auto
+    // run stays quiet instead of erroring on every trigger.
+    err.noPicsProven = unresolved === 0;
+    throw err;
+  }
   // Pictures the inventory never considered (icons, spacers, hidden or
   // still-loading <img>) — reported so untranslated ones are accounted for.
   return { images: picked, skipped, skippedDetail, ignored: Math.max(0, total - list.length), inventoryHosts, inventoryMissing, inventoryTotal: total };
@@ -2055,6 +2073,23 @@ async function loadPipelineImagePixels(tabId, info, settings, tabUrl, opts = {})
   };
   const raceCancel = (promise) => raceRunCancel(promise, runSignal);
   throwIfRunCancelled();
+  // Site canvas picture: inventory src IS the picture (large data:).
+  // Every capture tier rejects data: (page-canvas placeholder test,
+  // page-fetch/worker-fetch http-only), so decode the payload here —
+  // identity is the payload itself, no fetch, no wrong-element risk.
+  if (!info.translated && typeof info.src === 'string' && /^data:/i.test(info.src) && info.src.length > 4096) {
+    try {
+      const { rgba, w, h } = await dataUrlToRGBA(info.src);
+      throwIfRunCancelled();
+      const mismatch = decodedSizeMismatch(w, h, info);
+      if (mismatch) throw new Error(mismatch);
+      if (isBlankCapture(rgba)) throw new Error('blank canvas picture');
+      return { rgba, w, h, mode: 'replace', tier: 'data-url', attempts: [{ tier: 'data-url', ms: 0, ok: true }] };
+    } catch (e) {
+      if (e && e.cancelled) throw e;
+      failures.push('data-url decode: ' + String((e && e.message) || e).slice(0, 100));
+    }
+  }
   const capStart = performance.now();
   const capExceeded = () => (performance.now() - capStart) >= LOAD_IMAGE_OVERALL_CAP_MS;
   // Name the tier that consumed the budget, for the log.
@@ -3909,17 +3944,39 @@ async function includeDistilModels() {
   return !!s.ocrDistilTest;
 }
 
-// Hayai Korean OCR (branch korean-hayai): optional like Distil — the
-// 176 MB group counts toward download-all / the run gate only when
-// Korean is the selected source language. Install/update/watchdog for
-// every other source never fetch it.
+// Hayai Korean OCR (branch korean-hayai): "Korean OCR (optional)".
+// It auto-downloads at the beginning (fresh install source is auto,
+// so install download-all includes it), the user may delete it in
+// Settings, and that delete must stick: an explicit delete records
+// an opt-out, and install/update/watchdog/run then never silently
+// re-download it. Only a manual action clears the opt-out — selecting
+// Korean (or Auto) source again, or tapping Download for the group.
+// The model is never auto-deleted.
+const HAYAI_DELETED_KEY = 'ctHayaiDeleted';
+async function hayaiDeletedOptOut() {
+  try {
+    const got = await chrome.storage.local.get(HAYAI_DELETED_KEY);
+    return !!(got && got[HAYAI_DELETED_KEY]);
+  } catch { return false; }
+}
+async function setHayaiDeletedOptOut(deleted) {
+  try {
+    if (deleted) await chrome.storage.local.set({ [HAYAI_DELETED_KEY]: true });
+    else await chrome.storage.local.remove(HAYAI_DELETED_KEY);
+  } catch {}
+}
 async function includeHayaiModels() {
   const s = await getSettings().catch(() => ({}));
-  return s.sourceLang === 'ko' || s.sourceLang === 'auto';
+  if (!(s.sourceLang === 'ko' || s.sourceLang === 'auto')) return false;
+  return !(await hayaiDeletedOptOut());
 }
 async function includeOptionalModels() {
   const s = await getSettings().catch(() => ({}));
-  return { includeDistil: !!s.ocrDistilTest, includeHayai: s.sourceLang === 'ko' || s.sourceLang === 'auto' };
+  const hayaiWanted = s.sourceLang === 'ko' || s.sourceLang === 'auto';
+  return {
+    includeDistil: !!s.ocrDistilTest,
+    includeHayai: hayaiWanted && !(await hayaiDeletedOptOut()),
+  };
 }
 
 // Download-all (2.4.29): the single entry point for starting every
@@ -3939,8 +3996,17 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
   // flag must not flip mid-run. Callers outside a run (install,
   // watchdog, Settings) pass nothing and read it fresh, as before.
   const useDistil = (typeof includeDistil === 'boolean') ? includeDistil : await includeDistilModels();
-  const useHayai = (typeof includeHayai === 'boolean') ? includeHayai : ((Array.isArray(groupIds) && groupIds.includes('ocr-hayai')) || await includeHayaiModels());
-  try { state = await getModelDownloadState({ includeDistil: useDistil, includeHayai: useHayai }); } catch { return { started: [], skippedGaveUp: [] }; }
+  // Hayai delete opt-out: a manual download (Settings Download /
+  // Download-all naming the group, or no scope = all) and a manual
+  // Korean/Auto source select clear it and download again. Every
+  // automatic source (install/update/run/watchdog) respects it,
+  // even when a caller passes includeHayai=true from a run snapshot.
+  const hayaiManual = source === 'korean-selected' ||
+    (source === 'manual' && (!Array.isArray(groupIds) || !groupIds.length || groupIds.includes('ocr-hayai')));
+  if (hayaiManual) await setHayaiDeletedOptOut(false);
+  const hayaiDeleted = hayaiManual ? false : await hayaiDeletedOptOut();
+  const useHayai = !hayaiDeleted && ((typeof includeHayai === 'boolean') ? includeHayai : ((Array.isArray(groupIds) && groupIds.includes('ocr-hayai')) || await includeHayaiModels()));
+  try { state = await getModelDownloadState({ includeDistil: useDistil, includeHayai: useHayai , onlyGroups: groupIds }); } catch { return { started: [], skippedGaveUp: [] }; }
   // 2.4.31 (R5): a caller may scope the download to specific groups
   // (the per-file Download button in Settings) — only files in those
   // groups start. No groups (or an empty list) means all missing
@@ -4062,7 +4128,7 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
 
 // Wait until all models are downloaded, showing progress in the pill.
 // Throws if the wait is cancelled, stalls, or hits the overall cap.
-async function waitForModels(runId, includeDistil, includeHayai) {
+async function waitForModels(runId, includeDistil, includeHayai, onlyGroups) {
   // 2.4.31 (R6): the Distil flag is snapshotted ONCE for the whole run
   // — the caller (runPipeline) passes its run-start snapshot in, so the
   // download-all below, this wait loop, and the post-wait re-check all
@@ -4073,7 +4139,18 @@ async function waitForModels(runId, includeDistil, includeHayai) {
   // No snapshot passed (no other caller) reads it fresh once, here.
   const useDistil = (typeof includeDistil === 'boolean') ? includeDistil : await includeDistilModels();
   const useHayai = (typeof includeHayai === 'boolean') ? includeHayai : await includeHayaiModels();
-  await downloadAllMissingModels('run', undefined, useDistil, useHayai);
+  // Check downloaded before use: Korean/Auto source needs Hayai,
+  // but a user-deleted Hayai must not silently re-download on a run.
+  // Surface the manual path instead (Settings row is always shown;
+  // selecting Korean source again also re-downloads).
+  if (useHayai && (!Array.isArray(onlyGroups) || onlyGroups.includes('ocr-hayai')) &&
+      await hayaiDeletedOptOut()) {
+    const hs = await getModelDownloadState({ includeHayai: true, onlyGroups: ['ocr-hayai'] }).catch(() => null);
+    if (hs && hs.missing.length) {
+      throw new Error('Korean OCR (optional) is not downloaded — you deleted it, so it will not re-download by itself. Open Settings → Models and tap Download next to "Korean OCR (optional)", or select Korean as the source language again.');
+    }
+  }
+  await downloadAllMissingModels('run', onlyGroups, useDistil, useHayai);
   const t0 = Date.now();
   // 2.2.12: stall is tracked PER FILE, not on the aggregate byte sum.
   // The old aggregate check false-fired on a healthy slow file (its own
@@ -4086,7 +4163,7 @@ async function waitForModels(runId, includeDistil, includeHayai) {
   for (;;) {
     if (isCancelled(runId)) throw Object.assign(new Error('cancelled'), { cancelled: true });
     let state;
-    try { state = await getModelDownloadState({ includeDistil: useDistil, includeHayai: useHayai }); } catch (e) {
+    try { state = await getModelDownloadState({ includeDistil: useDistil, includeHayai: useHayai , onlyGroups }); } catch (e) {
       throw new Error('could not check downloaded models: ' + String((e && e.message) || e).slice(0, 100));
     }
     // 2.4.41 M3-F1(b): the done-file sweep runs BEFORE the early return
@@ -5023,7 +5100,53 @@ function extractNextPageImages(html, baseUrl) {
 // (X-Amz-*/X-Goog-* and friends) rotate per visit and are dropped,
 // so the same signed picture keeps one identity (and one quota
 // count) across re-signing.
-function picIdentityKey(url){try{const u=new URL(String(url||''));const fid=/(?:^|\.)google(?:usercontent)?\.com$/i.test(u.hostname)&&/\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(u.pathname);if(fid)return 'drive:'+fid[1];const path=u.pathname;if(/^i\d+\.nhentai\.net$/i.test(u.hostname))return 'nhentai-cdn:'+path;const vol=new Set(['w','h','width','height','size','quality','q','token','expires','signature','sig','auth','policy','key-pair-id','auditcontext','awsaccesskeyid','googleaccessid']);const q=[...u.searchParams].filter(([k])=>{const lk=k.toLowerCase();return !vol.has(lk)&&!lk.startsWith('utm_')&&!lk.startsWith('x-amz-')&&!lk.startsWith('x-goog-');}).sort();return u.origin+path+(q.length?'?'+new URLSearchParams(q).toString():'');}catch{return String(url||'').split('#')[0].split('?')[0];}}
+const VOLATILE_Q = new Set(['w','h','width','height','size','quality','q','token','expires','signature','sig','auth','policy','key-pair-id','auditcontext','awsaccesskeyid','googleaccessid','hdnea','hdntl','hdnts','__gda__','__token__','imwidth','imheight','imdensity','imformat','impolicy','ixlib']);
+const AZURE_SAS_Q = new Set(['sv','ss','srt','sp','se','st','spr','sr','si','sip','ses','sdd','skoid','sktid','skt','ske','sks','skv']);
+const IMGIX_Q = new Set(['fit','crop','auto','fm','format','dpr','ar','rect','sat','bri','con','exp','gam','sharp','blur','px','palette','colors','cs','chromasub','dl','dpi','fill','fill-color','invert','mask','nr','nrs','orient','rot','flip','bg','blend','blend-mode','blend-alpha','txt','txt-size','txt-color','s','usm','usmrad','vib','high','shad','trim','trimcolor','trimtol','page','lossless','min-w','min-h','max-w','max-h','fp-x','fp-y','fp-z']);
+function stableQuery(u) {
+  const host = u.hostname.toLowerCase();
+  // Azure SAS / Akamai / imgix volatile params: SAS names are short
+  // and generic (st/se/sp), imgix rendering names too (fit/auto/s),
+  // so those sets only drop on their own hosts / signatures. Akamai
+  // token names (hdnea/__gda__/imwidth) are distinctive anywhere.
+  const azure = /(^|\.)(blob\.core\.windows\.net|azureedge\.net|azurefd\.net)$/.test(host) ||
+    (u.searchParams.has('sig') && u.searchParams.has('sv'));
+  const imgix = host.endsWith('.imgix.net') || u.searchParams.has('ixlib');
+  const p = [...u.searchParams].filter(([k]) => {
+    const lk = k.toLowerCase();
+    return !VOLATILE_Q.has(lk) && !lk.startsWith('utm_') &&
+      !lk.startsWith('x-amz-') && !lk.startsWith('x-goog-') &&
+      !(azure && AZURE_SAS_Q.has(lk)) && !(imgix && IMGIX_Q.has(lk));
+  }).sort();
+  return p.length ? '?' + new URLSearchParams(p).toString() : '';
+}
+function picIdentityKey(url) {
+  try {
+    const u = new URL(String(url || ''));
+    const host = u.hostname.toLowerCase();
+    const google = /(^|\.)google(?:usercontent)?\.com$/i.test(host);
+    const fid = google && /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(u.pathname);
+    if (fid) return 'drive:' + fid[1];
+    let path = u.pathname;
+    if (/^i\d+\.nhentai\.net$/i.test(host)) return 'nhentai-cdn:' + path;
+    if (host === 'hath.network' || host.endsWith('.hath.network')) {
+      // H@H: random per-visit subdomains + port, expiring keystamp
+      // path segment. Identity is the stable path under hath.network
+      // with keystamp removed (fileindex/xres kept).
+      path = path.split('/').map(seg => seg.split(';')
+        .filter(part => !/^keystamp=/i.test(part)).join(';')).filter(Boolean).join('/');
+      return 'hath-cdn:/' + path + stableQuery(u);
+    }
+    let origin = u.origin;
+    if (google) {
+      // googleusercontent size suffix (=s1600, =w800-h600-...) is a
+      // variant marker, not identity (content copy already strips).
+      path = path.replace(/=[^/]*$/, '');
+      origin = origin.replace('lh3.google.com', 'lh3.googleusercontent.com');
+    }
+    return origin + path + stableQuery(u);
+  } catch { return String(url || '').split('#')[0].split('?')[0]; }
+}
 function samePageUrl(a, b) {
   try { return navIdentityOf(a) === navIdentityOf(b); } catch { return a === b; }
 }
@@ -5274,7 +5397,15 @@ function startPretranslateJob(nextUrl, sourceTabId, sourceUrl, settings, learned
 // one pretranslateJob slot, done set, soft-fail backoff, persisted resume.
 // Identity is the picture (Google file id), not the folder page URL.
 function drivePicId(url) {
-  try { const m = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(String(url || ''))); return m ? m[1] : ''; } catch { return ''; }
+  // Google host required: any site can put /d/<id>/ in its path, and
+  // treating that as a Drive file id merged unrelated pictures into
+  // one Drive identity / quota key.
+  try {
+    const u = new URL(String(url || ''));
+    if (!/(^|\.)google(?:usercontent)?\.com$/i.test(u.hostname)) return '';
+    const m = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(u.pathname));
+    return m ? m[1] : '';
+  } catch { return ''; }
 }
 function drivePicFromClaimUrl(url) {
   const m = /#pic=([^&]+)/.exec(String(url || ''));
@@ -5428,6 +5559,21 @@ async function drainDriveSwitchPending(tabId) {
 // on run finish with a timer backstop, expiry bounds the retry.
 let generalSwitchPending = new Map(); // tabId -> {source, claimUrl, at}
 const generalPendingTimers = new Map();
+// Drop queued switch claims (flip queued behind a live run) + timers.
+// Cancel and manual start must clear them: the cancelled/manual run's
+// finally drains pending, so a stale queued auto restarted right
+// after Cancel, or ran a full auto page after a manual send.
+function clearSwitchPending(tabId) {
+  try { driveSwitchPending.delete(tabId); } catch {}
+  try { const t = drivePendingTimers.get(tabId); if (t) { clearTimeout(t); drivePendingTimers.delete(tabId); } } catch {}
+  try { generalSwitchPending.delete(tabId); } catch {}
+  try { const t = generalPendingTimers.get(tabId); if (t) { clearTimeout(t); generalPendingTimers.delete(tabId); } } catch {}
+}
+function clearAllSwitchPending(exceptTabId = null) {
+  const ids = new Set([...driveSwitchPending.keys(), ...generalSwitchPending.keys(),
+    ...drivePendingTimers.keys(), ...generalPendingTimers.keys()]);
+  for (const id of ids) if (id !== exceptTabId) clearSwitchPending(id);
+}
 const GENERAL_PENDING_MAX_MS = 10 * 60 * 1000; // same bound as Drive pending
 function scheduleGeneralPendingDrain(tabId, delayMs = 5000) {
   if (generalPendingTimers.has(tabId)) return;
@@ -5605,8 +5751,15 @@ async function joinOrCancelPretranslate(runId, tabUrl, isAuto = true, tabId = nu
     } catch (e) {
       if (e && e.cancelled) throw e;
       if (/timed out/.test(String((e && e.message) || ''))) {
-        diagPush('Pre-translate join timed out after 60s — cancelling pre, foreground owns picture.');
-        cancelPretranslate();
+        // Cache-only serve (free limit) cannot take over the picture:
+        // cancelling the queued pre destroys already-counted work it
+        // was joining for. Keep the job; it pops from cache when done.
+        if (joinOpts.cacheOnlyAuto) {
+          diagPush('Pre-translate join timed out after 60s — cache-only serve keeps the queued pre.');
+        } else {
+          diagPush('Pre-translate join timed out after 60s — cancelling pre, foreground owns picture.');
+          cancelPretranslate();
+        }
       }
       // a failed job just means this run does the work
     } finally {
@@ -6137,7 +6290,7 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
       return cachedOk;
     }
     checkCancelled(runId);
-    await waitForModels(runId, !!settings.ocrDistilTest && settings.sourceLang==='ja', settings.sourceLang==='ko' || settings.sourceLang==='auto');
+    if (!partialEntry || !settings.bypassInpaint) await waitForModels(runId, !!settings.ocrDistilTest && settings.sourceLang==='ja', settings.sourceLang==='ko' || settings.sourceLang==='auto', partialEntry ? ['inpaint'] : undefined);
     // ---- detection (+ tall-image slicing). Skipped on partial resume.
     let blocks = null;
     let effSettings = settings;
@@ -6531,6 +6684,7 @@ async function runPipeline(tabId, opts = {}) {
   // A foreground run just started — gray out the right-click send item
   // (it is global, so it grays out on every tab until the run ends).
   if (!opts.auto && typeof autoStartPending !== 'undefined') { if (autoStartPending.delete(tabId)) diagPush('Manual run preempted a provisional auto-translate claim on this tab.'); }
+  if (!opts.auto && !opts.drivePre && typeof clearSwitchPending === 'function') clearSwitchPending(tabId); // manual supersedes queued flip claim
   refreshContextMenuEnabled();
   // Run footer numbers — function scope, so the catch block can log the
   // run footer on failure/cancel too. A let/const declared inside the try
@@ -6576,7 +6730,24 @@ async function runPipeline(tabId, opts = {}) {
   // every image in a Drive run share one quota key, so distinct
   // pictures counted once. Manual/claim is only the fallback for
   // an image with no Drive id of its own (data:/blob: src).
-  const quotaKeyFor = (img) => { const fid = (typeof drivePicId==='function') ? (drivePicId((img&&img.src)||'') || drivePicId(manualSrc||'') || drivePicId(drivePicFromClaimUrl(runPageUrl||''))) : ''; return fid ? ('https://lh3.googleusercontent.com/u/0/d/'+fid) : ((img&&img.src)||''); };
+  const quotaKeyFor = (img) => {
+    if (typeof drivePicId !== 'function') return (img && img.src) || '';
+    const ownId = drivePicId((img && img.src) || '');
+    if (ownId) return 'https://lh3.googleusercontent.com/u/0/d/' + ownId;
+    // Manual/claim fallback only in Drive context and only for a
+    // picture with no http src of its own (data:/blob: viewer src).
+    // An http picture on another host is its own identity — assigning
+    // it the Drive claim id merged distinct pictures into one count.
+    const src = (img && img.src) || '';
+    const driveContext = !!drivePicId(manualSrc || '') ||
+      /drive\.google\.com/i.test(runPageUrl || '') ||
+      !!drivePicFromClaimUrl(runPageUrl || '');
+    if (driveContext && !/^https?:/i.test(src)) {
+      const fid = drivePicId(manualSrc || '') || drivePicId(drivePicFromClaimUrl(runPageUrl || ''));
+      if (fid) return 'https://lh3.googleusercontent.com/u/0/d/' + fid;
+    }
+    return src;
+  };
   if (!opts.drivePre) persistRunRecord(runId, tabId, 'capture', {
     resumes: opts.resume ? (opts.resumeCount || 0) + 1 : 0,
     url: runTabUrl,
@@ -6727,31 +6898,35 @@ async function runPipeline(tabId, opts = {}) {
     // the next picture on a throw, and without it every picture would
     // re-wait instead of failing fast with the same error.
     let modelsReady = false, modelsError = null;
-    async function ensureModels() {
-      if (modelsReady) return;
-      if (modelsError) throw modelsError;
+    let inpaintReady = false, inpaintError = null;
+    // onlyInpaint: partial-cache resume (OCR cached) needs only the
+    // inpainter — gating it on the OCR model blocked a cached picture
+    // behind a deleted/missing OCR download it will never use.
+    async function ensureModels(onlyInpaint = false) {
+      if (onlyInpaint ? (modelsReady || inpaintReady) : modelsReady) return;
+      if (onlyInpaint ? inpaintError : modelsError) throw (onlyInpaint ? inpaintError : modelsError);
       try {
         // 2.2.19: the wait is the gate for EVERY run — manual Translate,
         // right-click Send, auto, resume. No ML call runs before it, so
         // a run can never reach "model not in local cache" mid-pipeline.
         persistDiagStage(runId, 'models-wait');
-        await waitForModels(runId, runUseDistil, runUseHayai);
+        await waitForModels(runId, runUseDistil, runUseHayai, onlyInpaint ? ['inpaint'] : undefined);
         // 2.2.19: never start ML with a model still missing — if the wait
         // ever returns early, fail here with a clear error instead of
         // hitting "model not in local cache" at detect/OCR/inpaint.
         // 2.4.31 (R6): the re-check uses the same run-start snapshot as
         // the wait — a fresh read here could disagree with the wait and
         // fail a run that already passed.
-        const st = await getModelDownloadState({ includeDistil: runUseDistil, includeHayai: runUseHayai }).catch(() => null);
+        const st = await getModelDownloadState({ includeDistil: runUseDistil, includeHayai: runUseHayai , onlyGroups: onlyInpaint ? ['inpaint'] : undefined }).catch(() => null);
         if (st && st.missing.length) {
           throw new Error('models are not ready (' + st.missing.map(f => f.id).join(', ') + ' still missing) — the download did not finish; open Settings → Models and tap "Download all models".');
         }
-        modelsReady = true;
+        if (onlyInpaint) inpaintReady = true; else { modelsReady = true; inpaintReady = true; }
       } catch (e) {
         // Cancellation is not a model failure: making it sticky
         // turned every later picture's error into 'cancelled' even
         // when the run continued (SW-B L9).
-        if (!(e && e.cancelled)) modelsError = e;
+        if (!(e && e.cancelled)) { if (onlyInpaint) inpaintError = e; else modelsError = e; }
         throw e;
       }
     }
@@ -7213,7 +7388,7 @@ async function runPipeline(tabId, opts = {}) {
         } catch { /* grace expired — prompt never fired; contains check below decides */ }
       }
     }
-    const missingHosts = await checkImageHostPermissions(images);
+    const missingHosts = opts.cacheOnlyAuto ? [] : await checkImageHostPermissions(images); // cache-only serve never prompts/blocks on a grant
     if (missingHosts.length) {
       for (const h of missingHosts) await recordMissingHost('https://' + h + '/');
       diagPush('Host permission missing for ' + missingHosts.join(', ') + ' — open the popup and tap Grant access.');
@@ -7473,7 +7648,7 @@ async function runPipeline(tabId, opts = {}) {
         imgTimings.blockCount = blocks.length;
         // Inpaint still needs ML (mask is pure JS); bypass-inpaint
         // resume needs no model at all.
-        if (!settings.bypassInpaint) { await ensureModels(); await ensureMlPrepped(); }
+        if (!settings.bypassInpaint) { await ensureModels(true); await ensureMlPrepped(); }
       } else {
       checkCancelled(runId);
       // 2.4.30 (R2): the model wait is lazy — it runs here, after the
@@ -8252,7 +8427,7 @@ async function runPipeline(tabId, opts = {}) {
         // isolation — the catch below records it and the next picture
         // runs) instead of failing the whole run.
         if (pipe && imgIdx >= pipe.gatedCount) {
-          const lateMissing = await checkImageHostPermissions([img]);
+          const lateMissing = opts.cacheOnlyAuto ? [] : await checkImageHostPermissions([img]);
           if (lateMissing.length) {
             for (const h of lateMissing) await recordMissingHost('https://' + h + '/');
             diagPush('Host permission missing for ' + lateMissing.join(', ') + ' — open the popup and tap Grant access.');
@@ -8459,6 +8634,15 @@ async function runPipeline(tabId, opts = {}) {
     triggerPretranslate(tabUrl);
     if (settings.debugMode) await sendDiagLog(tabId, runId);
   } catch (e) {
+    // Proven picture-less / all-below-minimum on an AUTO run is
+    // quiet (ad/landing pages): no error pill, no retrigger loop.
+    // Manual runs still surface the error below.
+    if (opts.auto && !opts.resume && e && e.noPicsProven) {
+      diagPush('Auto-translate: no usable pictures on this page (proven) — staying quiet.');
+      try { setProgress(runId, 'idle', 0); } catch {}
+      result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], noPics: true };
+      return result;
+    }
     let msg;
     // A user-cancelled run stays 'cancelled' even if the in-flight work
     // later fails (e.g. ML times out after Cancel) — the user asked to
@@ -9056,7 +9240,11 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   // even though the translation is already in the cache. A duplicate
   // 'complete' from a slow iframe never triggers a new 'loading', so the
   // dedupe still blocks double-fires for the same load.
-  if (changeInfo && changeInfo.status === 'loading') { autoFired.delete(tabId); pageNavLastWant.delete(tabId); }
+  if (changeInfo && changeInfo.status === 'loading') { autoFired.delete(tabId); pageNavLastWant.delete(tabId);
+    // Cancel runs on navigation, manual included (parity main): the
+    // page is gone; ML must stop now, not block other tabs.
+    try { cancelRunsWhere(r => r.tabId === tabId, { quietPill: true }).catch(() => {}); } catch {}
+  }
   // Learned next-page rules: watch URL changes (URL-only learning). Runs
   // on the 'loading' event, which carries changeInfo.url — the 'complete'
   // event below usually does not.
@@ -10271,8 +10459,8 @@ chrome.storage.onChanged.addListener((changes, area) => {
       if (nv.ocrDistilTest && !ov.ocrDistilTest) {
         downloadAllMissingModels('distil-enabled').catch(() => {});
       }
-      // Hayai downloads lazily the first time Korean source is
-      // selected (176 MB — never on install for other sources).
+      // Manual Korean/Auto source select (re)downloads Hayai and
+      // clears a previous delete opt-out (downloadAllMissingModels).
       if ((nv.sourceLang === 'ko' || nv.sourceLang === 'auto') && ov.sourceLang !== nv.sourceLang) {
         downloadAllMissingModels('korean-selected').catch(() => {});
       }
@@ -10353,7 +10541,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const reason = (msg && typeof msg.reason === 'string' && msg.reason) || '';
         if (reason === 'drive-viewer' && sender.frameId != null) driveViewerFrames.set(tab.id, { frameId: sender.frameId, picId: drivePicId(drivePicFromClaimUrl(liveUrl)) || '' });
         else if (!/drive\.google\.com/.test(liveUrl || '')) { driveViewerFrames.delete(tab.id); lastDriveFileId.delete(tab.id); }
-        { const m = /\/d\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(liveUrl || '')); if (m) lastDriveFileId.set(tab.id, m[1]); }
+        { const fid = drivePicId(liveUrl || ''); if (fid) lastDriveFileId.set(tab.id, fid); }
         // 2.4.28: log the receipt, so the log proves whether the message
         // arrived (Case A: lost message) or never sent (Case B: no event
         // fired). The storage marker (ct-last-autostart-trigger) shows
@@ -10709,6 +10897,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           // The pre-translate job (tabId null) is never touched by the
           // other-tabs path.
           const targetTab = (msg && typeof msg.tabId === 'number') ? msg.tabId : null;
+          // Cancel also drops queued flip claims for the cancelled
+          // tabs, BEFORE the cancel await: the run's finally drains
+          // pending, so without this the queued auto restarted
+          // immediately after Cancel. A flip after this press queues
+          // fresh and survives.
+          if (typeof clearSwitchPending === 'function') {
+            if (msg && msg.otherTabs && targetTab !== null) clearAllSwitchPending(targetTab);
+            else if (targetTab !== null) clearSwitchPending(targetTab);
+            else if (sender && sender.tab && sender.tab.id != null) clearSwitchPending(sender.tab.id);
+            else clearAllSwitchPending();
+          }
           if (msg && msg.otherTabs && targetTab !== null) {
             await cancelRunsForOtherTabs(targetTab);
           } else if (targetTab === null && sender && sender.tab && sender.tab.id != null) {
@@ -10744,7 +10943,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           // of the generic "downloading" line.
           const errors = {};
           for (const [id, rec] of modelDownloadErrors) errors[id] = rec.error;
-          sendResponse({ ok: true, models: await getModelStatus(await includeOptionalModels()), errors });
+          // Korean OCR row is ALWAYS listed (any source language) so
+          // it can be downloaded/deleted; requiredForRun says whether
+          // it gates Translate/welcome right now (ko/auto source and
+          // not user-deleted), deletedOptOut marks the sticky delete.
+          const opt = await includeOptionalModels();
+          const models = await getModelStatus({ includeDistil: opt.includeDistil, includeHayai: true });
+          const hayaiDeleted = await hayaiDeletedOptOut();
+          for (const g of models) {
+            g.deletedOptOut = g.id === 'ocr-hayai' && hayaiDeleted;
+            g.requiredForRun = g.id === 'ocr-hayai' ? !!opt.includeHayai : g.id !== 'ocr-distil';
+          }
+          sendResponse({ ok: true, models, errors });
           break;
         }
         case MSG.DOWNLOAD_MODEL: {
@@ -10758,6 +10968,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             modelDownloadGaveUp.delete(msg.fileId);
             modelDownloadErrors.delete(msg.fileId);
             persistModelDownloadGaveUp();
+            // Manual per-file download of a Hayai file clears the
+            // delete opt-out, like the group Download button.
+            if (String(msg.fileId).startsWith('ocr-hayai-')) await setHayaiDeletedOptOut(false);
           }
           const p = triggerModelDownload(msg.fileId);
           // 2.4.41 (round 5, re-audit R4-2): same fresh-attempt reset as
@@ -10808,6 +11021,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         case 'ct/clear-diag-log': { diagLogBuf.length = 0; diagTracePending.length = 0; diagTraceKnown = new Set(); await chrome.storage.local.set({ [DIAG_TRACE_KEY]: [], [ACTIVE_RUNS_KEY]: {} }); sendResponse({ ok: true }); break; }
         case MSG.DELETE_MODEL: {
           await deleteModelGroup(msg.id);
+          // Explicit Hayai delete sticks until a manual select/download.
+          if (msg.id === 'ocr-hayai') await setHayaiDeletedOptOut(true);
           clearModelDownloadStateForGroup(msg.id);
           // Drop any loaded session built from the deleted bytes.
           // Fire-and-forget, not awaited: the reset now queues behind
@@ -11132,6 +11347,21 @@ async function recoverOrphanedRuns() {
                 // would starve both runs. Either way our own claim is
                 // dropped when it is still ours, so a later re-fire
                 // is not deduped for 2 min by an abandoned claim.
+                // Final settings re-read BEFORE the synchronous checks
+                // below: auto/master flipped during the clear/alarm
+                // awaits above must stop this resume too. No await
+                // between this read's result and runPipeline except
+                // the synchronous live/claim/other checks.
+                let settingsBlock2 = '';
+                if (typeof getSettings === 'function') {
+                  const fs2 = await getSettings().catch(() => null);
+                  if (fs2 && fs2.extensionEnabled === false) settingsBlock2 = 'extension off';
+                  else if (fs2 && rec.auto !== false && fs2.autoTranslateOnLoad === false) settingsBlock2 = 'auto-translate off';
+                  else if (fs2 && rec.auto !== false && !fs2.allowAllSites && typeof hostOf === 'function' && typeof isSiteAllowed === 'function') {
+                    const fh = hostOf(rec.pageUrl || rec.url || '');
+                    if (!fh || !isSiteAllowed(fh, fs2.siteWhitelist || [])) settingsBlock2 = 'site no longer allowed';
+                  }
+                }
                 let liveNow2 = false;
                 if (typeof runs !== 'undefined') {
                   for (const [, liveRun] of runs) {
@@ -11144,8 +11374,9 @@ async function recoverOrphanedRuns() {
                 const claimedNow2 = !!((firedNow2 && firedNow2.url === recIdentity && firedNow2.at > resumeClaimAt) ||
                   (pendingNow2 && pendingNow2.url === recIdentity));
                 const otherNow2 = (typeof foregroundRunState === 'function') ? foregroundRunState(rec.tabId).other : false;
-                if (liveNow2 || claimedNow2 || otherNow2) {
-                  if (liveNow2 || claimedNow2) diagPush('Dead run not resumed — a fresh run already started on this page.');
+                if (settingsBlock2 || liveNow2 || claimedNow2 || otherNow2) {
+                  if (settingsBlock2) diagPush('Dead run not resumed — ' + settingsBlock2 + '.');
+                  else if (liveNow2 || claimedNow2) diagPush('Dead run not resumed — a fresh run already started on this page.');
                   else diagPush('Dead run not resumed — a run is already going on another tab.');
                   if (typeof autoFired !== 'undefined') {
                     const cur2 = autoFired.get(rec.tabId);
