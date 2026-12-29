@@ -1837,8 +1837,7 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
     // an empty list with big pictures present is unproven (still
     // loading), an empty list with none is proven picture-less
     // (icons/spacers only, or no pictures at all).
-    unresolved = (typeof r?.unresolved === 'number') ? r.unresolved
-      : (Array.isArray(r?.bigSrcs) ? r.bigSrcs.length : total);
+    unresolved = (typeof r?.unresolved === 'number') ? r.unresolved : total;
     // Content-script inventory note: only present when big pictures were
     // left out of the inventory (e.g. still loading). Plain, one line.
     if (!opts.quiet && r?.diag) {
@@ -3811,6 +3810,13 @@ function clearModelDownloadStateForGroup(groupId) {
 // clear it (see below) — otherwise the wait loop skips the file forever
 // and no retry ever starts.
 function triggerModelDownload(fileId) {
+  // Hayai delete sticks: an automatic path that read the opt-out
+  // before the delete must not start/restart a Hayai file after
+  // it. Manual paths clear the opt-out before triggering, so
+  // this only blocks automatic starts. The host-call gate below
+  // re-reads storage for a delete landing during ensureMlHost.
+  if (String(fileId || '').startsWith('ocr-hayai-') &&
+      typeof hayaiDeletedCached !== 'undefined' && hayaiDeletedCached) return null;
   // The watchdog alarm lives as long as any download is outstanding, so
   // a download that dies later still gets retried (2.3.2).
   ensureModelWatchdog();
@@ -3844,7 +3850,10 @@ function triggerModelDownload(fileId) {
   modelDownloadLiveAttempts.set(fileId, { attempt, startedAt: Date.now() });
   persistModelDownloadInflight();
   const p = ensureMlHost().then(
-    () => {
+    async () => {
+      if (String(fileId || '').startsWith('ocr-hayai-') && await hayaiDeletedOptOut()) {
+        throw new Error('download cancelled: Korean OCR was deleted');
+      }
       // Silence clock starts when the host call actually begins, not
       // at trigger: ensureMlHost can burn its full 60s start budget
       // before ML_DOWNLOAD is even sent, and counting that against
@@ -3953,13 +3962,20 @@ async function includeDistilModels() {
 // Korean (or Auto) source again, or tapping Download for the group.
 // The model is never auto-deleted.
 const HAYAI_DELETED_KEY = 'ctHayaiDeleted';
+// In-memory mirror so the synchronous triggerModelDownload can
+// refuse a Hayai file the moment delete lands, without an await
+// between check and start. Storage stays the truth; every read
+// below refreshes the mirror, and the host-call gate re-reads.
+let hayaiDeletedCached = false;
 async function hayaiDeletedOptOut() {
   try {
     const got = await chrome.storage.local.get(HAYAI_DELETED_KEY);
-    return !!(got && got[HAYAI_DELETED_KEY]);
-  } catch { return false; }
+    hayaiDeletedCached = !!(got && got[HAYAI_DELETED_KEY]);
+    return hayaiDeletedCached;
+  } catch { return hayaiDeletedCached; }
 }
 async function setHayaiDeletedOptOut(deleted) {
+  hayaiDeletedCached = !!deleted;
   try {
     if (deleted) await chrome.storage.local.set({ [HAYAI_DELETED_KEY]: true });
     else await chrome.storage.local.remove(HAYAI_DELETED_KEY);
@@ -3989,6 +4005,10 @@ async function includeOptionalModels() {
   return {
     includeDistil: !!s.ocrDistilTest,
     includeHayai: hayaiWanted && !(await hayaiDeletedOptOut()),
+    // Explicit Korean never loads Baberu; auto keeps it for the
+    // kana fallback. Skip-inpaint never loads LaMa.
+    includeBaberu: !(s.sourceLang === 'ko' && await hayaiEffectiveUse('ko')),
+    includeInpaint: !s.bypassInpaint,
   };
 }
 
@@ -4003,7 +4023,7 @@ async function includeOptionalModels() {
 // the log proves it ran. A live download is never duplicated: a file
 // with a fresh mark is skipped. A file the watchdog gave up on, or one
 // with a permanent failure (404), is skipped too.
-async function downloadAllMissingModels(source, groupIds, includeDistil, includeHayai) {
+async function downloadAllMissingModels(source, groupIds, includeDistil, includeHayai, gateOpts) {
   let state;
   // 2.4.31 (R6): a run passes its run-start Distil snapshot in — the
   // flag must not flip mid-run. Callers outside a run (install,
@@ -4019,7 +4039,12 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
   if (hayaiManual) await setHayaiDeletedOptOut(false);
   const hayaiDeleted = hayaiManual ? false : await hayaiDeletedOptOut();
   const useHayai = !hayaiDeleted && ((typeof includeHayai === 'boolean') ? includeHayai : ((Array.isArray(groupIds) && groupIds.includes('ocr-hayai')) || await includeHayaiModels()));
-  try { state = await getModelDownloadState({ includeDistil: useDistil, includeHayai: useHayai , onlyGroups: groupIds }); } catch { return { started: [], skippedGaveUp: [] }; }
+  // Manual Download-all is explicit: every group, even ones the
+  // current run would not gate on (Baberu under Korean, inpaint
+  // under skip-inpaint). Automatic sources gate on required only.
+  const gate = (source === 'manual') ? { includeBaberu: true, includeInpaint: true }
+    : (gateOpts || await includeOptionalModels());
+  try { state = await getModelDownloadState({ includeDistil: useDistil, includeHayai: useHayai, includeBaberu: gate.includeBaberu, includeInpaint: gate.includeInpaint, onlyGroups: groupIds }); } catch { return { started: [], skippedGaveUp: [] }; }
   // 2.4.31 (R5): a caller may scope the download to specific groups
   // (the per-file Download button in Settings) — only files in those
   // groups start. No groups (or an empty list) means all missing
@@ -4129,6 +4154,9 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
         modelWatchdogRestarts.delete(f.id);
         modelWatchdogProgress.delete(f.id);
       }
+      // Delete landing after the state read above: re-check the
+      // opt-out per Hayai file before starting it.
+      if (f.group === 'ocr-hayai' && !hayaiManual && await hayaiDeletedOptOut()) continue;
       const p = triggerModelDownload(f.id);
       if (p) started.push(f.id);
     } catch {}
@@ -4141,7 +4169,7 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
 
 // Wait until all models are downloaded, showing progress in the pill.
 // Throws if the wait is cancelled, stalls, or hits the overall cap.
-async function waitForModels(runId, includeDistil, includeHayai, onlyGroups) {
+async function waitForModels(runId, includeDistil, includeHayai, onlyGroups, gateOpts) {
   // 2.4.31 (R6): the Distil flag is snapshotted ONCE for the whole run
   // — the caller (runPipeline) passes its run-start snapshot in, so the
   // download-all below, this wait loop, and the post-wait re-check all
@@ -4151,19 +4179,26 @@ async function waitForModels(runId, includeDistil, includeHayai, onlyGroups) {
   // attempted to load a missing Distil model after it was toggled off.
   // No snapshot passed (no other caller) reads it fresh once, here.
   const useDistil = (typeof includeDistil === 'boolean') ? includeDistil : await includeDistilModels();
-  const useHayai = (typeof includeHayai === 'boolean') ? includeHayai : await includeHayaiModels();
-  // Check downloaded before use: Korean/Auto source needs Hayai,
-  // but a user-deleted Hayai must not silently re-download on a run.
-  // Surface the manual path instead (Settings row is always shown;
-  // selecting Korean source again also re-downloads).
+  let useHayai = (typeof includeHayai === 'boolean') ? includeHayai : await includeHayaiModels();
+  const gate = gateOpts || {};
+  const sourceLang = gate.sourceLang || '';
+  // Check downloaded before use: explicit Korean needs Hayai, but
+  // a user-deleted Hayai must not silently re-download on a run.
+  // Auto falls back to Baberu instead (delete landing before or
+  // during this wait included — re-checked in the loop below).
   if (useHayai && (!Array.isArray(onlyGroups) || onlyGroups.includes('ocr-hayai')) &&
       await hayaiDeletedOptOut()) {
     const hs = await getModelDownloadState({ includeHayai: true, onlyGroups: ['ocr-hayai'] }).catch(() => null);
     if (hs && hs.missing.length) {
-      throw new Error('Korean OCR (optional) is not downloaded — you deleted it, so it will not re-download by itself. Open Settings → Models and tap Download next to "Korean OCR (optional)", or select Korean as the source language again.');
+      if (sourceLang === 'auto') {
+        useHayai = false;
+        diagPush('Korean OCR deleted — auto falls back to Baberu.');
+      } else {
+        throw new Error('Korean OCR (optional) is not downloaded — you deleted it, so it will not re-download by itself. Open Settings → Models and tap Download next to "Korean OCR (optional)" to download it again.');
+      }
     }
   }
-  await downloadAllMissingModels('run', onlyGroups, useDistil, useHayai);
+  await downloadAllMissingModels('run', onlyGroups, useDistil, useHayai, gate);
   const t0 = Date.now();
   // 2.2.12: stall is tracked PER FILE, not on the aggregate byte sum.
   // The old aggregate check false-fired on a healthy slow file (its own
@@ -4175,8 +4210,18 @@ async function waitForModels(runId, includeDistil, includeHayai, onlyGroups) {
   const gaveUp = new Map(); // fileId -> { reason, at } (permanent / capped this wait)
   for (;;) {
     if (isCancelled(runId)) throw Object.assign(new Error('cancelled'), { cancelled: true });
+    // Hayai deleted during the wait: auto falls back instead of
+    // waiting on (or resurrecting) the deleted download.
+    if (useHayai && sourceLang === 'auto' && await hayaiDeletedOptOut()) {
+      const hs = await getModelDownloadState({ includeHayai: true, onlyGroups: ['ocr-hayai'] }).catch(() => null);
+      if (hs && hs.missing.length) {
+        useHayai = false;
+        diagPush('Korean OCR deleted during model wait — auto falls back to Baberu.');
+        continue;
+      }
+    }
     let state;
-    try { state = await getModelDownloadState({ includeDistil: useDistil, includeHayai: useHayai , onlyGroups }); } catch (e) {
+    try { state = await getModelDownloadState({ includeDistil: useDistil, includeHayai: useHayai, includeBaberu: gate.includeBaberu, includeInpaint: gate.includeInpaint, onlyGroups }); } catch (e) {
       throw new Error('could not check downloaded models: ' + String((e && e.message) || e).slice(0, 100));
     }
     // 2.4.41 M3-F1(b): the done-file sweep runs BEFORE the early return
@@ -4196,7 +4241,7 @@ async function waitForModels(runId, includeDistil, includeHayai, onlyGroups) {
     if (!state.missing.length) {
       for (const f of state.files) modelDownloadInflight.delete(f.id);
       persistModelDownloadInflight();
-      return;
+      return { useHayai };
     }
     // Start anything not downloading yet (covers a failed ensureMlHost
     // at the top, and a download that died before writing a chunk).
@@ -4752,15 +4797,14 @@ function blocksNoTranslations(blocks) {
 // complete Tier-1 a concurrent run just wrote.
 async function writeOcrCache(tier1Key, w, h, blocks, effSettings, settings, tabId, mode) {
   try {
-    if (await isIncognitoTab(tabId)) return true;
-    if (!Array.isArray(blocks) || !blocks.length) return true;
-    if (!blocks.some(b => b && typeof b.text === 'string' && b.text.trim())) return true;
-    await pageCachePut(tier1Key, {
+    if (await isIncognitoTab(tabId)) return 'skipped';
+    if (!Array.isArray(blocks) || !blocks.length) return 'skipped';
+    if (!blocks.some(b => b && typeof b.text === 'string' && b.text.trim())) return 'skipped';
+    return (await pageCachePut(tier1Key, {
       imageDataUrl: null, partial: 'ocr', width: w, height: h,
       blocks: blocksNoTranslations(blocks), mode,
       sourceLang: effSettings.sourceLang,
-    }, { preserveImage: true });
-    return true;
+    }, { preserveImage: true })) === true;
   } catch (e) {
     diagPush('OCR cache write failed: ' + String((e && e.message) || e).slice(0, 120));
     return false;
@@ -4772,17 +4816,16 @@ async function writeOcrCache(tier1Key, w, h, blocks, effSettings, settings, tabI
 // inpaint branch. Zero blocks writes nothing (2.3.6 empty guard).
 async function writeInpaintCache(tier1Key, w, h, finalDataUrl, blocks, effSettings, settings, tabId, mode) {
   try {
-    if (await isIncognitoTab(tabId)) return true;
-    if (!Array.isArray(blocks) || !blocks.length) return true;
-    if (!blocks.some(b => b && typeof b.text === 'string' && b.text.trim())) return true;
-    await pageCachePut(tier1Key, {
+    if (await isIncognitoTab(tabId)) return 'skipped';
+    if (!Array.isArray(blocks) || !blocks.length) return 'skipped';
+    if (!blocks.some(b => b && typeof b.text === 'string' && b.text.trim())) return 'skipped';
+    return (await pageCachePut(tier1Key, {
       imageDataUrl: finalDataUrl, width: w, height: h,
       blocks: blocksNoTranslations(blocks), mode,
       // Resolved source language ('auto' already detected above) —
       // reused verbatim on Tier-1 hits instead of re-detecting (G10).
       sourceLang: effSettings.sourceLang,
-    });
-    return true;
+    })) === true;
   } catch (e) {
     diagPush('Inpaint cache write failed: ' + String((e && e.message) || e).slice(0, 120));
     return false;
@@ -4797,17 +4840,16 @@ async function writeInpaintCache(tier1Key, w, h, finalDataUrl, blocks, effSettin
 // after recovery, 2026-12-14 audit M13).
 async function writeTranslateCache(tier1Key, blocks, settings, tabId) {
   try {
-    if (await isIncognitoTab(tabId)) return true;
+    if (await isIncognitoTab(tabId)) return 'skipped';
     const translations = (blocks || []).map(b => b.translation || '');
-    if (!translations.some(t => t.trim())) return true;
+    if (!translations.some(t => t.trim())) return 'skipped';
     const actualBackend = blocks.find(b => b && b.backendUsed)?.backendUsed;
-    await pageCachePut(buildCacheKeyTier2(tier1Key, settings, actualBackend), {
+    return (await pageCachePut(buildCacheKeyTier2(tier1Key, settings, actualBackend), {
       translations,
       targetLang: settings.targetLang,
       backend: actualBackend || settings.translationBackend,
       intendedBackend: settings.translationBackend,
-    });
-    return true;
+    })) === true;
   } catch (e) {
     diagPush('Translation cache write failed: ' + String((e && e.message) || e).slice(0, 120));
     return false;
@@ -4829,8 +4871,8 @@ async function writePageCache(rgba, w, h, finalDataUrl, blocks, effSettings, set
     return false;
   }
   let ok = true;
-  if (need.inpaint) ok = (await writeInpaintCache(t1Key, w, h, finalDataUrl, blocks, effSettings, settings, tabId, mode)) && ok;
-  if (need.translate) ok = (await writeTranslateCache(t1Key, blocks, settings, tabId)) && ok;
+  if (need.inpaint) ok = ((await writeInpaintCache(t1Key, w, h, finalDataUrl, blocks, effSettings, settings, tabId, mode)) === true) && ok;
+  if (need.translate) ok = ((await writeTranslateCache(t1Key, blocks, settings, tabId)) === true) && ok;
   return ok;
 }
 
@@ -5138,7 +5180,7 @@ function extractNextPageImages(html, baseUrl) {
 // (X-Amz-*/X-Goog-* and friends) rotate per visit and are dropped,
 // so the same signed picture keeps one identity (and one quota
 // count) across re-signing.
-const VOLATILE_Q = new Set(['w','h','width','height','size','quality','q','token','expires','signature','sig','auth','policy','key-pair-id','auditcontext','awsaccesskeyid','googleaccessid','hdnea','hdntl','hdnts','__gda__','__token__','imwidth','imheight','imdensity','imformat','impolicy','ixlib']);
+const VOLATILE_Q = new Set(['w','h','width','height','size','quality','q','token','expires','signature','sig','auth','policy','key-pair-id','auditcontext','awsaccesskeyid','googleaccessid','hdnea','hdntl','hdnts','__gda__','__token__','imwidth','imheight','imdensity','imformat','impolicy','ixlib','keystamp']);
 const AZURE_SAS_Q = new Set(['sv','ss','srt','sp','se','st','spr','sr','si','sip','ses','sdd','skoid','sktid','skt','ske','sks','skv']);
 const IMGIX_Q = new Set(['fit','crop','auto','fm','format','dpr','ar','rect','sat','bri','con','exp','gam','sharp','blur','px','palette','colors','cs','chromasub','dl','dpi','fill','fill-color','invert','mask','nr','nrs','orient','rot','flip','bg','blend','blend-mode','blend-alpha','txt','txt-size','txt-color','s','usm','usmrad','vib','high','shad','trim','trimcolor','trimtol','page','lossless','min-w','min-h','max-w','max-h','fp-x','fp-y','fp-z']);
 function stableQuery(u) {
@@ -5194,6 +5236,15 @@ function preJobCancelled(job) {
   return !r || !!r.cancelled;
 }
 let preJobGeneration = 0;
+// Host gate for a URL under a settings snapshot (allow-all or
+// whitelist). Removing a site / turning Allow-all OFF must stop
+// new pre and starting auto for that host, not just future loads.
+function siteAllowedForUrl(settings, url) {
+  try {
+    const host = hostOf(url || '');
+    return !!host && !!(settings && (settings.allowAllSites || isSiteAllowed(host, settings.siteWhitelist || [])));
+  } catch { return false; }
+}
 function queuePreRestart(job, restart, opts = {}) {
   if (!job) return job;
   const gen = preJobGeneration;
@@ -5213,6 +5264,7 @@ function queuePreRestart(job, restart, opts = {}) {
     const o = job.restartOpts || {};
     const fresh = await getSettings().catch(() => null);
     if (!fresh || fresh.extensionEnabled === false || fresh.pretranslateNextPage === false) return;
+    if (!siteAllowedForUrl(fresh, o.sourceUrl || job.sourceUrl || '')) { diagPush('Pre-translate restart skipped — site no longer allowed.'); return; }
     const gate = await canAutoOrPre(fresh).catch(() => null);
     if (!gate || !gate.ok) { diagPush('Pre-translate restart skipped — free limit reached.'); return; }
     const sourceTabId = o.sourceTabId != null ? o.sourceTabId : job.sourceTabId;
@@ -5571,6 +5623,13 @@ async function drainDriveSwitchPending(tabId) {
   // drain; the timer is the backstop).
   const liveRunId = (typeof findLiveRunOnTab === 'function') ? findLiveRunOnTab(tabId, 'drive-pending') : null;
   if (liveRunId) { scheduleDrivePendingDrain(tabId); return; }
+  // Inactive / other-tab blockers checked HERE, not via
+  // maybeAutoStart: its re-queue replaced the pending object, so
+  // the expiry drop below was never reached and the drain looped
+  // (with a log line) forever. Inactive expires; a live other-tab
+  // run does not expire a preview proven current above.
+  if (!tab.active) { if (expired) drop('Drive pending auto dropped — expired on an inactive tab.'); else scheduleDrivePendingDrain(tabId); return; }
+  if ((typeof foregroundRunState === 'function') && foregroundRunState(tabId).other) { scheduleDrivePendingDrain(tabId); return; }
   const jobNow = (typeof pretranslateJob !== 'undefined') ? pretranslateJob : null;
   if (jobNow && jobNow.drive && jobNow.sourceTabId === tabId && pend.picId &&
       sameDrivePic(jobNow.url, 'https://lh3.googleusercontent.com/u/0/d/' + pend.picId) &&
@@ -5589,9 +5648,9 @@ async function drainDriveSwitchPending(tabId) {
   // other-tab): never delete that newer entry here.
   if (driveSwitchPending.get(tabId) !== pend) return;
   if (started && (started.started || ['off','disabled','host','navigated','limit','dedupe','manual-preempt','drive-folder'].includes(started.skipped))) { drop(''); return; }
-  // inactive / other-tab / live-own / error: keep pending, retry
-  // bounded by expiry. Viewer storage/visibility unlatch covers
-  // toggle and reopen after a drop.
+  // other-tab race: preview proven current, no expiry behind the
+  // live blocker. inactive/live-own/error retry bounded by expiry.
+  if (started && started.skipped === 'other-tab') { scheduleDrivePendingDrain(tabId); return; }
   if (expired) { drop('Drive pending auto dropped — expired.'); return; }
   scheduleDrivePendingDrain(tabId);
 }
@@ -5689,6 +5748,9 @@ async function drainGeneralSwitchPending(tabId) {
   const started = await maybeAutoStart(tabId, { ...tab, url: pend.claimUrl }, pend.source, false).catch(() => null);
   if (generalSwitchPending.get(tabId) !== pend) return; // re-queued / superseded
   if (started && (started.started || ['off','disabled','host','navigated','limit','dedupe','manual-preempt','drive-folder'].includes(started.skipped))) { drop(''); return; }
+  // Other-tab race after the blocker check: page proven current
+  // above, no expiry behind the live blocker.
+  if (started && started.skipped === 'other-tab') { scheduleGeneralPendingDrain(tabId); return; }
   if (expired) { drop('Pending auto dropped — expired: ' + pend.claimUrl.slice(0, 120)); return; }
   scheduleGeneralPendingDrain(tabId); // live-own / error retry, bounded by expiry
 }
@@ -5864,6 +5926,7 @@ async function pretranslateNextPageInner(sourceTabId, sourceUrl, settings, opts 
   try {
     const fresh = await getSettings();
     if (fresh && (fresh.extensionEnabled === false || fresh.pretranslateNextPage === false)) { diagPush('Extension/pre-translate off — skipping pre-translate.'); return; }
+    if (fresh && !siteAllowedForUrl(fresh, sourceUrl)) { diagPush('Pre-translate: site no longer allowed — skipping discovery.'); return; }
     if (fresh) settings = fresh;
   } catch { /* fall through on the snapshot */ }
   { const t0 = await chrome.tabs.get(sourceTabId).catch(() => null);
@@ -5919,6 +5982,7 @@ async function pretranslateNextPageInner(sourceTabId, sourceUrl, settings, opts 
         }
         { const fresh2 = await getSettings().catch(() => null);
           if (fresh2 && (fresh2.extensionEnabled === false || fresh2.pretranslateNextPage === false)) return;
+          if (fresh2 && !siteAllowedForUrl(fresh2, sourceUrl)) return;
           if (fresh2) settings = fresh2; }
         { const t1 = await chrome.tabs.get(sourceTabId).catch(() => null);
           if (!t1 || !/drive\.google\.com/.test(t1.url || '')) return;
@@ -6001,6 +6065,7 @@ async function pretranslateNextPageInner(sourceTabId, sourceUrl, settings, opts 
   }
   { const fresh3 = await getSettings().catch(() => null);
     if (fresh3 && (fresh3.extensionEnabled === false || fresh3.pretranslateNextPage === false)) return;
+    if (fresh3 && !siteAllowedForUrl(fresh3, sourceUrl)) return;
     if (fresh3) settings = fresh3;
     const t2 = await chrome.tabs.get(sourceTabId).catch(() => null);
     if (!t2) { diagPush('Pre-translate: source tab closed during discovery — skipping.'); return; }
@@ -6032,6 +6097,11 @@ async function recoverPretranslateJob() {
     // path below — the next successful run re-creates it if still wanted.
     if (settings.extensionEnabled === false) {
       diagPush('Pre-translate: resume skipped — extension off: ' + rec.nextUrl);
+      await clearPretranslateJob(rec.nextUrl);
+      return;
+    }
+    if (!siteAllowedForUrl(settings, rec.sourceUrl || '')) {
+      diagPush('Pre-translate: resume skipped — site no longer allowed: ' + rec.nextUrl);
       await clearPretranslateJob(rec.nextUrl);
       return;
     }
@@ -6093,7 +6163,7 @@ async function recoverPretranslateJob() {
 
 async function runPretranslate(job, sourceTabId, settings) {
   const runId = job.runId;
-  { const freshOff = await getSettings().catch(() => null); if (freshOff && (freshOff.extensionEnabled === false || freshOff.pretranslateNextPage === false)) return 'off'; if (freshOff) settings = freshOff; }
+  { const freshOff = await getSettings().catch(() => null); if (freshOff && (freshOff.extensionEnabled === false || freshOff.pretranslateNextPage === false)) return 'off'; if (freshOff && !siteAllowedForUrl(freshOff, job.sourceUrl || '')) return 'off'; if (freshOff) settings = freshOff; }
   try { await loadGpuInpaintDead(); } catch {}
   const nextUrl = job.url;
   // ---- fetch the next page (15s cap; credentials 'include' so the
@@ -6352,9 +6422,13 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
       return cachedOk;
     }
     checkCancelled(runId);
-    const preUseHayai = await hayaiEffectiveUse(settings.sourceLang);
+    let preUseHayai = await hayaiEffectiveUse(settings.sourceLang);
     if (settings.sourceLang === 'auto' && !preUseHayai) diagPush('Pre-translate: Korean OCR deleted — auto falls back to Baberu.');
-    if (!partialEntry || !settings.bypassInpaint) await waitForModels(runId, !!settings.ocrDistilTest && settings.sourceLang==='ja', preUseHayai, partialEntry ? ['inpaint'] : undefined);
+    if (!partialEntry || !settings.bypassInpaint) {
+      const waited = await waitForModels(runId, !!settings.ocrDistilTest && settings.sourceLang==='ja', preUseHayai, partialEntry ? ['inpaint'] : undefined,
+        { sourceLang: settings.sourceLang, includeInpaint: !settings.bypassInpaint, includeBaberu: !(settings.sourceLang === 'ko' && preUseHayai) });
+      if (waited && typeof waited.useHayai === 'boolean') preUseHayai = waited.useHayai;
+    }
     // ---- detection (+ tall-image slicing). Skipped on partial resume.
     let blocks = null;
     let effSettings = settings;
@@ -6604,10 +6678,10 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
     // ---- backstop cache write (no render): stages already saved
     // themselves; retry only a failed stage save.
     const finalDataUrl = inpaintOut.finalDataUrl || await rgbaToDataURL(inpainted, w, h, Math.max(w, h));
-    let cacheProvenPre = !!(stageSaved.inpaint && stageSaved.translate);
+    let cacheProvenPre = stageSaved.inpaint === true && stageSaved.translate === true;
     if (!cacheProvenPre) {
-      cacheProvenPre = !!(await writePageCache(rgba, w, h, finalDataUrl, blocks, effSettings, settings, sourceTabId, 'replace',
-        { inpaint: !stageSaved.inpaint, translate: !stageSaved.translate }));
+      cacheProvenPre = (await writePageCache(rgba, w, h, finalDataUrl, blocks, effSettings, settings, sourceTabId, 'replace',
+        { inpaint: stageSaved.inpaint !== true, translate: stageSaved.translate !== true })) === true;
     }
     // All-empty translations are not a usable translation: writePageCache
     // kept Tier-1 but stored no Tier-2, so the next visit re-translates.
@@ -6938,8 +7012,8 @@ async function runPipeline(tabId, opts = {}) {
     // use this one value, and the OCR engine choice
     // (settings.ocrDistilTest) is the same run-start snapshot, so
     // toggling the test mid-run cannot flip the gate.
-    const runUseDistil = !!settings.ocrDistilTest;
-    const runUseHayai = await hayaiEffectiveUse(settings.sourceLang);
+    const runUseDistil = !!settings.ocrDistilTest && settings.sourceLang === 'ja'; // offscreen uses Distil only for explicit ja
+    let runUseHayai = await hayaiEffectiveUse(settings.sourceLang);
     if (settings.sourceLang === 'auto' && !runUseHayai) diagPush('Korean OCR deleted — auto falls back to Baberu.');
     // A run starting before the startup GPU-dead load landed would
     // retry a known-dead GPU (SW-A L1 remainder). The load is one
@@ -6998,14 +7072,18 @@ async function runPipeline(tabId, opts = {}) {
         // right-click Send, auto, resume. No ML call runs before it, so
         // a run can never reach "model not in local cache" mid-pipeline.
         persistDiagStage(runId, 'models-wait');
-        await waitForModels(runId, runUseDistil, runUseHayai, onlyInpaint ? ['inpaint'] : undefined);
+        const gateOpts = { sourceLang: settings.sourceLang, includeInpaint: !settings.bypassInpaint, includeBaberu: !(settings.sourceLang === 'ko' && runUseHayai) };
+        const waited = await waitForModels(runId, runUseDistil, runUseHayai, onlyInpaint ? ['inpaint'] : undefined, gateOpts);
+        // Auto fallback during the wait (Hayai deleted): the OCR
+        // engine flag follows, so ML_OCR uses Baberu, not Hayai.
+        if (waited && typeof waited.useHayai === 'boolean') runUseHayai = waited.useHayai;
         // 2.2.19: never start ML with a model still missing — if the wait
         // ever returns early, fail here with a clear error instead of
         // hitting "model not in local cache" at detect/OCR/inpaint.
         // 2.4.31 (R6): the re-check uses the same run-start snapshot as
         // the wait — a fresh read here could disagree with the wait and
         // fail a run that already passed.
-        const st = await getModelDownloadState({ includeDistil: runUseDistil, includeHayai: runUseHayai , onlyGroups: onlyInpaint ? ['inpaint'] : undefined }).catch(() => null);
+        const st = await getModelDownloadState({ includeDistil: runUseDistil, includeHayai: runUseHayai, includeInpaint: !settings.bypassInpaint, includeBaberu: !(settings.sourceLang === 'ko' && runUseHayai), onlyGroups: onlyInpaint ? ['inpaint'] : undefined }).catch(() => null);
         if (st && st.missing.length) {
           throw new Error('models are not ready (' + st.missing.map(f => f.id).join(', ') + ' still missing) — the download did not finish; open Settings → Models and tap "Download all models".');
         }
@@ -7266,7 +7344,13 @@ async function runPipeline(tabId, opts = {}) {
       for (;;) {
         checkCancelled(runId);
         let r = null;
-        try { r = await pollPipelineImages(); } catch (e) { throw e; }
+        try { r = await pollPipelineImages(); } catch (e) {
+          if (!opts.cacheOnlyAuto) throw e;
+          diagPush('Cache-only: no loaded picture inventory — staying quiet.');
+          try { setProgress(runId, 'idle', 0); } catch {}
+          result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], noText: true, ...(forceLoadPartial ? { partial: true } : {}) };
+          return result;
+        }
         if (r && (r.images || []).length) break;
         if (forceLoadSettled) break;
         // 2.4.35 (T1-17): heartbeat — force-load can scroll a very long
@@ -7280,7 +7364,17 @@ async function runPipeline(tabId, opts = {}) {
     // Each one then runs the full pipeline; per-image stage progress maps onto
     // its slice of the overall run, debug titles carry the image index, and one
     // bad picture never kills the rest of the run.
-    let { images, skipped, skippedDetail, ignored, inventoryHosts, inventoryMissing, inventoryTotal } = await getPipelineImages(tabId, settings, tabUrl, { srcUrl: manualSrc, uid: opts.uid || null, pageUrl: runPageUrl || tabUrl, frameId: opts.frameId, auto: !!opts.auto });
+    let inv;
+    try {
+      inv = await getPipelineImages(tabId, settings, tabUrl, { srcUrl: manualSrc, uid: opts.uid || null, pageUrl: runPageUrl || tabUrl, frameId: opts.frameId, auto: !!opts.auto });
+    } catch (e) {
+      if (!opts.cacheOnlyAuto) throw e;
+      diagPush('Cache-only: no loaded picture inventory — staying quiet.');
+      try { setProgress(runId, 'idle', 0); } catch {}
+      result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], noText: true, ...(forceLoadPartial ? { partial: true } : {}) };
+      return result;
+    }
+    let { images, skipped, skippedDetail, ignored, inventoryHosts, inventoryMissing, inventoryTotal } = inv;
     if (isPipelined) {
       // First batch through the queue state: already-translated pictures
       // are dropped here (counted in pipe.alreadyDone) instead of by the
@@ -7354,6 +7448,11 @@ async function runPipeline(tabId, opts = {}) {
             // Everything is already translated — nothing left to do.
             // (Refill above already ran the final poll, so this is final.)
             diagPush(`All ${pipe.pickedCount} picture${pipe.pickedCount === 1 ? '' : 's'} already translated — nothing to do.`);
+            if (!opts.drivePre && !forceLoadPartial && pipe.alreadyDone > 0 &&
+                !pipe.skippedDetail.some(d => String(d.reason || '').startsWith('over '))) {
+              const donePicId = drivePicId(drivePicFromClaimUrl(runPageUrl || ''));
+              notePretranslateDone(donePicId ? 'https://lh3.googleusercontent.com/u/0/d/' + donePicId : tabUrl);
+            }
             ignored = pipe.ignored;
             timings.total = Math.round(performance.now() - pipelineT0);
             setProgress(runId, 'done', 1, { backendLabel: settings.translationBackend });
@@ -7385,6 +7484,11 @@ async function runPipeline(tabId, opts = {}) {
       if (!images.length) {
         // Everything is already translated — nothing left to do.
         diagPush(`All ${alreadyDone} picture${alreadyDone === 1 ? '' : 's'} already translated — nothing to do.`);
+        if (!opts.drivePre && !forceLoadPartial && alreadyDone > 0 &&
+            !(Array.isArray(skippedDetail) && skippedDetail.some(d => String(d.reason || '').startsWith('over ')))) {
+          const donePicId = drivePicId(drivePicFromClaimUrl(runPageUrl || ''));
+          notePretranslateDone(donePicId ? 'https://lh3.googleusercontent.com/u/0/d/' + donePicId : tabUrl);
+        }
         timings.total = Math.round(performance.now() - pipelineT0);
         setProgress(runId, 'done', 1, { backendLabel: settings.translationBackend });
         try {
@@ -8458,10 +8562,10 @@ async function runPipeline(tabId, opts = {}) {
       if (!blocks.some(b => b && typeof b.translation === 'string' && b.translation.trim())) { diagPush('  No translation in this picture (all translations empty) — not rendered, not counted.'); return { ok: true, noText: true, emptyTranslation: true }; }
       imgSetProgress('render', 0.96);
       const finalDataUrl = inpaintOut.finalDataUrl || await rgbaToDataURL(inpainted, w, h, Math.max(w, h));
-      let cacheProven = !!(stageSaved.inpaint && stageSaved.translate);
+      let cacheProven = stageSaved.inpaint === true && stageSaved.translate === true;
       if (!cacheProven) {
-        cacheProven = !!(await withLivenessBeat(() => imgSetProgress('render', 0.96), () => writePageCache(rgba, w, h, finalDataUrl, blocks, effSettings, settings, tabId, mode,
-          { inpaint: !stageSaved.inpaint, translate: !stageSaved.translate })));
+        cacheProven = (await withLivenessBeat(() => imgSetProgress('render', 0.96), () => writePageCache(rgba, w, h, finalDataUrl, blocks, effSettings, settings, tabId, mode,
+          { inpaint: stageSaved.inpaint !== true, translate: stageSaved.translate !== true }))) === true;
       }
       if (cacheProven) noteWorkDone();
       // Render: translated text composited onto the image.
@@ -9606,6 +9710,18 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
     if (typeof findLiveRunOnTab !== 'function') return;
     queueIfGeneralBlocked(findLiveRunOnTab(tabId, claimUrl.slice(0, 120) + srcTag0));
   };
+  // General flip behind ANOTHER tab's run: content poll ends
+  // (~120s) long before a long run, so queue the proven flip and
+  // drain when the worker frees. Proven = content/page-nav
+  // trigger, or claim differs from the tab's previous claim.
+  const queueGeneralIfOtherTab = () => {
+    try {
+      if (isDriveClaim || typeof queueGeneralSwitchPending !== 'function') return;
+      const proven = /^(content:|page-nav)/.test(String(source || '')) ||
+        (prevClaimUrl0 && prevClaimUrl0 !== claimUrl);
+      if (proven) queueGeneralSwitchPending(tabId, source, claimUrl);
+    } catch {}
+  };
   // SPA flip vs full load: a full load cancels the obsolete auto
   // run on 'loading'; an SPA flip used to queue the current page
   // behind it while it kept translating (and counting) a page
@@ -9670,7 +9786,10 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
     try {
       if (!claimIsLatest()) return; // superseded claim cancels nothing
       const job = (typeof pretranslateJob !== 'undefined') ? pretranslateJob : null;
-      if (!job || job.drive || job.sourceTabId !== tabId || !tab || !tab.active) return;
+      if (!job || job.drive || job.sourceTabId !== tabId || !tab) return;
+      // Inactive tab: only a proven flip (content/page-nav claim)
+      // cancels — a stale worker claim for a background tab must not.
+      if (!tab.active && !provenFlip) return;
       // Switch target already done/cached: serving it needs no new
       // work, so the running pre for its own target stays.
       if (preTargetDone(claimUrl)) return;
@@ -9681,6 +9800,31 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
       // for — only a switch AWAY from source+queued pages cancels.
       if (job.sourceUrl && typeof samePageUrl === 'function' && samePageUrl(job.sourceUrl, claimUrl)) return;
       diagPush('Pre-translate cancelled — switched to a non-queued page: ' + claimUrl.slice(0, 100));
+      cancelPretranslate();
+    } catch {}
+  };
+  // Same switch rule for a DRIVE pre job on gate skips: a proven
+  // switch away (non-Drive page, different Drive picture, or a
+  // Drive folder claim from a content/page-nav trigger) cancels
+  // it. An ambiguous worker folder claim (stale tab URL) never
+  // does, and the source picture / done target keep their pre.
+  const cancelStaleDrivePreOnSwitch = () => {
+    try {
+      if (!claimIsLatest()) return;
+      const job = (typeof pretranslateJob !== 'undefined') ? pretranslateJob : null;
+      if (!job || !job.drive || job.sourceTabId !== tabId) return;
+      const jobPicId = drivePicId(job.url) || '';
+      const sourcePicId = drivePicId(drivePicFromClaimUrl(job.sourceUrl || '')) || '';
+      if (driveClaimPicId && (driveClaimPicId === jobPicId || driveClaimPicId === sourcePicId)) return;
+      if (preTargetDone(claimUrl)) return;
+      const folderClaim = /drive\.google\.com/.test(claimUrl) && !driveClaimPicId;
+      const provenSwitch = driveClaimPicId
+        ? !!(jobPicId && driveClaimPicId !== jobPicId)
+        : folderClaim
+          ? /^(content:|page-nav)/.test(String(source || ''))
+          : !!claimUrl && !String(source || '').includes('drive-viewer');
+      if (!provenSwitch) return;
+      diagPush('Pre-translate Drive cancelled — switched away: ' + claimUrl.slice(0, 100));
       cancelPretranslate();
     } catch {}
   };
@@ -9751,7 +9895,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
             diagPush('Auto-translate skipped — site not allowed: ' + (tab.url || '').slice(0, 120) + srcTag);
           }
         }
-        cancelStaleGeneralPreOnSwitch();
+        cancelStaleGeneralPreOnSwitch(); cancelStaleDrivePreOnSwitch();
         if (typeof findLiveRunOnTab === 'function') await cancelObsoleteAuto(findLiveRunOnTab(tabId, claimUrl.slice(0, 120) + srcTag));
         return { skipped: 'host' };
       }
@@ -9774,10 +9918,10 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
       // Master switch: off stops auto-translate before the run starts.
       // (The content-script inject above still ran — it carries the
       // anti-right-click override, which is not translation.)
-      if (settings.extensionEnabled === false) { diagPush('Extension off — skipping ' + url.slice(0, 120) + srcTag); cancelStaleGeneralPreOnSwitch(); if (typeof findLiveRunOnTab === 'function') await cancelObsoleteAuto(findLiveRunOnTab(tabId, url.slice(0, 120) + srcTag)); return { skipped: 'disabled' }; }
-      if (!settings.autoTranslateOnLoad) { diagPush('Auto-translate off — skipping ' + url.slice(0, 120) + srcTag); cancelStaleGeneralPreOnSwitch(); if (typeof findLiveRunOnTab === 'function') await cancelObsoleteAuto(findLiveRunOnTab(tabId, url.slice(0, 120) + srcTag)); return { skipped: 'off' }; }
-      if (/drive\.google\.com/.test(url) && !String(source).includes('drive-viewer') && !url.includes('#pic=')) { diagPush('Auto-translate skipped — Drive folder page (preview only): ' + url.slice(0,120) + srcTag); cancelStaleGeneralPreOnSwitch(); return { skipped: 'drive-folder' }; }
-      if (!tab || !tab.active) { diagPush('Auto-translate skipped — tab not active: ' + url.slice(0, 120) + srcTag); if (typeof findLiveRunOnTab === 'function') await cancelObsoleteAuto(findLiveRunOnTab(tabId, url.slice(0, 120) + srcTag)); queueIfDriveBlocked(null); return { skipped: 'inactive' }; }
+      if (settings.extensionEnabled === false) { diagPush('Extension off — skipping ' + url.slice(0, 120) + srcTag); cancelStaleGeneralPreOnSwitch(); cancelStaleDrivePreOnSwitch(); if (typeof findLiveRunOnTab === 'function') await cancelObsoleteAuto(findLiveRunOnTab(tabId, url.slice(0, 120) + srcTag)); return { skipped: 'disabled' }; }
+      if (!settings.autoTranslateOnLoad) { diagPush('Auto-translate off — skipping ' + url.slice(0, 120) + srcTag); cancelStaleGeneralPreOnSwitch(); cancelStaleDrivePreOnSwitch(); if (typeof findLiveRunOnTab === 'function') await cancelObsoleteAuto(findLiveRunOnTab(tabId, url.slice(0, 120) + srcTag)); return { skipped: 'off' }; }
+      if (/drive\.google\.com/.test(url) && !String(source).includes('drive-viewer') && !url.includes('#pic=')) { diagPush('Auto-translate skipped — Drive folder page (preview only): ' + url.slice(0,120) + srcTag); cancelStaleGeneralPreOnSwitch(); cancelStaleDrivePreOnSwitch(); return { skipped: 'drive-folder' }; }
+      if (!tab || !tab.active) { diagPush('Auto-translate skipped — tab not active: ' + url.slice(0, 120) + srcTag); cancelStaleGeneralPreOnSwitch(); cancelStaleDrivePreOnSwitch(); if (typeof findLiveRunOnTab === 'function') await cancelObsoleteAuto(findLiveRunOnTab(tabId, url.slice(0, 120) + srcTag)); queueIfDriveBlocked(null); return { skipped: 'inactive' }; }
       const prev = autoFired.get(tabId);
       const now = Date.now();
       if (prev && prev.url === url && now - prev.at < 120000 && !liveObsoleteAuto()) { diagPush('Auto-translate skipped — same page within 2 minutes: ' + url.slice(0, 120) + srcTag); cancelStaleGeneralPreOnSwitch(); queueGeneralIfLiveFlip(); return { skipped: 'dedupe' }; } // same load, don't double-fire
@@ -9819,7 +9963,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
       // failure below).
       if (foregroundRunState(tabId).other) {
         diagPush('Auto-translate skipped — a run is already going on another tab: ' + url.slice(0, 120) + srcTag);
-        cancelStaleGeneralPreOnSwitch(); queueIfDriveBlocked(null);
+        cancelStaleGeneralPreOnSwitch(); queueIfDriveBlocked(null); queueGeneralIfOtherTab();
         return { skipped: 'other-tab' };
       }
       // Record the fire SYNCHRONOUSLY here, BEFORE the gate await below.
@@ -9883,7 +10027,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
           const cur = autoFired.get(tabId);
           if (cur && cur.url === url) autoFired.delete(tabId);
           diagPush('Auto-translate skipped — a run is already going on another tab: ' + url.slice(0, 120) + srcTag);
-          cancelStaleGeneralPreOnSwitch(); queueIfDriveBlocked(null);
+          cancelStaleGeneralPreOnSwitch(); queueIfDriveBlocked(null); queueGeneralIfOtherTab();
           return { skipped: 'other-tab' };
         }
       }
@@ -9937,7 +10081,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
           const cur = autoFired.get(tabId);
           if (cur && cur.url === url) autoFired.delete(tabId);
           diagPush('Auto-translate skipped — a run is already going on another tab: ' + url.slice(0, 120) + srcTag);
-          cancelStaleGeneralPreOnSwitch(); queueIfDriveBlocked(null);
+          cancelStaleGeneralPreOnSwitch(); queueIfDriveBlocked(null); queueGeneralIfOtherTab();
           return { skipped: 'other-tab' };
         }
       }
@@ -9966,18 +10110,26 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
       // start too, and our dedupe record goes with it.
       {
         const fresh = await getSettings().catch(() => null);
+        if (fresh && typeof siteAllowedForUrl === 'function' && !siteAllowedForUrl(fresh, url)) {
+          const cur = autoFired.get(tabId);
+          if (cur && cur.url === url && cur.at === ownAt) autoFired.delete(tabId);
+          diagPush('Auto-translate skipped — site no longer allowed: ' + url.slice(0, 120) + srcTag);
+          cancelStaleGeneralPreOnSwitch(); cancelStaleDrivePreOnSwitch();
+          return { skipped: 'host' };
+        }
         if (fresh && (fresh.extensionEnabled === false || fresh.autoTranslateOnLoad === false)) {
           const cur = autoFired.get(tabId);
           if (cur && cur.url === url && cur.at === ownAt) autoFired.delete(tabId);
           diagPush('Extension/auto off — skipping ' + url.slice(0, 120) + srcTag);
+          cancelStaleGeneralPreOnSwitch(); cancelStaleDrivePreOnSwitch();
           return { skipped: 'disabled' };
         }
       }
       { const freshTab = await chrome.tabs.get(tabId).catch(() => null);
-        if (freshTab && !freshTab.active) { const cur = autoFired.get(tabId); if (cur && cur.url === url && cur.at === ownAt) autoFired.delete(tabId); diagPush('Auto-translate skipped — tab no longer active: ' + url.slice(0, 120) + srcTag); queueIfDriveBlocked(null); return { skipped: 'inactive' }; } }
+        if (freshTab && !freshTab.active) { const cur = autoFired.get(tabId); if (cur && cur.url === url && cur.at === ownAt) autoFired.delete(tabId); diagPush('Auto-translate skipped — tab no longer active: ' + url.slice(0, 120) + srcTag); cancelStaleGeneralPreOnSwitch(); cancelStaleDrivePreOnSwitch(); queueIfDriveBlocked(null); return { skipped: 'inactive' }; } }
       if (pendingMap) { const curClaim = pendingMap.get(tabId);
         if (!curClaim || curClaim.at !== claimStamp || curClaim.url !== claimUrl) { const cur = autoFired.get(tabId); if (cur && cur.url === url && cur.at === ownAt) autoFired.delete(tabId); diagPush('Auto-translate skipped — manual run preempted this start: ' + url.slice(0, 120) + srcTag); return { skipped: 'manual-preempt' }; } }
-      if (foregroundRunState(tabId).other) { const cur = autoFired.get(tabId); if (cur && cur.url === url && cur.at === ownAt) autoFired.delete(tabId); diagPush('Auto-translate skipped — a run started on another tab while starting: ' + url.slice(0, 120) + srcTag); cancelStaleGeneralPreOnSwitch(); queueIfDriveBlocked(null); return { skipped: 'other-tab' }; }
+      if (foregroundRunState(tabId).other) { const cur = autoFired.get(tabId); if (cur && cur.url === url && cur.at === ownAt) autoFired.delete(tabId); diagPush('Auto-translate skipped — a run started on another tab while starting: ' + url.slice(0, 120) + srcTag); cancelStaleGeneralPreOnSwitch(); queueIfDriveBlocked(null); queueGeneralIfOtherTab(); return { skipped: 'other-tab' }; }
       // 2.4.30 (D3): the run continues in the background — the decision
       // ({started:true}) is returned now, so the AUTO_START handler can
       // ack the content script with the outcome instead of acking blind
@@ -10645,6 +10797,24 @@ chrome.storage.onChanged.addListener((changes, area) => {
         try { pretranslateDiscoveryPending = null; } catch {}
         try { driveSwitchPending.clear(); } catch {}
       }
+      // Site removed / Allow-all OFF: stop pre, queued flips and
+      // live AUTO runs on hosts no longer allowed. Manual runs
+      // keep going (user's explicit tap on that page).
+      if (JSON.stringify([!!ov.allowAllSites, ov.siteWhitelist || []]) !==
+          JSON.stringify([!!nv.allowAllSites, nv.siteWhitelist || []])) {
+        const allowedNow = (u) => siteAllowedForUrl(nv, u);
+        try {
+          if (pretranslateJob && !allowedNow(pretranslateJob.sourceUrl || '')) {
+            diagPush('Site no longer allowed — cancelling pre-translate.');
+            cancelPretranslate();
+          }
+          if (pretranslateDiscoveryPending && !allowedNow(pretranslateDiscoveryPending.sourceUrl || '')) pretranslateDiscoveryPending = null;
+          for (const [tid, pend] of [...driveSwitchPending.entries(), ...generalSwitchPending.entries()]) {
+            if (pend && pend.claimUrl && !allowedNow(pend.claimUrl)) clearSwitchPending(tid);
+          }
+          cancelRunsWhere(r => !!r.auto && !r.drivePre && !allowedNow(r.pageUrl || r.tabUrl || '')).catch(() => {});
+        } catch {}
+      }
     } catch {}
   }
 });
@@ -11123,7 +11293,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           const hayaiDeleted = await hayaiDeletedOptOut();
           for (const g of models) {
             g.deletedOptOut = g.id === 'ocr-hayai' && hayaiDeleted;
-            g.requiredForRun = g.id === 'ocr-hayai' ? !!opt.includeHayai : g.id !== 'ocr-distil';
+            g.requiredForRun = g.id === 'ocr-hayai' ? !!opt.includeHayai
+              : g.id === 'ocr-distil' ? false
+              : g.id === 'inpaint' ? opt.includeInpaint !== false
+              : g.id === 'ocr-baberu' ? opt.includeBaberu !== false
+              : true;
           }
           sendResponse({ ok: true, models, errors });
           break;

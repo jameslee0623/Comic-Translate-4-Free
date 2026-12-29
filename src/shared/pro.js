@@ -102,7 +102,7 @@ export function dateStr(d = new Date()) {
 // distinguishing images only by query counts them once, in the user's
 // favour), and anything still long (data:/blob:/huge path) counts by
 // a short content hash. Stored keys are therefore always bounded.
-const VOLATILE_Q = new Set(['w','h','width','height','size','quality','q','token','expires','signature','sig','auth','policy','key-pair-id','auditcontext','awsaccesskeyid','googleaccessid','hdnea','hdntl','hdnts','__gda__','__token__','imwidth','imheight','imdensity','imformat','impolicy','ixlib']);
+const VOLATILE_Q = new Set(['w','h','width','height','size','quality','q','token','expires','signature','sig','auth','policy','key-pair-id','auditcontext','awsaccesskeyid','googleaccessid','hdnea','hdntl','hdnts','__gda__','__token__','imwidth','imheight','imdensity','imformat','impolicy','ixlib','keystamp']);
 const AZURE_SAS_Q = new Set(['sv','ss','srt','sp','se','st','spr','sr','si','sip','ses','sdd','skoid','sktid','skt','ske','sks','skv']);
 const IMGIX_Q = new Set(['fit','crop','auto','fm','format','dpr','ar','rect','sat','bri','con','exp','gam','sharp','blur','px','palette','colors','cs','chromasub','dl','dpi','fill','fill-color','invert','mask','nr','nrs','orient','rot','flip','bg','blend','blend-mode','blend-alpha','txt','txt-size','txt-color','s','usm','usmrad','vib','high','shad','trim','trimcolor','trimtol','page','lossless','min-w','min-h','max-w','max-h','fp-x','fp-y','fp-z']);
 function stableQuery(u) {

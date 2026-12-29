@@ -24,6 +24,7 @@
   // failed (or never reported) re-fires auto-start; a successful
   // run's translated DOM is preserved by bfcache and needs nothing.
   let ctLastRunOutcome = null;
+  let ctPartialForceLoadPending = false; // hidden force-load partial: visibility return re-fires
   let ctLastRunOutcomeAt = 0;
   let ctLatestRunActive = false;
 
@@ -490,7 +491,21 @@
     // sends, so a persistent listener is safe: after an ack it
     // early-returns, after a skip it re-fires on the next switch.
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible') fireAutoStart('visibilitychange');
+      if (document.visibilityState !== 'visible') return;
+      // Partial hidden force-load acked earlier: reset the latch
+      // (like bfcache) so this return re-fires and the rest loads.
+      if (ctPartialForceLoadPending && autoStartAcked && !ctContextDead) {
+        autoStartAcked = false;
+        autoStartInFlight = false;
+        autoStartFiredReason = null;
+        autoStartLastSkipAt = 0;
+        autoStartPollTerminal = false;
+        autoStartSoftSkip = null;
+        clearAutoStartSlowTimer();
+        autoStartGen++;
+        startAutoStartPoll();
+      }
+      fireAutoStart('visibilitychange');
     });
     if (document.prerendering) {
       // prerenderingchange keeps {once:true}: it fires once per
@@ -1391,7 +1406,7 @@
   // imgix params rotate per signing. Content identity missing them
   // refused renders / left the visible copy unpainted while SW/pro
   // treated the copies as one picture (quota counted).
-  const VOLATILE_Q=new Set(['w','h','width','height','size','quality','q','token','expires','signature','sig','auth','policy','key-pair-id','auditcontext','awsaccesskeyid','googleaccessid','hdnea','hdntl','hdnts','__gda__','__token__','imwidth','imheight','imdensity','imformat','impolicy','ixlib']);
+  const VOLATILE_Q=new Set(['w','h','width','height','size','quality','q','token','expires','signature','sig','auth','policy','key-pair-id','auditcontext','awsaccesskeyid','googleaccessid','hdnea','hdntl','hdnts','__gda__','__token__','imwidth','imheight','imdensity','imformat','impolicy','ixlib','keystamp']);
   const AZURE_SAS_Q=new Set(['sv','ss','srt','sp','se','st','spr','sr','si','sip','ses','sdd','skoid','sktid','skt','ske','sks','skv']);
   const IMGIX_Q=new Set(['fit','crop','auto','fm','format','dpr','ar','rect','sat','bri','con','exp','gam','sharp','blur','px','palette','colors','cs','chromasub','dl','dpi','fill','fill-color','invert','mask','nr','nrs','orient','rot','flip','bg','blend','blend-mode','blend-alpha','txt','txt-size','txt-color','s','usm','usmrad','vib','high','shad','trim','trimcolor','trimtol','page','lossless','min-w','min-h','max-w','max-h','fp-x','fp-y','fp-z']);
   function stableQuery(u){
@@ -1809,6 +1824,7 @@
     };
     let filterSkipped = 0;
     const countPending = () => {
+      invalidateImageCache(); // appended pictures during waits must be seen
       let n = 0;
       for (const im of allImages()) if (im.isConnected && !im.complete && !skipForceLoad(im)) n++;
       return n;
@@ -1872,13 +1888,16 @@
     // Restore the scroll position as soon as the scroll-through is
     // done, even if the scroll loop itself throws.
     const needsScroll = () => {
+      invalidateImageCache();
       for (const im of allImages()) {
         if (im.isConnected && !im.complete && !triggered.has(im)) return true;
       }
       return false;
     };
     let containersScrolled = 0;
-    if (needsScroll()) {
+    // Hidden tab: no scroll-through — direct triggers only, partial.
+    const hiddenPartial = typeof document !== 'undefined' && document.hidden && needsScroll();
+    if (needsScroll() && !hiddenPartial) {
       scrolled = true;
       // The user may scroll during the scroll-through (it is visible
       // motion on their page). Their position wins: if scrollY is
@@ -2005,7 +2024,8 @@
       total++;
       if (im.complete && im.naturalWidth) loaded++;
     }
-    return { loaded, total, ms: Date.now() - t0, steps, directTriggered, scrolled, containersScrolled, filterSkipped };
+    ctPartialForceLoadPending = !!hiddenPartial;
+    return { loaded, total, ms: Date.now() - t0, steps, directTriggered, scrolled, containersScrolled, filterSkipped, partial: !!hiddenPartial };
   }
 
   // Diagnostic for the last inventory, read by the ct/list-images handler.
@@ -2018,6 +2038,7 @@
   // worker can check host permission for ALL of them — not just the ones
   // that made the inventory.
   let lastBigSrcs = [];
+  let lastInventoryUnresolved = 0;
   // Pictures the inventory cannot see at all: inside iframes (the
   // script is top-frame only), drawn on <canvas>, or shown as CSS
   // background-image. All three used to produce the same silent
@@ -2075,7 +2096,7 @@
     try {
       const reasons = { notConn: 0, notComplete: 0, noNat: 0, dispSmall: 0 };
       lastBigSrcs = [];
-      let nBig = 0, nBigIn = 0;
+      let nBig = 0, nBigIn = 0, nUnresolved = 0;
       for (const im of all) {
         // Big is decided FIRST, from natural size OR width/height attributes.
         // On a 403 site a picture that failed to load has natural size 0, but
@@ -2101,6 +2122,10 @@
         // Count reasons only for big pictures LEFT OUT of the list: the
         // diag reports why big pictures were left out, so tiny pictures
         // (e.g. a 16px icon) must not inflate the counts attached to it.
+        // Unresolved = could still become usable: big but not
+        // listed, or displayed big enough and still loading.
+        // Loaded below-minimum pictures are resolved (quiet auto).
+        if (im.isConnected && !inList && (isBig || (!im.complete && r.width >= 120 && r.height >= 120))) nUnresolved++;
         if (isBig && !inList) {
           if (!im.isConnected) reasons.notConn++;
           else if (!im.complete) reasons.notComplete++;
@@ -2132,11 +2157,13 @@
       // so a normal run logs nothing here. Finalized after the dedupe
       // below so duplicate copies are named in the same line.
       diagLeftOut = nBig - nBigIn;
+      lastInventoryUnresolved = nUnresolved;
       if (reasons.notConn) diagWhy.push(reasons.notConn + ' not connected');
       if (reasons.notComplete) diagWhy.push(reasons.notComplete + ' not loaded yet');
       if (reasons.noNat) diagWhy.push(reasons.noNat + ' no image data');
       if (reasons.dispSmall) diagWhy.push(reasons.dispSmall + ' too small on screen');
     } catch (e) {
+      lastInventoryUnresolved = all.length; // unknown: never proven empty
       lastInventoryDiag = 'Inventory check failed: ' + String((e && e.message) || e).slice(0, 120);
       diagLeftOut = -1; // diag already set; do not overwrite below
     }
@@ -4147,7 +4174,7 @@
       // the grid (or the wanted preview picture).
       if (isDriveViewerFrame() && msg.wantPicId && driveViewerPicId() !== msg.wantPicId) return false;
       // Multi-pic inventory: every qualifying picture, top to bottom.
-      try { const images = collectPageImages(); sendResponse({ ok: true, images, total: allImages().length, diag: lastInventoryDiag, bigSrcs: lastBigSrcs }); }
+      try { const images = collectPageImages(); sendResponse({ ok: true, images, total: allImages().length, unresolved: lastInventoryUnresolved, diag: lastInventoryDiag, bigSrcs: lastBigSrcs }); }
       catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
       return false;
     }

@@ -456,19 +456,23 @@ export function estimateEntryBytes(entry) {
 // lastUsed fall back to createdAt), and the scan, evict, and put all run
 // in ONE readwrite transaction, so two concurrent puts can no longer both
 // decide no eviction is needed and push the store past the limits.
+// Returns true only when the entry was actually stored; false
+// when skipped (cache disabled / over cap) — quota proof needs
+// the distinction, a skipped write proves nothing.
 export async function pageCachePut(key, entry, opts = {}) {
   await initPageCache();
-  if (cacheDisabled) return; // M14: do not write into an unproven store
+  if (cacheDisabled) return false; // M14: do not write into an unproven store
   let bytes = estimateEntryBytes(entry);
   // M29: an entry larger than the whole cap is not stored at all. The
   // old code evicted EVERYTHING trying to fit it and then stored it
   // anyway, exceeding the cap it claimed to enforce.
   if (bytes > PAGE_CACHE_MAX_BYTES) {
     console.warn(`[ct] page-cache entry ${bytes} bytes exceeds the ${PAGE_CACHE_MAX_BYTES}-byte cap, not caching`);
-    return;
+    return false;
   }
   const d = await db();
   const now = Date.now();
+  let stored = true;
   return new Promise((resolve, reject) => {
     const t = d.transaction(PAGE_CACHE_STORE, 'readwrite');
     const st = t.objectStore(PAGE_CACHE_STORE);
@@ -490,7 +494,7 @@ export async function pageCachePut(key, entry, opts = {}) {
             // it passed the cap check above; a merged entry over the
             // cap would evict everything in doPut. Keep the stored
             // complete entry untouched instead (review 2026-12-17).
-            if (bytes > PAGE_CACHE_MAX_BYTES) return;
+            if (bytes > PAGE_CACHE_MAX_BYTES) { stored = false; return; }
           }
           doPut(metaRq.result);
         };
@@ -524,7 +528,7 @@ export async function pageCachePut(key, entry, opts = {}) {
       st.put(metaRecord(key, bytes, now, now));
     };
     metaRq.onerror = () => reject(metaRq.error);
-    t.oncomplete = () => resolve();
+    t.oncomplete = () => resolve(stored);
     t.onerror = () => reject(t.error);
     t.onabort = () => reject(t.error || new DOMException('page-cache write aborted (storage full?)', 'AbortError'));
   });

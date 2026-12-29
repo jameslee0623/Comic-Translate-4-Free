@@ -329,10 +329,16 @@ export async function getModelDownloadState(opts = {}) {
   // every file (per-file lookups keep working), but missing/totalBytes/
   // loadedBytes cover only the models the run actually needs. Distil
   // counts only when the test is on (opts.includeDistil).
+  // includeBaberu/includeInpaint default true; explicit false
+  // excludes the group (explicit Korean never loads Baberu;
+  // skip-inpaint never loads LaMa). onlyGroups still scopes first,
+  // so a partial inpaint-only resume gates on inpaint alone.
   const gated = files.filter(f =>
     (!Array.isArray(opts.onlyGroups) || opts.onlyGroups.includes(f.group)) &&
     (opts.includeDistil || f.group !== 'ocr-distil') &&
-    (opts.includeHayai || f.group !== 'ocr-hayai'));
+    (opts.includeHayai || f.group !== 'ocr-hayai') &&
+    (opts.includeBaberu !== false || f.group !== 'ocr-baberu') &&
+    (opts.includeInpaint !== false || f.group !== 'inpaint'));
   const missing = gated.filter(f => !f.done);
   return {
     files,
