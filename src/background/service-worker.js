@@ -1777,7 +1777,7 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
     if (!opts.quiet) diagPush('Manual send: picture matched by ' + (info.match === 'uid' ? 'the pressed picture (uid)' : 'URL (visible copy)') + (manualUid && info.match !== 'uid' ? ' — the uid did not match any element' : ''));
     return { images: [info], skipped: [], ignored: 0 };
   }
-  let list = [], total = 0, unresolved = 0;
+  let list = [], total = 0, unresolved = 0, blockedBig = null;
   let listFailed = false;
   // Hosts of every big picture (for the run header) and any of them
   // missing host permission. Computed here, logged once in the run
@@ -1838,6 +1838,10 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
     // loading), an empty list with none is proven picture-less
     // (icons/spacers only, or no pictures at all).
     unresolved = (typeof r?.unresolved === 'number') ? r.unresolved : total;
+    // Big pictures complete-but-unusable (failed load, display:none):
+    // resolved for the quiet-auto decision, but they block the
+    // all-already-translated done record (main parity, round 6).
+    blockedBig = (typeof r?.blockedBig === 'number') ? r.blockedBig : null;
     // Content-script inventory note: only present when big pictures were
     // left out of the inventory (e.g. still loading). Plain, one line.
     if (!opts.quiet && r?.diag) {
@@ -1912,7 +1916,7 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
   }
   // Pictures the inventory never considered (icons, spacers, hidden or
   // still-loading <img>) — reported so untranslated ones are accounted for.
-  return { images: picked, skipped, skippedDetail, ignored: Math.max(0, total - list.length), inventoryHosts, inventoryMissing, inventoryTotal: total, unresolved };
+  return { images: picked, skipped, skippedDetail, ignored: Math.max(0, total - list.length), inventoryHosts, inventoryMissing, inventoryTotal: total, unresolved, blockedBig };
 }
 
 // One picture's pixels, loaded just before its stages run and released after.
@@ -3339,10 +3343,12 @@ function isPermanentModelDownloadError(text) {
   // give-up expires and a manual download clears it.
   if (text.includes('storage quota exceeded')) return true;
   if (text.includes('deleted during download')) return true;
-  // Hayai deleted before the host call started (round 5): the
-  // trigger mirror refuses every restart, so classifying this
-  // non-permanent refund-looped the wait to the 15-min cap.
-  if (text.includes('download cancelled: Korean OCR was deleted')) return true;
+  // 'download cancelled: Korean OCR was deleted' is NOT permanent
+  // (round 6): classifying it so recorded a permanent give-up that
+  // Settings Download / Korean re-select could never clear, so the
+  // named recovery path did nothing. The wait loop's ko throw /
+  // auto fallback prevents the hang; automatic starts stay blocked
+  // by the delete opt-out re-checks, not by a give-up.
   return /SHA-256 mismatch.*twice/.test(text);
 }
 // Transient server-side failures: 429 (rate-limited) or 5xx. The
@@ -4098,7 +4104,8 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
       // 'install' are not retries and still skip gave-up files.
       // Round 6 (R5-1): for 'distil-enabled' the clear applies only
       // to ocr-distil files — see retryApplies above.
-      if (retryApplies && !gave.permanent) {
+      if (retryApplies && (!gave.permanent ||
+          String(gave.reason || '').includes('download cancelled: Korean OCR was deleted'))) {
         modelDownloadGaveUp.delete(f.id);
         modelDownloadErrors.delete(f.id); // a fresh attempt, not the stale error
         gaveUpChanged = true;
@@ -4218,7 +4225,9 @@ async function waitForModels(runId, includeDistil, includeHayai, onlyGroups, gat
     if (isCancelled(runId)) throw Object.assign(new Error('cancelled'), { cancelled: true });
     // Hayai deleted during the wait: auto falls back instead of
     // waiting on (or resurrecting) the deleted download.
-    if (useHayai && (sourceLang === 'auto' || sourceLang === 'ko') && await hayaiDeletedOptOut()) {
+    if (useHayai && (sourceLang === 'auto' || sourceLang === 'ko') &&
+        (!Array.isArray(onlyGroups) || onlyGroups.includes('ocr-hayai')) &&
+        await hayaiDeletedOptOut()) {
       const hs = await getModelDownloadState({ includeHayai: true, onlyGroups: ['ocr-hayai'] }).catch(() => null);
       if (hs && hs.missing.length) {
         if (sourceLang === 'ko') {
@@ -7260,7 +7269,7 @@ async function runPipeline(tabId, opts = {}) {
     let pipe = null;
     let refillPipelineQueue = null;
     if (isPipelined) {
-      pipe = { seen: new Set(), pickedCount: 0, skippedDetail: [], skippedSeen: new Set(), alreadyDone: 0, ignored: 0, lastProgress: 0, gatedCount: 0, pillSent: false };
+      pipe = { seen: new Set(), pickedCount: 0, skippedDetail: [], skippedSeen: new Set(), alreadyDone: 0, ignored: 0, lastProgress: 0, gatedCount: 0, pillSent: false, unresolved: null, blockedBig: null, inventoryMissing: null };
       pipeRef = pipe;
     }
     if (opts.auto && !manualSrc) {
@@ -7330,6 +7339,7 @@ async function runPipeline(tabId, opts = {}) {
       }
       if (typeof r.ignored === 'number') pipe.ignored = r.ignored;
       if (typeof r.unresolved === 'number') pipe.unresolved = r.unresolved;
+      if (typeof r.blockedBig === 'number') pipe.blockedBig = r.blockedBig;
       if (Array.isArray(r.inventoryMissing)) pipe.inventoryMissing = r.inventoryMissing;
       for (const im of r.images || []) {
         const key = (im.uid ? 'uid:' + im.uid + '|' : '') + 'src:' + (im.src || '');
@@ -7387,7 +7397,7 @@ async function runPipeline(tabId, opts = {}) {
       result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], noText: true, ...(forceLoadPartial ? { partial: true } : {}) };
       return result;
     }
-    let { images, skipped, skippedDetail, ignored, inventoryHosts, inventoryMissing, inventoryTotal, unresolved: inventoryUnresolved } = inv;
+    let { images, skipped, skippedDetail, ignored, inventoryHosts, inventoryMissing, inventoryTotal, unresolved: inventoryUnresolved, blockedBig: inventoryBlockedBig } = inv;
     if (isPipelined) {
       // First batch through the queue state: already-translated pictures
       // are dropped here (counted in pipe.alreadyDone) instead of by the
@@ -7396,7 +7406,7 @@ async function runPipeline(tabId, opts = {}) {
       // is known. skippedDetail here IS pipe.skippedDetail (same array),
       // so later polls keep accumulating into it.
       const firstBatch = [];
-      takeNewPipelineImages({ images, skippedDetail, ignored, unresolved: inventoryUnresolved, inventoryMissing }, firstBatch);
+      takeNewPipelineImages({ images, skippedDetail, ignored, unresolved: inventoryUnresolved, blockedBig: inventoryBlockedBig, inventoryMissing }, firstBatch);
       images = firstBatch;
       skipped = [];
       skippedDetail = pipe.skippedDetail;
@@ -7461,12 +7471,12 @@ async function runPipeline(tabId, opts = {}) {
             // Everything is already translated — nothing left to do.
             // (Refill above already ran the final poll, so this is final.)
             diagPush(`All ${pipe.pickedCount} picture${pipe.pickedCount === 1 ? '' : 's'} already translated — nothing to do.`);
-            // Done record needs full-page proof (round 5): no
-            // unresolved big picture, no missing host permission,
-            // and a manual single picture never proves the page.
+            // Done record needs full-page proof (round 5/6): no
+            // unresolved or blocked-big picture, no missing host
+            // permission, manual single picture never proves page.
             const donePicId = drivePicId(manualSrc || '') || drivePicId(drivePicFromClaimUrl(runPageUrl || ''));
             if (!opts.drivePre && !forceLoadPartial && pipe.alreadyDone > 0 &&
-                pipe.unresolved === 0 && !(pipe.inventoryMissing && pipe.inventoryMissing.length) &&
+                pipe.unresolved === 0 && pipe.blockedBig === 0 && !(pipe.inventoryMissing && pipe.inventoryMissing.length) &&
                 (donePicId || !manualSrc) &&
                 !pipe.skippedDetail.some(d => String(d.reason || '').startsWith('over '))) {
               notePretranslateDone(donePicId ? 'https://lh3.googleusercontent.com/u/0/d/' + donePicId : tabUrl);
@@ -7504,7 +7514,7 @@ async function runPipeline(tabId, opts = {}) {
         diagPush(`All ${alreadyDone} picture${alreadyDone === 1 ? '' : 's'} already translated — nothing to do.`);
         const donePicId = drivePicId(manualSrc || '') || drivePicId(drivePicFromClaimUrl(runPageUrl || ''));
         if (!opts.drivePre && !forceLoadPartial && alreadyDone > 0 &&
-            inventoryUnresolved === 0 && !(inventoryMissing && inventoryMissing.length) &&
+            inventoryUnresolved === 0 && inventoryBlockedBig === 0 && !(inventoryMissing && inventoryMissing.length) &&
             (donePicId || !manualSrc) &&
             !(Array.isArray(skippedDetail) && skippedDetail.some(d => String(d.reason || '').startsWith('over ')))) {
           notePretranslateDone(donePicId ? 'https://lh3.googleusercontent.com/u/0/d/' + donePicId : tabUrl);
@@ -9501,6 +9511,21 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
       }
       lastTabUrl.set(tabId, newUrl);
       saveLastTabUrl();
+      // Navigating the source tab off Drive is a proven switch away
+      // (main parity, round 6): the Drive pre job (tabId null) is not
+      // covered by the navigation run-cancel above and would finish
+      // + count quota for a picture already left, on pages where no
+      // auto claim ever reaches maybeAutoStart's gate skips.
+      if (!/drive\.google\.com/.test(newUrl)) {
+        const job = (typeof pretranslateJob !== 'undefined') ? pretranslateJob : null;
+        // Already-done destination keeps the pre: serving it needs
+        // no new work.
+        if (job && job.drive && job.sourceTabId === tabId && !preJobCancelled(job) &&
+            !(typeof preTargetDone === 'function' && preTargetDone(newUrl))) {
+          diagPush('Pre-translate cancelled — navigated away from Drive.');
+          cancelPretranslate();
+        }
+      }
     }
   } catch {}
   // 2.4.48: navigation trigger (see firePageNav). Only the active tab,
@@ -9845,16 +9870,27 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
       let provenSwitch;
       if (driveClaimPicId) provenSwitch = !!(jobPicId && driveClaimPicId !== jobPicId);
       else if (folderClaim) {
-        if (!sourcePicId || typeof drivePreviewLive !== 'function') return;
-        const live = await drivePreviewLive(tabId, tab, sourcePicId).catch(() => null);
-        if (live === true) return; // preview still open: keep the pre
-        if (live !== false) {
-          // Ambiguous from the viewer probe: ask the top frame —
-          // it proves preview closed only by answering with no
-          // viewer. No answer stays ambiguous and keeps the pre.
-          let r = null;
-          try { r = await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/drive-current-picture' }, { frameId: 0 }), MSG_TIMEOUT_MS, 'drive current'); } catch { r = null; }
-          if (!r || r.ok !== true || r.viewer) return;
+        if (!sourcePicId) return;
+        // Top-frame layout proof FIRST (round 6): a retained
+        // zero-size viewer iframe is the closed state, but the
+        // viewer frame inside it still answers drive-viewer-live,
+        // so drivePreviewLive alone reported a closed preview as
+        // live on the source picture and kept the pre forever.
+        // Viewer present with layout size = open (keep); no viewer
+        // or zero-size viewer = proven closed. Only a silent top
+        // frame (dead script) falls back to the viewer probe, and
+        // ambiguity there still keeps the pre. drivePreviewLive
+        // itself is unchanged: its other callers (pending drain,
+        // recovery) must not drop a live claim on a momentary
+        // zero-size during the preview-open animation.
+        let r = null;
+        try { r = await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/drive-current-picture' }, { frameId: 0 }), MSG_TIMEOUT_MS, 'drive current'); } catch { r = null; }
+        if (r && r.ok === true) {
+          if (r.viewer && r.open) return; // preview still open: keep
+        } else {
+          if (typeof drivePreviewLive !== 'function') return;
+          const live = await drivePreviewLive(tabId, tab, sourcePicId).catch(() => null);
+          if (live !== false) return; // live or ambiguous: keep
         }
         // Re-validate after the await: a newer claim or a
         // different job must not be cancelled by this stale one.
@@ -10003,7 +10039,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
       // failure below).
       if (foregroundRunState(tabId).other) {
         diagPush('Auto-translate skipped — a run is already going on another tab: ' + url.slice(0, 120) + srcTag);
-        cancelStaleGeneralPreOnSwitch(); queueIfDriveBlocked(null); queueGeneralIfOtherTab();
+        cancelStaleGeneralPreOnSwitch(); await cancelStaleDrivePreOnSwitch(); queueIfDriveBlocked(null); queueGeneralIfOtherTab();
         return { skipped: 'other-tab' };
       }
       // Record the fire SYNCHRONOUSLY here, BEFORE the gate await below.
@@ -10067,7 +10103,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
           const cur = autoFired.get(tabId);
           if (cur && cur.url === url) autoFired.delete(tabId);
           diagPush('Auto-translate skipped — a run is already going on another tab: ' + url.slice(0, 120) + srcTag);
-          cancelStaleGeneralPreOnSwitch(); queueIfDriveBlocked(null); queueGeneralIfOtherTab();
+          cancelStaleGeneralPreOnSwitch(); await cancelStaleDrivePreOnSwitch(); queueIfDriveBlocked(null); queueGeneralIfOtherTab();
           return { skipped: 'other-tab' };
         }
       }
@@ -10121,7 +10157,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
           const cur = autoFired.get(tabId);
           if (cur && cur.url === url) autoFired.delete(tabId);
           diagPush('Auto-translate skipped — a run is already going on another tab: ' + url.slice(0, 120) + srcTag);
-          cancelStaleGeneralPreOnSwitch(); queueIfDriveBlocked(null); queueGeneralIfOtherTab();
+          cancelStaleGeneralPreOnSwitch(); await cancelStaleDrivePreOnSwitch(); queueIfDriveBlocked(null); queueGeneralIfOtherTab();
           return { skipped: 'other-tab' };
         }
       }
@@ -10169,7 +10205,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
         if (freshTab && !freshTab.active) { const cur = autoFired.get(tabId); if (cur && cur.url === url && cur.at === ownAt) autoFired.delete(tabId); diagPush('Auto-translate skipped — tab no longer active: ' + url.slice(0, 120) + srcTag); cancelStaleGeneralPreOnSwitch(); await cancelStaleDrivePreOnSwitch(); queueIfDriveBlocked(null); return { skipped: 'inactive' }; } }
       if (pendingMap) { const curClaim = pendingMap.get(tabId);
         if (!curClaim || curClaim.at !== claimStamp || curClaim.url !== claimUrl) { const cur = autoFired.get(tabId); if (cur && cur.url === url && cur.at === ownAt) autoFired.delete(tabId); diagPush('Auto-translate skipped — manual run preempted this start: ' + url.slice(0, 120) + srcTag); return { skipped: 'manual-preempt' }; } }
-      if (foregroundRunState(tabId).other) { const cur = autoFired.get(tabId); if (cur && cur.url === url && cur.at === ownAt) autoFired.delete(tabId); diagPush('Auto-translate skipped — a run started on another tab while starting: ' + url.slice(0, 120) + srcTag); cancelStaleGeneralPreOnSwitch(); queueIfDriveBlocked(null); queueGeneralIfOtherTab(); return { skipped: 'other-tab' }; }
+      if (foregroundRunState(tabId).other) { const cur = autoFired.get(tabId); if (cur && cur.url === url && cur.at === ownAt) autoFired.delete(tabId); diagPush('Auto-translate skipped — a run started on another tab while starting: ' + url.slice(0, 120) + srcTag); cancelStaleGeneralPreOnSwitch(); await cancelStaleDrivePreOnSwitch(); queueIfDriveBlocked(null); queueGeneralIfOtherTab(); return { skipped: 'other-tab' }; }
       // 2.4.30 (D3): the run continues in the background — the decision
       // ({started:true}) is returned now, so the AUTO_START handler can
       // ack the content script with the outcome instead of acking blind

@@ -25,6 +25,11 @@
   // run's translated DOM is preserved by bfcache and needs nothing.
   let ctLastRunOutcome = null;
   let ctPartialForceLoadPending = false; // hidden force-load partial: visibility return re-fires
+  // Bridge to the auto-start latch (top-frame block scope): set
+  // there, called from the run-progress handler when a run ends
+  // while the tab is visible and a partial is still pending.
+  let ctPartialRefire = null;
+  let ctPartialRefireCount = 0; // bounded per partial episode
   let ctLastRunOutcomeAt = 0;
   let ctLatestRunActive = false;
 
@@ -618,6 +623,31 @@
       autoStartPollIv = iv;
     }
     startAutoStartPoll();
+    // Partial re-fire on run finish (main parity, round 6): tab
+    // shown before the partial flag was set (force-load still
+    // running) or mid-run — worker answered dedupe/live-own, poll
+    // dead/died before the run ended, nothing re-fired and the
+    // unloaded pictures stayed untranslated until a tab switch.
+    // Terminal progress calls this; bounded per partial episode,
+    // visible + acked only, done/idle only (error/cancelled never
+    // re-fire: no retry loop). If the fire lands before the
+    // worker's dedupe delete, the dedupe skip re-arms the poll.
+    ctPartialRefire = () => {
+      if (!ctPartialForceLoadPending || ctContextDead || !autoStartAcked) return;
+      if (document.visibilityState !== 'visible') return;
+      if (ctPartialRefireCount >= 3) return;
+      ctPartialRefireCount++;
+      autoStartAcked = false;
+      autoStartInFlight = false;
+      autoStartFiredReason = null;
+      autoStartLastSkipAt = 0;
+      autoStartPollTerminal = false;
+      autoStartSoftSkip = null;
+      clearAutoStartSlowTimer();
+      autoStartGen++;
+      startAutoStartPoll();
+      fireAutoStart('partial-refire');
+    };
     // Same-document URL change (reader "next" via history.pushState):
     // the URL changes but the document never reloads, so there is no
     // tabs.onUpdated 'complete' and no fresh content-script injection.
@@ -2039,6 +2069,7 @@
       if (im.complete && im.naturalWidth) loaded++;
     }
     ctPartialForceLoadPending = !!hiddenPartial;
+    if (!ctPartialForceLoadPending) ctPartialRefireCount = 0;
     return { loaded, total, ms: Date.now() - t0, steps, directTriggered, scrolled, containersScrolled, filterSkipped, partial: !!hiddenPartial };
   }
 
@@ -2053,6 +2084,7 @@
   // that made the inventory.
   let lastBigSrcs = [];
   let lastInventoryUnresolved = 0;
+  let lastInventoryBlockedBig = 0; // big but complete-unusable: failed load / display:none (blocks done record, not quiet)
   // Pictures the inventory cannot see at all: inside iframes (the
   // script is top-frame only), drawn on <canvas>, or shown as CSS
   // background-image. All three used to produce the same silent
@@ -2110,7 +2142,7 @@
     try {
       const reasons = { notConn: 0, notComplete: 0, noNat: 0, dispSmall: 0 };
       lastBigSrcs = [];
-      let nBig = 0, nBigIn = 0, nUnresolved = 0;
+      let nBig = 0, nBigIn = 0, nUnresolved = 0, nBlockedBig = 0;
       for (const im of all) {
         // Big is decided FIRST, from natural size OR width/height attributes.
         // On a 403 site a picture that failed to load has natural size 0, but
@@ -2136,19 +2168,21 @@
         // Count reasons only for big pictures LEFT OUT of the list: the
         // diag reports why big pictures were left out, so tiny pictures
         // (e.g. a 16px icon) must not inflate the counts attached to it.
-        // Unresolved = could still become usable (round 5): a
-        // LOADED picture displayed too thin / hidden (800x100
-        // banner, display:none slide) will never qualify at that
-        // display size — resolved, so a below-minimum page stays
-        // quiet. Still unresolved: pending at a usable display
-        // size, pending big hidden (carousel slide not shown
-        // yet), and a FAILED big picture (complete, no data —
-        // e.g. 403): it is not loaded, its host may still need
-        // permission, and it must block a done record.
-        if (im.isConnected && !inList && (
-          (im.complete && !im.naturalWidth && isBig) ||
-          (!im.complete && r.width >= 120 && r.height >= 120) ||
-          (!im.complete && isBig && !r.width && !r.height))) nUnresolved++;
+        // Unresolved = still loading AND could become usable once
+        // loaded: big, or displayed at inventory size (main parity,
+        // round 6). A loaded picture displayed too thin (800x100
+        // banner) or display:none will never become usable by
+        // waiting, and a failed load (complete, no natural size)
+        // will not load either — counting those forever made a
+        // below-minimum page error instead of staying quiet.
+        // Failed/hidden big pictures count as blockedBig instead:
+        // quiet, but they block the worker's page-done record.
+        // Loaded icons are resolved — an icons-only page is proven
+        // picture-less.
+        if (im.isConnected && !inList && !im.complete && (r.width > 0 || r.height > 0) &&
+            (isBig || (r.width >= 120 && r.height >= 120))) nUnresolved++;
+        if (im.isConnected && !inList && isBig &&
+            ((r.width === 0 && r.height === 0) || (im.complete && !im.naturalWidth))) nBlockedBig++;
         if (isBig && !inList) {
           if (!im.isConnected) reasons.notConn++;
           else if (!im.complete) reasons.notComplete++;
@@ -2181,12 +2215,14 @@
       // below so duplicate copies are named in the same line.
       diagLeftOut = nBig - nBigIn;
       lastInventoryUnresolved = nUnresolved;
+      lastInventoryBlockedBig = nBlockedBig;
       if (reasons.notConn) diagWhy.push(reasons.notConn + ' not connected');
       if (reasons.notComplete) diagWhy.push(reasons.notComplete + ' not loaded yet');
       if (reasons.noNat) diagWhy.push(reasons.noNat + ' no image data');
       if (reasons.dispSmall) diagWhy.push(reasons.dispSmall + ' too small on screen');
     } catch (e) {
       lastInventoryUnresolved = all.length; // unknown: never proven empty
+      lastInventoryBlockedBig = all.length; // unknown: never proven done
       lastInventoryDiag = 'Inventory check failed: ' + String((e && e.message) || e).slice(0, 120);
       diagLeftOut = -1; // diag already set; do not overwrite below
     }
@@ -4214,7 +4250,7 @@
       // the grid (or the wanted preview picture).
       if (isDriveViewerFrame() && msg.wantPicId && driveViewerPicId() !== msg.wantPicId) return false;
       // Multi-pic inventory: every qualifying picture, top to bottom.
-      try { const images = collectPageImages(); sendResponse({ ok: true, images, total: allImages().length, unresolved: lastInventoryUnresolved, diag: lastInventoryDiag, bigSrcs: lastBigSrcs }); }
+      try { const images = collectPageImages(); sendResponse({ ok: true, images, total: allImages().length, unresolved: lastInventoryUnresolved, blockedBig: lastInventoryBlockedBig, diag: lastInventoryDiag, bigSrcs: lastBigSrcs }); }
       catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
       return false;
     }
@@ -4361,7 +4397,14 @@
           ctLastRunOutcome = st;
           ctLastRunOutcomeAt = Date.now();
           ctLatestRunActive = false;
-        } else if (st && st !== 'idle') {
+        }
+        // Hidden partial still pending and tab now visible: finish
+        // the rest. Error/cancelled do not re-fire (no retry loop);
+        // visibility return still can.
+        if ((st === 'done' || st === 'idle') && ctPartialForceLoadPending && ctPartialRefire) {
+          try { ctPartialRefire(); } catch {}
+        }
+        if (st && st !== 'idle' && st !== 'error' && st !== 'done' && st !== 'cancelled') {
           ctLatestRunActive = true;
         }
       }
