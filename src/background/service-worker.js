@@ -4341,7 +4341,7 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
   // flag must not flip mid-run. Callers outside a run (install,
   // watchdog, Settings) pass nothing and read it fresh, as before.
   const useDistil = (typeof includeDistil === 'boolean') ? includeDistil : await includeDistilModels();
-  try { state = await getModelDownloadState({ includeDistil: useDistil, includeInpaint }); } catch { return { started: [], skippedGaveUp: [], stopped: false }; }
+  try { state = await getModelDownloadState({ includeDistil: useDistil, includeInpaint , onlyGroups: groupIds }); } catch { return { started: [], skippedGaveUp: [], stopped: false }; }
   // 2.4.31 (R5): a caller may scope the download to specific groups
   // (the per-file Download button in Settings) — only files in those
   // groups start. No groups (or an empty list) means all missing
@@ -4462,7 +4462,7 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
 
 // Wait until all models are downloaded, showing progress in the pill.
 // Throws if the wait is cancelled, stalls, or hits the overall cap.
-async function waitForModels(runId, includeDistil, includeInpaint) {
+async function waitForModels(runId, includeDistil, includeInpaint, onlyGroups) {
   // 2.4.31 (R6): the Distil flag is snapshotted ONCE for the whole run
   // — the caller (runPipeline) passes its run-start snapshot in, so the
   // download-all below, this wait loop, and the post-wait re-check all
@@ -4472,7 +4472,7 @@ async function waitForModels(runId, includeDistil, includeInpaint) {
   // attempted to load a missing Distil model after it was toggled off.
   // No snapshot passed (no other caller) reads it fresh once, here.
   const useDistil = (typeof includeDistil === 'boolean') ? includeDistil : await includeDistilModels();
-  await downloadAllMissingModels('run', undefined, useDistil, includeInpaint);
+  await downloadAllMissingModels('run', onlyGroups, useDistil, includeInpaint);
   const t0 = Date.now();
   // 2.2.12: stall is tracked PER FILE, not on the aggregate byte sum.
   // The old aggregate check false-fired on a healthy slow file (its own
@@ -4485,7 +4485,7 @@ async function waitForModels(runId, includeDistil, includeInpaint) {
   for (;;) {
     if (isCancelled(runId)) throw Object.assign(new Error('cancelled'), { cancelled: true });
     let state;
-    try { state = await getModelDownloadState({ includeDistil: useDistil, includeInpaint }); } catch (e) {
+    try { state = await getModelDownloadState({ includeDistil: useDistil, includeInpaint , onlyGroups }); } catch (e) {
       throw new Error('could not check downloaded models: ' + String((e && e.message) || e).slice(0, 100));
     }
     // 2.4.41 M3-F1(b): the done-file sweep runs BEFORE the early return
@@ -5951,6 +5951,21 @@ function clearPendingForManual(tabId, pageUrl, picId) {
   } catch {}
 }
 const generalPendingTimers = new Map();
+// Drop queued switch claims (flip queued behind a live run) + timers.
+// Cancel and manual start must clear them: the cancelled/manual run's
+// finally drains pending, so a stale queued auto restarted right
+// after Cancel, or ran a full auto page after a manual send.
+function clearSwitchPending(tabId) {
+  try { driveSwitchPending.delete(tabId); } catch {}
+  try { const t = drivePendingTimers.get(tabId); if (t) { clearTimeout(t); drivePendingTimers.delete(tabId); } } catch {}
+  try { generalSwitchPending.delete(tabId); } catch {}
+  try { const t = generalPendingTimers.get(tabId); if (t) { clearTimeout(t); generalPendingTimers.delete(tabId); } } catch {}
+}
+function clearAllSwitchPending(exceptTabId = null) {
+  const ids = new Set([...driveSwitchPending.keys(), ...generalSwitchPending.keys(),
+    ...drivePendingTimers.keys(), ...generalPendingTimers.keys()]);
+  for (const id of ids) if (id !== exceptTabId) clearSwitchPending(id);
+}
 const GENERAL_PENDING_MAX_MS = 10 * 60 * 1000; // same bound as Drive pending
 function scheduleGeneralPendingDrain(tabId, delayMs = 5000) {
   if (generalPendingTimers.has(tabId)) return;
@@ -6828,7 +6843,7 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
       return cachedOk;
     }
     checkCancelled(runId);
-    await waitForModels(runId, !!settings.ocrDistilTest && settings.sourceLang==='ja', !settings.bypassInpaint);
+    if (!partialEntry || !settings.bypassInpaint) await waitForModels(runId, !!settings.ocrDistilTest && settings.sourceLang==='ja', !settings.bypassInpaint, partialEntry ? ['inpaint'] : undefined);
     // ---- detection (+ tall-image slicing). Skipped on partial resume.
     let blocks = null;
     let effSettings = settings;
@@ -7227,6 +7242,9 @@ async function runPipeline(tabId, opts = {}) {
   if (!opts.auto && typeof autoStartPending !== 'undefined') {
     if (autoStartPending.delete(tabId)) diagPush('Manual run preempted a provisional auto-translate claim on this tab.');
   }
+  // Manual supersedes a queued flip claim on this tab too (see
+  // clearSwitchPending): no full auto run after the manual send.
+  if (!opts.auto && !opts.drivePre && typeof clearSwitchPending === 'function') clearSwitchPending(tabId);
   // A foreground run just started — gray out the right-click send item
   // (it is global, so it grays out on every tab until the run ends).
   refreshContextMenuEnabled();
@@ -7441,31 +7459,35 @@ async function runPipeline(tabId, opts = {}) {
     // the next picture on a throw, and without it every picture would
     // re-wait instead of failing fast with the same error.
     let modelsReady = false, modelsError = null;
-    async function ensureModels() {
-      if (modelsReady) return;
-      if (modelsError) throw modelsError;
+    let inpaintReady = false, inpaintError = null;
+    // onlyInpaint: partial-cache resume (OCR cached) needs only the
+    // inpainter — gating it on the OCR model blocked a cached picture
+    // behind a deleted/missing OCR download it will never use.
+    async function ensureModels(onlyInpaint = false) {
+      if (onlyInpaint ? (modelsReady || inpaintReady) : modelsReady) return;
+      if (onlyInpaint ? inpaintError : modelsError) throw (onlyInpaint ? inpaintError : modelsError);
       try {
         // 2.2.19: the wait is the gate for EVERY run — manual Translate,
         // right-click Send, auto, resume. No ML call runs before it, so
         // a run can never reach "model not in local cache" mid-pipeline.
         persistDiagStage(runId, 'models-wait');
-        await waitForModels(runId, runUseDistil, !settings.bypassInpaint);
+        await waitForModels(runId, runUseDistil, !settings.bypassInpaint, onlyInpaint ? ['inpaint'] : undefined);
         // 2.2.19: never start ML with a model still missing — if the wait
         // ever returns early, fail here with a clear error instead of
         // hitting "model not in local cache" at detect/OCR/inpaint.
         // 2.4.31 (R6): the re-check uses the same run-start snapshot as
         // the wait — a fresh read here could disagree with the wait and
         // fail a run that already passed.
-        const st = await getModelDownloadState({ includeDistil: runUseDistil, includeInpaint: !settings.bypassInpaint }).catch(() => null);
+        const st = await getModelDownloadState({ includeDistil: runUseDistil, includeInpaint: !settings.bypassInpaint , onlyGroups: onlyInpaint ? ['inpaint'] : undefined }).catch(() => null);
         if (st && st.missing.length) {
           throw new Error('models are not ready (' + st.missing.map(f => f.id).join(', ') + ' still missing) — the download did not finish; open Settings → Models and tap "Download all models".');
         }
-        modelsReady = true;
+        if (onlyInpaint) inpaintReady = true; else { modelsReady = true; inpaintReady = true; }
       } catch (e) {
         // Cancellation is not a model failure: making it sticky
         // turned every later picture's error into 'cancelled' even
         // when the run continued (SW-B L9).
-        if (!(e && e.cancelled)) modelsError = e;
+        if (!(e && e.cancelled)) { if (onlyInpaint) inpaintError = e; else modelsError = e; }
         throw e;
       }
     }
@@ -8215,7 +8237,7 @@ async function runPipeline(tabId, opts = {}) {
         imgTimings.blockCount = blocks.length;
         // Inpaint still needs ML (mask is pure JS); bypass-inpaint
         // resume needs no model at all.
-        if (!settings.bypassInpaint) { await ensureModels(); await ensureMlPrepped(); }
+        if (!settings.bypassInpaint) { await ensureModels(true); await ensureMlPrepped(); }
       } else {
       checkCancelled(runId);
       // Detect checkpoint resume: exact-picture geometry saved before a
@@ -9668,9 +9690,10 @@ async function detectSliced(rgba, w, h, threshold, runId, pxKeys, onSlice) {
 // no button click needed. One run per page load; only for the active tab.
 const autoFired = new Map(); // tabId -> {url, at}
 chrome.tabs.onRemoved.addListener(tabId => {
-  // Cancel auto runs on tab close (manual runs die with the tab anyway,
-  // but their ML must stop now, not at the next stage boundary).
-  try { cancelRunsWhere(r => r.tabId === tabId && r.auto).catch(() => {}); } catch {}
+  // Cancel runs on tab close, manual included: their ML must stop
+  // now, not at the next stage boundary — a manual run left going
+  // blocks auto on other tabs (other-tab) until it settles.
+  try { cancelRunsWhere(r => r.tabId === tabId).catch(() => {}); } catch {}
   // The pre-translate job's source tab is gone: cancel it (general
   // and Drive) instead of finishing and counting quota for a closed
   // tab, and drop its pending/discovery/Drive state for this tab.
@@ -9997,9 +10020,10 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   // dedupe still blocks double-fires for the same load.
   if (changeInfo && changeInfo.status === 'loading') {
     autoFired.delete(tabId); pageNavLastWant.delete(tabId);
-    // Cancel auto runs on navigation: the page they were translating is
-    // gone; ML must stop now, not render onto the new page.
-    try { cancelRunsWhere(r => r.tabId === tabId && r.auto, { quietPill: true }).catch(() => {}); } catch {}
+    // Cancel runs on navigation, manual included: the page they were
+    // translating is gone; ML must stop now, not render onto the new
+    // page or block other tabs until it settles.
+    try { cancelRunsWhere(r => r.tabId === tabId, { quietPill: true }).catch(() => {}); } catch {}
   }
   // Learned next-page rules: watch URL changes (URL-only learning). Runs
   // on the 'loading' event, which carries changeInfo.url — the 'complete'
@@ -11707,6 +11731,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           // The pre-translate job (tabId null) is never touched by the
           // other-tabs path.
           const targetTab = (msg && typeof msg.tabId === 'number') ? msg.tabId : null;
+          // Cancel also drops queued flip claims for the cancelled
+          // tabs, BEFORE the cancel await: the run's finally drains
+          // pending, so without this the queued auto restarted
+          // immediately after Cancel. A flip after this press queues
+          // fresh and survives.
+          if (typeof clearSwitchPending === 'function') {
+            if (msg && msg.otherTabs && targetTab !== null) clearAllSwitchPending(targetTab);
+            else if (targetTab !== null) clearSwitchPending(targetTab);
+            else if (sender && sender.tab && sender.tab.id != null) clearSwitchPending(sender.tab.id);
+            else clearAllSwitchPending();
+          }
           if (msg && msg.otherTabs && targetTab !== null) {
             await cancelRunsForOtherTabs(targetTab);
           } else if (targetTab === null && sender && sender.tab && sender.tab.id != null) {
@@ -12036,6 +12071,20 @@ async function recoverOrphanedRuns() {
               const pendingNow = (typeof autoStartPending !== 'undefined') ? autoStartPending.get(rec.tabId) : undefined;
               const claimedNow = !!((firedNow && firedNow.url === recIdentity && Date.now() - firedNow.at < 120000) ||
                 (pendingNow && pendingNow.url === recIdentity));
+              // Resume gates maybeAutoStart would apply, re-read fresh:
+              // auto turned OFF (or site removed from whitelist) during
+              // recovery's awaits must stop an auto resume — the storage
+              // handler only cancels live runs, and this run is not in
+              // runs yet. Manual resume is not gated by auto-off.
+              let resumeBlock = '';
+              if (rec.auto !== false && typeof getSettings === 'function') {
+                const rs = await getSettings().catch(() => null);
+                if (rs && rs.autoTranslateOnLoad === false) resumeBlock = 'auto-off';
+                else if (rs && !rs.allowAllSites && typeof hostOf === 'function' && typeof isSiteAllowed === 'function') {
+                  const rh = hostOf(rec.pageUrl || rec.url || '');
+                  if (!rh || !isSiteAllowed(rh, rs.siteWhitelist || [])) resumeBlock = 'host';
+                }
+              }
               if (liveNow || claimedNow) {
                 diagPush('Dead run not resumed — a fresh run already started on this page.');
                 await clearRunRecord(orphanRunId);
@@ -12048,6 +12097,10 @@ async function recoverOrphanedRuns() {
                 diagPush('Dead run not resumed — a run is already going on another tab.');
               } else if (await extensionOffFresh().catch(() => false)) {
                 diagPush('Dead run not resumed — extension off.');
+                await clearRunRecord(orphanRunId);
+                superseded = true;
+              } else if (resumeBlock) {
+                diagPush('Dead run not resumed — ' + (resumeBlock === 'auto-off' ? 'auto-translate off.' : 'site no longer allowed.'));
                 await clearRunRecord(orphanRunId);
                 superseded = true;
               } else {
@@ -12110,6 +12163,21 @@ async function recoverOrphanedRuns() {
                 // would starve both runs. Either way our own claim is
                 // dropped when it is still ours, so a later re-fire
                 // is not deduped for 2 min by an abandoned claim.
+                // Final settings re-read BEFORE the synchronous checks
+                // below: auto/master flipped during the clear/alarm
+                // awaits above must stop this resume too. No await
+                // between this read's result and runPipeline except
+                // the synchronous live/claim/other checks.
+                let settingsBlock2 = '';
+                if (typeof getSettings === 'function') {
+                  const fs2 = await getSettings().catch(() => null);
+                  if (fs2 && fs2.extensionEnabled === false) settingsBlock2 = 'extension off';
+                  else if (fs2 && rec.auto !== false && fs2.autoTranslateOnLoad === false) settingsBlock2 = 'auto-translate off';
+                  else if (fs2 && rec.auto !== false && !fs2.allowAllSites && typeof hostOf === 'function' && typeof isSiteAllowed === 'function') {
+                    const fh = hostOf(rec.pageUrl || rec.url || '');
+                    if (!fh || !isSiteAllowed(fh, fs2.siteWhitelist || [])) settingsBlock2 = 'site no longer allowed';
+                  }
+                }
                 let liveNow2 = false;
                 if (typeof runs !== 'undefined') {
                   for (const [, liveRun] of runs) {
@@ -12122,8 +12190,9 @@ async function recoverOrphanedRuns() {
                 const claimedNow2 = !!((firedNow2 && firedNow2.url === recIdentity && firedNow2.at > resumeClaimAt) ||
                   (pendingNow2 && pendingNow2.url === recIdentity));
                 const otherNow2 = (typeof foregroundRunState === 'function') ? foregroundRunState(rec.tabId).other : false;
-                if (liveNow2 || claimedNow2 || otherNow2) {
-                  if (liveNow2 || claimedNow2) diagPush('Dead run not resumed — a fresh run already started on this page.');
+                if (settingsBlock2 || liveNow2 || claimedNow2 || otherNow2) {
+                  if (settingsBlock2) diagPush('Dead run not resumed — ' + settingsBlock2 + '.');
+                  else if (liveNow2 || claimedNow2) diagPush('Dead run not resumed — a fresh run already started on this page.');
                   else diagPush('Dead run not resumed — a run is already going on another tab.');
                   if (typeof autoFired !== 'undefined') {
                     const cur2 = autoFired.get(rec.tabId);

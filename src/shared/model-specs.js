@@ -297,6 +297,7 @@ export async function getModelDownloadState(opts = {}) {
   // Skip-inpaint runs never load LaMa, so its 206MB must not gate the run
   // (opts.includeInpaint === false). Default keeps it required.
   const gated = files.filter(f =>
+    (!Array.isArray(opts.onlyGroups) || opts.onlyGroups.includes(f.group)) &&
     (opts.includeDistil || f.group !== 'ocr-distil') &&
     (opts.includeInpaint !== false || f.group !== 'inpaint'));
   const missing = gated.filter(f => !f.done);
