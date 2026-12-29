@@ -109,21 +109,19 @@ export function dateStr(d = new Date()) {
 // distinguishing images only by query counts them once, in the user's
 // favour), and anything still long (data:/blob:/huge path) counts by
 // a short content hash. Stored keys are therefore always bounded.
-const VOLATILE_Q=new Set(['w','h','width','height','size','quality','q','token','expires','signature','sig','auth','policy','key-pair-id','auditcontext','utm_source','utm_medium','utm_campaign','awsaccesskeyid','googleaccessid','hdnea','hdnts','keystamp']);
+const VOLATILE_Q=new Set(['w','h','width','height','size','quality','q','token','expires','signature','sig','auth','policy','key-pair-id','auditcontext','utm_source','utm_medium','utm_campaign','awsaccesskeyid','googleaccessid','hdnea','hdntl','hdnts','__gda__','__token__','imwidth','imheight','imdensity','imformat','impolicy','ixlib','keystamp']);
+const AZURE_SAS_Q=new Set(['sv','ss','srt','sp','se','st','spr','sr','si','sip','ses','sdd','skoid','sktid','skt','ske','sks','skv']);
+const IMGIX_Q=new Set(['fit','crop','auto','fm','format','dpr','ar','rect','sat','bri','con','exp','gam','sharp','blur','px','palette','colors','cs','chromasub','dl','dpi','fill','fill-color','invert','mask','nr','nrs','orient','rot','flip','bg','blend','blend-mode','blend-alpha','txt','txt-size','txt-color','s','usm','usmrad','vib','high','shad','trim','trimcolor','trimtol','page','lossless','min-w','min-h','max-w','max-h','fp-x','fp-y','fp-z']);
 function stableQuery(u){
-  // Azure SAS (sv/st/se/sp) and imgix s= stripped only in proven
-  // context (sig+sv present / imgix host or ixlib marker): bare
-  // st/se/sp/s can be meaningful on other sites. Akamai hdnea/hdnts
-  // are specific token names, stripped always (in VOLATILE_Q).
-  const isSas=u.searchParams.has('sig')&&u.searchParams.has('sv');
-  const isImgix=/(?:^|\.)imgix\.net$/i.test(u.hostname)||u.searchParams.has('ixlib');
+  const host=u.hostname.toLowerCase();
+  const azure=/(^|\.)(blob\.core\.windows\.net|azureedge\.net|azurefd\.net)$/.test(host)||
+    (u.searchParams.has('sig')&&u.searchParams.has('sv'));
+  const imgix=host.endsWith('.imgix.net')||u.searchParams.has('ixlib');
   const p=[...u.searchParams].filter(([k])=>{const lk=k.toLowerCase();
-    if(VOLATILE_Q.has(lk)||lk.startsWith('utm_')||lk.startsWith('x-amz-')||lk.startsWith('x-goog-'))return false;
-    if(isSas&&(lk==='sv'||lk==='st'||lk==='se'||lk==='sp'))return false;
-    if(isImgix&&lk==='s')return false;
-    return true;}).sort();
-  return p.length?'?'+new URLSearchParams(p).toString():'';
-}
+    return !VOLATILE_Q.has(lk)&&!lk.startsWith('utm_')&&
+      !lk.startsWith('x-amz-')&&!lk.startsWith('x-goog-')&&
+      !(azure&&AZURE_SAS_Q.has(lk))&&!(imgix&&IMGIX_Q.has(lk));}).sort();
+  return p.length?'?'+new URLSearchParams(p).toString():'';}
 export function proUsageKey(raw) {
   const s = String(raw || '');
   if (!s) return '';
@@ -138,7 +136,7 @@ export function proUsageKey(raw) {
       let path=u.pathname;
       let origin=u.origin;
       const isHath=/(?:^|\.)hath\.network$/i.test(u.hostname);
-      if (isHath) path=path.replace(/\/keystamp=[^/]+/gi,''); // random host+port, expiring keystamp segment
+      if (isHath) path='/' + path.split('/').map(seg=>seg.split(';').filter(part=>!/^keystamp=/i.test(part)).join(';')).filter(Boolean).join('/'); // random host+port, expiring keystamp segment
       if (/(?:^|\.)google(?:usercontent)?\.com$/i.test(u.hostname)) {
         path=path.replace(/=[^/]*$/,''); // googleusercontent =size variant, not identity
         origin=origin.replace('lh3.google.com','lh3.googleusercontent.com');

@@ -1372,15 +1372,18 @@
   // signature params rotate per signing. Content identity missing
   // them refused renders / left the visible copy unpainted while
   // SW/pro treated the copies as one picture (quota counted).
-  const VOLATILE_Q=new Set(['w','h','width','height','size','quality','q','token','expires','signature','sig','auth','policy','key-pair-id','auditcontext','utm_source','utm_medium','utm_campaign','awsaccesskeyid','googleaccessid','hdnea','hdnts','keystamp']);
+  const VOLATILE_Q=new Set(['w','h','width','height','size','quality','q','token','expires','signature','sig','auth','policy','key-pair-id','auditcontext','utm_source','utm_medium','utm_campaign','awsaccesskeyid','googleaccessid','hdnea','hdntl','hdnts','__gda__','__token__','imwidth','imheight','imdensity','imformat','impolicy','ixlib','keystamp']);
+  const AZURE_SAS_Q=new Set(['sv','ss','srt','sp','se','st','spr','sr','si','sip','ses','sdd','skoid','sktid','skt','ske','sks','skv']);
+  const IMGIX_Q=new Set(['fit','crop','auto','fm','format','dpr','ar','rect','sat','bri','con','exp','gam','sharp','blur','px','palette','colors','cs','chromasub','dl','dpi','fill','fill-color','invert','mask','nr','nrs','orient','rot','flip','bg','blend','blend-mode','blend-alpha','txt','txt-size','txt-color','s','usm','usmrad','vib','high','shad','trim','trimcolor','trimtol','page','lossless','min-w','min-h','max-w','max-h','fp-x','fp-y','fp-z']);
   function stableQuery(u){
-    const isSas=u.searchParams.has('sig')&&u.searchParams.has('sv');
-    const isImgix=/(^|\.)imgix\.net$/i.test(u.hostname)||u.searchParams.has('ixlib');
+    const host=u.hostname.toLowerCase();
+    const azure=/(^|\.)(blob\.core\.windows\.net|azureedge\.net|azurefd\.net)$/.test(host)||
+      (u.searchParams.has('sig')&&u.searchParams.has('sv'));
+    const imgix=host.endsWith('.imgix.net')||u.searchParams.has('ixlib');
     const p=[...u.searchParams].filter(([k])=>{const lk=k.toLowerCase();
-      if(VOLATILE_Q.has(lk)||lk.startsWith('utm_')||lk.startsWith('x-amz-')||lk.startsWith('x-goog-'))return false;
-      if(isSas&&(lk==='sv'||lk==='st'||lk==='se'||lk==='sp'))return false;
-      if(isImgix&&lk==='s')return false;
-      return true;}).sort();
+      return !VOLATILE_Q.has(lk)&&!lk.startsWith('utm_')&&
+        !lk.startsWith('x-amz-')&&!lk.startsWith('x-goog-')&&
+        !(azure&&AZURE_SAS_Q.has(lk))&&!(imgix&&IMGIX_Q.has(lk));}).sort();
     return p.length?'?'+new URLSearchParams(p).toString():'';}
   function imageIdentity(url) {
     const s = String(url || '');
@@ -1397,7 +1400,7 @@
       // Example@Home (hath.network): random per-visit host + port
       // and an expiring keystamp path segment — identity is the
       // remaining path, like the nhentai CDN rotation.
-      if (/(^|\.)hath\.network$/i.test(u.hostname)) return 'hath:' + path.replace(/\/keystamp=[^/]+/gi, '') + stableQuery(u);
+      if (/(^|\.)hath\.network$/i.test(u.hostname)) return 'hath:/' + path.split('/').map(seg => seg.split(';').filter(part => !/^keystamp=/i.test(part)).join(';')).filter(Boolean).join('/') + stableQuery(u);
       if (/(^|\.)google(usercontent)?\.com$/i.test(u.hostname)) {
         path = path.replace(/=[^/]*$/, '');
         origin = origin.replace('lh3.google.com', 'lh3.googleusercontent.com');

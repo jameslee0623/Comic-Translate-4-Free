@@ -5476,7 +5476,7 @@ function picIdentityKey(url) {
     // expiring keystamp path segment — identity is the remaining
     // path (file hash + filename), like the nhentai CDN rotation.
     const isHath = /(?:^|\.)hath\.network$/i.test(host);
-    if (isHath) path = path.replace(/\/keystamp=[^/]+/gi, '');
+    if (isHath) path = '/' + path.split('/').map(seg => seg.split(';').filter(part => !/^keystamp=/i.test(part)).join(';')).filter(Boolean).join('/'); // segment may be file;keystamp=...
     let origin = u.origin;
     if (/(?:^|\.)google(?:usercontent)?\.com$/i.test(host)) {
       // googleusercontent size suffix (=w800-h600...) is a variant,
@@ -5484,17 +5484,21 @@ function picIdentityKey(url) {
       path = path.replace(/=[^/]*$/, '');
       origin = origin.replace('lh3.google.com', 'lh3.googleusercontent.com');
     }
-    const vol = new Set(['w','h','width','height','size','quality','q','token','expires','signature','sig','auth','policy','key-pair-id','auditcontext','awsaccesskeyid','googleaccessid','hdnea','hdnts','keystamp']);
-    // Azure SAS (sv/st/se/sp rotate with the signature) and imgix
-    // signature (s=) are stripped only in their proven context —
-    // bare st/se/sp/s can be meaningful params on other sites.
-    const isSas = u.searchParams.has('sig') && u.searchParams.has('sv');
-    const isImgix = /(?:^|\.)imgix\.net$/i.test(host) || u.searchParams.has('ixlib');
+    const vol = new Set(['w','h','width','height','size','quality','q','token','expires','signature','sig','auth','policy','key-pair-id','auditcontext','utm_source','utm_medium','utm_campaign','awsaccesskeyid','googleaccessid','hdnea','hdntl','hdnts','__gda__','__token__','imwidth','imheight','imdensity','imformat','impolicy','ixlib','keystamp']);
+    // Azure SAS and imgix params are stripped only in their proven
+    // context — bare st/se/sp/s/fit can be meaningful elsewhere.
+    // Akamai token names (hdnea/hdntl/__gda__/imwidth) are
+    // distinctive anywhere. Same sets as branch/pro/content.
+    const azureQ = new Set(['sv','ss','srt','sp','se','st','spr','sr','si','sip','ses','sdd','skoid','sktid','skt','ske','sks','skv']);
+    const imgixQ = new Set(['fit','crop','auto','fm','format','dpr','ar','rect','sat','bri','con','exp','gam','sharp','blur','px','palette','colors','cs','chromasub','dl','dpi','fill','fill-color','invert','mask','nr','nrs','orient','rot','flip','bg','blend','blend-mode','blend-alpha','txt','txt-size','txt-color','s','usm','usmrad','vib','high','shad','trim','trimcolor','trimtol','page','lossless','min-w','min-h','max-w','max-h','fp-x','fp-y','fp-z']);
+    const isSas = /(^|\.)(blob\.core\.windows\.net|azureedge\.net|azurefd\.net)$/.test(host) ||
+      (u.searchParams.has('sig') && u.searchParams.has('sv'));
+    const isImgix = host.endsWith('.imgix.net') || u.searchParams.has('ixlib');
     const q = [...u.searchParams].filter(([k]) => {
       const lk = k.toLowerCase();
       if (vol.has(lk) || lk.startsWith('utm_') || lk.startsWith('x-amz-') || lk.startsWith('x-goog-')) return false;
-      if (isSas && (lk === 'sv' || lk === 'st' || lk === 'se' || lk === 'sp')) return false;
-      if (isImgix && lk === 's') return false;
+      if (isSas && azureQ.has(lk)) return false;
+      if (isImgix && imgixQ.has(lk)) return false;
       return true;
     }).sort();
     const query = q.length ? '?' + new URLSearchParams(q).toString() : '';
