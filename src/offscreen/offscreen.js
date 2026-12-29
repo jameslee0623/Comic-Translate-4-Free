@@ -1402,14 +1402,18 @@ const handlers = {
     return { ok: true, boxes, ms: Math.round(performance.now() - t0), inputMean: +meanBrightness(buf).toFixed(4) };
   },
 
-  async [MSG.ML_OCR]({ crops, runId, sourceLang, useDistil }) {
+  async [MSG.ML_OCR]({ crops, runId, sourceLang, useDistil, useHayai }) {
     throwIfCancelled(runId);
     // Distil test (2026-11-25): when the test setting is on and the source
     // is Japanese (or auto — his manga pages are Japanese), OCR with the
     // distil model instead of Baberu. English/Chinese sources stay on
     // Baberu (distil reads Japanese only).
     const useDistilForRun = !!useDistil && sourceLang === 'ja'; // auto must Hayai-first (Korean)
-    const engine = useDistilForRun ? 'ocr-distil' : ocrEngineForLang(sourceLang || 'ja');
+    // useHayai===false: auto with user-deleted Korean OCR — Baberu
+    // fallback (sourceLang stays 'auto' for language detection).
+    const engine = useDistilForRun ? 'ocr-distil'
+      : useHayai === false ? 'ocr-baberu'
+      : ocrEngineForLang(sourceLang || 'ja');
     // DIAG (2.0.9): time the model load separately — it runs before t0
     // and is invisible in r.ms, so the SW split can tell load from run
     // (same as inpaint loadMs in 2.0.5).

@@ -221,9 +221,15 @@ export async function getModelStatus(opts = {}) {
         if (rec.data) downloaded = true;
         else downloaded = hasExactChunkSet(keys, f.id, rec.chunks);
       }
+      // present: any stored record or chunk, even a partial
+      // download with no manifest yet — Settings must offer
+      // Delete for it (a partial Hayai otherwise can never be
+      // deleted and its opt-out never set).
+      const chunkInfo = chunkKeyInfo(keys, f.id);
+      const present = !!rec || chunkInfo.indices.size > 0 || chunkInfo.malformed.length > 0;
       files.push({
         id: f.id, file: f.file, bytes: rec ? rec.bytes : 0,
-        expectedBytes: f.bytes, downloaded, bytesOk, strayChunks,
+        expectedBytes: f.bytes, downloaded, bytesOk, strayChunks, present,
         // 2.4.36 (M2): whether the cached bytes were verified against the
         // pinned SHA-256 (once per install — see downloadFileToIdb and
         // offscreen modelBuffer). Size-only bytesOk cannot tell a
@@ -239,7 +245,7 @@ export async function getModelStatus(opts = {}) {
       if (rec && !bytesOk) { done = false; sizeMismatch = true; }
       if (!downloaded) { done = false; continue; }
     }
-    out.push({ id: g.id, label: g.label, labelKey: g.labelKey, required: !!g.required, optional: !!g.optional, downloaded: done, sizeMismatch, files });
+    out.push({ id: g.id, label: g.label, labelKey: g.labelKey, required: !!g.required, optional: !!g.optional, downloaded: done, sizeMismatch, present: files.some(f => f.present), files });
   }
   return out;
 }

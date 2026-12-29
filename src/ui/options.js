@@ -1335,7 +1335,7 @@ async function refreshModels() {
       dl.onclick = () => { downloadGroups([g]); refreshModels(); };
       btnBox.appendChild(dl);
     }
-    if (g.downloaded) {
+    if (g.downloaded || g.present) {
       const b = document.createElement('button');
       b.textContent = ctMsg('delete') || 'Delete';
       b.disabled = groupBusy;
