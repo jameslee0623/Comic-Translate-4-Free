@@ -1367,7 +1367,21 @@
   // path is a different picture and still refuses. data: URLs
   // compare exactly (the payload IS the identity). Unparseable
   // URLs fall back to query/hash-stripped string comparison.
-  const VOLATILE_Q=new Set(['w','h','width','height','size','quality','q','token','expires','signature','sig','auth','policy','key-pair-id','auditcontext','utm_source','utm_medium','utm_campaign','awsaccesskeyid','googleaccessid']); function stableQuery(u){const p=[...u.searchParams].filter(([k])=>{const lk=k.toLowerCase();return !VOLATILE_Q.has(lk)&&!lk.startsWith('x-amz-')&&!lk.startsWith('x-goog-');}).sort();return p.length?'?'+new URLSearchParams(p).toString():'';}
+  // Same normalization as SW picIdentityKey / pro proUsageKey:
+  // hath host+keystamp, Akamai hdnea/hdnts, Azure SAS and imgix
+  // signature params rotate per signing. Content identity missing
+  // them refused renders / left the visible copy unpainted while
+  // SW/pro treated the copies as one picture (quota counted).
+  const VOLATILE_Q=new Set(['w','h','width','height','size','quality','q','token','expires','signature','sig','auth','policy','key-pair-id','auditcontext','utm_source','utm_medium','utm_campaign','awsaccesskeyid','googleaccessid','hdnea','hdnts','keystamp']);
+  function stableQuery(u){
+    const isSas=u.searchParams.has('sig')&&u.searchParams.has('sv');
+    const isImgix=/(^|\.)imgix\.net$/i.test(u.hostname)||u.searchParams.has('ixlib');
+    const p=[...u.searchParams].filter(([k])=>{const lk=k.toLowerCase();
+      if(VOLATILE_Q.has(lk)||lk.startsWith('utm_')||lk.startsWith('x-amz-')||lk.startsWith('x-goog-'))return false;
+      if(isSas&&(lk==='sv'||lk==='st'||lk==='se'||lk==='sp'))return false;
+      if(isImgix&&lk==='s')return false;
+      return true;}).sort();
+    return p.length?'?'+new URLSearchParams(p).toString():'';}
   function imageIdentity(url) {
     const s = String(url || '');
     if (!s) return '';
@@ -1380,6 +1394,10 @@
       // the page <img> and the context-menu URL (James, 2026-12-27).
       let origin = u.origin;
       if (/^i\d+\.nhentai\.net$/i.test(u.hostname)) return 'nhentai-cdn:' + path; // CDN host rotates i1-i4, same gallery path = same picture
+      // Example@Home (hath.network): random per-visit host + port
+      // and an expiring keystamp path segment — identity is the
+      // remaining path, like the nhentai CDN rotation.
+      if (/(^|\.)hath\.network$/i.test(u.hostname)) return 'hath:' + path.replace(/\/keystamp=[^/]+/gi, '') + stableQuery(u);
       if (/(^|\.)google(usercontent)?\.com$/i.test(u.hostname)) {
         path = path.replace(/=[^/]*$/, '');
         origin = origin.replace('lh3.google.com', 'lh3.googleusercontent.com');
@@ -1402,34 +1420,21 @@
   // an honest srcset/token/relative URL change of the same picture
   // passes while a different picture still refuses. No srcUrl (old
   // worker / auto path) = no check, old behavior.
-  function dedupeKey(url) {
-    const id = imageIdentity(url);
-    if (!id || id.startsWith('google-file:') || id.startsWith('nhentai-cdn:')) return id;
-    try { const u = new URL(String(url || ''), location.href);
-      // Same volatile set imageIdentity strips (token/expires/
-      // signature/...): a signed-URL rotation or size variant of the
-      // visible copy must not read as a different, ambiguous picture
-      // while a hidden exact-URL preload matches — that painted the
-      // hidden copy and reported done with the screen unchanged.
-      for (const k of [...u.searchParams.keys()]) { const lk=k.toLowerCase(); if (VOLATILE_Q.has(lk) || lk.startsWith('utm_') || lk.startsWith('x-amz-') || lk.startsWith('x-goog-')) u.searchParams.delete(k); }
-      u.hash = '';
-      return u.href;
-    } catch { return id; }
-  }
-  function identityAmbiguous(srcUrl) {
-    const id = imageIdentity(srcUrl);
-    if (!id || id.startsWith('google-file:') || id.startsWith('nhentai-cdn:')) return false;
-    const exact = new Set();
-    for (const im of allImages()) {
-      const cur = elementIdentitySrc(im);
-      if (cur && imageIdentity(cur) === id) exact.add(dedupeKey(cur));
-    }
-    return exact.size > 1;
-  }
+  function dedupeKey(url) { return imageIdentity(url); } // signed/size variants same picture; path size suffix is identity
   function identityMatch(cur, srcUrl) {
     if (!cur || !srcUrl) return false;
     if (sameSrcUrl(cur, srcUrl)) return true;
-    return imageIdentity(cur) === imageIdentity(srcUrl) && !identityAmbiguous(srcUrl);
+    // Token/query variants collapse to one identity BY CONSTRUCTION
+    // (stable query keeps picture-distinguishing params, the full
+    // path incl. any size suffix is identity): copies of the same
+    // picture, not an ambiguity. The old ambiguous guard refused
+    // the visible variant whenever a hidden exact copy also
+    // existed — render painted the hidden copy, confirm passed on
+    // it, run done, screen unchanged. Identity equality plus
+    // pickVisibleCopy / identity-copy painting puts the
+    // translation on the copy the user sees.
+    const id = imageIdentity(srcUrl);
+    return !!id && imageIdentity(cur) === id;
   }
   function uidIdentityMatches(im, srcUrl) {
     if (!srcUrl) return true;

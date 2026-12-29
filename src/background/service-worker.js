@@ -3050,6 +3050,9 @@ async function persistRunRecord(runId, tabId, stage, extra) {
           : ((typeof mlTypeInFlight !== 'undefined' && mlTypeInFlight.get(runId)?.at)
             || (prev && prev.stage === stage ? (prev.mlAt || 0) : 0)),
         degraded: (extra && extra.degraded != null) ? !!extra.degraded : !!(prev && prev.degraded),
+        srcUrl: (extra && extra.srcUrl) || (prev && prev.srcUrl) || '',
+        uid: (extra && extra.uid) || (prev && prev.uid) || '',
+        scope: (extra && extra.scope) || (prev && prev.scope) || '',
       };
       await chrome.storage.local.set({ [ACTIVE_RUNS_KEY]: all });
       persistedStageByRun.set(runId, stage);
@@ -5893,8 +5896,10 @@ async function drainDriveSwitchPending(tabId) {
     if (driveSwitchPending.get(tabId) === pend) driveSwitchPending.delete(tabId);
     if (why) diagPush(why);
   };
-  // Bounded pending: an unproven/stale claim must not fire later.
-  if (Date.now() - (pend.at || 0) > DRIVE_PENDING_MAX_MS) { drop('Drive pending auto dropped — expired.'); return; }
+  // No expiry while the preview still proves this picture: a flip
+  // queued behind a long manual run must drain when it finishes,
+  // however long that took. Expiry only bounds the retry loop
+  // below when maybeAutoStart keeps answering non-terminal.
   // Stale pending re-read: fresh tab, still Drive, still same picture.
   const tab = await chrome.tabs.get(tabId).catch(() => null);
   if (!tab || !/drive\.google\.com/.test(tab.url || '')) { drop(''); return; }
@@ -5925,7 +5930,8 @@ async function drainDriveSwitchPending(tabId) {
   const started = await maybeAutoStart(tabId, { ...tab, url: pend.claimUrl }, pend.source, false, true).catch(() => null);
   if (driveSwitchPending.get(tabId) !== pend) return; // re-queued / superseded
   if (started && (started.started || ['off','disabled','host','inactive','navigated','limit','dedupe','live-own','manual-preempt','drive-folder'].includes(started.skipped))) { drop(''); return; }
-  scheduleDrivePendingDrain(tabId); // bounded by the expiry above
+  if (Date.now() - (pend.at || 0) > DRIVE_PENDING_MAX_MS) { drop('Drive pending auto dropped — expired.'); return; }
+  scheduleDrivePendingDrain(tabId);
 }
 // General/nhentai page flip during a live run: the flip trigger got
 // 'live-own' and nothing queued it — the content latch treats
@@ -5990,7 +5996,7 @@ async function drainGeneralSwitchPending(tabId) {
     if (generalSwitchPending.get(tabId) === pend) generalSwitchPending.delete(tabId);
     if (why) diagPush(why);
   };
-  if (Date.now() - (pend.at || 0) > GENERAL_PENDING_MAX_MS) { drop('Pending auto dropped — expired behind a live run: ' + pend.claimUrl.slice(0, 120)); return; }
+  const expired = Date.now() - (pend.at || 0) > GENERAL_PENDING_MAX_MS;
   const tab = await chrome.tabs.get(tabId).catch(() => null);
   if (!tab) { drop(''); return; }
   // Still on the queued page? tab.url can lag a navigation (Vivaldi),
@@ -6002,9 +6008,9 @@ async function drainGeneralSwitchPending(tabId) {
     const live = (typeof askLiveUrl === 'function') ? await askLiveUrl(tabId, false).catch(() => null) : null;
     if (generalSwitchPending.get(tabId) !== pend) return; // superseded while checking
     if (live && navId(live) !== pend.claimUrl) { drop(''); return; }
-    if (!live) { scheduleGeneralPendingDrain(tabId); return; }
+    if (!live) { if (expired) drop('Pending auto dropped — expired, page unproven: ' + pend.claimUrl.slice(0, 120)); else scheduleGeneralPendingDrain(tabId); return; }
   }
-  if (!tab.active) { scheduleGeneralPendingDrain(tabId); return; }
+  if (!tab.active) { if (expired) drop('Pending auto dropped — expired on an inactive tab: ' + pend.claimUrl.slice(0, 120)); else scheduleGeneralPendingDrain(tabId); return; }
   // Blockers: live run on this tab, or another tab owns the worker.
   // Run finish also drains; the timer is the backstop.
   const liveRunId = (typeof findLiveRunOnTab === 'function') ? findLiveRunOnTab(tabId, 'general-pending') : null;
@@ -6022,7 +6028,8 @@ async function drainGeneralSwitchPending(tabId) {
   const started = await maybeAutoStart(tabId, { ...tab, url: pend.claimUrl }, pend.source, false).catch(() => null);
   if (generalSwitchPending.get(tabId) !== pend) return; // re-queued / superseded
   if (started && (started.started || ['off','disabled','host','navigated','limit','dedupe','manual-preempt','drive-folder'].includes(started.skipped))) { drop(''); return; }
-  scheduleGeneralPendingDrain(tabId); // inactive / other-tab / live-own / error: bounded by expiry
+  if (expired) { drop('Pending auto dropped — expired: ' + pend.claimUrl.slice(0, 120)); return; }
+  scheduleGeneralPendingDrain(tabId); // live-own / error retry, bounded by expiry
 }
 function startDrivePretranslateJob(picUrl, sourceTabId, sourceUrl, settings, attempts = 0, startedAt = Date.now()) {
   if (pretranslateJob && pretranslateJob.drive && sameDrivePic(pretranslateJob.url, picUrl)) {
@@ -7239,12 +7246,26 @@ async function runPipeline(tabId, opts = {}) {
   // maybeAutoStart re-checks its claim before starting, so deleting it
   // here actually stops that auto start (it used to proceed and cancel
   // this manual run).
+  // Only a claim for the manual run's OWN page/picture is preempted.
+  // A delayed manual start (grant prompt, cancel await) must not
+  // delete a newer flip claim for a different page/picture: that
+  // claim queues behind this run and drains when it finishes.
+  // manualPageUrl is the page the user acted on, never the tab's
+  // current URL (which may already be the flipped-to page).
+  const manualPageUrl = (typeof opts.manualPageUrl === 'string') ? opts.manualPageUrl : '';
   if (!opts.auto && typeof autoStartPending !== 'undefined') {
-    if (autoStartPending.delete(tabId)) diagPush('Manual run preempted a provisional auto-translate claim on this tab.');
+    const claim = autoStartPending.get(tabId);
+    if (claim) {
+      const idOf = (u) => (typeof navIdentityOf === 'function') ? navIdentityOf(u || '') : String(u || '');
+      const claimPicId = (typeof drivePicId === 'function') ? drivePicId(drivePicFromClaimUrl(claim.url || '')) : '';
+      const manualPicId = (typeof drivePicId === 'function') ? drivePicId(manualSrc || '') : '';
+      if ((manualPageUrl && idOf(claim.url) === idOf(manualPageUrl)) ||
+          (manualPicId && claimPicId && manualPicId === claimPicId)) {
+        autoStartPending.delete(tabId);
+        diagPush('Manual run preempted a provisional auto-translate claim on this tab.');
+      }
+    }
   }
-  // Manual supersedes a queued flip claim on this tab too (see
-  // clearSwitchPending): no full auto run after the manual send.
-  if (!opts.auto && !opts.drivePre && typeof clearSwitchPending === 'function') clearSwitchPending(tabId);
   // A foreground run just started — gray out the right-click send item
   // (it is global, so it grays out on every tab until the run ends).
   refreshContextMenuEnabled();
@@ -7290,7 +7311,7 @@ async function runPipeline(tabId, opts = {}) {
   // it to 'live-own' — and a same-page duplicate still never queues.
   { const entry = runs.get(runId); if (entry && runTabUrl) entry.tabUrl = runTabUrl; }
   if (!opts.auto && !opts.drivePre && typeof clearPendingForManual === 'function') {
-    clearPendingForManual(tabId, runTabUrl, (typeof drivePicId === 'function') ? (drivePicId(manualSrc || '') || drivePicId(drivePicFromClaimUrl(runPageUrl || ''))) : '');
+    clearPendingForManual(tabId, manualPageUrl, (typeof drivePicId === 'function') ? (drivePicId(manualSrc || '') || drivePicId(drivePicFromClaimUrl(runPageUrl || ''))) : '');
   }
   // Pre-translate source for a finished run, manual included: a
   // manual Drive picture names itself by file id (tab URL is the
@@ -7333,6 +7354,9 @@ async function runPipeline(tabId, opts = {}) {
     url: runTabUrl,
     auto: !!opts.auto,
     pageUrl: runPageUrl,
+    srcUrl: manualSrc || '',
+    uid: opts.uid || '',
+    scope: manualSrc ? 'picture' : 'page',
   }); // FIX1: see helpers above.
   const timings = {};
   const pipelineT0 = performance.now(); // overall wall-clock for this run
@@ -9373,8 +9397,16 @@ async function runPipeline(tabId, opts = {}) {
     // Known-done for switch/discovery decisions: a later switch back
     // to this page/picture cache-pops and must not cancel a running
     // pre. Only a clean finish (no missed pictures) proves it.
-    if (!failedImgs.length && !opts.drivePre) {
-      const donePicId = drivePicId(manualSrc || '') || drivePicId(drivePicFromClaimUrl(runPageUrl || ''));
+    const donePicId = drivePicId(manualSrc || '') || drivePicId(drivePicFromClaimUrl(runPageUrl || ''));
+    const overCapSkipped = (pipeRef && Array.isArray(pipeRef.skippedDetail))
+      ? pipeRef.skippedDetail.some(d => String(d.reason || '').startsWith('over ')) : false;
+    if (!opts.drivePre && !opts.cacheOnlyAuto && !forceLoadPartial &&
+        !failedImgs.length && !missedDetail.length && !noTextImgs && !overCapSkipped &&
+        (donePicId || !manualSrc)) {
+      // A manual single non-Drive picture, a cache-only serve with
+      // misses, and a hidden-tab partial finish do NOT prove the
+      // whole page done — recording it poisoned discovery/switch
+      // decisions for a page that was never fully cached.
       notePretranslateDone(donePicId ? 'https://lh3.googleusercontent.com/u/0/d/' + donePicId : tabUrl);
     }
     // Freemium: auto-translate finished pictures count toward the free
@@ -9486,7 +9518,7 @@ async function runPipeline(tabId, opts = {}) {
     clearRunRecord(runId); // FIX1: run ended, drop its persisted record.
     // Manual finish: same-page pending was served by this run.
     if (!opts.auto && !opts.drivePre && typeof clearPendingForManual === 'function') {
-      clearPendingForManual(tabId, runTabUrl, (typeof drivePicId === 'function') ? (drivePicId(manualSrc || '') || drivePicId(drivePicFromClaimUrl(runPageUrl || ''))) : '');
+      clearPendingForManual(tabId, manualPageUrl, (typeof drivePicId === 'function') ? (drivePicId(manualSrc || '') || drivePicId(drivePicFromClaimUrl(runPageUrl || ''))) : '');
     }
     // A Drive claim queued behind this run (flip to a non-queued
     // picture during a live run) starts now; drain re-proves the
@@ -10281,6 +10313,23 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
   // manual run — and the current page starts first. Worker triggers
   // whose claim may be a stale tab URL never cancel this way.
   const provenFlip = /^(content:|page-nav)/.test(String(source || '')) || !!fromDrivePending;
+  // NOTE on the typeof guard: one-tab-only-test.mjs extracts this
+  // function into a sandbox whose dep object has no autoStartPending.
+  // In the real worker it is module-level and always defined, so the
+  // claim always runs there; the guard only keeps the extracted copy
+  // runnable (claim skipped, inner autoFired dedupe still applies).
+  const pendingMap = (typeof autoStartPending !== 'undefined') ? autoStartPending : null;
+  let claimStamp = 0;
+  // A claim superseded by a newer flip (or preempted by a manual
+  // run) must not cancel anything: its page is no longer current,
+  // and cancelling the newer page's run loses that page (its
+  // trigger was already acknowledged as handled).
+  const claimIsLatest = () => {
+    if (!pendingMap || !claimStamp) return true;
+    const cur = pendingMap.get(tabId);
+    return !!(cur && cur.at === claimStamp && cur.url === claimUrl);
+  };
+  const cancelPreIfLatest = () => { if (claimIsLatest()) cancelPreOnSwitch(tabId, claimUrl); };
   const obsoleteAutoLive = (liveId) => {
     try {
       if (!provenFlip || !liveId || typeof runs === 'undefined') return false;
@@ -10298,6 +10347,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
     } catch { return false; }
   };
   const cancelObsoleteAuto = async (liveId) => {
+    if (!claimIsLatest()) return false;
     if (!obsoleteAutoLive(liveId)) return false;
     const entry = runs.get(liveId);
     diagPush('Auto-translate: page flip cancels the obsolete auto run — current page first: ' + claimUrl.slice(0, 120) + srcTag0);
@@ -10311,12 +10361,6 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
     if (typeof findLiveRunOnTab !== 'function') return false;
     return obsoleteAutoLive(findLiveRunOnTab(tabId, claimUrl.slice(0, 120) + srcTag0));
   };
-  // NOTE on the typeof guard: one-tab-only-test.mjs extracts this
-  // function into a sandbox whose dep object has no autoStartPending.
-  // In the real worker it is module-level and always defined, so the
-  // claim always runs there; the guard only keeps the extracted copy
-  // runnable (claim skipped, inner autoFired dedupe still applies).
-  const pendingMap = (typeof autoStartPending !== 'undefined') ? autoStartPending : null;
   const pendingClaim = pendingMap ? pendingMap.get(tabId) : undefined;
   // A claim older than the 2-min dedupe window is expired (SW-C L6):
   // a wedged trigger must not block the page forever.
@@ -10361,7 +10405,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
     queueGeneralIfLiveFlip();
     return { skipped: 'dedupe' };
   }
-  const claimStamp = Date.now();
+  claimStamp = Date.now();
   if (pendingMap) pendingMap.set(tabId, { url: claimUrl, at: claimStamp });
   try {
     try {
@@ -10387,7 +10431,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
             diagPush('Auto-translate skipped — site not allowed: ' + (tab.url || '').slice(0, 120) + srcTag);
           }
         }
-        cancelPreOnSwitch(tabId, claimUrl);
+        cancelPreIfLatest();
         if (typeof findLiveRunOnTab === 'function') await cancelObsoleteAuto(findLiveRunOnTab(tabId, claimUrl.slice(0, 120) + srcTag));
         return { skipped: 'host' };
       }
@@ -10410,10 +10454,10 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
       // Master switch: off stops auto-translate before the run starts.
       // (The content-script inject above still ran — it carries the
       // anti-right-click override, which is not translation.)
-      if (settings.extensionEnabled === false) { diagPush('Extension off — skipping ' + url.slice(0, 120) + srcTag); cancelPreOnSwitch(tabId, url); if (typeof findLiveRunOnTab === 'function') await cancelObsoleteAuto(findLiveRunOnTab(tabId, url.slice(0, 120) + srcTag)); return { skipped: 'disabled' }; }
-      if (!settings.autoTranslateOnLoad) { diagPush('Auto-translate off — skipping ' + url.slice(0, 120) + srcTag); cancelPreOnSwitch(tabId, url); if (typeof findLiveRunOnTab === 'function') await cancelObsoleteAuto(findLiveRunOnTab(tabId, url.slice(0, 120) + srcTag)); return { skipped: 'off' }; }
-      if (/drive\.google\.com/.test(url) && !String(source).includes('drive-viewer') && !url.includes('#pic=')) { diagPush('Auto-translate skipped — Drive folder page (preview only): ' + url.slice(0,120) + srcTag); cancelPreOnSwitch(tabId, url); return { skipped: 'drive-folder' }; }
-      if (!tab || !tab.active) { diagPush('Auto-translate skipped — tab not active: ' + url.slice(0, 120) + srcTag); cancelPreOnSwitch(tabId, url); if (typeof findLiveRunOnTab === 'function') await cancelObsoleteAuto(findLiveRunOnTab(tabId, url.slice(0, 120) + srcTag)); return { skipped: 'inactive' }; }
+      if (settings.extensionEnabled === false) { diagPush('Extension off — skipping ' + url.slice(0, 120) + srcTag); cancelPreIfLatest(); if (typeof findLiveRunOnTab === 'function') await cancelObsoleteAuto(findLiveRunOnTab(tabId, url.slice(0, 120) + srcTag)); return { skipped: 'disabled' }; }
+      if (!settings.autoTranslateOnLoad) { diagPush('Auto-translate off — skipping ' + url.slice(0, 120) + srcTag); cancelPreIfLatest(); if (typeof findLiveRunOnTab === 'function') await cancelObsoleteAuto(findLiveRunOnTab(tabId, url.slice(0, 120) + srcTag)); return { skipped: 'off' }; }
+      if (/drive\.google\.com/.test(url) && !String(source).includes('drive-viewer') && !url.includes('#pic=')) { diagPush('Auto-translate skipped — Drive folder page (preview only): ' + url.slice(0,120) + srcTag); cancelPreIfLatest(); return { skipped: 'drive-folder' }; }
+      if (!tab || !tab.active) { diagPush('Auto-translate skipped — tab not active: ' + url.slice(0, 120) + srcTag); cancelPreIfLatest(); if (typeof findLiveRunOnTab === 'function') await cancelObsoleteAuto(findLiveRunOnTab(tabId, url.slice(0, 120) + srcTag)); return { skipped: 'inactive' }; }
       const prev = autoFired.get(tabId);
       const now = Date.now();
       if (prev && prev.url === url && now - prev.at < 120000 && !liveObsoleteAuto()) { diagPush('Auto-translate skipped — same page within 2 minutes: ' + url.slice(0, 120) + srcTag); queueGeneralIfLiveFlip(); return { skipped: 'dedupe' }; } // same load, don't double-fire
@@ -10607,7 +10651,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
           const cur = autoFired.get(tabId);
           if (cur && cur.url === url && cur.at === ownAt) autoFired.delete(tabId);
           diagPush('Extension/auto off — skipping ' + url.slice(0, 120) + srcTag);
-          cancelPreOnSwitch(tabId, url);
+          cancelPreIfLatest();
           return { skipped: 'disabled' };
         }
       }
@@ -10620,7 +10664,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
           const cur = autoFired.get(tabId);
           if (cur && cur.url === url && cur.at === ownAt) autoFired.delete(tabId);
           diagPush('Auto-translate skipped — tab no longer active: ' + url.slice(0, 120) + srcTag);
-          cancelPreOnSwitch(tabId, url);
+          cancelPreIfLatest();
           return { skipped: 'inactive' };
         }
       }
@@ -10901,7 +10945,7 @@ async function handleTranslateImage(tabId, srcUrl, uid, tabUrl) {
     }
     await cancelRunsForTab(tabId);
     if (manualGen !== manualStartGeneration) return;
-    const r = await runPipeline(tabId, { srcUrl, uid });
+    const r = await runPipeline(tabId, { srcUrl, uid, manualPageUrl: url });
     // 403 fallback: the image server refused our download, but opening the
     // image URL directly makes it same-origin, so the canvas tier can read it
     // with no download at all. Capture the pixels in a background tab, then
@@ -10912,7 +10956,7 @@ async function handleTranslateImage(tabId, srcUrl, uid, tabUrl) {
         const preCaptured = await fallbackCaptureViaTab(tabId, r.fallbackUrl, false, url);
         if (manualGen !== manualStartGeneration) return;
         const fg = foregroundRunState(tabId); if (fg.own || fg.other) { diagPush('Manual fallback skipped — a newer run owns the tab.'); return; }
-        await runPipeline(tabId, { srcUrl, uid, preCaptured });
+        await runPipeline(tabId, { srcUrl, uid, preCaptured, manualPageUrl: url });
       } catch (e) {
         // Fallback failed — the 403 error pill from the first attempt is
         // already showing; leave it, but log why the rescue died.
@@ -11620,7 +11664,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           const manualGen = ++manualStartGeneration;
           if (foregroundRunState(tabId).other) await cancelRunsForOtherTabs(tabId);
           await cancelRunsForTab(tabId);
-          if (manualGen === manualStartGeneration) runPipeline(tabId).catch(() => {});
+          if (manualGen === manualStartGeneration) runPipeline(tabId, { manualPageUrl: (sender.tab && sender.tab.url) || '' }).catch(() => {});
         }
       }
       sendResponse({ ok: !!granted });
@@ -11693,7 +11737,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               await cancelRunsForOtherTabs(tab.id);
             }
             await cancelRunsForTab(tab.id);
-            if (manualGen === manualStartGeneration) runPipeline(tab.id).catch(() => {});
+            if (manualGen === manualStartGeneration) runPipeline(tab.id, { manualPageUrl: tab.url || '' }).catch(() => {});
             sendResponse({ ok: true });
           }
           break;
@@ -12077,7 +12121,9 @@ async function recoverOrphanedRuns() {
               // handler only cancels live runs, and this run is not in
               // runs yet. Manual resume is not gated by auto-off.
               let resumeBlock = '';
-              if (rec.auto !== false && typeof getSettings === 'function') {
+              let cacheOnlyResume = false;
+              if (rec.auto === false && rec.scope !== 'page' && !rec.srcUrl) resumeBlock = 'manual-scope';
+              else if (rec.auto !== false && typeof getSettings === 'function') {
                 const rs = await getSettings().catch(() => null);
                 if (rs && rs.autoTranslateOnLoad === false) resumeBlock = 'auto-off';
                 else if (rs && !rs.allowAllSites && typeof hostOf === 'function' && typeof isSiteAllowed === 'function') {
@@ -12099,6 +12145,10 @@ async function recoverOrphanedRuns() {
                 diagPush('Dead run not resumed — extension off.');
                 await clearRunRecord(orphanRunId);
                 superseded = true;
+              } else if (resumeBlock === 'manual-scope') {
+                // Fail path below tells the user to re-run; resuming
+                // would translate the whole page for one picture.
+                diagPush('Dead manual run not resumed — its picture scope was not recorded.');
               } else if (resumeBlock) {
                 diagPush('Dead run not resumed — ' + (resumeBlock === 'auto-off' ? 'auto-translate off.' : 'site no longer allowed.'));
                 await clearRunRecord(orphanRunId);
@@ -12177,6 +12227,31 @@ async function recoverOrphanedRuns() {
                     const fh = hostOf(rec.pageUrl || rec.url || '');
                     if (!fh || !isSiteAllowed(fh, fs2.siteWhitelist || [])) settingsBlock2 = 'site no longer allowed';
                   }
+                  // Free-limit gate, same as maybeAutoStart: an auto
+                  // resume at the limit serves cache only, never new
+                  // counted work past the limit.
+                  if (!settingsBlock2 && fs2 && rec.auto !== false && typeof canAutoOrPre === 'function') {
+                    const gate = await canAutoOrPre(fs2).catch(() => null);
+                    if (gate && !gate.ok) cacheOnlyResume = true;
+                  }
+                }
+                // Final tab re-read: the tab may have been hidden or
+                // flipped during recovery's awaits. An auto resume
+                // on a hidden/flipped tab blocks the active tab and
+                // translates a page the user left. Drive claims
+                // compare by host here (picture proof is the
+                // preview check); general claims by nav identity.
+                if (!settingsBlock2) {
+                  const tab2 = (typeof chrome !== 'undefined' && chrome.tabs && chrome.tabs.get)
+                    ? await chrome.tabs.get(rec.tabId).catch(() => null) : { active: true, url: rec.url };
+                  const driveClaim = /drive\.google\.com/.test(rec.pageUrl || rec.url || '') &&
+                    (typeof drivePicFromClaimUrl === 'function') && !!drivePicFromClaimUrl(rec.pageUrl || rec.url || '');
+                  if (!tab2) settingsBlock2 = 'tab gone';
+                  else if (rec.auto !== false && !tab2.active) settingsBlock2 = 'tab no longer active';
+                  else if (driveClaim ? !/drive\.google\.com/.test(tab2.url || '')
+                    : ((typeof navIdentityOf === 'function') ? navIdentityOf(tab2.url || '') !== recIdentity : tab2.url !== rec.url)) {
+                    settingsBlock2 = 'page changed';
+                  }
                 }
                 let liveNow2 = false;
                 if (typeof runs !== 'undefined') {
@@ -12208,7 +12283,7 @@ async function recoverOrphanedRuns() {
                   // re-stamped away. Records written before the flag
                   // existed have no auto field — those resume as auto,
                   // the pre-flag behaviour.
-                  runPipeline(rec.tabId, { resume: true, resumeCount: resumes, degraded: mlDeath || !!rec.degraded, auto: rec.auto !== false, pageUrl: (typeof navIdentityOf === 'function') ? navIdentityOf(rec.pageUrl || rec.url) : (rec.pageUrl || rec.url) }).catch(() => {});
+                  runPipeline(rec.tabId, { resume: true, resumeCount: resumes, degraded: mlDeath || !!rec.degraded, auto: rec.auto !== false, cacheOnlyAuto: cacheOnlyResume, srcUrl: rec.srcUrl || undefined, uid: rec.uid || undefined, manualPageUrl: rec.url || '', pageUrl: (typeof navIdentityOf === 'function') ? navIdentityOf(rec.pageUrl || rec.url) : (rec.pageUrl || rec.url) }).catch(() => {});
                   resumed = true;
                 }
               }
