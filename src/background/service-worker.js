@@ -2410,6 +2410,23 @@ async function loadPipelineImagePixels(tabId, info, settings, tabUrl, opts = {})
   };
   const raceCancel = (promise) => raceRunCancel(promise, runSignal);
   throwIfRunCancelled();
+  // Site canvas picture: inventory src IS the picture (large data:).
+  // Every capture tier rejects data: (page-canvas placeholder test,
+  // page-fetch/worker-fetch http-only), so decode the payload here —
+  // identity is the payload itself, no fetch, no wrong-element risk.
+  if (!info.translated && typeof info.src === 'string' && /^data:/i.test(info.src) && info.src.length > 4096) {
+    try {
+      const { rgba, w, h } = await dataUrlToRGBA(info.src);
+      throwIfRunCancelled();
+      const mismatch = decodedSizeMismatch(w, h, info);
+      if (mismatch) throw new Error(mismatch);
+      if (isBlankCapture(rgba)) throw new Error('blank canvas picture');
+      return { rgba, w, h, mode: 'replace', tier: 'data-url', attempts: [{ tier: 'data-url', ms: 0, ok: true }] };
+    } catch (e) {
+      if (e && e.cancelled) throw e;
+      failures.push('data-url decode: ' + String((e && e.message) || e).slice(0, 100));
+    }
+  }
   const capStart = performance.now();
   const capExceeded = () => (performance.now() - capStart) >= LOAD_IMAGE_OVERALL_CAP_MS;
   // Name the tier that consumed the budget, for the log.
@@ -5444,7 +5461,43 @@ function extractNextPageImages(html, baseUrl) {
 // and are dropped, so the same signed picture keeps one identity
 // (and one quota count) across re-signing instead of reading as a
 // new picture / refusing render.
-function picIdentityKey(url){try{const u=new URL(String(url||''));const fid=/(?:^|\.)google(?:usercontent)?\.com$/i.test(u.hostname)&&/\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(u.pathname);if(fid)return 'drive:'+fid[1];const path=u.pathname;if(/^i\d+\.nhentai\.net$/i.test(u.hostname))return 'nhentai-cdn:'+path;const vol=new Set(['w','h','width','height','size','quality','q','token','expires','signature','sig','auth','policy','key-pair-id','auditcontext','awsaccesskeyid','googleaccessid']);const q=[...u.searchParams].filter(([k])=>{const lk=k.toLowerCase();return !vol.has(lk)&&!lk.startsWith('utm_')&&!lk.startsWith('x-amz-')&&!lk.startsWith('x-goog-');}).sort();return u.origin+path+(q.length?'?'+new URLSearchParams(q).toString():'');}catch{return String(url||'').split('#')[0].split('?')[0];}}
+function picIdentityKey(url) {
+  try {
+    const u = new URL(String(url || ''));
+    const host = u.hostname.toLowerCase();
+    const fid = /(?:^|\.)google(?:usercontent)?\.com$/i.test(host) && /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(u.pathname);
+    if (fid) return 'drive:' + fid[1];
+    let path = u.pathname;
+    if (/^i\d+\.nhentai\.net$/i.test(host)) return 'nhentai-cdn:' + path;
+    // Example@Home (hath.network): random per-visit host + port and an
+    // expiring keystamp path segment — identity is the remaining
+    // path (file hash + filename), like the nhentai CDN rotation.
+    const isHath = /(?:^|\.)hath\.network$/i.test(host);
+    if (isHath) path = path.replace(/\/keystamp=[^/]+/gi, '');
+    let origin = u.origin;
+    if (/(?:^|\.)google(?:usercontent)?\.com$/i.test(host)) {
+      // googleusercontent size suffix (=w800-h600...) is a variant,
+      // not identity — content identity strips it; SW/pro must too.
+      path = path.replace(/=[^/]*$/, '');
+      origin = origin.replace('lh3.google.com', 'lh3.googleusercontent.com');
+    }
+    const vol = new Set(['w','h','width','height','size','quality','q','token','expires','signature','sig','auth','policy','key-pair-id','auditcontext','awsaccesskeyid','googleaccessid','hdnea','hdnts','keystamp']);
+    // Azure SAS (sv/st/se/sp rotate with the signature) and imgix
+    // signature (s=) are stripped only in their proven context —
+    // bare st/se/sp/s can be meaningful params on other sites.
+    const isSas = u.searchParams.has('sig') && u.searchParams.has('sv');
+    const isImgix = /(?:^|\.)imgix\.net$/i.test(host) || u.searchParams.has('ixlib');
+    const q = [...u.searchParams].filter(([k]) => {
+      const lk = k.toLowerCase();
+      if (vol.has(lk) || lk.startsWith('utm_') || lk.startsWith('x-amz-') || lk.startsWith('x-goog-')) return false;
+      if (isSas && (lk === 'sv' || lk === 'st' || lk === 'se' || lk === 'sp')) return false;
+      if (isImgix && lk === 's') return false;
+      return true;
+    }).sort();
+    const query = q.length ? '?' + new URLSearchParams(q).toString() : '';
+    return isHath ? 'hath:' + path + query : origin + path + query;
+  } catch { return String(url || '').split('#')[0].split('?')[0]; }
+}
 function samePageUrl(a, b) {
   const identity = (href) => {
     const s = String(href || '');
@@ -7813,6 +7866,11 @@ async function runPipeline(tabId, opts = {}) {
     // so the popup still offers the grant button.
     const pageHost = hostOf(tabUrl) || '';
     const allOrigins = new Set();
+    // Grant-once: the manual prompt asks <all_urls> in the same
+    // request, so a later picture on a new host never prompts a
+    // second time. Once held, the request resolves with no prompt.
+    // The allow list still gates runs.
+    if (!opts.auto) allOrigins.add('<all_urls>');
     if (pageHost) for (const o of imageHostOrigins(pageHost)) allOrigins.add(o);
     for (const im of images || []) {
       try {
@@ -7851,7 +7909,7 @@ async function runPipeline(tabId, opts = {}) {
       // record these patterns as owned by the page site so removing
       // that site revokes exactly them. Fire-and-forget on settle —
       // a late grant inside the grace window records too.
-      if (pageHost) promptP.then((g) => { if (g) recordGrantOwners([...allOrigins], 'site:' + pageHost).catch(() => {}); }).catch(() => {});
+      if (pageHost) promptP.then((g) => { if (g) recordGrantOwners([...allOrigins].filter(o => o !== '<all_urls>'), 'site:' + pageHost).catch(() => {}); }).catch(() => {});
       try {
         await withTimeout(promptP, PERMISSION_PROMPT_TIMEOUT_MS, 'host permission prompt');
       } catch (e) {

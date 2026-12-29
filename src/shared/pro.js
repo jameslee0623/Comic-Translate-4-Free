@@ -109,7 +109,21 @@ export function dateStr(d = new Date()) {
 // distinguishing images only by query counts them once, in the user's
 // favour), and anything still long (data:/blob:/huge path) counts by
 // a short content hash. Stored keys are therefore always bounded.
-const VOLATILE_Q=new Set(['w','h','width','height','size','quality','q','token','expires','signature','sig','auth','policy','key-pair-id','auditcontext','utm_source','utm_medium','utm_campaign','awsaccesskeyid','googleaccessid']); function stableQuery(u){const p=[...u.searchParams].filter(([k])=>{const lk=k.toLowerCase();return !VOLATILE_Q.has(lk)&&!lk.startsWith('x-amz-')&&!lk.startsWith('x-goog-');}).sort();return p.length?'?'+new URLSearchParams(p).toString():'';}
+const VOLATILE_Q=new Set(['w','h','width','height','size','quality','q','token','expires','signature','sig','auth','policy','key-pair-id','auditcontext','utm_source','utm_medium','utm_campaign','awsaccesskeyid','googleaccessid','hdnea','hdnts','keystamp']);
+function stableQuery(u){
+  // Azure SAS (sv/st/se/sp) and imgix s= stripped only in proven
+  // context (sig+sv present / imgix host or ixlib marker): bare
+  // st/se/sp/s can be meaningful on other sites. Akamai hdnea/hdnts
+  // are specific token names, stripped always (in VOLATILE_Q).
+  const isSas=u.searchParams.has('sig')&&u.searchParams.has('sv');
+  const isImgix=/(?:^|\.)imgix\.net$/i.test(u.hostname)||u.searchParams.has('ixlib');
+  const p=[...u.searchParams].filter(([k])=>{const lk=k.toLowerCase();
+    if(VOLATILE_Q.has(lk)||lk.startsWith('utm_')||lk.startsWith('x-amz-')||lk.startsWith('x-goog-'))return false;
+    if(isSas&&(lk==='sv'||lk==='st'||lk==='se'||lk==='sp'))return false;
+    if(isImgix&&lk==='s')return false;
+    return true;}).sort();
+  return p.length?'?'+new URLSearchParams(p).toString():'';
+}
 export function proUsageKey(raw) {
   const s = String(raw || '');
   if (!s) return '';
@@ -121,7 +135,18 @@ export function proUsageKey(raw) {
       // Size suffix in the filename is identity, not a variant
       // marker: pic-thumb.jpg / pic-full.jpg can be distinct
       // pictures, and stripping counted two pictures as one.
-      const path=u.pathname; key = fid ? 'drive:' + fid[1] : (/^i\d+\.nhentai\.net$/i.test(u.hostname)?'nhentai-cdn:'+path:u.origin+path+stableQuery(u));
+      let path=u.pathname;
+      let origin=u.origin;
+      const isHath=/(?:^|\.)hath\.network$/i.test(u.hostname);
+      if (isHath) path=path.replace(/\/keystamp=[^/]+/gi,''); // random host+port, expiring keystamp segment
+      if (/(?:^|\.)google(?:usercontent)?\.com$/i.test(u.hostname)) {
+        path=path.replace(/=[^/]*$/,''); // googleusercontent =size variant, not identity
+        origin=origin.replace('lh3.google.com','lh3.googleusercontent.com');
+      }
+      key = fid ? 'drive:' + fid[1]
+        : /^i\d+\.nhentai\.net$/i.test(u.hostname) ? 'nhentai-cdn:'+path
+        : isHath ? 'hath:'+path+stableQuery(u)
+        : origin+path+stableQuery(u);
     } catch { /* unparsable: fall through to the length bound */ }
   }
   if (key.length <= 512) return key;
