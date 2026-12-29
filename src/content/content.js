@@ -44,6 +44,12 @@
   // failed (or never reported) re-fires auto-start; a successful
   // run's translated DOM is preserved by bfcache and needs nothing.
   let ctLastRunOutcome = null; let ctLastRunOutcomeAt = 0;
+  // Hidden-tab partial force-load: the acked run only translated
+  // what loaded without a scroll-through. Set by forceLoadAllImages
+  // from its own result; the visibilitychange trigger re-fires auto
+  // on return to visible so the rest loads. Cleared by the next
+  // non-partial force-load.
+  let ctPartialForceLoadPending = false;
   let ctLatestRunActive = false;
 
   // 2.3.15/1.7.15: Vivaldi auto-translate trigger. This script is
@@ -485,7 +491,26 @@
     // sends, so a persistent listener is safe: after an ack it
     // early-returns, after a skip it re-fires on the next switch.
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible') fireAutoStart('visibilitychange');
+      if (document.visibilityState !== 'visible') return;
+      // Partial (hidden force-load) run acked earlier: the latch
+      // would make this return a no-op (minimize/occlude/screen-lock
+      // return has no tab switch to save it). Reset the latch like
+      // the bfcache path and re-fire; the worker deleted its dedupe
+      // record for the partial result. The flag stays until a
+      // non-partial force-load clears it, so a live-own/dedupe skip
+      // (partial run still finishing) retries on the next return.
+      if (ctPartialForceLoadPending && autoStartAcked && !ctContextDead) {
+        autoStartAcked = false;
+        autoStartInFlight = false;
+        autoStartFiredReason = null;
+        autoStartLastSkipAt = 0;
+        autoStartPollTerminal = false;
+        autoStartSoftSkip = null;
+        clearAutoStartSlowTimer();
+        autoStartGen++;
+        startAutoStartPoll();
+      }
+      fireAutoStart('visibilitychange');
     });
     if (document.prerendering) {
       // prerenderingchange keeps {once:true}: it fires once per
@@ -1726,7 +1751,9 @@
   function forceLoadAllImages() {
     // Single-flight: overlapping force-loads share one scroll-through.
     if (forceLoadInflight) return forceLoadInflight;
-    forceLoadInflight = forceLoadAllImagesInner().finally(() => { forceLoadInflight = null; });
+    forceLoadInflight = forceLoadAllImagesInner()
+      .then((r) => { ctPartialForceLoadPending = !!(r && r.partial); return r; })
+      .finally(() => { forceLoadInflight = null; });
     return forceLoadInflight;
   }
   async function forceLoadAllImagesInner() {
@@ -1787,6 +1814,10 @@
     };
     let filterSkipped = 0;
     const countPending = () => {
+      // Fresh scan every check: pictures appended during the waits
+      // (infinite scroll) are not in the cached list — reading it
+      // made appended lazy pictures invisible to the wait/scroll.
+      invalidateImageCache();
       let n = 0;
       for (const im of allImages()) if (im.isConnected && !im.complete && !skipForceLoad(im)) n++;
       return n;
@@ -1850,6 +1881,7 @@
     // Restore the scroll position as soon as the scroll-through is
     // done, even if the scroll loop itself throws.
     const needsScroll = () => {
+      invalidateImageCache(); // fresh scan, same reason as countPending
       for (const im of allImages()) {
         if (im.isConnected && !im.complete && !triggered.has(im)) return true;
       }

@@ -5075,17 +5075,22 @@ function blocksNoTranslations(blocks) {
 // resume from empty blocks and never re-OCR (same poison rule as
 // the empty-entry guards). preserveImage: never downgrade a
 // complete Tier-1 a concurrent run just wrote.
+// Stage writers return true only when the entry was really stored,
+// 'skipped' when nothing was written by design (incognito / no
+// blocks / no text — truthy, so no retry loop), false on failure.
+// Quota-before-render (cacheProven) must require === true: a skipped
+// write used to read as proven, so a refused render lost the quota
+// with no cache to serve free on retry.
 async function writeOcrCache(tier1Key, w, h, blocks, effSettings, settings, tabId, mode) {
   try {
-    if (await isIncognitoTab(tabId)) return true;
-    if (!Array.isArray(blocks) || !blocks.length) return true;
-    if (!blocks.some(b => b && typeof b.text === 'string' && b.text.trim())) return true;
-    await pageCachePut(tier1Key, {
+    if (await isIncognitoTab(tabId)) return 'skipped';
+    if (!Array.isArray(blocks) || !blocks.length) return 'skipped';
+    if (!blocks.some(b => b && typeof b.text === 'string' && b.text.trim())) return 'skipped';
+    return (await pageCachePut(tier1Key, {
       imageDataUrl: null, partial: 'ocr', width: w, height: h,
       blocks: blocksNoTranslations(blocks), mode,
       sourceLang: effSettings.sourceLang,
-    }, { preserveImage: true });
-    return true;
+    }, { preserveImage: true })) === true;
   } catch (e) {
     diagPush('OCR cache write failed: ' + String((e && e.message) || e).slice(0, 120));
     return false;
@@ -5097,17 +5102,16 @@ async function writeOcrCache(tier1Key, w, h, blocks, effSettings, settings, tabI
 // inpaint branch. Zero blocks writes nothing (2.3.6 empty guard).
 async function writeInpaintCache(tier1Key, w, h, finalDataUrl, blocks, effSettings, settings, tabId, mode) {
   try {
-    if (await isIncognitoTab(tabId)) return true;
-    if (!Array.isArray(blocks) || !blocks.length) return true;
-    if (!blocks.some(b => b && typeof b.text === 'string' && b.text.trim())) return true;
-    await pageCachePut(tier1Key, {
+    if (await isIncognitoTab(tabId)) return 'skipped';
+    if (!Array.isArray(blocks) || !blocks.length) return 'skipped';
+    if (!blocks.some(b => b && typeof b.text === 'string' && b.text.trim())) return 'skipped';
+    return (await pageCachePut(tier1Key, {
       imageDataUrl: finalDataUrl, width: w, height: h,
       blocks: blocksNoTranslations(blocks), mode,
       // Resolved source language ('auto' already detected above) —
       // reused verbatim on Tier-1 hits instead of re-detecting (G10).
       sourceLang: effSettings.sourceLang,
-    });
-    return true;
+    })) === true;
   } catch (e) {
     diagPush('Inpaint cache write failed: ' + String((e && e.message) || e).slice(0, 120));
     return false;
@@ -5122,17 +5126,16 @@ async function writeInpaintCache(tier1Key, w, h, finalDataUrl, blocks, effSettin
 // after recovery, 2026-12-14 audit M13).
 async function writeTranslateCache(tier1Key, blocks, settings, tabId) {
   try {
-    if (await isIncognitoTab(tabId)) return true;
+    if (await isIncognitoTab(tabId)) return 'skipped';
     const translations = (blocks || []).map(b => b.translation || '');
-    if (!translations.some(t => t.trim())) return true;
+    if (!translations.some(t => t.trim())) return 'skipped';
     const actualBackend = blocks.find(b => b && b.backendUsed)?.backendUsed;
-    await pageCachePut(buildCacheKeyTier2(tier1Key, settings, actualBackend), {
+    return (await pageCachePut(buildCacheKeyTier2(tier1Key, settings, actualBackend), {
       translations,
       targetLang: settings.targetLang,
       backend: actualBackend || settings.translationBackend,
       intendedBackend: settings.translationBackend,
-    });
-    return true;
+    })) === true;
   } catch (e) {
     diagPush('Translation cache write failed: ' + String((e && e.message) || e).slice(0, 120));
     return false;
@@ -5153,9 +5156,11 @@ async function writePageCache(rgba, w, h, finalDataUrl, blocks, effSettings, set
     diagPush('Cache write failed: ' + String((e && e.message) || e).slice(0, 120));
     return false;
   }
+  // True only when every needed write was really stored — a
+  // 'skipped' (incognito/no-text) write is not cache proof.
   let ok = true;
-  if (need.inpaint) ok = (await writeInpaintCache(t1Key, w, h, finalDataUrl, blocks, effSettings, settings, tabId, mode)) && ok;
-  if (need.translate) ok = (await writeTranslateCache(t1Key, blocks, settings, tabId)) && ok;
+  if (need.inpaint) ok = ((await writeInpaintCache(t1Key, w, h, finalDataUrl, blocks, effSettings, settings, tabId, mode)) === true) && ok;
+  if (need.translate) ok = ((await writeTranslateCache(t1Key, blocks, settings, tabId)) === true) && ok;
   return ok;
 }
 
@@ -5546,6 +5551,11 @@ function queuePreRestart(job, restart, opts = {}) {
     const o = job.restartOpts || {};
     const fresh = await getSettings().catch(() => null);
     if (!fresh || fresh.extensionEnabled === false || fresh.pretranslateNextPage === false) return;
+    // Host removal / Allow-all OFF since the job queued: a restart
+    // is a new pre start and must not run for a disallowed site.
+    const restartGateUrl = (o.sourceUrl || job.sourceUrl) ||
+      ((o.drive != null ? o.drive : job.drive) ? 'https://drive.google.com/' : job.url);
+    if (!siteAllowedForUrl(fresh, restartGateUrl)) { diagPush('Pre-translate restart skipped — source site not allowed.'); return; }
     const gate = await canAutoOrPre(fresh).catch(() => null);
     if (!gate || !gate.ok) { diagPush('Pre-translate restart skipped — free limit reached.'); return; }
     const sourceTabId = o.sourceTabId != null ? o.sourceTabId : job.sourceTabId;
@@ -5657,18 +5667,49 @@ function cancelPretranslate() {
   // replaces the slot first, so this never clears a newer job.
 }
 
-// Non-queued switch cancels general pre even when the auto gate
-// skips (auto off / host / inactive return before runPipeline's
-// join-or-cancel, so the job kept going and counted quota for a page
-// the user had left). Only the job's own source tab, and only when
-// the claim is neither the queued next page nor the source page.
-// Drive jobs are excluded: a folder claim can be a tab-activated
-// trigger with the preview still open; Drive switches cancel via the
-// viewer claim and preview-live proof instead.
-function cancelPreOnSwitch(tabId, claimUrl) {
+// Site-allowed check for a page URL under a settings snapshot
+// (host removal / Allow-all OFF gates). Drive claim URLs carry
+// drive.google.com as host, so Drive follows the same rule.
+function siteAllowedForUrl(settings, url) {
+  try {
+    const host = hostOf(url || '');
+    return !!host && !!(settings && (settings.allowAllSites || isSiteAllowed(host, settings.siteWhitelist || [])));
+  } catch { return false; }
+}
+// Non-queued switch cancels pre even when the auto gate skips
+// (auto off / host / inactive return before runPipeline's
+// join-or-cancel, so the job kept going and counted quota for a
+// page/picture the user had left). Only the job's own source tab,
+// and only when the claim is neither the queued target nor the
+// source page/picture (Drive: proven switch only, see below).
+function cancelPreOnSwitch(tabId, claimUrl, source) {
   try {
     const job = (typeof pretranslateJob !== 'undefined') ? pretranslateJob : null;
-    if (!job || job.drive || job.sourceTabId !== tabId || preJobCancelled(job)) return;
+    if (!job || job.sourceTabId !== tabId || preJobCancelled(job)) return;
+    if (job.drive) {
+      // Drive pre (tabId null in runs) survived a proven switch away
+      // whenever the auto gate skipped (host/off/disabled/inactive):
+      // it finished and counted quota for a picture already left.
+      // Cancel only on proof: a different Drive picture, a non-Drive
+      // claim on the source tab, or a Drive-folder claim from a
+      // proven-flip source (content:/page-nav). A worker
+      // tab-activated folder claim is ambiguous — the preview may
+      // still be open — and never cancels. The queued target, the
+      // source picture, and an already-done target keep the job.
+      const claim = String(claimUrl || '');
+      if (!claim) return;
+      const claimPicId = drivePicId(drivePicFromClaimUrl(claim));
+      if (claimPicId) {
+        const sourcePicId = drivePicId(drivePicFromClaimUrl(job.sourceUrl || ''));
+        if (claimPicId === drivePicId(job.url) || claimPicId === sourcePicId) return;
+        if (typeof preTargetDone === 'function' && preTargetDone(claim)) return;
+      } else if (/drive\.google\.com/.test(claim)) {
+        if (!/^(content:|page-nav)/.test(String(source || ''))) return;
+      }
+      diagPush('Pre-translate cancelled — switched away from the Drive picture.');
+      cancelPretranslate();
+      return;
+    }
     const idOf = (u) => (typeof navIdentityOf === 'function') ? navIdentityOf(u || '') : String(u || '');
     const claim = idOf(claimUrl);
     if (!claim || claim === idOf(job.url) || claim === idOf(job.sourceUrl)) return;
@@ -5921,6 +5962,11 @@ async function drainDriveSwitchPending(tabId) {
   // (source/done targets keep it, a non-queued switch cancels it).
   const liveRunId = (typeof findLiveRunOnTab === 'function') ? findLiveRunOnTab(tabId, 'drive-pending') : null;
   if (liveRunId) { scheduleDrivePendingDrain(tabId); return; }
+  // Another tab's foreground run blocks too (general drain already
+  // checks this): without it maybeAutoStart answered 'other-tab'
+  // non-terminal and the pending expired behind a long run on the
+  // other tab even though this preview stayed current.
+  if ((typeof foregroundRunState === 'function') && foregroundRunState(tabId).other) { scheduleDrivePendingDrain(tabId); return; }
   const jobNow = (typeof pretranslateJob !== 'undefined') ? pretranslateJob : null;
   if (jobNow && jobNow.drive && jobNow.sourceTabId === tabId && pend.picId &&
       sameDrivePic(jobNow.url, 'https://lh3.googleusercontent.com/u/0/d/' + pend.picId) &&
@@ -5934,6 +5980,9 @@ async function drainDriveSwitchPending(tabId) {
   const started = await maybeAutoStart(tabId, { ...tab, url: pend.claimUrl }, pend.source, false, true).catch(() => null);
   if (driveSwitchPending.get(tabId) !== pend) return; // re-queued / superseded
   if (started && (started.started || ['off','disabled','host','inactive','navigated','limit','dedupe','live-own','manual-preempt','drive-folder'].includes(started.skipped))) { drop(''); return; }
+  // 'other-tab' is a live blocker, not staleness: never expiry-drop
+  // a still-current claim queued behind another tab's run.
+  if (started && started.skipped === 'other-tab') { scheduleDrivePendingDrain(tabId); return; }
   if (Date.now() - (pend.at || 0) > DRIVE_PENDING_MAX_MS) { drop('Drive pending auto dropped — expired.'); return; }
   scheduleDrivePendingDrain(tabId);
 }
@@ -6032,6 +6081,7 @@ async function drainGeneralSwitchPending(tabId) {
   const started = await maybeAutoStart(tabId, { ...tab, url: pend.claimUrl }, pend.source, false).catch(() => null);
   if (generalSwitchPending.get(tabId) !== pend) return; // re-queued / superseded
   if (started && (started.started || ['off','disabled','host','navigated','limit','dedupe','manual-preempt','drive-folder'].includes(started.skipped))) { drop(''); return; }
+  if (started && started.skipped === 'other-tab') { scheduleGeneralPendingDrain(tabId); return; }
   if (expired) { drop('Pending auto dropped — expired: ' + pend.claimUrl.slice(0, 120)); return; }
   scheduleGeneralPendingDrain(tabId); // live-own / error retry, bounded by expiry
 }
@@ -6203,7 +6253,11 @@ async function pretranslateNextPageInner(sourceTabId, sourceUrl, settings, opts 
     // including queued discovery that ran after the tab closed.
     if (!t0) { diagPush('Pre-translate: source tab gone — skipping discovery.'); return; }
     if (sourceUrl && !/drive\.google\.com/.test(sourceUrl) && navIdentityOf(t0.url || '') !== navIdentityOf(sourceUrl)) { diagPush('Pre-translate: source page changed — skipping stale discovery.'); return; }
-    if (/drive\.google\.com/.test(sourceUrl || '') && !/drive\.google\.com/.test(t0.url || '')) return; }
+    if (/drive\.google\.com/.test(sourceUrl || '') && !/drive\.google\.com/.test(t0.url || '')) return;
+    // Host removal / Allow-all OFF: no new pre for a source site
+    // that is no longer allowed (Drive source host follows the
+    // same rule). settings is fresh when the read above landed.
+    if (!siteAllowedForUrl(settings, sourceUrl)) { diagPush('Pre-translate: source site not allowed — skipping discovery.'); return; } }
   if (await extensionOffFresh()) { diagPush('Extension off — skipping pre-translate.'); return; }
   // Freemium gate: pre-translate counts against the 40/day free limit
   // unless Pro is active. A stale Pro validation re-checks in the background.
@@ -6249,7 +6303,7 @@ async function pretranslateNextPageInner(sourceTabId, sourceUrl, settings, opts 
         // running job for a cache hit.
         if (preTargetDone(r.url)) return;
         { const fresh2 = await getSettings().catch(() => null);
-          if (fresh2 && (fresh2.extensionEnabled === false || fresh2.pretranslateNextPage === false)) return;
+          if (fresh2 && (fresh2.extensionEnabled === false || fresh2.pretranslateNextPage === false || !siteAllowedForUrl(fresh2, sourceUrl))) return;
           if (fresh2) settings = fresh2; }
         { const t1 = await chrome.tabs.get(sourceTabId).catch(() => null);
           if (!t1 || !/drive\.google\.com/.test(t1.url || '')) return;
@@ -6335,7 +6389,7 @@ async function pretranslateNextPageInner(sourceTabId, sourceUrl, settings, opts 
   }
   if (preTargetDone(nextUrl)) return; // cache-hit target never supersedes
   { const fresh3 = await getSettings().catch(() => null);
-    if (fresh3 && (fresh3.extensionEnabled === false || fresh3.pretranslateNextPage === false)) return;
+    if (fresh3 && (fresh3.extensionEnabled === false || fresh3.pretranslateNextPage === false || !siteAllowedForUrl(fresh3, sourceUrl))) return;
     if (fresh3) settings = fresh3;
     const t2 = await chrome.tabs.get(sourceTabId).catch(() => null);
     if (!t2) { diagPush('Pre-translate: source tab closed during discovery — skipping.'); return; }
@@ -6367,6 +6421,14 @@ async function recoverPretranslateJob() {
     // path below — the next successful run re-creates it if still wanted.
     if (settings.extensionEnabled === false) {
       diagPush('Pre-translate: resume skipped — extension off: ' + rec.nextUrl);
+      await clearPretranslateJob(rec.nextUrl);
+      return;
+    }
+    // Host removal / Allow-all OFF while the worker was down: the
+    // resumed job must not run for a site no longer allowed.
+    const recGateUrl = rec.sourceUrl || (rec.drive ? 'https://drive.google.com/' : rec.nextUrl);
+    if (!siteAllowedForUrl(settings, recGateUrl)) {
+      diagPush('Pre-translate: resume skipped — source site not allowed: ' + rec.nextUrl);
       await clearPretranslateJob(rec.nextUrl);
       return;
     }
@@ -7102,10 +7164,10 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
     // ---- backstop cache write (no render): stages already saved
     // themselves; retry only a failed stage save.
     const finalDataUrl = inpaintOut.finalDataUrl || await rgbaToDataURL(inpainted, w, h, Math.max(w, h));
-    let cacheProvenPre = !!(stageSaved.inpaint && stageSaved.translate);
+    let cacheProvenPre = stageSaved.inpaint === true && stageSaved.translate === true;
     if (!cacheProvenPre) {
-      cacheProvenPre = !!(await writePageCache(rgba, w, h, finalDataUrl, blocks, effSettings, settings, sourceTabId, 'replace',
-        { inpaint: !stageSaved.inpaint, translate: !stageSaved.translate }));
+      cacheProvenPre = (await writePageCache(rgba, w, h, finalDataUrl, blocks, effSettings, settings, sourceTabId, 'replace',
+        { inpaint: stageSaved.inpaint !== true, translate: stageSaved.translate !== true })) === true;
     }
     // All-empty translations are not a usable translation: writePageCache
     // kept Tier-1 but stored no Tier-2, so the next visit re-translates.
@@ -7872,6 +7934,18 @@ async function runPipeline(tabId, opts = {}) {
             // Everything is already translated — nothing left to do.
             // (Refill above already ran the final poll, so this is final.)
             diagPush(`All ${pipe.pickedCount} picture${pipe.pickedCount === 1 ? '' : 's'} already translated — nothing to do.`);
+            // Known-done for switch/discovery: this early return
+            // never recorded it, so after a worker restart / done-set
+            // eviction a flip back here cancelled a running pre
+            // instead of keeping it. Gate: something was actually
+            // translated, force-load was not partial, and no picture
+            // was skipped over the per-run cap. A cache-only
+            // all-translated serve is proven cached and may record.
+            if (!opts.drivePre && !forceLoadPartial && pipe.alreadyDone > 0 &&
+                !pipe.skippedDetail.some(d => String(d.reason || '').startsWith('over '))) {
+              const donePicId = drivePicId(drivePicFromClaimUrl(runPageUrl || ''));
+              notePretranslateDone(donePicId ? 'https://lh3.googleusercontent.com/u/0/d/' + donePicId : tabUrl);
+            }
             ignored = pipe.ignored;
             timings.total = Math.round(performance.now() - pipelineT0);
             setProgress(runId, 'done', 1, { backendLabel: settings.translationBackend });
@@ -7903,6 +7977,12 @@ async function runPipeline(tabId, opts = {}) {
       if (!images.length) {
         // Everything is already translated — nothing left to do.
         diagPush(`All ${alreadyDone} picture${alreadyDone === 1 ? '' : 's'} already translated — nothing to do.`);
+        // Same known-done record as the pipelined early return above.
+        if (!opts.drivePre && !forceLoadPartial && alreadyDone > 0 &&
+            !(Array.isArray(skippedDetail) && skippedDetail.some(d => String(d.reason || '').startsWith('over ')))) {
+          const donePicId = drivePicId(drivePicFromClaimUrl(runPageUrl || ''));
+          notePretranslateDone(donePicId ? 'https://lh3.googleusercontent.com/u/0/d/' + donePicId : tabUrl);
+        }
         timings.total = Math.round(performance.now() - pipelineT0);
         setProgress(runId, 'done', 1, { backendLabel: settings.translationBackend });
         try {
@@ -9122,10 +9202,10 @@ async function runPipeline(tabId, opts = {}) {
       }
       imgSetProgress('render', 0.96);
       const finalDataUrl = inpaintOut.finalDataUrl || await rgbaToDataURL(inpainted, w, h, Math.max(w, h));
-      let cacheProven = !!(stageSaved.inpaint && stageSaved.translate);
+      let cacheProven = stageSaved.inpaint === true && stageSaved.translate === true;
       if (!cacheProven) {
-        cacheProven = !!(await withLivenessBeat(() => imgSetProgress('render', 0.96), () => writePageCache(rgba, w, h, finalDataUrl, blocks, effSettings, settings, tabId, mode,
-          { inpaint: !stageSaved.inpaint, translate: !stageSaved.translate })));
+        cacheProven = (await withLivenessBeat(() => imgSetProgress('render', 0.96), () => writePageCache(rgba, w, h, finalDataUrl, blocks, effSettings, settings, tabId, mode,
+          { inpaint: stageSaved.inpaint !== true, translate: stageSaved.translate !== true }))) === true;
       }
       if (cacheProven) noteWorkDone();
       // Render: translated text composited onto the image.
@@ -10077,6 +10157,17 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
       }
       lastTabUrl.set(tabId, newUrl);
       saveLastTabUrl();
+      // Navigating the source tab off Drive is a proven switch away:
+      // the Drive pre job (tabId null) is not covered by the
+      // navigation run-cancel above and would finish + count quota
+      // for a picture already left.
+      if (!/drive\.google\.com/.test(newUrl)) {
+        const job = pretranslateJob;
+        if (job && job.drive && job.sourceTabId === tabId && !preJobCancelled(job)) {
+          diagPush('Pre-translate cancelled — navigated away from Drive.');
+          cancelPretranslate();
+        }
+      }
     }
   } catch {}
   // 2.4.48: navigation trigger (see firePageNav). Only the active tab,
@@ -10305,6 +10396,18 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
     if (!livePage && !(prevClaimUrl0 && prevClaimUrl0 !== claimUrl)) return;
     queueGeneralSwitchPending(tabId, source, claimUrl);
   };
+  // Flip behind ANOTHER tab's run: the other-tab skips below used
+  // to queue nothing (only Drive claims queued), so a proven flip
+  // on this tab was lost once the content poll died. Queue it like
+  // a live-own flip; the drain's live-URL/active checks drop it if
+  // the user flips away meanwhile. A same-page duplicate from a
+  // worker trigger (claim == previous claim) never queues.
+  const queueGeneralIfOtherTab = () => {
+    if (isDriveClaim || typeof queueGeneralSwitchPending !== 'function') return;
+    if (/^(content:|page-nav)/.test(String(source || '')) || prevClaimUrl0 !== claimUrl) {
+      queueGeneralSwitchPending(tabId, source, claimUrl);
+    }
+  };
   const queueGeneralIfLiveFlip = () => {
     if (typeof findLiveRunOnTab !== 'function') return;
     queueIfGeneralBlocked(findLiveRunOnTab(tabId, claimUrl.slice(0, 120) + srcTag0));
@@ -10333,7 +10436,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
     const cur = pendingMap.get(tabId);
     return !!(cur && cur.at === claimStamp && cur.url === claimUrl);
   };
-  const cancelPreIfLatest = () => { if (claimIsLatest()) cancelPreOnSwitch(tabId, claimUrl); };
+  const cancelPreIfLatest = () => { if (claimIsLatest()) cancelPreOnSwitch(tabId, claimUrl, source); };
   const obsoleteAutoLive = (liveId) => {
     try {
       if (!provenFlip || !liveId || typeof runs === 'undefined') return false;
@@ -10503,6 +10606,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
       // failure below).
       if (foregroundRunState(tabId).other) {
         diagPush('Auto-translate skipped — a run is already going on another tab: ' + url.slice(0, 120) + srcTag);
+        queueGeneralIfOtherTab();
         return { skipped: 'other-tab' };
       }
       // Record the fire SYNCHRONOUSLY here, BEFORE the gate await below.
@@ -10566,6 +10670,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
           const cur = autoFired.get(tabId);
           if (cur && cur.url === url) autoFired.delete(tabId);
           diagPush('Auto-translate skipped — a run is already going on another tab: ' + url.slice(0, 120) + srcTag);
+          queueGeneralIfOtherTab();
           return { skipped: 'other-tab' };
         }
       }
@@ -10619,6 +10724,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
           const cur = autoFired.get(tabId);
           if (cur && cur.url === url) autoFired.delete(tabId);
           diagPush('Auto-translate skipped — a run is already going on another tab: ' + url.slice(0, 120) + srcTag);
+          queueGeneralIfOtherTab();
           return { skipped: 'other-tab' };
         }
       }
@@ -10651,12 +10757,15 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
       // this auto start then proceeded over it.
       {
         const fresh = await getSettings().catch(() => null);
-        if (fresh && (fresh.extensionEnabled === false || fresh.autoTranslateOnLoad === false)) {
+        // Host removal / Allow-all OFF during the gate awaits stops
+        // this start too — the entry host check read stale settings.
+        const hostBlocked = !!(fresh && typeof siteAllowedForUrl === 'function' && !siteAllowedForUrl(fresh, claimUrl));
+        if (fresh && (fresh.extensionEnabled === false || fresh.autoTranslateOnLoad === false || hostBlocked)) {
           const cur = autoFired.get(tabId);
           if (cur && cur.url === url && cur.at === ownAt) autoFired.delete(tabId);
-          diagPush('Extension/auto off — skipping ' + url.slice(0, 120) + srcTag);
+          diagPush((hostBlocked ? 'Site no longer allowed' : 'Extension/auto off') + ' — skipping ' + url.slice(0, 120) + srcTag);
           cancelPreIfLatest();
-          return { skipped: 'disabled' };
+          return { skipped: hostBlocked ? 'host' : 'disabled' };
         }
       }
       // Fresh active recheck immediately before start. (No URL veto:
@@ -10697,6 +10806,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
         const cur = autoFired.get(tabId);
         if (cur && cur.url === url && cur.at === ownAt) autoFired.delete(tabId);
         diagPush('Auto-translate skipped — a run started on another tab while starting: ' + url.slice(0, 120) + srcTag);
+        queueGeneralIfOtherTab();
         return { skipped: 'other-tab' };
       }
       // 2.4.30 (D3): the run continues in the background — the decision
@@ -11352,6 +11462,42 @@ chrome.storage.onChanged.addListener((changes, area) => {
       // Backend/language fix clears the pre-translate soft-failure
       // backoff so the next trigger retries the next page at once.
       maybeClearPretranslateBackoff(nv, ov);
+      // Host removal / Allow-all OFF stops work already queued or
+      // running for the removed site, not just new starts: cancel
+      // the pre job and pending switch claims whose source/claim
+      // host is no longer allowed, and live AUTO runs (never
+      // manual) on a page whose host is no longer allowed.
+      const allowChanged = !!nv.allowAllSites !== !!ov.allowAllSites ||
+        JSON.stringify(nv.siteWhitelist || []) !== JSON.stringify(ov.siteWhitelist || []);
+      if (allowChanged) {
+        const hostOk = (u) => siteAllowedForUrl(nv, u);
+        try {
+          const job = pretranslateJob;
+          if (job && !hostOk(job.sourceUrl || (job.drive ? 'https://drive.google.com/' : job.url))) {
+            diagPush('Site no longer allowed — cancelling pre-translate.');
+            cancelPretranslate();
+          }
+        } catch {}
+        try {
+          for (const [tid, pend] of [...driveSwitchPending]) {
+            if (!hostOk(pend.claimUrl)) {
+              driveSwitchPending.delete(tid);
+              const t = drivePendingTimers.get(tid);
+              if (t) { clearTimeout(t); drivePendingTimers.delete(tid); }
+            }
+          }
+          for (const [tid, pend] of [...generalSwitchPending]) {
+            if (!hostOk(pend.claimUrl)) {
+              generalSwitchPending.delete(tid);
+              const t = generalPendingTimers.get(tid);
+              if (t) { clearTimeout(t); generalPendingTimers.delete(tid); }
+            }
+          }
+        } catch {}
+        cancelRunsWhere(r => !!r.auto && !r.drivePre && r.tabId != null && r.pageUrl && !hostOk(r.pageUrl))
+          .then((n) => { if (n) diagPush('Site no longer allowed — cancelled ' + n + ' auto run' + (n === 1 ? '' : 's') + '.'); })
+          .catch(() => {});
+      }
       if (nv.autoTranslateOnLoad === false && ov.autoTranslateOnLoad !== false) { try { driveSwitchPending.clear(); } catch {} try { autoStartPending.clear(); } catch {} cancelRunsWhere(r => !!r.auto && !r.drivePre).catch(() => {}); }
       if ((nv.extensionEnabled === false && ov.extensionEnabled !== false) || (nv.pretranslateNextPage === false && ov.pretranslateNextPage !== false)) {
         try { cancelPretranslate(); } catch {}

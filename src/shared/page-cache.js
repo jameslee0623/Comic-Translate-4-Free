@@ -477,14 +477,14 @@ export function estimateEntryBytes(entry) {
 // decide no eviction is needed and push the store past the limits.
 export async function pageCachePut(key, entry, opts = {}) {
   await initPageCache();
-  if (cacheDisabled) return; // M14: do not write into an unproven store
+  if (cacheDisabled) return false; // M14: do not write into an unproven store
   let bytes = estimateEntryBytes(entry);
   // M29: an entry larger than the whole cap is not stored at all. The
   // old code evicted EVERYTHING trying to fit it and then stored it
   // anyway, exceeding the cap it claimed to enforce.
   if (bytes > PAGE_CACHE_MAX_BYTES) {
     console.warn(`[ct] page-cache entry ${bytes} bytes exceeds the ${PAGE_CACHE_MAX_BYTES}-byte cap, not caching`);
-    return;
+    return false;
   }
   const d = await db();
   const now = Date.now();
@@ -543,7 +543,9 @@ export async function pageCachePut(key, entry, opts = {}) {
       st.put(metaRecord(key, bytes, now, now));
     };
     metaRq.onerror = () => reject(metaRq.error);
-    t.oncomplete = () => resolve();
+    // Resolve true only when the transaction committed (the entry
+    // is really stored); callers gate quota-before-render on it.
+    t.oncomplete = () => resolve(true);
     t.onerror = () => reject(t.error);
     t.onabort = () => reject(t.error || new DOMException('page-cache write aborted (storage full?)', 'AbortError'));
   });
