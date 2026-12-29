@@ -7774,7 +7774,7 @@ async function runPipeline(tabId, opts = {}) {
     let pipe = null;
     let refillPipelineQueue = null;
     if (isPipelined) {
-      pipe = { seen: new Set(), pickedCount: 0, skippedDetail: [], skippedSeen: new Set(), alreadyDone: 0, ignored: 0, lastProgress: 0, gatedCount: 0, pillSent: false, unresolved: null, blockedBig: null };
+      pipe = { seen: new Set(), pickedCount: 0, skippedDetail: [], skippedSeen: new Set(), alreadyDone: 0, ignored: 0, lastProgress: 0, gatedCount: 0, pillSent: false, unresolved: null, blockedBig: null, inventoryMissing: null };
       pipeRef = pipe;
     }
     if (opts.auto && !manualSrc) {
@@ -7845,6 +7845,7 @@ async function runPipeline(tabId, opts = {}) {
       if (typeof r.ignored === 'number') pipe.ignored = r.ignored;
       if (typeof r.unresolved === 'number') pipe.unresolved = r.unresolved;
       if (typeof r.blockedBig === 'number') pipe.blockedBig = r.blockedBig;
+      if (Array.isArray(r.inventoryMissing)) pipe.inventoryMissing = r.inventoryMissing;
       for (const im of r.images || []) {
         const key = (im.uid ? 'uid:' + im.uid + '|' : '') + 'src:' + (im.src || '');
         if (pipe.seen.has(key)) continue;
@@ -7916,7 +7917,7 @@ async function runPipeline(tabId, opts = {}) {
       // is known. skippedDetail here IS pipe.skippedDetail (same array),
       // so later polls keep accumulating into it.
       const firstBatch = [];
-      takeNewPipelineImages({ images, skippedDetail, ignored }, firstBatch);
+      takeNewPipelineImages({ images, skippedDetail, ignored, unresolved: invUnresolved, blockedBig: invBlockedBig, inventoryMissing }, firstBatch);
       images = firstBatch;
       skipped = [];
       skippedDetail = pipe.skippedDetail;
@@ -7999,7 +8000,7 @@ async function runPipeline(tabId, opts = {}) {
             if (!opts.drivePre && !forceLoadPartial && pipe.alreadyDone > 0 &&
                 !pipe.skippedDetail.some(d => String(d.reason || '').startsWith('over ')) &&
                 (pipeDonePicId || (pipe.unresolved === 0 && pipe.blockedBig === 0 &&
-                  !(inventoryMissing && inventoryMissing.length)))) {
+                  pipe.inventoryMissing && !pipe.inventoryMissing.length))) {
               notePretranslateDone(pipeDonePicId ? 'https://lh3.googleusercontent.com/u/0/d/' + pipeDonePicId : tabUrl);
             }
             ignored = pipe.ignored;
