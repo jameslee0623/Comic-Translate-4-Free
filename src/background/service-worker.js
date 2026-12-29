@@ -1912,7 +1912,7 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
   }
   // Pictures the inventory never considered (icons, spacers, hidden or
   // still-loading <img>) — reported so untranslated ones are accounted for.
-  return { images: picked, skipped, skippedDetail, ignored: Math.max(0, total - list.length), inventoryHosts, inventoryMissing, inventoryTotal: total };
+  return { images: picked, skipped, skippedDetail, ignored: Math.max(0, total - list.length), inventoryHosts, inventoryMissing, inventoryTotal: total, unresolved };
 }
 
 // One picture's pixels, loaded just before its stages run and released after.
@@ -3147,7 +3147,10 @@ async function renderFromTier1(tabId, runId, tier1Entry, tier1Key, settings, tim
   // retry's cache serve counts zero.
   let tier2Saved = false;
   try {
-    if (await isIncognitoTab(tabId)) tier2Saved = true;
+    // Incognito stores nothing: not cache proof (round 5) — quota
+    // then counts only after a successful render, like a skipped
+    // stage write. Only a put that actually stored proves cache.
+    if (await isIncognitoTab(tabId)) tier2Saved = false;
     else {
       // 2.3.6: never store an all-empty tier-2 entry — it would count
       // as a hit (an empty array is truthy) and re-render the original.
@@ -3157,13 +3160,12 @@ async function renderFromTier1(tabId, runId, tier1Entry, tier1Key, settings, tim
         // by the selected backend cached failover output under it, to be
         // served as its work after recovery (2026-12-14 audit M13).
         const actualBackend = blocks.find(b => b && b.backendUsed)?.backendUsed;
-        await pageCachePut(buildCacheKeyTier2(tier1Key, settings, actualBackend), {
+        tier2Saved = (await pageCachePut(buildCacheKeyTier2(tier1Key, settings, actualBackend), {
           translations: translated,
           targetLang: settings.targetLang,
           backend: actualBackend || settings.translationBackend,
           intendedBackend: settings.translationBackend,
-        });
-        tier2Saved = true;
+        })) === true;
       }
     }
   } catch (e) {
@@ -3337,6 +3339,10 @@ function isPermanentModelDownloadError(text) {
   // give-up expires and a manual download clears it.
   if (text.includes('storage quota exceeded')) return true;
   if (text.includes('deleted during download')) return true;
+  // Hayai deleted before the host call started (round 5): the
+  // trigger mirror refuses every restart, so classifying this
+  // non-permanent refund-looped the wait to the 15-min cap.
+  if (text.includes('download cancelled: Korean OCR was deleted')) return true;
   return /SHA-256 mismatch.*twice/.test(text);
 }
 // Transient server-side failures: 429 (rate-limited) or 5xx. The
@@ -4212,9 +4218,15 @@ async function waitForModels(runId, includeDistil, includeHayai, onlyGroups, gat
     if (isCancelled(runId)) throw Object.assign(new Error('cancelled'), { cancelled: true });
     // Hayai deleted during the wait: auto falls back instead of
     // waiting on (or resurrecting) the deleted download.
-    if (useHayai && sourceLang === 'auto' && await hayaiDeletedOptOut()) {
+    if (useHayai && (sourceLang === 'auto' || sourceLang === 'ko') && await hayaiDeletedOptOut()) {
       const hs = await getModelDownloadState({ includeHayai: true, onlyGroups: ['ocr-hayai'] }).catch(() => null);
       if (hs && hs.missing.length) {
+        if (sourceLang === 'ko') {
+          // Explicit Korean has no fallback, and the deleted
+          // download will never restart by itself — error now
+          // with the manual path, not after the 15-min cap.
+          throw new Error('Korean OCR (optional) is not downloaded — you deleted it, so it will not re-download by itself. Open Settings → Models and tap Download next to "Korean OCR (optional)" to download it again.');
+        }
         useHayai = false;
         diagPush('Korean OCR deleted during model wait — auto falls back to Baberu.');
         continue;
@@ -6781,13 +6793,12 @@ async function pretranslateTier1Only(job, tier1Entry, tier1Key, settings, imageU
       // writePageCache — failover output under the selected backend's
       // key would be served as its work after recovery (audit M13).
       const actualBackend = blocks.find(b => b && b.backendUsed)?.backendUsed;
-      await pageCachePut(buildCacheKeyTier2(tier1Key, settings, actualBackend), {
+      tier2Saved = (await pageCachePut(buildCacheKeyTier2(tier1Key, settings, actualBackend), {
         translations: translated,
         targetLang: settings.targetLang,
         backend: actualBackend || settings.translationBackend,
         intendedBackend: settings.translationBackend,
-      });
-      tier2Saved = true;
+      })) === true;
     }
   } catch (e) {
     diagPush('Pre-translate tier-2 cache write failed: ' + String((e && e.message) || e).slice(0, 120));
@@ -7318,6 +7329,8 @@ async function runPipeline(tabId, opts = {}) {
         }
       }
       if (typeof r.ignored === 'number') pipe.ignored = r.ignored;
+      if (typeof r.unresolved === 'number') pipe.unresolved = r.unresolved;
+      if (Array.isArray(r.inventoryMissing)) pipe.inventoryMissing = r.inventoryMissing;
       for (const im of r.images || []) {
         const key = (im.uid ? 'uid:' + im.uid + '|' : '') + 'src:' + (im.src || '');
         if (pipe.seen.has(key)) continue;
@@ -7374,7 +7387,7 @@ async function runPipeline(tabId, opts = {}) {
       result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], noText: true, ...(forceLoadPartial ? { partial: true } : {}) };
       return result;
     }
-    let { images, skipped, skippedDetail, ignored, inventoryHosts, inventoryMissing, inventoryTotal } = inv;
+    let { images, skipped, skippedDetail, ignored, inventoryHosts, inventoryMissing, inventoryTotal, unresolved: inventoryUnresolved } = inv;
     if (isPipelined) {
       // First batch through the queue state: already-translated pictures
       // are dropped here (counted in pipe.alreadyDone) instead of by the
@@ -7383,7 +7396,7 @@ async function runPipeline(tabId, opts = {}) {
       // is known. skippedDetail here IS pipe.skippedDetail (same array),
       // so later polls keep accumulating into it.
       const firstBatch = [];
-      takeNewPipelineImages({ images, skippedDetail, ignored }, firstBatch);
+      takeNewPipelineImages({ images, skippedDetail, ignored, unresolved: inventoryUnresolved, inventoryMissing }, firstBatch);
       images = firstBatch;
       skipped = [];
       skippedDetail = pipe.skippedDetail;
@@ -7448,9 +7461,14 @@ async function runPipeline(tabId, opts = {}) {
             // Everything is already translated — nothing left to do.
             // (Refill above already ran the final poll, so this is final.)
             diagPush(`All ${pipe.pickedCount} picture${pipe.pickedCount === 1 ? '' : 's'} already translated — nothing to do.`);
+            // Done record needs full-page proof (round 5): no
+            // unresolved big picture, no missing host permission,
+            // and a manual single picture never proves the page.
+            const donePicId = drivePicId(manualSrc || '') || drivePicId(drivePicFromClaimUrl(runPageUrl || ''));
             if (!opts.drivePre && !forceLoadPartial && pipe.alreadyDone > 0 &&
+                pipe.unresolved === 0 && !(pipe.inventoryMissing && pipe.inventoryMissing.length) &&
+                (donePicId || !manualSrc) &&
                 !pipe.skippedDetail.some(d => String(d.reason || '').startsWith('over '))) {
-              const donePicId = drivePicId(drivePicFromClaimUrl(runPageUrl || ''));
               notePretranslateDone(donePicId ? 'https://lh3.googleusercontent.com/u/0/d/' + donePicId : tabUrl);
             }
             ignored = pipe.ignored;
@@ -7484,9 +7502,11 @@ async function runPipeline(tabId, opts = {}) {
       if (!images.length) {
         // Everything is already translated — nothing left to do.
         diagPush(`All ${alreadyDone} picture${alreadyDone === 1 ? '' : 's'} already translated — nothing to do.`);
+        const donePicId = drivePicId(manualSrc || '') || drivePicId(drivePicFromClaimUrl(runPageUrl || ''));
         if (!opts.drivePre && !forceLoadPartial && alreadyDone > 0 &&
+            inventoryUnresolved === 0 && !(inventoryMissing && inventoryMissing.length) &&
+            (donePicId || !manualSrc) &&
             !(Array.isArray(skippedDetail) && skippedDetail.some(d => String(d.reason || '').startsWith('over ')))) {
-          const donePicId = drivePicId(drivePicFromClaimUrl(runPageUrl || ''));
           notePretranslateDone(donePicId ? 'https://lh3.googleusercontent.com/u/0/d/' + donePicId : tabUrl);
         }
         timings.total = Math.round(performance.now() - pipelineT0);
@@ -8787,7 +8807,7 @@ async function runPipeline(tabId, opts = {}) {
           }), MSG_TIMEOUT_MS, 'run summary');
         } catch {}
         if (settings.debugMode) await sendDiagLog(tabId, runId);
-        result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], noText: true, ...(opts.resume ? { resumed: true, alreadyDone } : {}) };
+        result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], noText: true, ...(forceLoadPartial ? { partial: true } : {}), ...(opts.resume ? { resumed: true, alreadyDone } : {}) };
         triggerPretranslate(tabUrl);
         return result;
       }
@@ -9804,11 +9824,15 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
     } catch {}
   };
   // Same switch rule for a DRIVE pre job on gate skips: a proven
-  // switch away (non-Drive page, different Drive picture, or a
-  // Drive folder claim from a content/page-nav trigger) cancels
-  // it. An ambiguous worker folder claim (stale tab URL) never
-  // does, and the source picture / done target keep their pre.
-  const cancelStaleDrivePreOnSwitch = () => {
+  // switch away (non-Drive page, different Drive picture) cancels
+  // it; the source picture / done target keep their pre. A Drive
+  // FOLDER claim proves nothing by itself (round 5): the folder
+  // document lives under the preview overlay, so content:poll /
+  // content:visibilitychange folder claims fire with the preview
+  // still open and used to cancel the running pre. A folder
+  // claim cancels only when the preview is proven NOT live on
+  // the source picture; ambiguous (no viewer answer) keeps it.
+  const cancelStaleDrivePreOnSwitch = async () => {
     try {
       if (!claimIsLatest()) return;
       const job = (typeof pretranslateJob !== 'undefined') ? pretranslateJob : null;
@@ -9818,11 +9842,27 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
       if (driveClaimPicId && (driveClaimPicId === jobPicId || driveClaimPicId === sourcePicId)) return;
       if (preTargetDone(claimUrl)) return;
       const folderClaim = /drive\.google\.com/.test(claimUrl) && !driveClaimPicId;
-      const provenSwitch = driveClaimPicId
-        ? !!(jobPicId && driveClaimPicId !== jobPicId)
-        : folderClaim
-          ? /^(content:|page-nav)/.test(String(source || ''))
-          : !!claimUrl && !String(source || '').includes('drive-viewer');
+      let provenSwitch;
+      if (driveClaimPicId) provenSwitch = !!(jobPicId && driveClaimPicId !== jobPicId);
+      else if (folderClaim) {
+        if (!sourcePicId || typeof drivePreviewLive !== 'function') return;
+        const live = await drivePreviewLive(tabId, tab, sourcePicId).catch(() => null);
+        if (live === true) return; // preview still open: keep the pre
+        if (live !== false) {
+          // Ambiguous from the viewer probe: ask the top frame —
+          // it proves preview closed only by answering with no
+          // viewer. No answer stays ambiguous and keeps the pre.
+          let r = null;
+          try { r = await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/drive-current-picture' }, { frameId: 0 }), MSG_TIMEOUT_MS, 'drive current'); } catch { r = null; }
+          if (!r || r.ok !== true || r.viewer) return;
+        }
+        // Re-validate after the await: a newer claim or a
+        // different job must not be cancelled by this stale one.
+        if (!claimIsLatest()) return;
+        const jobNow = (typeof pretranslateJob !== 'undefined') ? pretranslateJob : null;
+        if (jobNow !== job) return;
+        provenSwitch = true;
+      } else provenSwitch = !!claimUrl && !String(source || '').includes('drive-viewer');
       if (!provenSwitch) return;
       diagPush('Pre-translate Drive cancelled — switched away: ' + claimUrl.slice(0, 100));
       cancelPretranslate();
@@ -9895,7 +9935,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
             diagPush('Auto-translate skipped — site not allowed: ' + (tab.url || '').slice(0, 120) + srcTag);
           }
         }
-        cancelStaleGeneralPreOnSwitch(); cancelStaleDrivePreOnSwitch();
+        cancelStaleGeneralPreOnSwitch(); await cancelStaleDrivePreOnSwitch();
         if (typeof findLiveRunOnTab === 'function') await cancelObsoleteAuto(findLiveRunOnTab(tabId, claimUrl.slice(0, 120) + srcTag));
         return { skipped: 'host' };
       }
@@ -9918,10 +9958,10 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
       // Master switch: off stops auto-translate before the run starts.
       // (The content-script inject above still ran — it carries the
       // anti-right-click override, which is not translation.)
-      if (settings.extensionEnabled === false) { diagPush('Extension off — skipping ' + url.slice(0, 120) + srcTag); cancelStaleGeneralPreOnSwitch(); cancelStaleDrivePreOnSwitch(); if (typeof findLiveRunOnTab === 'function') await cancelObsoleteAuto(findLiveRunOnTab(tabId, url.slice(0, 120) + srcTag)); return { skipped: 'disabled' }; }
-      if (!settings.autoTranslateOnLoad) { diagPush('Auto-translate off — skipping ' + url.slice(0, 120) + srcTag); cancelStaleGeneralPreOnSwitch(); cancelStaleDrivePreOnSwitch(); if (typeof findLiveRunOnTab === 'function') await cancelObsoleteAuto(findLiveRunOnTab(tabId, url.slice(0, 120) + srcTag)); return { skipped: 'off' }; }
-      if (/drive\.google\.com/.test(url) && !String(source).includes('drive-viewer') && !url.includes('#pic=')) { diagPush('Auto-translate skipped — Drive folder page (preview only): ' + url.slice(0,120) + srcTag); cancelStaleGeneralPreOnSwitch(); cancelStaleDrivePreOnSwitch(); return { skipped: 'drive-folder' }; }
-      if (!tab || !tab.active) { diagPush('Auto-translate skipped — tab not active: ' + url.slice(0, 120) + srcTag); cancelStaleGeneralPreOnSwitch(); cancelStaleDrivePreOnSwitch(); if (typeof findLiveRunOnTab === 'function') await cancelObsoleteAuto(findLiveRunOnTab(tabId, url.slice(0, 120) + srcTag)); queueIfDriveBlocked(null); return { skipped: 'inactive' }; }
+      if (settings.extensionEnabled === false) { diagPush('Extension off — skipping ' + url.slice(0, 120) + srcTag); cancelStaleGeneralPreOnSwitch(); await cancelStaleDrivePreOnSwitch(); if (typeof findLiveRunOnTab === 'function') await cancelObsoleteAuto(findLiveRunOnTab(tabId, url.slice(0, 120) + srcTag)); return { skipped: 'disabled' }; }
+      if (!settings.autoTranslateOnLoad) { diagPush('Auto-translate off — skipping ' + url.slice(0, 120) + srcTag); cancelStaleGeneralPreOnSwitch(); await cancelStaleDrivePreOnSwitch(); if (typeof findLiveRunOnTab === 'function') await cancelObsoleteAuto(findLiveRunOnTab(tabId, url.slice(0, 120) + srcTag)); return { skipped: 'off' }; }
+      if (/drive\.google\.com/.test(url) && !String(source).includes('drive-viewer') && !url.includes('#pic=')) { diagPush('Auto-translate skipped — Drive folder page (preview only): ' + url.slice(0,120) + srcTag); cancelStaleGeneralPreOnSwitch(); await cancelStaleDrivePreOnSwitch(); return { skipped: 'drive-folder' }; }
+      if (!tab || !tab.active) { diagPush('Auto-translate skipped — tab not active: ' + url.slice(0, 120) + srcTag); cancelStaleGeneralPreOnSwitch(); await cancelStaleDrivePreOnSwitch(); if (typeof findLiveRunOnTab === 'function') await cancelObsoleteAuto(findLiveRunOnTab(tabId, url.slice(0, 120) + srcTag)); queueIfDriveBlocked(null); return { skipped: 'inactive' }; }
       const prev = autoFired.get(tabId);
       const now = Date.now();
       if (prev && prev.url === url && now - prev.at < 120000 && !liveObsoleteAuto()) { diagPush('Auto-translate skipped — same page within 2 minutes: ' + url.slice(0, 120) + srcTag); cancelStaleGeneralPreOnSwitch(); queueGeneralIfLiveFlip(); return { skipped: 'dedupe' }; } // same load, don't double-fire
@@ -10114,19 +10154,19 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
           const cur = autoFired.get(tabId);
           if (cur && cur.url === url && cur.at === ownAt) autoFired.delete(tabId);
           diagPush('Auto-translate skipped — site no longer allowed: ' + url.slice(0, 120) + srcTag);
-          cancelStaleGeneralPreOnSwitch(); cancelStaleDrivePreOnSwitch();
+          cancelStaleGeneralPreOnSwitch(); await cancelStaleDrivePreOnSwitch();
           return { skipped: 'host' };
         }
         if (fresh && (fresh.extensionEnabled === false || fresh.autoTranslateOnLoad === false)) {
           const cur = autoFired.get(tabId);
           if (cur && cur.url === url && cur.at === ownAt) autoFired.delete(tabId);
           diagPush('Extension/auto off — skipping ' + url.slice(0, 120) + srcTag);
-          cancelStaleGeneralPreOnSwitch(); cancelStaleDrivePreOnSwitch();
+          cancelStaleGeneralPreOnSwitch(); await cancelStaleDrivePreOnSwitch();
           return { skipped: 'disabled' };
         }
       }
       { const freshTab = await chrome.tabs.get(tabId).catch(() => null);
-        if (freshTab && !freshTab.active) { const cur = autoFired.get(tabId); if (cur && cur.url === url && cur.at === ownAt) autoFired.delete(tabId); diagPush('Auto-translate skipped — tab no longer active: ' + url.slice(0, 120) + srcTag); cancelStaleGeneralPreOnSwitch(); cancelStaleDrivePreOnSwitch(); queueIfDriveBlocked(null); return { skipped: 'inactive' }; } }
+        if (freshTab && !freshTab.active) { const cur = autoFired.get(tabId); if (cur && cur.url === url && cur.at === ownAt) autoFired.delete(tabId); diagPush('Auto-translate skipped — tab no longer active: ' + url.slice(0, 120) + srcTag); cancelStaleGeneralPreOnSwitch(); await cancelStaleDrivePreOnSwitch(); queueIfDriveBlocked(null); return { skipped: 'inactive' }; } }
       if (pendingMap) { const curClaim = pendingMap.get(tabId);
         if (!curClaim || curClaim.at !== claimStamp || curClaim.url !== claimUrl) { const cur = autoFired.get(tabId); if (cur && cur.url === url && cur.at === ownAt) autoFired.delete(tabId); diagPush('Auto-translate skipped — manual run preempted this start: ' + url.slice(0, 120) + srcTag); return { skipped: 'manual-preempt' }; } }
       if (foregroundRunState(tabId).other) { const cur = autoFired.get(tabId); if (cur && cur.url === url && cur.at === ownAt) autoFired.delete(tabId); diagPush('Auto-translate skipped — a run started on another tab while starting: ' + url.slice(0, 120) + srcTag); cancelStaleGeneralPreOnSwitch(); queueIfDriveBlocked(null); queueGeneralIfOtherTab(); return { skipped: 'other-tab' }; }

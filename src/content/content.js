@@ -494,6 +494,12 @@
       if (document.visibilityState !== 'visible') return;
       // Partial hidden force-load acked earlier: reset the latch
       // (like bfcache) so this return re-fires and the rest loads.
+      if (ctPartialForceLoadPending && !autoStartAcked && !ctContextDead) {
+        // Latch already re-armed by a skip but the poll may be
+        // dead: restart it so the partial re-fire outlives the
+        // live run (round 5).
+        startAutoStartPoll();
+      }
       if (ctPartialForceLoadPending && autoStartAcked && !ctContextDead) {
         autoStartAcked = false;
         autoStartInFlight = false;
@@ -591,7 +597,15 @@
         if (autoStartAcked) { clearInterval(iv); return; }
         if (ctContextDead || autoStartPollTerminal) { clearInterval(iv); return; }
         checks++;
-        if (checks > POLL_MAX) { clearInterval(iv); return; }
+        // Hidden partial force-load shown mid-run (round 5): the
+        // re-fire answers dedupe/live-own while the run is live,
+        // and a 120s poll died before a long run finished, losing
+        // the rest of the page. While the partial is pending the
+        // poll keeps its 30s-spaced re-asks past POLL_MAX (the
+        // worker dedupe makes them safe), bounded by a hard cap
+        // so it can never tick forever.
+        if (checks > POLL_MAX && !ctPartialForceLoadPending) { clearInterval(iv); return; }
+        if (checks > POLL_MAX * 30) { clearInterval(iv); return; }
         // Soft skip pending: the storage listener + slow timer own
         // the re-trigger. Poll re-asks at 30s spacing would only
         // log the same skip line; the poll still spends its bounded
@@ -2122,10 +2136,19 @@
         // Count reasons only for big pictures LEFT OUT of the list: the
         // diag reports why big pictures were left out, so tiny pictures
         // (e.g. a 16px icon) must not inflate the counts attached to it.
-        // Unresolved = could still become usable: big but not
-        // listed, or displayed big enough and still loading.
-        // Loaded below-minimum pictures are resolved (quiet auto).
-        if (im.isConnected && !inList && (isBig || (!im.complete && r.width >= 120 && r.height >= 120))) nUnresolved++;
+        // Unresolved = could still become usable (round 5): a
+        // LOADED picture displayed too thin / hidden (800x100
+        // banner, display:none slide) will never qualify at that
+        // display size — resolved, so a below-minimum page stays
+        // quiet. Still unresolved: pending at a usable display
+        // size, pending big hidden (carousel slide not shown
+        // yet), and a FAILED big picture (complete, no data —
+        // e.g. 403): it is not loaded, its host may still need
+        // permission, and it must block a done record.
+        if (im.isConnected && !inList && (
+          (im.complete && !im.naturalWidth && isBig) ||
+          (!im.complete && r.width >= 120 && r.height >= 120) ||
+          (!im.complete && isBig && !r.width && !r.height))) nUnresolved++;
         if (isBig && !inList) {
           if (!im.isConnected) reasons.notConn++;
           else if (!im.complete) reasons.notComplete++;
@@ -4090,6 +4113,23 @@
     // a navigation on Vivaldi, and the worker must not gate or dedupe
     // the switch on a stale address.
     if (msg.type === 'ct/get-url') { if (window.top === window.self) sendResponse({ url: location.href }); return false; }
+    if (msg.type === 'ct/drive-current-picture') {
+      // Top Drive frame always answers (round 5, main parity): a
+      // viewer iframe with layout size = preview open; no viewer
+      // iframe in a live folder document PROVES the preview is
+      // closed. Silence means dead script (ambiguous), so the
+      // worker can tell proven close from ambiguity.
+      if (window.top === window.self && /drive\.google\.com$/i.test(location.hostname)) {
+        const frame = document.querySelector('iframe[src*="/viewer/"]');
+        if (frame) {
+          const r = frame.getBoundingClientRect();
+          sendResponse({ ok: true, viewer: true, open: r.width > 0 && r.height > 0 });
+        } else {
+          sendResponse({ ok: true, viewer: false, open: false });
+        }
+      }
+      return false;
+    }
     if (msg.type === 'ct/drive-viewer-live') {
       // Live proof the Drive preview is still open on a picture:
       // only the viewer iframe answers. The worker uses it before
