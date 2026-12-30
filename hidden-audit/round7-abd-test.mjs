@@ -181,6 +181,10 @@ check('D1 frame probe invalidates image cache',
     document: { hidden: false, documentElement: { scrollHeight: 800 }, body: { scrollHeight: 800 } },
     getComputedStyle: () => ({ overflowY: 'visible' }),
     ctPartialForceLoadPending: false, ctPartialRefireCount: 0,
+    forceLoadResume: null, ctPageKey: () => 'https://example.com/',
+    location: { href: 'https://example.com/' },
+    imgStyleHidden: () => false, ctMainFloor: () => 460,
+    dataStamp: () => '',
   };
   const fnName = code.includes('forceLoadAllImagesInner') ? 'forceLoadAllImagesInner' : 'forceLoadAllImages';
   const fn = new Function(...Object.keys(deps), code + '\nreturn ' + fnName + ';')(...Object.values(deps));

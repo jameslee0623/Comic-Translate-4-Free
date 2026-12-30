@@ -35,7 +35,7 @@ const extract = (src, start, end) => {
   check('A1 no entry-cached driveViewerProven paint gate',
     !/\(driveViewerProven \|\|/.test(content) && !/driveViewerProven =/.test(content));
   check('A1 identity recomputed before paint (provenNow at paint site)',
-    /driveViewerProvenNow\(\) \|\|/.test(content));
+    /driveViewerProvenNow\(\) && srcBoundToMain/.test(content));
   check('A1 flip during compose counts as page changed',
     /driveFlippedMidRender/.test(content) &&
     /pageChangedMidRender = [^;]*driveFlippedMidRender/.test(content));

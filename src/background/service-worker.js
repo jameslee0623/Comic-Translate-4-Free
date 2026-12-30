@@ -2090,7 +2090,20 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
       r = await withTimeout(chrome.tabs.sendMessage(tabId,
         { type: 'ct/list-images', wantPicId, minImageSize: minSize }, { frameId: viewerFrame }),
         DATA_TIMEOUT_MS, 'list-images').catch(() => null);
-      if (r && r.ok === true && Array.isArray(r.images) && r.images.length) inventoryFrame = viewerFrame;
+      // Round14 A1: an EMPTY inventory is not a bad viewer
+      // when the reply still proves the current main picture
+      // (viewerMainSrc, main-sized): a failed/hung token main
+      // with thumbnails below the floor / not loaded / no
+      // filmstrip lists nothing, and nulling r here made the
+      // synthetic claim below unreachable — "not ready"
+      // forever over a preview that is right there. Empty
+      // with no main proof, and every other bad leg, still
+      // nulls. Identity/fetchability is judged below.
+      const viewerEmptyProof = !!(r && r.ok === true &&
+        Array.isArray(r.images) && !r.images.length && r.viewerMainSrc &&
+        Math.max(r.viewerMainW || 0, r.viewerMainH || 0) >= minSize);
+      if (r && r.ok === true && Array.isArray(r.images) &&
+          (r.images.length || viewerEmptyProof)) inventoryFrame = viewerFrame;
       else r = null;
     }
     if (!r && !drivePreviewRun) {
@@ -2122,38 +2135,29 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
         drivePicId(im.src) === wantPicId && Math.max(im.w || 0, im.h || 0) >= minSize);
       if (!usable) {
         if (!wantPicId) {
-          // Token/no-file-id claim: serve the usable viewer
-          // inventory picture (largest only, never the filmstrip)
-          // instead of throwing over a picture that is right
-          // there. The list here is viewer inventory only: a
-          // preview run never falls back to the grid.
-          const viewerPics = list.filter(im => im && im.src &&
-            Math.max(im.w || 0, im.h || 0) >= minSize);
-          // Round13 A1: a failed/hung token preview is excluded
-          // from the inventory (incomplete / naturalWidth 0), so
-          // only thumbnails listed and this branch threw "not
-          // ready" forever — the claim had escaped content but
-          // the run could not use it, unlike the file-id branch
-          // below. Serve the claim's own src synthetic, guarded:
-          // the claim only ever names the largest main element
-          // (content claim gate: main-sized, failed or hung past
-          // the wait — a thumbnail claim is impossible there),
-          // the viewer inventory must still prove that same
-          // main-sized element is the CURRENT preview
-          // (viewerMainSrc identity + size, so a flipped/stale
-          // claim and a below-floor auto minimum both refuse),
-          // and the src must be a fetchable Google https URL.
-          // Size/quota/manual-auto gates downstream are the
-          // same as the file-id synthetic list.
+          // Token/no-file-id preview: nothing to fetch by id.
+          // The picture this run may use is identity-bound to
+          // ONE src: the claim's picture when a claim named it,
+          // else the viewer main the inventory just proved
+          // (manual Translate with the preview open: claimPic
+          // is '' and wantPicId is '', round14 A2). Round13 A1
+          // synthetic guards and round14 A3 identity-bound
+          // listed copies are in the block below.
+          const boundPic = claimPic || (r && r.viewerMainSrc) || '';
+          const viewerPics = list.filter(im => im && im.src && boundPic &&
+            Math.max(im.w || 0, im.h || 0) >= minSize &&
+            typeof sameDrivePic === 'function' &&
+            sameDrivePic(im.src, boundPic));
           const claimFetchable = (() => {
             try {
-              const u = new URL(claimPic || '');
+              const u = new URL(boundPic || '');
               return u.protocol === 'https:' &&
                 /(?:^|\.)google(?:usercontent)?\.com$/i.test(u.hostname);
             } catch { return false; }
           })();
-          const claimCurrent = !!(claimPic && r && r.viewerMainSrc &&
-            Math.max(r.viewerMainW || 0, r.viewerMainH || 0) >= minSize &&
+          const mainCurrent = !!(r && r.viewerMainSrc &&
+            Math.max(r.viewerMainW || 0, r.viewerMainH || 0) >= minSize);
+          const claimCurrent = !!(claimPic && mainCurrent &&
             typeof sameDrivePic === 'function' &&
             sameDrivePic(claimPic, r.viewerMainSrc));
           if (claimPic && !claimCurrent) {
@@ -2164,19 +2168,19 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
             throw new Error('Drive preview picture is not ready yet — reopen the preview or try again');
           }
           if (!viewerPics.length) {
-            if (!(claimFetchable && claimCurrent)) {
+            if (!(claimFetchable && mainCurrent)) {
               throw new Error('Drive preview picture is not ready yet — reopen the preview or try again');
             }
-            list = [{ src: claimPic, w: r.viewerMainW, h: r.viewerMainH, nw: 0, nh: 0, frameId: viewerFrame, drivePreviewClaim: true }];
-            inventoryFrame = viewerFrame;
+            list = [{ src: boundPic, w: r.viewerMainW, h: r.viewerMainH, nw: 0, nh: 0, frameId: viewerFrame, drivePreviewClaim: true }];
             let claimHost = '';
-            try { claimHost = new URL(claimPic).hostname.toLowerCase(); } catch {}
-            r = { ok: true, images: list, total: 1, unresolved: 0, blockedBig: 0, diag: '', bigSrcs: [claimPic], bigHosts: claimHost ? [claimHost] : [] };
-            if (!opts.quiet) diagPush('Drive preview: token claim preview failed/hung — using the claim picture the viewer still shows.');
+            try { claimHost = new URL(boundPic).hostname.toLowerCase(); } catch {}
+            inventoryFrame = viewerFrame;
+            r = { ok: true, images: list, total: 1, unresolved: 0, blockedBig: 0, diag: '', bigSrcs: [boundPic], bigHosts: claimHost ? [claimHost] : [] };
+            if (!opts.quiet) diagPush('Drive preview: token preview failed/hung — using the preview picture the viewer still shows.');
           } else {
             viewerPics.sort((a, b) => ((b.w || 0) * (b.h || 0)) - ((a.w || 0) * (a.h || 0)));
             list = [viewerPics[0]];
-            if (!opts.quiet) diagPush('Drive preview: token claim with no file id — using the usable viewer picture from inventory.');
+            if (!opts.quiet) diagPush('Drive preview: token preview with no file id — using the usable viewer picture from inventory.');
           }
         } else {
         const src = 'https://lh3.googleusercontent.com/u/0/d/' + wantPicId;

@@ -145,6 +145,9 @@ for (const [name, handler, liveResult] of [
 const listReply = (images) => ({
   ok: true, images, total: images.length, unresolved: 0, blockedBig: 0,
   diag: '', bigSrcs: [], bigHosts: [],
+  viewerMainSrc: images[0] ? images[0].src : '',
+  viewerMainW: images[0] ? images[0].w : 0,
+  viewerMainH: images[0] ? images[0].h : 0,
 });
 {
   const state = {

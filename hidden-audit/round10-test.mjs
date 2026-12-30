@@ -38,7 +38,7 @@ const siteAccess = await import(new URL('../src/shared/site-access.js', import.m
     isConnected: true, complete, naturalWidth: complete ? w : 0, _hidden: !!hidden,
     getBoundingClientRect: () => ({ width: w, height: h }),
   });
-  const run = (imgs) => new Function('allImages', 'imgStyleHidden',
+  const run = (imgs) => new Function('allImages', 'copyHidden',
     src + '; return largestDisplayedImageEl();')(() => imgs, (im) => im._hidden);
   const thumb = mk(200, 200, true);
   const previewLoading = mk(900, 1200, false);
@@ -46,8 +46,8 @@ const siteAccess = await import(new URL('../src/shared/site-access.js', import.m
     run([thumb, previewLoading]) === previewLoading);
   check('A1 failed larger preview still largest (miss, not thumbnail)',
     run([thumb, mk(900, 1200, true)]) !== thumb);
-  check('A1 style-hidden large copy excluded',
-    run([thumb, mk(900, 1200, false, true)]) === thumb);
+  check('A1 style-hidden large copy excluded, thumb below floor',
+    run([thumb, mk(900, 1200, false, true)]) === null);
   check('A1 below floor excluded', run([mk(100, 100, true)]) === null);
   // Render: proof settled before any paint; bounded wait; miss
   // paints nothing; verify step cannot resurrect thumbnail.
@@ -88,9 +88,9 @@ if (branch) {
 if (branch) {
   const off = readFileSync(new URL('../src/offscreen/offscreen.js', import.meta.url), 'utf8');
   const at = off.indexOf("await ensureModel('ocr-baberu'); baberuReady = true;");
-  const seg = at >= 0 ? off.slice(at, at + 700) : '';
+  const seg = at >= 0 ? off.slice(at, at + 1400) : '';
   check('C missing Baberu fallback surfaces (throw), OOM/other keeps',
-    at >= 0 && seg.includes('/not in local cache/') && seg.includes('throw e;') &&
+    at >= 0 && seg.includes('/not in local cache|') && seg.includes('throw e;') &&
     seg.includes('fallbackKept = true'));
   check('C fg recovery re-waits + retries on Baberu missing',
     sw.includes('Baberu OCR deleted during OCR — re-downloading for this picture.') &&
@@ -137,8 +137,9 @@ if (branch) {
     run(mk({ src: 'data:image/webp;base64,AAAA', boxW: 800, boxH: 1000,
       dataset: { ctOriginal: 'https://x/page1.jpg' } })) === false);
   check('D1 needsScroll + containers consult placeholder eligibility',
-    content.includes('if (placeholderNeedsScroll(im)) return true;') &&
-    content.includes('!forceLoadTarget(im) && !placeholderNeedsScroll(im)'));
+    content.includes('placeholderNeedsScroll(im) ||') &&
+    content.includes('if (scrollWorkPic(im)) return true;') &&
+    content.includes('!scrollWorkPic(im)) continue;'));
   check('D1 still placeholder after scroll = partial (needsScroll in partial)',
     /(partial:|const partial =).*needsScroll\(\)/.test(content));
 }

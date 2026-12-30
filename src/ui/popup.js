@@ -1,5 +1,5 @@
 // Popup: trigger runs, show progress, backend + language quick-switch, whitelist.
-import { siteGrantOrigins, originAccessPatterns, displayHost, hostOf, isSiteAllowed, sanitizeHost, recordGrantOwners, clearMissingHostsForSite, revokeRemovedOrigins, writePendingSiteGrant, clearPendingSiteGrant, reconcilePendingSiteGrant, grantStatusOwnedBySite, MISSING_HOSTS_KEY, missingHostsForSite, isCrossHostPrivateHost } from '../shared/site-access.js';
+import { siteGrantOrigins, originAccessPatterns, displayHost, hostOf, isSiteAllowed, sanitizeHost, recordGrantOwners, clearMissingHostsForSite, revokeRemovedOrigins, writePendingSiteGrant, clearPendingSiteGrant, stopPendingSiteGrantHeartbeat, reconcilePendingSiteGrant, readPendingSiteGrants, grantStatusOwnedBySite, MISSING_HOSTS_KEY, missingHostsForSite, isCrossHostPrivateHost } from '../shared/site-access.js';
 import { NATIVE_LANGS as LANGS, TARGET_LANGS, getSettings, updateSettings as writeSettings } from '../shared/settings.js';
 import { PRO_FREE_DAILY_LIMIT, DODO_CHECKOUT_URL, getProUsageCount, proIsActive } from '../shared/pro.js';
 import { PROMO_CALENDAR, getActivePromo } from '../shared/promo.js';
@@ -797,10 +797,13 @@ function requestSiteAccessNow(host, kind) {
   // own rollback/keep; a 'grant' marker is cleared here once
   // provenance is recorded (or the decline is known).
   const markerKind = kind === 'popup-allow' ? 'popup-allow' : 'grant';
-  writePendingSiteGrant(host, unique, requestedHosts, markerKind);
+  // Round14 B3: keep this intent's token — clearing by host
+  // alone killed a newer same-host intent of another kind.
+  const markerToken = writePendingSiteGrant(host, unique, requestedHosts, markerKind);
   if (chrome.permissions && chrome.permissions.request) {
-    return chrome.permissions.request({ origins: unique }).catch(() => false)
+    const req = chrome.permissions.request({ origins: unique }).catch(() => false)
       .then(async granted => {
+        stopPendingSiteGrantHeartbeat(markerToken);
         if (granted) {
           await recordGrantOwners(unique, 'site:' + host);
           // Granted hosts are no longer missing for this site.
@@ -809,13 +812,18 @@ function requestSiteAccessNow(host, kind) {
           await clearMissingHostsForSite(host, requestedHosts).catch(() => {});
         }
         if (markerKind === 'grant') {
-          await clearPendingSiteGrant(host).catch(() => {});
+          await clearPendingSiteGrant(host, markerToken).catch(() => {});
         }
         return granted;
       });
+    req.markerToken = markerToken;
+    return req;
   }
-  if (markerKind === 'grant') clearPendingSiteGrant(host).catch(() => {});
-  return Promise.resolve(false);
+  stopPendingSiteGrantHeartbeat(markerToken);
+  if (markerKind === 'grant') clearPendingSiteGrant(host, markerToken).catch(() => {});
+  const noReq = Promise.resolve(false);
+  noReq.markerToken = markerToken;
+  return noReq;
 }
 
 // Give a removed site's host permission back (audit M10): revoke the
@@ -1102,6 +1110,7 @@ async function refreshSite(settings) {
         req = requestSiteAccessNow(host, 'popup-allow');
       } catch { /* keep going */ }
     }
+    const markerToken = req && req.markerToken;
     Promise.resolve(req).catch(() => false).then(async granted => {
       // Re-read: the optimistic write above (or a Settings-page edit) may
       // have moved the list since this handler ran.
@@ -1114,7 +1123,16 @@ async function refreshSite(settings) {
           // Round11 B1: declining the permission prompt must roll
           // back the optimistic whitelist add — the site stayed
           // allowed (auto-registered) with no host access granted.
-          wl2.delete(host);
+          // Round14 B3/B4: unless a typed Settings intent for
+          // this host superseded the optimistic entry while
+          // the prompt was open — that entry is typed, keep it.
+          let typedIntent = false;
+          try {
+            typedIntent = (await readPendingSiteGrants()).some(m =>
+              m.token !== markerToken && m.kind === 'options-add' &&
+              String(m.host).toLowerCase() === host.toLowerCase());
+          } catch {}
+          if (!typedIntent) wl2.delete(host);
           $('error').textContent = 'Access declined — site not allowed. Tap Allow again to grant this site and its picture hosts.';
         } else wl2.add(host);
       } else for (const e of [...wl2]) {
@@ -1127,13 +1145,21 @@ async function refreshSite(settings) {
       // saved.
       try { await writeSettings({ siteWhitelist: next.siteWhitelist }); }
       catch (e) { $('error').textContent = 'Could not save settings: ' + String((e && e.message) || e).slice(0, 100); return; }
-      // The prompt answered in this popup: the pending marker
-      // is settled either way (grant kept / decline rolled back
-      // above), so no later reconcile may second-guess it.
-      if (granting && canRequest) await clearPendingSiteGrant(host).catch(() => {});
+      // The prompt answered in this popup: this intent's
+      // marker is settled either way (grant kept / decline
+      // rolled back above), so no later reconcile may
+      // second-guess it. Clear by TOKEN (round14 B3): a
+      // newer same-host intent must survive. A granted
+      // Allow leaves an intent proof so an older popup
+      // marker's decline cannot prune the granted entry.
+      if (granting && canRequest && markerToken) {
+        await clearPendingSiteGrant(host, granted
+          ? { token: markerToken, proof: true } : markerToken).catch(() => {});
+      }
       // Disallowed: give the site's host permission back too (M10).
-      // A pending marker for a removed entry must not reconcile
-      // later and re-add a site the user just removed.
+      // A pending marker for a removed entry (or a subdomain
+      // of it) must not reconcile later and re-add a site
+      // the user just removed.
       for (const e of removedEntries) await clearPendingSiteGrant(e).catch(() => {});
       if (removedEntries.length) await revokeRemovedSiteOrigins(removedEntries, next.siteWhitelist);
       refreshSite(next);
