@@ -3656,7 +3656,15 @@ async function sendRender(tabId, runId, mode, imageDataUrl, w, h, blocks, timing
     if (!extra.noViewer && driveId) {
       viewerFrame = (typeof driveViewerFrameFor === 'function') ? driveViewerFrameFor(tabId, driveId) : null;
       if (typeof drivePreviewLive === 'function') drivePreviewOpen = !!(await drivePreviewLive(tabId, driveId).catch(() => ''));
-      if (!drivePreviewOpen) viewerFrame = null;
+      if (!drivePreviewOpen) {
+        // Preview not open: the recorded viewer frame is stale and
+        // must not paint, but the TAP frame (where the pressed /
+        // inventoried picture actually lives — an iframe embedding
+        // a Drive-id picture) is still the render target. Dropping
+        // it sent the render to frame 0, which does not hold it.
+        viewerFrame = (extra.frameId != null && extra.frameId !== viewerFrame)
+          ? extra.frameId : null;
+      }
     } else if (!extra.noViewer && extra.frameId != null) viewerFrame = extra.frameId;
     const attemptRender = (frameId, broadcastViewer) => withTimeout(chrome.tabs.sendMessage(tabId, {
       type: MSG.RENDER, runId, mode, viewerOnly: frameId != null || !!broadcastViewer, targetedFrame: !broadcastViewer && frameId != null,
@@ -3678,7 +3686,19 @@ async function sendRender(tabId, runId, mode, imageDataUrl, w, h, blocks, timing
         await attemptRender(null).catch(() => null); // grid thumbnail copy, best effort
       }
     } else {
-      renderRes = await attemptRender(viewerFrame);
+      renderRes = await attemptRender(viewerFrame).catch((e) => {
+        if (viewerFrame == null || viewerFrame === 0) throw e;
+        return null; // tap frame gone/refused: top frame below
+      });
+      if ((!renderRes || renderRes.ok === false || renderRes.replaced === false) &&
+          viewerFrame != null && viewerFrame !== 0) {
+        // Tap/inventory frame refused (closed retained viewer
+        // refuses in content, frame navigated): the top-frame copy
+        // is the screen now — never fail a finished picture on a
+        // dead frame when the grid copy can confirm.
+        checkCancelled(runId);
+        renderRes = await attemptRender(null);
+      }
     }
   } catch (e) {
     diagPush('Could not send the finished picture to the page: ' + String((e && e.message) || e).slice(0, 120));
@@ -6094,6 +6114,37 @@ function cancelJoiningDriveRun(tabId, job) {
     }
   } catch {}
 }
+// General-page twin of cancelJoiningDriveRun: a foreground run for
+// the pre job's queued page is joining that job (waiting on
+// job.done). A proven switch away that cancels only the pre woke
+// the joining run, which redid and painted the page just left.
+// Cancel it first. Only the queued page (or its aliases) on the
+// job's source tab; source-page and other-tab runs are untouched.
+// Manual joining runs carry no pageUrl, so tabUrl (stamped at run
+// start) names their page too.
+function cancelJoiningGeneralRun(tabId, job) {
+  try {
+    if (!job || job.drive || typeof runs === 'undefined') return;
+    const targets = [job.url, ...(Array.isArray(job.aliases) ? job.aliases : [])].filter(Boolean);
+    if (!targets.length) return;
+    const same = (a, b) => (typeof samePageUrl === 'function')
+      ? samePageUrl(a, b)
+      : ((typeof navIdentityOf === 'function') ? navIdentityOf(a || '') === navIdentityOf(b || '') : a === b);
+    const isJoining = (r) => {
+      if (!r || r.tabId !== tabId || r.drivePre || r.cancelled) return false;
+      const page = r.pageUrl || r.tabUrl || '';
+      return !!page && targets.some((u) => same(page, u));
+    };
+    let found = false;
+    for (const r of runs.values()) if (isJoining(r)) { found = true; break; }
+    if (!found) return;
+    diagPush('Switched away — cancelling the run joining the pre-translate of that page.');
+    if (typeof cancelRunsWhere === 'function') cancelRunsWhere(isJoining, { quietPill: true }).catch(() => {});
+    else if (typeof abortRunResources === 'function') {
+      for (const [id, r] of runs) if (isJoining(r)) abortRunResources(id, r, { quietPill: true });
+    }
+  } catch {}
+}
 // Non-queued switch cancels pre even when the auto gate skips
 // (auto off / host / inactive return before runPipeline's
 // join-or-cancel, so the job kept going and counted quota for a
@@ -6165,6 +6216,7 @@ function cancelPreOnSwitch(tabId, claimUrl, source) {
     // work, so the running pre for its own target stays.
     if (typeof preTargetDone === 'function' && preTargetDone(claimUrl)) return;
     diagPush('Pre-translate cancelled — switched to a different page.');
+    if (typeof cancelJoiningGeneralRun === 'function') cancelJoiningGeneralRun(tabId, job);
     cancelPretranslate();
   } catch {}
 }
@@ -6464,8 +6516,15 @@ async function drainDriveSwitchPending(tabId) {
   // other tab even though this preview stayed current.
   if ((typeof foregroundRunState === 'function') && foregroundRunState(tabId).other) { scheduleDrivePendingDrain(tabId); return; }
   const jobNow = (typeof pretranslateJob !== 'undefined') ? pretranslateJob : null;
-  if (jobNow && jobNow.drive && jobNow.sourceTabId === tabId && pend.picId &&
-      sameDrivePic(jobNow.url, 'https://lh3.googleusercontent.com/u/0/d/' + pend.picId) &&
+  // Token pending (picId unknown) blocks on ANY same-tab Drive pre:
+  // identity is unproven, so it may be the pre job's own picture —
+  // draining started a concurrent duplicate foreground run instead
+  // of joining/waiting. Unknown is never proof of a non-queued
+  // switch (the early gate queued it for exactly that reason), so
+  // wait for the pre to settle; its finish drains this pending.
+  if (jobNow && jobNow.drive && jobNow.sourceTabId === tabId &&
+      (!pend.picId ||
+       sameDrivePic(jobNow.url, 'https://lh3.googleusercontent.com/u/0/d/' + pend.picId)) &&
       !preJobCancelled(jobNow)) { scheduleDrivePendingDrain(tabId); return; }
   // Duplicate auto for this picture already finished and its next
   // pre is running: pending is served, draining would re-serve.
@@ -11179,6 +11238,9 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
       const sourcePic0 = drivePicFromClaimUrl(driveJob0.sourceUrl || '');
       if (!(sourcePic0 && sameDrivePic(picNorm, sourcePic0)) &&
           !(typeof preTargetDone === 'function' && preTargetDone(picNorm))) {
+        // Joining run first: cancelling only the pre woke it to
+        // paint the picture just left (manual joining included).
+        if (typeof cancelJoiningDriveRun === 'function') cancelJoiningDriveRun(tabId, driveJob0);
         cancelPretranslate(); // switch to non-queued, not-done picture: queued pre no longer wanted
       }
     } else if (String(source).includes('drive-viewer')) {
