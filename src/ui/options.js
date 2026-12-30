@@ -291,21 +291,20 @@ $('wlAddBtn').onclick = () => {
   const markerToken = writePendingSiteGrant(h, origins, [], 'options-add');
   pendingGrantMarkers = [...pendingGrantMarkers,
     { token: markerToken, host: h, kind: 'options-add' }];
-  // Round18 B3: await marker + snapshot before
-  // requesting; removed in between = no prompt.
+  // Round19 B1: request SYNCHRONOUSLY in the click turn
+  // (awaiting the marker write burned Firefox's
+  // transient activation). Marker initiated above with
+  // a click-time snapshot; resolver queue-settles.
+  let requestP;
+  try { requestP = chrome.permissions.request({ origins }); }
+  catch { requestP = Promise.resolve(false); }
   (async () => {
-    await awaitPendingSiteGrantWrite(markerToken);
-    if (await siteRemovedAfterIntent(h, intentAt).catch(() => false)) {
-      wlAddBusy = false;
-      stopPendingSiteGrantHeartbeat(markerToken);
-      await clearPendingSiteGrant(h, markerToken).catch(() => {});
-      return;
-    }
     let granted = false;
-    try { granted = await chrome.permissions.request({ origins }); }
+    try { granted = await requestP; }
     catch { granted = false; }
     wlAddBusy = false;
     stopPendingSiteGrantHeartbeat(markerToken);
+    await awaitPendingSiteGrantWrite(markerToken);
     // Only add the site if the permission was actually granted — otherwise
     // it shows as "allowed" but translation can never start there. The
     // typed text stays so the user can retry (audit M28).
@@ -316,7 +315,8 @@ $('wlAddBtn').onclick = () => {
       // newly granted (orphan permission otherwise).
       if (granted) {
         await revokeGrantedAfterRemove(
-          h, origins, intentAt, markerToken).catch(() => {});
+          h, origins, intentAt, markerToken,
+          { justAnswered: true }).catch(() => {});
       }
       await clearPendingSiteGrant(h, markerToken).catch(() => {});
       return;
@@ -342,7 +342,8 @@ $('wlAddBtn').onclick = () => {
     if (recorded === false) {
       // Removed while the record queued (round17 B).
       await revokeGrantedAfterRemove(
-        h, origins, intentAt, markerToken).catch(() => {});
+        h, origins, intentAt, markerToken,
+        { justAnswered: true }).catch(() => {});
       await clearPendingSiteGrant(h, markerToken).catch(() => {});
       return;
     }
@@ -360,7 +361,8 @@ $('wlAddBtn').onclick = () => {
       await removeSiteGrant([h]).catch(() => {});
       // Round17 B: revoke newly granted + pre-held owned.
       await revokeGrantedAfterRemove(
-        h, origins, intentAt, markerToken).catch(() => {});
+        h, origins, intentAt, markerToken,
+        { justAnswered: true }).catch(() => {});
       try {
         await revokeRemovedOrigins([h], allowedSites, {
           manifestOrigins: (chrome.runtime.getManifest() || {})
@@ -388,19 +390,24 @@ $('wlAdd').addEventListener('keydown', (e) => {
 $('allowAllSites').onchange = e => {
   const on = e.target.checked;
   // Round18 B4: generation-stamped intent through the
-  // grant-store queue, awaited before the prompt/remove
-  // — an OFF in another context while this ON prompt is
-  // open wins over the late Allow.
+  // grant-store queue — an OFF in another context while
+  // this ON prompt is open wins over the late Allow.
+  // Round19 B1: intent initiated synchronously, then
+  // the request/remove fires in the SAME click turn
+  // (awaiting the intent write burned Firefox's
+  // transient activation); allowAllOffWins below
+  // queue-settles on the intent write.
   const intentToken = writeAllowAllIntent(on);
+  let requestP;
+  try {
+    requestP = on
+      ? chrome.permissions.request({ origins: ['<all_urls>'] })
+      : chrome.permissions.remove({ origins: ['<all_urls>'] });
+  } catch { requestP = Promise.resolve(false); }
   (async () => {
-    await awaitAllowAllIntentWrite(intentToken);
     let granted = false;
-    try {
-      granted = on
-        ? await chrome.permissions.request({ origins: ['<all_urls>'] })
-        : await chrome.permissions.remove({ origins: ['<all_urls>'] })
-            .catch(() => false);
-    } catch { granted = false; }
+    try { granted = await requestP; }
+    catch { granted = false; }
     if (on && granted && await allowAllOffWins(intentToken)) {
       await chrome.permissions.remove({ origins: ['<all_urls>'] })
         .catch(() => false);
@@ -1082,7 +1089,14 @@ $('grantLmStudioHost').onclick = async () => {
 //  failure {fileId, error}). Without this listener a failed download left the
 // button stuck on "Downloading…" forever with no error shown.
 const dlInFlight = new Set(); // fileIds currently downloading
-const dlAttemptByFile = {};   // fileId -> latest attemptId seen (round17 C4)
+const dlAttemptByFile = {};   // fileId -> bound attemptId/wantId (round17 C4, round19 C2)
+// Round19 C2: files this page's click added, awaiting
+// the started-attempt identity from the download-all
+// reply. Until bound, progress/terminal messages are
+// recorded by attemptId, never trusted first-seen — a
+// zombie attempt's late done used to settle the row
+// (or bind it, so the real done was ignored).
+const dlBindPending = {};     // fileId -> { terminals: Map }
 const dlErrors = {};          // fileId -> last download error text (raw — the diagnostic log keeps the raw text)
 // Plain-language model errors for display. The download code (model-specs.js)
 // throws technical texts ("download failed (404)…", "rate-limited, retry
@@ -1106,6 +1120,55 @@ function dlDoneCheck() {
   $('downloadAll').dataset.busy = '';
   refreshModels();
 }
+// Settle one terminal message on its row (round19 C2:
+// shared by the live handler and the bind reply, which
+// may find the real attempt's terminal already recorded).
+function dlSettleTerminal(msg) {
+  delete dlAttemptByFile[msg.fileId];
+  delete dlBindPending[msg.fileId];
+  const el = fileToGroup[msg.fileId] &&
+    $('model-status-' + fileToGroup[msg.fileId]);
+  if (msg.notStarted) {
+    dlInFlight.delete(msg.fileId);
+    dlDoneCheck();
+    refreshModels();
+  } else if (msg.stopped) {
+    delete dlErrors[msg.fileId];
+    dlInFlight.delete(msg.fileId);
+    dlDoneCheck();
+  } else if (msg.error) {
+    dlErrors[msg.fileId] = msg.error;
+    dlInFlight.delete(msg.fileId);
+    if (el) el.innerHTML = `<span style="color:#f85149">${escapeHtml(ctMsg('download_failed', [plainModelError(msg.error)])) || escapeHtml('✗ download failed: ' + plainModelError(msg.error))}</span>`;
+    dlDoneCheck();
+  } else if (msg.done) {
+    delete dlErrors[msg.fileId];
+    dlInFlight.delete(msg.fileId);
+    if (el) el.innerHTML = `<span style="color:#7ee787">${escapeHtml(ctMsg('downloaded_short') || '✓ downloaded')}</span>`;
+    dlDoneCheck();
+  }
+}
+// Bind a row to its real attempt identity; a terminal
+// recorded while binding settles it now if it names
+// this attempt (a zombie's recorded terminal does not).
+function dlBindAttempt(fileId, attemptId) {
+  if (!attemptId) return;
+  dlAttemptByFile[fileId] = attemptId;
+  const pend = dlBindPending[fileId];
+  if (pend && pend.terminals.has(attemptId)) {
+    dlSettleTerminal(pend.terminals.get(attemptId));
+    return;
+  }
+  // Started announce recorded before the reply bound
+  // this want: bind the real attempt it named.
+  if (pend && pend.started && pend.started.has(attemptId)) {
+    dlBindAttempt(fileId, pend.started.get(attemptId));
+    return;
+  }
+  if (!String(attemptId).includes('-want-')) {
+    delete dlBindPending[fileId];
+  }
+}
 chrome.runtime.onMessage.addListener(msg => {
   if (!msg || msg.type !== 'ct/model-progress' || !msg.fileId) return;
   // Round17 C4: a done/error with no attemptId, or one
@@ -1113,21 +1176,60 @@ chrome.runtime.onMessage.addListener(msg => {
   // download's row (deferred-trigger false done). Progress
   // names the live attempt; a terminal naming that same
   // attempt (or the first attempt seen) settles it.
+  // Round19 C2: deferred inner attempt announces itself
+  // against the want this row bound to.
+  if (msg.started && msg.attemptId) {
+    const known0 = dlAttemptByFile[msg.fileId];
+    const pend0 = dlBindPending[msg.fileId];
+    if (pend0 && known0 && known0 === msg.wantId) {
+      dlBindAttempt(msg.fileId, msg.attemptId);
+    } else if (pend0 && !known0 && msg.wantId) {
+      // Reply has not bound the want yet: record the
+      // candidate; only the reply's want may claim it.
+      if (!pend0.started) pend0.started = new Map();
+      pend0.started.set(msg.wantId, msg.attemptId);
+    }
+    return;
+  }
   // Round18 C4: deferred trigger settled not-started —
   // clear the in-flight row or the button sticks.
+  // Round19 C2: notStarted names its want — only that
+  // want's row settles; another trigger's notStarted
+  // must not clear a live bound row.
   if (msg.notStarted) {
-    delete dlAttemptByFile[msg.fileId];
-    dlInFlight.delete(msg.fileId);
-    dlDoneCheck();
-    refreshModels();
+    const identity = msg.attemptId || msg.wantId || '';
+    const pend = dlBindPending[msg.fileId];
+    if (pend && !dlAttemptByFile[msg.fileId]) {
+      pend.terminals.set(identity, msg);
+      return;
+    }
+    const known = dlAttemptByFile[msg.fileId];
+    if (known && known !== identity) return;
+    dlSettleTerminal(msg);
     return;
   }
   if (msg.done || msg.error || msg.stopped) {
     if (!msg.attemptId) return;
     const known = dlAttemptByFile[msg.fileId];
+    const pend = dlBindPending[msg.fileId];
+    if (pend && (!known ||
+        String(known).includes('-want-'))) {
+      // Unbound (or want-bound, real attempt not yet
+      // announced): record by identity, settle on bind.
+      pend.terminals.set(msg.attemptId, msg);
+      return;
+    }
     if (known && known !== msg.attemptId) return;
-    delete dlAttemptByFile[msg.fileId];
+    dlSettleTerminal(msg);
+    return;
   } else if (msg.attemptId) {
+    // Round19 C2: unbound row — progress must not bind
+    // first-seen (zombie) identity.
+    if (dlBindPending[msg.fileId] &&
+        (!dlAttemptByFile[msg.fileId] ||
+         String(dlAttemptByFile[msg.fileId]).includes('-want-'))) {
+      return;
+    }
     // A zombie attempt's late progress must not overwrite
     // the live attempt: same-lifetime ids end in a seq.
     const known = dlAttemptByFile[msg.fileId];
@@ -1162,17 +1264,7 @@ chrome.runtime.onMessage.addListener(msg => {
     }
   }
   const el = fileToGroup[msg.fileId] && $('model-status-' + fileToGroup[msg.fileId]);
-  if (msg.error) {
-    dlErrors[msg.fileId] = msg.error;
-    dlInFlight.delete(msg.fileId);
-    if (el) el.innerHTML = `<span style="color:#f85149">${escapeHtml(ctMsg('download_failed', [plainModelError(msg.error)])) || escapeHtml('✗ download failed: ' + plainModelError(msg.error))}</span>`;
-    dlDoneCheck();
-  } else if (msg.done) {
-    delete dlErrors[msg.fileId];
-    dlInFlight.delete(msg.fileId);
-    if (el) el.innerHTML = `<span style="color:#7ee787">${escapeHtml(ctMsg('downloaded_short') || '✓ downloaded')}</span>`;
-    dlDoneCheck();
-  } else if (el && msg.total > 0) {
+  if (el && msg.total > 0) {
     const pct = Math.round(100 * msg.loaded / msg.total);
     el.innerHTML = `<span style="color:#58a6ff">${escapeHtml(ctMsg('downloading', [String(pct)]) || `downloading… ${pct}%`)} ` +
       `(${(msg.loaded / 1048576).toFixed(0)}/${(msg.total / 1048576).toFixed(0)} MB)</span>`;
@@ -1415,7 +1507,14 @@ async function refreshModels() {
     // Pruning it here would clear the button while it is still running.
     const added = [];
     for (const g of groups) for (const f of g.files) {
-      if (!dlInFlight.has(f.id)) added.push(f.id);
+      if (!dlInFlight.has(f.id)) {
+        added.push(f.id);
+        // Round19 C2: this click owns the row — drop any
+        // first-seen zombie identity and bind to the
+        // attempt the reply names as started.
+        delete dlAttemptByFile[f.id];
+        dlBindPending[f.id] = { terminals: new Map() };
+      }
       dlInFlight.add(f.id);
       delete dlErrors[f.id];
     }
@@ -1435,7 +1534,22 @@ async function refreshModels() {
       // forever. The old code skipped pruning entirely when started was
       // absent (r null, or a reply without the array).
       const started = (r && Array.isArray(r.started)) ? new Set(r.started) : new Set();
-      for (const id of added) if (!started.has(id)) dlInFlight.delete(id);
+      const startedAttempts =
+        (r && r.startedAttempts && typeof r.startedAttempts === 'object')
+          ? r.startedAttempts : {};
+      for (const id of added) {
+        if (!started.has(id)) {
+          dlInFlight.delete(id);
+          delete dlBindPending[id];
+          delete dlAttemptByFile[id];
+        } else if (startedAttempts[id]) {
+          dlBindAttempt(id, startedAttempts[id]);
+        } else {
+          // No identity named (older worker): fall back
+          // to first-seen progress binding.
+          delete dlBindPending[id];
+        }
+      }
       // Never re-add a started id this click did not add. Such an id was
       // already in dlInFlight when this click ran, so if it is still there
       // it needs no re-add — and if it is gone, its done/error broadcast
@@ -1457,6 +1571,8 @@ async function refreshModels() {
       for (const s of skipped) {
         dlErrors[s.id] = s.reason || 'download failed — tap to retry';
         dlInFlight.delete(s.id);
+        delete dlBindPending[s.id];
+        delete dlAttemptByFile[s.id];
       }
       // Empty scope: nothing started and nothing skipped (zero files, or
       // every file already downloading elsewhere) — no broadcast will ever
@@ -1471,6 +1587,8 @@ async function refreshModels() {
       for (const id of added) {
         dlErrors[id] = 'sendMessage failed: ' + String((e && e.message) || e);
         dlInFlight.delete(id);
+        delete dlBindPending[id];
+        delete dlAttemptByFile[id];
       }
       dlDoneCheck();
     });

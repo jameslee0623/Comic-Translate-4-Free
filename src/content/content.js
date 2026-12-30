@@ -1880,6 +1880,19 @@
     // translated and never ran until reload.
     if (/^data:/i.test(cur) && cur.length > 4096 && im.dataset.ctRendered !== dataStamp(cur)) return cur;
     if (cur && !isPlaceholderUrl(cur)) return cur;
+    // Round19 D1: <picture> with a data:/placeholder
+    // <source> chosen as currentSrc hides the real
+    // <img src> — cur never consulted im.src, so the
+    // picture inventoried as its placeholder. A real,
+    // differing im.src is the picture. Guard: our own
+    // stamped render in currentSrc is not a placeholder
+    // hiding anything — the marker path below owns it.
+    const imgSrc = im.src || '';
+    if (imgSrc && imgSrc !== cur && !isPlaceholderUrl(imgSrc) &&
+        !(/^data:/i.test(cur) &&
+          im.dataset.ctRendered === dataStamp(cur))) {
+      return abs(imgSrc);
+    }
     // Every lazy attribute the collector/force-load read —
     // data-lazy / data-url included (missing them resolved to the
     // shared sprite placeholder for every picture).
@@ -5525,6 +5538,13 @@
       // frame map is empty — the here message re-registers this
       // frame (sender.frameId) with the worker.
       if (window.top === window.self || !/(^|\.)drive\.google\.com$/i.test(location.hostname) || !/^\/viewer\//.test(location.pathname)) return false;
+      // Round19 A1: a hidden retained viewer must not
+      // answer discovery or re-register itself — its
+      // reply raced the visible viewer's and won, so
+      // rediscovery kept targeting the stale frame.
+      // Closed-preview proof still comes from the top
+      // frame's layout (drive-current-picture).
+      if (window.innerWidth <= 0 || window.innerHeight <= 0) return false;
       const idm = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(location.href)) || /[?&]id=([A-Za-z0-9_-]{10,})/.exec(location.href);
       const picId = idm ? idm[1] : '';
       try { chrome.runtime.sendMessage({ type: 'ct/drive-viewer-here', picId }, () => { void chrome.runtime.lastError; }); } catch {}

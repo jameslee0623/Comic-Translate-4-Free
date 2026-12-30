@@ -149,14 +149,19 @@ function applyAllowAll(on) {
 $('allowAllBtn').onclick = () => {
   const btn = $('allowAllBtn'), st = $('siteStatus');
   btn.disabled = true;
-  // Round18 B4: intent marker awaited before the
-  // prompt — an OFF in Settings while this prompt is
-  // open wins over the late Allow.
+  // Round18 B4: intent marker through the grant-store
+  // queue — an OFF in Settings while this prompt is
+  // open wins over the late Allow. Round19 B1: intent
+  // initiated synchronously, request fires in the same
+  // click turn; allowAllOffWins queue-settles.
   const intentToken = writeAllowAllIntent(true);
+  let requestP;
+  try {
+    requestP = chrome.permissions.request({ origins: ['<all_urls>'] });
+  } catch { requestP = Promise.resolve(false); }
   (async () => {
-    await awaitAllowAllIntentWrite(intentToken);
     let granted = false;
-    try { granted = await chrome.permissions.request({ origins: ['<all_urls>'] }); }
+    try { granted = await requestP; }
     catch { granted = false; }
     if (!granted) {
       btn.disabled = false;

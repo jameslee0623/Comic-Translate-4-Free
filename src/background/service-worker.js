@@ -2138,18 +2138,45 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
       // (any-picture broadcast) proves the current viewer
       // and re-registers it; re-inventory that frame
       // before binding, never the candidate.
-      if (manualDriveProof && (!r || r.ok !== true) &&
+      // Round19 A1: a stale HIDDEN viewer answered ok
+      // (viewerVisible false) and was simply nulled —
+      // no forget, no rediscovery in the same run, so
+      // the open preview behind it threw not-ready.
+      // Forget it, discover the live viewer, and
+      // re-inventory once (preview runs included, not
+      // only manual dead replies).
+      const viewerHiddenStale = !!(r && r.ok === true &&
+        r.viewerVisible === false);
+      if (((manualDriveProof && (!r || r.ok !== true)) ||
+           (viewerHiddenStale &&
+            (drivePreviewRun || manualDriveProof))) &&
           typeof drivePreviewLive === 'function' &&
           typeof driveViewerFrameEntry === 'function') {
+        const staleFrame = viewerFrame;
+        if (viewerHiddenStale &&
+            typeof driveViewerFrames !== 'undefined') {
+          const entry0 = driveViewerFrameEntry(tabId);
+          if (entry0 && entry0.frameId === staleFrame) {
+            driveViewerFrames.delete(tabId);
+          }
+        }
         const tab = await chrome.tabs.get(tabId).catch(() => null);
-        const live = await drivePreviewLive(tabId, tab, '')
+        const live = await drivePreviewLive(tabId, tab,
+          manualDriveProof ? '' : (wantPicId || ''))
           .catch(() => null);
         if (live === true) {
-          manualPreviewOpen = true;
-          const entry = driveViewerFrameEntry(tabId);
+          if (manualDriveProof) manualPreviewOpen = true;
+          let entry = driveViewerFrameEntry(tabId);
+          // The here re-registration races the live reply.
+          for (let i = 0; i < 10 &&
+              (!entry || entry.frameId == null); i++) {
+            await new Promise(res => setTimeout(res, 50));
+            entry = driveViewerFrameEntry(tabId);
+          }
           const found = entry && entry.frameId != null
             ? entry.frameId : null;
-          if (found != null && found !== viewerFrame) {
+          if (found != null &&
+              (found !== staleFrame || viewerHiddenStale)) {
             viewerFrame = found;
             r = await withTimeout(chrome.tabs.sendMessage(tabId,
               { type: 'ct/list-images', wantPicId, minImageSize: minSize },
@@ -2159,6 +2186,8 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
               (Math.max(r.viewerMainW || 0, r.viewerMainH || 0) >= minSize ||
                (!opts.auto && r.viewerMainSmall)));
           }
+        } else if (viewerHiddenStale) {
+          r = null;
         }
       }
       // Round17 A: bind the proven current main for a
@@ -4614,6 +4643,13 @@ function triggerModelDownload(fileId, wantDeleteGen) {
   // bookkeeping (the deferred call re-checks the mark itself).
   if (modelDownloadInflightRestore) {
     const restoreP = modelDownloadInflightRestore;
+    // Round19 C2: name this deferred want so Settings
+    // can bind its row to THIS trigger — a notStarted
+    // from another trigger must not settle the live
+    // row, and the inner attempt announces itself
+    // against the want when it actually starts.
+    const wantId = modelDownloadLifetimeId + '-want-' +
+      (++modelDownloadAttemptSeq);
     const deferred = restoreP.then(() => {
       if (modelDownloadInflightRestore === restoreP) modelDownloadInflightRestore = null;
       const inner = triggerModelDownload(fileId, wantDeleteGen);
@@ -4622,24 +4658,52 @@ function triggerModelDownload(fileId, wantDeleteGen) {
       // done announce carried attemptId undefined — and a
       // null inner (delete/inflight/stopped) resolved the
       // deferred as a false done.
-      if (inner && inner.attemptId) deferred.attemptId = inner.attemptId;
+      if (inner && inner.attemptId) {
+        deferred.attemptId = inner.attemptId;
+        try {
+          chrome.runtime.sendMessage({
+            type: MSG.MODEL_PROGRESS, fileId, started: true,
+            attemptId: inner.attemptId, wantId,
+          }).catch(() => {});
+        } catch {}
+      }
       // Round18 C4: a deferred trigger settling null
       // (delete/stopped after the restore) started
       // nothing and announced nothing — Settings kept
       // the file in-flight forever. Announce the
       // not-started settle (only when no live attempt
       // owns the file; that attempt announces itself).
-      if (!inner && !modelDownloadInflight.has(fileId) &&
-          !modelDownloadAttemptLive(fileId)) {
+      // Round19 C3: a restored mark with NO live
+      // attempt suppressed that announce, and a group
+      // the watchdog excludes (Hayai under ja, Distil
+      // test-off, Baberu under ko) then never restarted
+      // — the want was lost and the row stuck. Queue
+      // the restart (the watchdog sweeps the queue for
+      // every group; gen/opt-out/stopped/settle gates
+      // in maybeRestartPendingHayai still decide) and
+      // announce notStarted whenever no live attempt
+      // owns the file, mark or not.
+      if (!inner && !modelDownloadAttemptLive(fileId)) {
+        if (modelDownloadInflight.has(fileId) &&
+            (wantDeleteGen === undefined ||
+             wantDeleteGen === modelDeleteGenFor(fileId)) &&
+            !(typeof modelDeleteInProgress !== 'undefined' &&
+              typeof modelGroupForFile === 'function' &&
+              modelDeleteInProgress.has(modelGroupForFile(fileId))) &&
+            typeof queueHayaiManualRestart === 'function') {
+          queueHayaiManualRestart(fileId, 'manual', wantDeleteGen);
+        }
         try {
           chrome.runtime.sendMessage({
             type: MSG.MODEL_PROGRESS, fileId, notStarted: true,
+            attemptId: wantId, wantId,
           }).catch(() => {});
         } catch {}
       }
       return inner;
     });
     deferred.catch(() => {});
+    deferred.wantId = wantId;
     return deferred;
   }
   // Round15 C4: want predates a delete — stand down.
@@ -5466,21 +5530,43 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
   const hayaiWasDeleted = await hayaiDeletedOptOut();
   // Round16 C4: a Hayai delete after entry wins — do not
   // clear its opt-out for a want that predates it.
-  const hayaiGenChanged = (wantGenAtDownloadAll.get('ocr-hayai') || 0) !==
+  let hayaiGenChanged = (wantGenAtDownloadAll.get('ocr-hayai') || 0) !==
     (modelGroupDeleteGen.get('ocr-hayai') || 0);
   if (hayaiManual && !hayaiGenChanged && source !== 'manual') {
     // Round17 C2: re-read fresh right before clearing —
     // a switch away during the opt-out read above makes
     // this want stale even though it started fresh.
+    // Round19 C1: capture the delete generation BEFORE
+    // the fresh read and recheck it synchronously
+    // before the clear — a delete landing during the
+    // fresh read was cleared over by the stale want.
+    const genBeforeFreshRead = modelGroupDeleteGen.get('ocr-hayai') || 0;
     const fresh = await getSettings().catch(() => ({}));
-    if (!(fresh.sourceLang === 'ko' ||
+    if (genBeforeFreshRead !==
+        (modelGroupDeleteGen.get('ocr-hayai') || 0)) {
+      hayaiGenChanged = true;
+      hayaiManual = false;
+      koreanSelectedFresh = false;
+    } else if (!(fresh.sourceLang === 'ko' ||
         (source === 'korean-selected' &&
          fresh.sourceLang === 'auto'))) {
       hayaiManual = false;
       koreanSelectedFresh = false;
     }
   }
-  if (hayaiManual && !hayaiGenChanged) await setHayaiDeletedOptOut(false);
+  // Round19 C1: synchronous gen recheck immediately
+  // before initiating the clear (the clear stamps the
+  // in-memory mirror and issues the storage remove
+  // synchronously, so a later delete's opt-out write
+  // lands after it and wins).
+  if (hayaiManual && !hayaiGenChanged &&
+      (wantGenAtDownloadAll.get('ocr-hayai') || 0) ===
+        (modelGroupDeleteGen.get('ocr-hayai') || 0)) {
+    await setHayaiDeletedOptOut(false);
+  } else if (hayaiManual) {
+    hayaiManual = false;
+    koreanSelectedFresh = false;
+  }
   const hayaiDeleted = (hayaiManual && !hayaiGenChanged)
     ? false : await hayaiDeletedOptOut();
   const useHayai = !hayaiDeleted && ((typeof includeHayai === 'boolean') ? includeHayai : ((Array.isArray(groupIds) && groupIds.includes('ocr-hayai')) || await includeHayaiModels()));
@@ -5500,6 +5586,11 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
     : state.missing;
   const scope = (Array.isArray(groupIds) && groupIds.length) ? ' [' + groupIds.join(', ') + ']' : '';
   const started = [];
+  // Round19 C2: fileId -> attempt identity this trigger
+  // started (real attemptId, or the deferred wantId) —
+  // Settings binds its row to it, so a first-seen
+  // zombie progress/terminal cannot settle the row.
+  const startedAttempts = {};
   const wantDeleteGens = new Map(missing.map(f =>
     [f.id, wantGenAtDownloadAll.get(modelGroupOf(f.id)) || 0]));
   const skippedGaveUp = []; // { id, reason } — files the give-up still blocks
@@ -5699,7 +5790,12 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
       // delete neither triggers nor queues a restart.
       if (wantDeleteGens.get(f.id) !== modelDeleteGenFor(f.id)) continue;
       const p = triggerModelDownload(f.id, wantDeleteGens.get(f.id));
-      if (p) started.push(f.id);
+      if (p) {
+        started.push(f.id);
+        if (p.attemptId || p.wantId) {
+          startedAttempts[f.id] = p.attemptId || p.wantId;
+        }
+      }
       else if (hayaiManualRestartWanted({ explicitWant: hayaiManual, wasDeleted: hayaiWasDeleted, group: f.group, blocked: true, manualRetry: manualGroupRetry })) {
         queueHayaiManualRestart(f.id, queueKind, wantDeleteGens.get(f.id)); // live attempt with no mark: same queue
       } else if (requiredRestartWanted({ group: f.group, source, includeBaberu: gate.includeBaberu, includeInpaint: gate.includeInpaint, includeDistil: useDistil, blocked: true, deleteDoomed: modelAttemptDeleteDoomed(f.id) })) {
@@ -5710,7 +5806,7 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
   if (gaveUpChanged) persistModelDownloadGaveUp();
   if (started.length) diagPush('Download all (' + source + ')' + scope + ': started ' + started.length + ' model file(s): ' + started.join(', '));
   else if (missing.length) diagPush('Download all (' + source + ')' + scope + ': ' + missing.length + ' file(s) missing, none started' + (skippedGaveUp.length ? ' (' + skippedGaveUp.length + ' gave up)' : ''));
-  return { started, skippedGaveUp };
+  return { started, startedAttempts, skippedGaveUp };
 }
 
 // Wait until all models are downloaded, showing progress in the pill.
@@ -5767,6 +5863,11 @@ async function waitForModels(runId, includeDistil, includeHayai, onlyGroups, gat
     diagPush('Korean OCR download failed — auto falls back to Baberu.');
     return true;
   };
+  // Round19 C1: want generations handed to downloadAll
+  // below — refreshed synchronously at a proven
+  // Korean-required clear, so a delete after that
+  // decision still wins inside downloadAll.
+  let wantGenForDownloadAll = wantGenAtWait;
   // Check downloaded before use: explicit Korean needs Hayai, but
   // a user-deleted Hayai must not silently re-download on a run.
   // Auto falls back to Baberu instead (delete landing before or
@@ -5784,17 +5885,26 @@ async function waitForModels(runId, includeDistil, includeHayai, onlyGroups, gat
         // snapshot — recheck fresh Korean before
         // clearing the opt-out. Switched away + deleted
         // since the snapshot: the delete sticks.
+        // Round19 C1: capture the delete generation
+        // before the fresh read, recheck synchronously
+        // before the clear — a delete during the read
+        // wins over this stale want.
+        const genBeforeFreshRead =
+          modelGroupDeleteGen.get('ocr-hayai') || 0;
         const fresh = await getSettings().catch(() => ({}));
-        if (fresh.sourceLang !== 'ko') {
+        if (fresh.sourceLang !== 'ko' ||
+            genBeforeFreshRead !==
+              (modelGroupDeleteGen.get('ocr-hayai') || 0)) {
           throw new Error('Korean OCR is not downloaded and could not be downloaded automatically. Check your connection and try again.');
         }
+        wantGenForDownloadAll = captureModelWantGens();
         await setHayaiDeletedOptOut(false); // Korean selected: Hayai required, download below
       } else {
         throw new Error('Korean OCR is not downloaded and could not be downloaded automatically. Check your connection and try again.');
       }
     }
   }
-  await downloadAllMissingModels('run', onlyGroups, useDistil, useHayai, gate, wantGenAtWait);
+  await downloadAllMissingModels('run', onlyGroups, useDistil, useHayai, gate, wantGenForDownloadAll);
   const t0 = Date.now();
   // 2.2.12: stall is tracked PER FILE, not on the aggregate byte sum.
   // The old aggregate check false-fired on a healthy slow file (its own
@@ -5826,13 +5936,22 @@ async function waitForModels(runId, includeDistil, includeHayai, onlyGroups, gat
           // Round18 C1: fresh Korean recheck before
           // clearing (snapshot may predate a switch
           // away + delete during this wait).
+          // Round19 C1: gen captured before the fresh
+          // read, rechecked synchronously before the
+          // clear; want generations captured at the
+          // clear decision and passed to downloadAll.
+          const genBeforeFreshRead =
+            modelGroupDeleteGen.get('ocr-hayai') || 0;
           const fresh = await getSettings().catch(() => ({}));
-          if (fresh.sourceLang !== 'ko') {
+          if (fresh.sourceLang !== 'ko' ||
+              genBeforeFreshRead !==
+                (modelGroupDeleteGen.get('ocr-hayai') || 0)) {
             throw new Error('Korean OCR is not downloaded and could not be downloaded automatically. Check your connection and try again.');
           }
+          const wantGenAtClear = captureModelWantGens();
           // Korean selected: Hayai required — clear delete and restart download.
           await setHayaiDeletedOptOut(false);
-          await downloadAllMissingModels('korean-selected', ['ocr-hayai'], useDistil, true, gate);
+          await downloadAllMissingModels('korean-selected', ['ocr-hayai'], useDistil, true, gate, wantGenAtClear);
           continue;
         }
         useHayai = false;
@@ -9913,25 +10032,18 @@ async function runPipeline(tabId, opts = {}) {
     // effect (the grant landing) only, and its return value is dropped.
     let gateSiteRemoved = false;
     if (!opts.auto) {
-      // Round18 B1/B3: this prompt was unmarked — a
-      // remove while it was open left no tombstone
-      // origins, owners recorded unguarded, and the run
-      // proceeded on a removed site. Mark it like every
-      // other grant entry point, and await the marker +
-      // pre-granted snapshot before requesting.
+      // Round18 B1: this prompt was unmarked — a remove
+      // while it was open left no tombstone origins,
+      // owners recorded unguarded, and the run proceeded
+      // on a removed site. Mark it like every other
+      // grant entry point.
       const gateMarkerAt = Date.now();
       const gateMarkerToken = pageHost
         ? writePendingSiteGrant(pageHost, [...allOrigins], picHosts, 'grant')
         : '';
-      if (gateMarkerToken) {
-        await awaitPendingSiteGrantWrite(gateMarkerToken);
-        if (await siteRemovedAfterIntent(pageHost, gateMarkerAt)
-            .catch(() => false)) {
-          await clearPendingSiteGrant(pageHost, gateMarkerToken)
-            .catch(() => {});
-          throw new Error(`"${pageHost}" was removed from your site access list — allow it again to translate this site.`);
-        }
-      }
+      // Round19 B1: no await between marker initiation
+      // and the prompt (Firefox gesture); provenance
+      // resolver queue-settles on the marker write.
       const promptP = promptForHostPermissions([...allOrigins]);
       // UI-1 provenance (2026-12-14 Tier 2): when the prompt grants,
       // record these patterns as owned by the page site so removing
@@ -9946,6 +10058,9 @@ async function runPipeline(tabId, opts = {}) {
       const provenanceP = promptP.then(async (g) => {
         promptSettled = true;
         if (gateMarkerToken) stopPendingSiteGrantHeartbeat(gateMarkerToken);
+        if (gateMarkerToken) {
+          await awaitPendingSiteGrantWrite(gateMarkerToken);
+        }
         // Round18 B1: removed while the prompt was open
         // — revoke what Allow newly granted, record no
         // owners, and the gate below refuses the run.
@@ -9954,8 +10069,8 @@ async function runPipeline(tabId, opts = {}) {
           gateSiteRemoved = true;
           if (g) {
             await revokeGrantedAfterRemove(pageHost,
-              [...allOrigins], gateMarkerAt, gateMarkerToken)
-              .catch(() => {});
+              [...allOrigins], gateMarkerAt, gateMarkerToken,
+              { justAnswered: true }).catch(() => {});
           }
           if (gateMarkerToken) {
             await clearPendingSiteGrant(pageHost, gateMarkerToken)
@@ -9970,8 +10085,8 @@ async function runPipeline(tabId, opts = {}) {
           if (recorded === false) {
             gateSiteRemoved = true;
             await revokeGrantedAfterRemove(pageHost,
-              [...allOrigins], gateMarkerAt, gateMarkerToken)
-              .catch(() => {});
+              [...allOrigins], gateMarkerAt, gateMarkerToken,
+              { justAnswered: true }).catch(() => {});
           } else {
             await clearMissingHostsForSite(pageHost, picHosts).catch(() => {});
           }
@@ -14003,27 +14118,25 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const scopeUid = (typeof msg.uid === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(msg.uid)) ? msg.uid : '';
     const scopeFrameId = (Number.isInteger(msg.frameId) && msg.frameId >= 0) ? msg.frameId : undefined;
     if (!grantOrigins.length) { sendResponse({ ok: false, error: 'no valid host to grant' }); return false; }
-    // Round18 B1/B3: mark this prompt like every other
-    // grant entry point and await the marker + snapshot
-    // before requesting — remove-while-prompt then
+    // Round18 B1: mark this prompt like every other
+    // grant entry point — remove-while-prompt then
     // revokes the late Allow and starts no run.
+    // Round19 B1: marker initiated synchronously and
+    // the request fires in THIS message turn (awaiting
+    // the marker write burned the pill click's gesture
+    // on Firefox); the resolver queue-settles below.
     const markerAt = Date.now();
     const markerToken = pageHost
       ? writePendingSiteGrant(pageHost, grantOrigins, grantHosts, 'grant')
       : '';
+    let requestP;
+    try {
+      requestP = chrome.permissions.request({ origins: grantOrigins });
+    } catch (e) { requestP = Promise.reject(e); }
     (async () => {
-      if (markerToken) {
-        await awaitPendingSiteGrantWrite(markerToken);
-        if (await siteRemovedAfterIntent(pageHost, markerAt)
-            .catch(() => false)) {
-          await clearPendingSiteGrant(pageHost, markerToken).catch(() => {});
-          sendResponse({ ok: false, error: 'site removed' });
-          return;
-        }
-      }
       let granted = false;
       try {
-        granted = await chrome.permissions.request({ origins: grantOrigins });
+        granted = await requestP;
       } catch (e) {
         if (markerToken) {
           await clearPendingSiteGrant(pageHost, markerToken).catch(() => {});
@@ -14032,12 +14145,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
       }
       if (markerToken) stopPendingSiteGrantHeartbeat(markerToken);
+      if (markerToken) await awaitPendingSiteGrantWrite(markerToken);
       // Round18 B1: removed while the prompt was open.
       if (pageHost && await siteRemovedAfterIntent(pageHost, markerAt)
           .catch(() => false)) {
         if (granted) {
           await revokeGrantedAfterRemove(pageHost, grantOrigins,
-            markerAt, markerToken).catch(() => {});
+            markerAt, markerToken, { justAnswered: true })
+            .catch(() => {});
         }
         if (markerToken) {
           await clearPendingSiteGrant(pageHost, markerToken).catch(() => {});
@@ -14054,7 +14169,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           .catch(() => {});
         if (recorded === false) {
           await revokeGrantedAfterRemove(pageHost, grantOrigins,
-            markerAt, markerToken).catch(() => {});
+            markerAt, markerToken, { justAnswered: true })
+            .catch(() => {});
           if (markerToken) {
             await clearPendingSiteGrant(pageHost, markerToken).catch(() => {});
           }
@@ -14073,7 +14189,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (pageHost && await siteRemovedAfterIntent(pageHost, markerAt)
             .catch(() => false)) {
           await revokeGrantedAfterRemove(pageHost, grantOrigins,
-            markerAt, markerToken).catch(() => {});
+            markerAt, markerToken, { justAnswered: true })
+            .catch(() => {});
           if (markerToken) {
             await clearPendingSiteGrant(pageHost, markerToken).catch(() => {});
           }
@@ -14448,8 +14565,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           // 2.4.31 (R5): msg.groups scopes the download — the per-file
           // Download button passes its one group, so only that group's
           // files start. No groups means everything missing, as before.
-          const { started, skippedGaveUp } = await downloadAllMissingModels('manual', msg.groups);
-          sendResponse({ ok: true, started, skippedGaveUp });
+          const { started, startedAttempts, skippedGaveUp } =
+            await downloadAllMissingModels('manual', msg.groups);
+          sendResponse({ ok: true, started, startedAttempts, skippedGaveUp });
           break;
         }
         case 'ct/clear-diag-log': { await clearDiagLog(); sendResponse({ ok: true }); break; }

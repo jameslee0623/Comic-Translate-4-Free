@@ -1160,8 +1160,11 @@ async function recordGrantOwnersLocal(patterns, owner, forceKind, guard) {
     try {
       const markers = await readPendingMarkersLocal();
       const tomb = removedTombstoneFor(markers, guard.host);
+      // Round19 B4: re-added after the remove — recording
+      // provenance for the legit entry is correct.
       if (tomb && (Number(tomb.at) || 0) >
-          (Number(guard.intentAt) || 0)) return false;
+          (Number(guard.intentAt) || 0) &&
+          !laterReaddProof(markers, guard.host, tomb)) return false;
     } catch { /* record is best-effort below */ }
   }
   try {
@@ -1489,8 +1492,25 @@ export function normalizePendingMarkers(raw) {
       // started — an Allow landing after a remove revokes
       // only what that Allow newly granted, never these.
       ...(Array.isArray(m.preGrantedOrigins) &&
-          m.preGrantedOrigins.length
+          (m.preGrantedOrigins.length || Number(m.snapshotAt))
         ? { preGrantedOrigins: strList(m.preGrantedOrigins) } : {}),
+      // Round19 B3: when the pre-granted snapshot was
+      // observed, and the tombstone's per-intent snapshots
+      // (never a union — one intent's snapshot must not
+      // shield another intent's newly granted origins).
+      ...(Number(m.snapshotAt)
+        ? { snapshotAt: Number(m.snapshotAt) } : {}),
+      ...(Array.isArray(m.preGrantedByIntent) &&
+          m.preGrantedByIntent.length
+        ? { preGrantedByIntent: m.preGrantedByIntent
+            .filter(x => x && typeof x === 'object')
+            .map(x => ({
+              token: String(x.token || ''),
+              at: Number(x.at) || 0,
+              snapshotAt: Number(x.snapshotAt) || 0,
+              origins: strList(x.origins),
+              pre: strList(x.pre),
+            })) } : {}),
       ...(Number(m.proofAt) ? { proofAt: Number(m.proofAt) } : {}),
       ...(m.outcome === 'granted' || m.outcome === 'declined'
         ? { outcome: m.outcome } : {}),
@@ -1540,14 +1560,44 @@ function removedTombstoneFor(markers, host) {
   }
   return best;
 }
+// Round19 B4: a legitimate re-add after the remove — a
+// newer whitelist intent (popup-allow / options-add still
+// pending) or a granted proof stamped after the
+// tombstone. The old prompt's resolver must not delete
+// that entry (remove -> re-add -> old Allow answered
+// deleted the legit entry and re-tombstoned it). A
+// 'grant' intent is not proof: it carries no whitelist
+// intent and can start from a stale allowed reading.
+function laterReaddProof(markers, host, tomb) {
+  if (!tomb) return false;
+  const hostLc = String(host || '').toLowerCase();
+  const tombAt = Number(tomb.at) || 0;
+  return (markers || []).some(m => {
+    if (!m || m.state === 'removed') return false;
+    const mh = String(m.host || '').toLowerCase();
+    if (mh !== hostLc && !mh.endsWith('.' + hostLc)) return false;
+    if (m.state === 'declined-typed') {
+      return m.outcome === 'granted' &&
+        (Number(m.proofAt) || 0) > tombAt;
+    }
+    return !m.state && m.kind !== 'grant' &&
+      (Number(m.at) || 0) > tombAt;
+  });
+}
 // Resolver check (round15 B3): was this site removed after
-// the intent started? A tombstone newer than the intent
-// means the resolver must not re-add the site.
+// the intent started, with no legitimate re-add since? A
+// tombstone newer than the intent means the resolver
+// must not re-add the site — unless a later proof
+// (round19 B4) shows the user re-added it, in which case
+// the entry is legit and the old answer changes nothing.
 export async function siteRemovedAfterIntent(host, intentAt) {
   try {
     const markers = await readPendingMarkersLocal();
     const tomb = removedTombstoneFor(markers, host);
-    return !!(tomb && (Number(tomb.at) || 0) > (Number(intentAt) || 0));
+    if (!tomb || (Number(tomb.at) || 0) <= (Number(intentAt) || 0)) {
+      return false;
+    }
+    return !laterReaddProof(markers, host, tomb);
   } catch { return false; }
 }
 
@@ -1564,13 +1614,63 @@ async function writePendingMarkersLocal(markers) {
 }
 
 const pendingHeartbeats = new Map();
-// Round18 B3: the marker write (incl. the pre-granted
-// snapshot) must LAND before permissions.request — a
-// prompt answered / site removed before the snapshot
-// queued left the tombstone with no snapshot, so the
-// revoke took pre-held origins or missed new ones.
-// Callers await this by token before requesting.
+// Round19 B1: awaiting the marker write before
+// permissions.request broke Firefox/pill gestures — the
+// request must fire synchronously in the click/message
+// turn. The marker/intent write is still INITIATED
+// synchronously before the request, the pre-granted
+// snapshot comes from the click-time cache below (never
+// awaited), and the RESOLVER queue-settles: it awaits
+// this write after the answer, before any
+// revoke/record/clear decision, so queue ordering still
+// decides every race the round18 await decided.
 const pendingWritePromises = new Map();
+// Click-time granted-origins cache for the snapshot:
+// refreshed at module load and on every grant change in
+// this context, so writePendingSiteGrant can stamp what
+// was held BEFORE the prompt, synchronously. A cold
+// cache falls back to the owner's queued read, stamped
+// with its observation time (round19 B3: a snapshot
+// observed after the remove never shields).
+let grantedOriginsCache = null; // string[] | null (cold)
+let grantedOriginsCacheAt = 0;
+function refreshGrantedOriginsCache() {
+  if (typeof chrome === 'undefined' || !chrome.permissions ||
+      !chrome.permissions.getAll) return;
+  const startedAt = Date.now();
+  try {
+    chrome.permissions.getAll().then((all) => {
+      if (startedAt < grantedOriginsCacheAt) return;
+      grantedOriginsCache = strList(all && all.origins);
+      grantedOriginsCacheAt = startedAt;
+    }).catch(() => {});
+  } catch {}
+}
+try {
+  if (typeof chrome !== 'undefined' && chrome.permissions &&
+      chrome.permissions.onAdded &&
+      chrome.permissions.onAdded.addListener) {
+    chrome.permissions.onAdded.addListener((perms) => {
+      if (grantedOriginsCache) {
+        grantedOriginsCache = [...new Set([
+          ...grantedOriginsCache, ...strList(perms && perms.origins)])];
+        grantedOriginsCacheAt = Date.now();
+      } else refreshGrantedOriginsCache();
+    });
+  }
+  if (chrome.permissions && chrome.permissions.onRemoved &&
+      chrome.permissions.onRemoved.addListener) {
+    chrome.permissions.onRemoved.addListener((perms) => {
+      if (grantedOriginsCache) {
+        const gone = new Set(strList(perms && perms.origins));
+        grantedOriginsCache =
+          grantedOriginsCache.filter(o => !gone.has(o));
+        grantedOriginsCacheAt = Date.now();
+      } else refreshGrantedOriginsCache();
+    });
+  }
+} catch {}
+refreshGrantedOriginsCache();
 export async function awaitPendingSiteGrantWrite(token) {
   const w = pendingWritePromises.get(token);
   if (w) await w.catch(() => {});
@@ -1598,6 +1698,16 @@ export function writePendingSiteGrant(host, origins, requestedHosts, kind) {
     kind: PENDING_KINDS.includes(kind) ? kind : 'popup-allow',
     leaseUntil: now + PENDING_LEASE_MS,
   };
+  // Round19 B1/B3: click-time snapshot from the cache —
+  // observed before this intent's prompt, never awaited.
+  // Cold cache: no snapshot here; the owner reads and
+  // stamps it in the queue (trusted only if observed
+  // before any remove, see revoke).
+  if (grantedOriginsCache) {
+    marker.preGrantedOrigins = grantedOriginsCache.filter(hp =>
+      marker.origins.some(rp => originPatternCovers(rp, hp)));
+    marker.snapshotAt = grantedOriginsCacheAt || now;
+  } else refreshGrantedOriginsCache();
   try {
     const w = grantStoreOp('write-pending', { marker }).catch(() => '');
     pendingWritePromises.set(token, w);
@@ -1636,7 +1746,7 @@ async function writePendingSiteGrantLocal(marker) {
   // answer (the remove that may land while it is open
   // carries this snapshot onto its tombstone). An Allow
   // after that remove revokes only newly granted origins.
-  if (m.origins.length && chrome.permissions) {
+  if (m.origins.length && chrome.permissions && !m.snapshotAt) {
     // Round18 B5: snapshot the HELD patterns scheme-exact.
     // Firefox records a '*://host/*' grant scheme-
     // specifically (https leg only, say); the old lenient
@@ -1664,7 +1774,13 @@ async function writePendingSiteGrantLocal(marker) {
         } catch { /* not held in this exact shape */ }
       }
     }
-    if (pre.length) m.preGrantedOrigins = [...new Set(pre)];
+    m.preGrantedOrigins = [...new Set(pre)];
+    // Round19 B3: stamp when this snapshot was observed.
+    // If the prompt was already answered / the site
+    // already removed before this queued read ran, the
+    // snapshot may include the new grant — revoke only
+    // trusts a snapshot observed before the remove.
+    m.snapshotAt = Date.now();
   }
   const maxAt = markers.reduce((a, x) => Math.max(a, Number(x.at) || 0), 0);
   if (maxAt >= m.at) m.at = maxAt + 1;
@@ -1726,7 +1842,7 @@ async function originPatternGranted(pattern) {
   return false;
 }
 
-async function reconcilePendingSiteGrantLocal(minAgeMs) {
+async function reconcilePendingSiteGrantLocal(minAgeMs, justAnswered) {
   let markers = [];
   try { markers = await readPendingMarkersLocal(); }
   catch { return { action: 'none' }; }
@@ -1746,7 +1862,8 @@ async function reconcilePendingSiteGrantLocal(minAgeMs) {
       if (strList(marker.origins).length) {
         await revokeGrantedAfterRemoveLocal(marker.host,
           marker.origins, (Number(marker.at) || 1) - 1,
-          marker.token).catch(() => {});
+          marker.token, { justAnswered: !!justAnswered })
+          .catch(() => {});
       }
       // Round15 B3 tombstone: never settles as a decline,
       // never expires while a late resolver could still
@@ -1779,7 +1896,8 @@ async function reconcilePendingSiteGrantLocal(minAgeMs) {
       // Round17 B: granted after the remove = orphan
       // permission unless revoked (queue-checked inside).
       await revokeGrantedAfterRemoveLocal(marker.host,
-        marker.origins, marker.at, marker.token).catch(() => {});
+        marker.origins, marker.at, marker.token,
+        { justAnswered: !!justAnswered }).catch(() => {});
       settled.set(marker.token, { marker, action: 'removed' });
       results.push({ action: 'removed', host: marker.host, kind: marker.kind });
       continue;
@@ -1958,6 +2076,17 @@ async function clearPendingSiteGrantLocal(host, selector) {
         m => strList(m.origins)))];
       const carriedPre = [...new Set(carried.flatMap(
         m => strList(m.preGrantedOrigins)))];
+      // Round19 B3: per-intent snapshots, not only the
+      // union — intent B's snapshot (taken after intent A
+      // granted an origin) must not shield A's grant.
+      const carriedByIntent = carried.flatMap(m =>
+        m.state === 'removed'
+          ? (Array.isArray(m.preGrantedByIntent)
+              ? m.preGrantedByIntent : [])
+          : [{ token: m.token, at: Number(m.at) || 0,
+              snapshotAt: Number(m.snapshotAt) || 0,
+              origins: strList(m.origins),
+              pre: strList(m.preGrantedOrigins) }]);
       const now = Date.now();
       const prior = kept.find(m => m.state === 'removed' &&
         m.host.toLowerCase() === hostLc);
@@ -1968,6 +2097,8 @@ async function clearPendingSiteGrantLocal(host, selector) {
         origins: carriedOrigins, requestedHosts: [], at, kind: 'grant',
         ...(carriedPre.length
           ? { preGrantedOrigins: carriedPre } : {}),
+        ...(carriedByIntent.length
+          ? { preGrantedByIntent: carriedByIntent } : {}),
         state: 'removed',
         leaseUntil: Math.max(at + PENDING_LEASE_MS,
           ...carried.map(m => Number(m.leaseUntil) || 0)) });
@@ -2010,10 +2141,21 @@ async function removeSiteGrantLocal(hosts) {
       m => strList(m.origins)))];
     const carriedPre = [...new Set(carried.flatMap(
       m => strList(m.preGrantedOrigins)))];
+    // Round19 B3: per-intent snapshots (see clearPending).
+    const carriedByIntent = carried.flatMap(m =>
+      m.state === 'removed'
+        ? (Array.isArray(m.preGrantedByIntent)
+            ? m.preGrantedByIntent : [])
+        : [{ token: m.token, at: Number(m.at) || 0,
+            snapshotAt: Number(m.snapshotAt) || 0,
+            origins: strList(m.origins),
+            pre: strList(m.preGrantedOrigins) }]);
     kept.push({ token: 'removed:' + h + ':' + at, host: h,
       origins: carriedOrigins, requestedHosts: [], at, kind: 'grant',
       ...(carriedPre.length
         ? { preGrantedOrigins: carriedPre } : {}),
+      ...(carriedByIntent.length
+        ? { preGrantedByIntent: carriedByIntent } : {}),
       state: 'removed',
       leaseUntil: Math.max(at + PENDING_LEASE_MS,
         ...carried.map(m => Number(m.leaseUntil) || 0)) });
@@ -2053,7 +2195,15 @@ async function revokeGrantedAfterRemoveLocal(
   // after the remove whose owner record was missing.
   const tombLeaseUntil = Number(tomb.leaseUntil) ||
     ((Number(tomb.at) || 0) + PENDING_LEASE_MS);
-  if (Date.now() > tombLeaseUntil) return [];
+  // Round19 B2: lease expiry must not orphan a PROVEN
+  // just-answered prompt — the resolver (or the onAdded
+  // reconcile) knows the grant landed just now, however
+  // long the prompt sat open past the tombstone lease.
+  // Expiry still gates unproven periodic reconciles, and
+  // the later-intent/proof protection below still
+  // carries over the bypass (a legit re-grant's origins
+  // stay protected even on a just-answered revoke).
+  if (!opts.justAnswered && Date.now() > tombLeaseUntil) return [];
   const marker = token
     ? markers.find(m => m.token === token) : null;
   const requested = strList(origins).length
@@ -2076,10 +2226,63 @@ async function revokeGrantedAfterRemoveLocal(
     return keys.has('*|' + k.split('|')[1]);
   };
   const reqKeys = new Set(requested.map(keyOf).filter(Boolean));
-  const preKeys = new Set([
-    ...strList(marker && marker.preGrantedOrigins),
-    ...strList(tomb.preGrantedOrigins),
-  ].map(keyOf).filter(Boolean));
+  // Round19 B3: snapshot only pre-intent, per intent.
+  // A snapshot observed after the remove may already
+  // include the late Allow's grant — it shields nothing.
+  // The tombstone union contaminated across intents:
+  // intent B's snapshot, taken after intent A granted an
+  // origin, shielded A's grant from A's revoke. Use the
+  // revoking intent's own snapshot; with no named intent
+  // (tombstone reconcile) an origin is pre-held only
+  // when the EARLIEST intent that requested it already
+  // held it in a pre-remove snapshot.
+  const tombAt = Number(tomb.at) || 0;
+  const trustedPre = (snapshotAt, pre) =>
+    (Number(snapshotAt) || 0) > 0 &&
+    (Number(snapshotAt) || 0) <= tombAt ? strList(pre) : [];
+  const byIntent = Array.isArray(tomb.preGrantedByIntent)
+    ? tomb.preGrantedByIntent : [];
+  let prePatterns;
+  const ownEntry = token
+    ? byIntent.find(x => x.token === token) : null;
+  if (marker && Number(marker.snapshotAt)) {
+    prePatterns = trustedPre(marker.snapshotAt,
+      marker.preGrantedOrigins);
+  } else if (ownEntry) {
+    prePatterns = trustedPre(ownEntry.snapshotAt, ownEntry.pre);
+  } else if (byIntent.length) {
+    prePatterns = [];
+    const earliest = new Map(); // origin key -> entry
+    for (const entry of [...byIntent]
+        .sort((a, b) => (a.at || 0) - (b.at || 0))) {
+      for (const pat of strList(entry.origins)) {
+        const k = keyOf(pat);
+        if (k && !earliest.has(k)) earliest.set(k, entry);
+      }
+    }
+    for (const entry of new Set(earliest.values())) {
+      for (const pat of trustedPre(entry.snapshotAt, entry.pre)) {
+        const k = keyOf(pat);
+        if (k && earliest.get(k) === entry) prePatterns.push(pat);
+        // A '*://' pre pattern covers either scheme leg
+        // of the earliest intent's request for that host.
+        const hostPart = k ? k.split('|')[1] : '';
+        if (hostPart && [...earliest.keys()].some(
+            ek => ek.split('|')[1] === hostPart &&
+              earliest.get(ek) === entry)) {
+          prePatterns.push(pat);
+        }
+      }
+    }
+  } else {
+    // Legacy tombstone/marker with no snapshot stamp:
+    // the round17/18 union, as before.
+    prePatterns = [
+      ...strList(marker && marker.preGrantedOrigins),
+      ...strList(tomb.preGrantedOrigins),
+    ];
+  }
+  const preKeys = new Set(prePatterns.map(keyOf).filter(Boolean));
   // Round18 B2: a later intent for this host (pending, or
   // a granted proof) is a legitimate re-grant — its
   // origins are protected even inside the tombstone
@@ -2184,7 +2387,8 @@ async function runGrantStoreOp(op, msg) {
     case 'touch-pending': return touchPendingSiteGrantLocal(String(msg.token || ''));
     case 'clear-pending': return clearPendingSiteGrantLocal(
       String(msg.host || ''), msg.selector);
-    case 'reconcile-pending': return reconcilePendingSiteGrantLocal(Number(msg.minAgeMs) || 0);
+    case 'reconcile-pending': return reconcilePendingSiteGrantLocal(
+      Number(msg.minAgeMs) || 0, !!msg.justAnswered);
     case 'remove-site': return removeSiteGrantLocal(strList(msg.hosts));
     case 'allow-all-intent': return writeAllowAllIntentLocal(
       !!msg.on, String(msg.token || ''));
@@ -2193,7 +2397,8 @@ async function runGrantStoreOp(op, msg) {
       String(msg.host || ''), strList(msg.origins),
       Number(msg.intentAt) || 0, String(msg.token || ''),
       { manifestOrigins: msg.manifestOrigins,
-        protectedPatterns: msg.protectedPatterns });
+        protectedPatterns: msg.protectedPatterns,
+        justAnswered: !!msg.justAnswered });
     default: return null;
   }
 }
@@ -2274,7 +2479,12 @@ export function initGrantStoreOwner() {
     if (chrome.permissions && chrome.permissions.onAdded &&
         chrome.permissions.onAdded.addListener) {
       chrome.permissions.onAdded.addListener(() => {
-        reconcilePendingSiteGrant(120000).catch(() => {});
+        // Round19 B2: a grant just landed — proven
+        // just-answered, so tombstone lease expiry must
+        // not orphan a late Allow. Later-intent/proof,
+        // remaining-entry and owner protection inside
+        // the revoke still shield a legit re-grant.
+        reconcilePendingSiteGrant(120000, true).catch(() => {});
       });
     }
   } catch { /* lease-expiry reconcile still settles */ }
@@ -2356,6 +2566,7 @@ export function revokeGrantedAfterRemove(
     intentAt: Number(intentAt) || 0, token: String(token || ''),
     manifestOrigins: strList(opts.manifestOrigins),
     protectedPatterns: strList(opts.protectedPatterns),
+    justAnswered: !!opts.justAnswered,
   });
 }
 export function forgetGrantOwners(patterns) {
@@ -2396,8 +2607,9 @@ export function clearPendingSiteGrant(host, selector) {
 export function removeSiteGrant(hosts) {
   return grantStoreOp('remove-site', { hosts: strList(hosts) });
 }
-export function reconcilePendingSiteGrant(minAgeMs = 0) {
-  return grantStoreOp('reconcile-pending', { minAgeMs: Number(minAgeMs) || 0 });
+export function reconcilePendingSiteGrant(minAgeMs = 0, justAnswered = false) {
+  return grantStoreOp('reconcile-pending', {
+    minAgeMs: Number(minAgeMs) || 0, justAnswered: !!justAnswered });
 }
 
 /**
