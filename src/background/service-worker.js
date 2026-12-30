@@ -3267,6 +3267,11 @@ function broadcastError(runId, error, grant) {
   const payload = { type: MSG.RUN_PROGRESS, runId, stage: 'error', error };
   if (grant && grant.host) { payload.grantHost = grant.host; payload.grantLabel = grant.label || grant.host; }
   if (grant && Array.isArray(grant.hosts) && grant.hosts.length) payload.grantHosts = grant.hosts;
+  // Manual single-picture scope rides to the pill: its Allow button
+  // must re-run THAT picture (srcUrl/uid/frame), not the whole page.
+  if (grant && grant.srcUrl) payload.grantSrcUrl = grant.srcUrl;
+  if (grant && grant.uid) payload.grantUid = grant.uid;
+  if (grant && grant.frameId != null) payload.grantFrameId = grant.frameId;
   // 2.3.85 (one tab at a time): the run's tab rides along, same as setProgress.
   const errTabId = runs.get(runId)?.tabId;
   if (errTabId != null) payload.tabId = errTabId;
@@ -8580,6 +8585,7 @@ async function runPipeline(tabId, opts = {}) {
     // on the page did not change.
     if (skipped.length) failedImgs.push(...skipped);
     let fallbackUrl = null;
+    const fallbackGrantHosts = []; // hidden redirect hosts from fallback-tab reads
     let lastDoneExtra = null;
     let multi = images.length > 1;
     // GPU1 per-run downgrade: set on any GPU failure (error or hang),
@@ -9712,6 +9718,10 @@ async function runPipeline(tabId, opts = {}) {
             // console): the original error alone hides WHY the tab read
             // failed (timeout, redirect, server refused the tab too).
             diagPush(`Picture ${imgIdx + 1}: background tab read failed — ${String((e2 && e2.message) || e2).slice(0, 160)}`);
+            // Hidden redirect host: ride the terminal error so the
+            // pill Allow names it (surfaceMissingTabHost already
+            // recorded + highlighted it in the popup).
+            if (e2 && e2.grantHost && !fallbackGrantHosts.includes(e2.grantHost)) fallbackGrantHosts.push(e2.grantHost);
             console.warn('[ct] auto fallback capture failed for image ' + (imgIdx + 1) + ':', String((e2 && e2.message) || e2).slice(0, 120));
           }
         }
@@ -9830,9 +9840,11 @@ async function runPipeline(tabId, opts = {}) {
       if (fallbackUrl) err.fallbackUrl = fallbackUrl;
       // Late missing hosts ride the terminal error too, so the
       // popup grant row names every one of them in one ask.
-      if (pipeRef && pipeRef.lateMissingHosts && pipeRef.lateMissingHosts.length) {
-        err.grantHost = pipeRef.lateMissingHosts[0];
-        err.grantHosts = [...pipeRef.lateMissingHosts];
+      const terminalGrantHosts = [...new Set([
+        ...((pipeRef && pipeRef.lateMissingHosts) || []), ...fallbackGrantHosts])];
+      if (terminalGrantHosts.length) {
+        err.grantHost = terminalGrantHosts[0];
+        err.grantHosts = terminalGrantHosts;
       }
       throw err;
     }
@@ -9968,7 +9980,11 @@ async function runPipeline(tabId, opts = {}) {
         setProgress(runId, 'cancelled', 0);
         msg = 'cancelled';
       } else {
-        if (!opts.drivePre) broadcastError(runId, msg, err && err.grantHost ? { host: err.grantHost, label: (err.grantHosts && err.grantHosts.length > 1) ? err.grantHosts.map(h => displayHost(h, hostOf(runTabUrl) || '')).join(', ') : displayHost(err.grantHost, hostOf(runTabUrl) || ''), hosts: err.grantHosts || null } : null);
+        if (!opts.drivePre) broadcastError(runId, msg, err && err.grantHost ? { host: err.grantHost, label: (err.grantHosts && err.grantHosts.length > 1) ? err.grantHosts.map(h => displayHost(h, hostOf(runTabUrl) || '')).join(', ') : displayHost(err.grantHost, hostOf(runTabUrl) || ''), hosts: err.grantHosts || null,
+          // Preserve the manual single-picture scope for the pill Allow re-run.
+          ...(manualSrc ? { srcUrl: manualSrc } : {}),
+          ...(opts.uid ? { uid: opts.uid } : {}),
+          ...(opts.frameId != null ? { frameId: opts.frameId } : {}) } : null);
         if (!opts.drivePre) try {
           await withTimeout(chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection');
           // Show the debug panel on failure too (emitDebug sets debug:true and
@@ -11562,12 +11578,6 @@ async function recordMissingHosts(ownerHost, hosts) {
       addMissingHosts(got[MISSING_HOSTS_KEY], ownerHost, hosts) });
   } catch { /* recording must never break the run */ }
 }
-async function recordMissingHost(imageUrl, ownerHost) {
-  try {
-    const host = new URL(imageUrl).hostname.toLowerCase();
-    if (host) await recordMissingHosts(ownerHost, [host]);
-  } catch { /* recording must never break the run */ }
-}
 async function clearMissingHostsForSite(ownerHost, hosts) {
   try {
     if (!ownerHost) return;
@@ -11707,6 +11717,21 @@ async function fallbackCaptureViaTab(origTabId, imageUrl, quiet, sourceUrl = '')
     diagPush(`Background tab read failed (attempt ${attemptNo}): image ${imgHost}${imgPath}, tab ${tabHost}${tabPath} — ${String((e && e.message) || e).slice(0, 120)}`);
   };
   const isMissingHost = (e) => /Missing host permission for the tab/i.test(String((e && e.message) || e));
+  // Hidden redirect host: the tab landed on a host the grant does
+  // not cover, so injection failed there. Record and surface the
+  // REAL tab host (e.tabUrl), not the requested image host — the
+  // old record named the already-granted image host, so the popup
+  // grant row never highlighted the host that was actually
+  // missing. Quiet (pre-translate) records only; foreground also
+  // pills + opens the popup with the highlighted grant row.
+  const surfaceMissingTabHost = async (e) => {
+    const realHost = hostOf((e && e.tabUrl) || '') || hostOf(imageUrl) || '';
+    if (!realHost) return;
+    e.grantHost = realHost;
+    e.grantHosts = [realHost];
+    await surfaceMissingHosts(origTabId, [realHost],
+      { pageUrl: sourceUrl, drivePre: quiet });
+  };
   // Label for an error-page tab URL: host+path when there is one (a
   // server error page), else the whole URL (about:neterror has no host).
   const errorPageLabel = (u) => {
@@ -11829,7 +11854,7 @@ async function fallbackCaptureViaTab(origTabId, imageUrl, quiet, sourceUrl = '')
     return out;
   } catch (e1) {
     logFailure(1, e1);
-    if (isMissingHost(e1)) await recordMissingHost(imageUrl, hostOf(sourceUrl) || '');
+    if (isMissingHost(e1)) await surfaceMissingTabHost(e1);
     // 2.4.22 (SW-B-9): a missing-host failure is deterministic — a fresh
     // tab fails identically, so skip the retry (and its wasted tab + 1s).
     if (isMissingHost(e1)) throw e1;
@@ -11864,7 +11889,7 @@ async function fallbackCaptureViaTab(origTabId, imageUrl, quiet, sourceUrl = '')
       return out;
     } catch (e2) {
       logFailure(2, e2);
-      if (isMissingHost(e2)) await recordMissingHost(imageUrl, hostOf(sourceUrl) || '');
+      if (isMissingHost(e2)) await surfaceMissingTabHost(e2);
       throw e2;
     }
   }
@@ -12276,7 +12301,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     // the sender — no await before permissions.request.
     const pageHost = sender.tab && sender.tab.url ? hostOf(sender.tab.url) : null;
     const grantHosts = [...new Set([...(Array.isArray(msg.hosts) ? msg.hosts : []), msg.host].filter(Boolean))];
-    const grantOrigins = [...new Set(grantHosts.flatMap(h => pictureHostGrantOrigins(h, pageHost || '')))];
+    // Page host in the SAME ask: granting only the picture hosts
+    // left the re-run gate to prompt a second time for the page
+    // host. siteGrantOrigins is the popup Allow / run-gate set
+    // (page + related + picture hosts, never <all_urls>).
+    const grantOrigins = pageHost
+      ? siteGrantOrigins(pageHost, grantHosts)
+      : [...new Set(grantHosts.flatMap(h => pictureHostGrantOrigins(h, '')))];
+    // Manual single-picture scope from the pill (validated: the
+    // content script is not trusted to name an arbitrary run).
+    const scopeSrc = (typeof msg.srcUrl === 'string' && /^https?:\/\//i.test(msg.srcUrl) && msg.srcUrl.length <= 8192) ? msg.srcUrl : '';
+    const scopeUid = (typeof msg.uid === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(msg.uid)) ? msg.uid : '';
+    const scopeFrameId = (Number.isInteger(msg.frameId) && msg.frameId >= 0) ? msg.frameId : undefined;
     if (!grantOrigins.length) { sendResponse({ ok: false, error: 'no valid host to grant' }); return false; }
     let req;
     try {
@@ -12312,10 +12348,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           // tab's in-flight run first, or two foreground runs share
           // the ML worker and interleave on the same tab. Failures
           // surface through the normal pill.
-          const manualGen = ++manualStartGeneration;
-          if (foregroundRunState(tabId).other) await cancelRunsForOtherTabs(tabId);
-          await cancelRunsForTab(tabId);
-          if (manualGen === manualStartGeneration) runPipeline(tabId, { manualPageUrl: (sender.tab && sender.tab.url) || '' }).catch(() => {});
+          if (scopeSrc) {
+            // Manual single picture: re-run THAT picture through
+            // the manual-send path (site gate, one-tab cancels,
+            // 403 background-tab fallback), never the whole page.
+            handleTranslateImage(tabId, scopeSrc, scopeUid || undefined,
+              (sender.tab && sender.tab.url) || '', scopeFrameId).catch(() => {});
+          } else {
+            const manualGen = ++manualStartGeneration;
+            if (foregroundRunState(tabId).other) await cancelRunsForOtherTabs(tabId);
+            await cancelRunsForTab(tabId);
+            if (manualGen === manualStartGeneration) runPipeline(tabId, { manualPageUrl: (sender.tab && sender.tab.url) || '' }).catch(() => {});
+          }
         }
       }
       sendResponse({ ok: !!granted });

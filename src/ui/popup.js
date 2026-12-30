@@ -547,6 +547,14 @@ function collectPageHostsInFrame(minSize) {
   };
   const addImg = (im) => {
     if (!eligible(im)) return;
+    // Already translated (our data: render over a known original):
+    // no fetch will run for this picture, so its host must not join
+    // the grant ask — a translated-only host surfaced a grant row
+    // for work already done. A host with an untranslated picture
+    // still joins via that picture. A live http src is a new
+    // picture on a reused element, never skipped.
+    const liveSrc = im.currentSrc || im.src || '';
+    if (/^data:/i.test(liveSrc) && attr(im, 'data-ct-original')) return;
     addUrl(im.currentSrc);
     for (const n of ['src', 'data-src', 'data-original', 'data-lazy-src',
       'data-lazy', 'data-url', 'data-ct-original']) addUrl(attr(im, n));
@@ -666,7 +674,8 @@ async function refreshSite(settings) {
   const stale = () => seq !== refreshSiteSeq;
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => [null]);
   if (stale()) return;
-  currentHost = tab ? hostOf(tab.url) : null;
+  const host = tab ? hostOf(tab.url) : null;
+  currentHost = host;
   // Learn the page pictures' hosts now (not on click) so the grant click can
   // request them without any awaits first — pictures often live on CDN hosts
   // different from the page host, and the pipeline's download tier (plus the
@@ -680,7 +689,11 @@ async function refreshSite(settings) {
   // only appears on a later picture), and a run that partly succeeds never
   // sets lastStatus.grantHost — without this the popup never offers the
   // grant and those pictures keep failing.
-  cachedImageHosts = [];
+  // Collect into a LOCAL list and publish only if still the latest
+  // refresh: clearing/overwriting cachedImageHosts here let a slow
+  // stale refresh truncate the newer refresh's full grant list
+  // (its stale check ran only after the overwrites).
+  let foundHosts = [];
   if (tab && tab.id != null) {
     try {
       // All frames first (activeTab/host grant): one Allow = every
@@ -688,7 +701,7 @@ async function refreshSite(settings) {
       const frames = await chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, func: collectPageHostsInFrame, args: [settings.minImageSize] }).catch(() => null);
       if (Array.isArray(frames)) {
         const found = frames.flatMap(f => Array.isArray(f && f.result) ? f.result : []);
-        cachedImageHosts = [...new Set(found.map(sanitizeHost).filter(h => h && h !== currentHost))];
+        foundHosts = [...new Set(found.map(sanitizeHost).filter(h => h && h !== host))];
       }
     } catch { /* no activeTab/grant yet — content message below */ }
     try {
@@ -696,30 +709,33 @@ async function refreshSite(settings) {
       if (r && r.ok && Array.isArray(r.hosts)) {
         // Validate each host (audit M11): content-script strings are
         // not trusted to be plain hostnames.
-        cachedImageHosts = [...new Set([...cachedImageHosts, ...r.hosts.map(sanitizeHost).filter(h => h && h !== currentHost)])];
+        foundHosts = [...new Set([...foundHosts, ...r.hosts.map(sanitizeHost).filter(h => h && h !== host)])];
       }
     } catch { /* content script not injected yet — page host is enough to try */ }
-    if (!cachedImageHosts.length) {
+    if (!foundHosts.length) {
       try {
         const r = await chrome.tabs.sendMessage(tab.id, { type: 'ct/find-image', minImageSize: settings.minImageSize }, { frameId: 0 }).catch(() => null);
         const src = r && r.image && r.image.src;
         if (src && /^https?:\/\//i.test(src)) {
           const ih = new URL(src).hostname.toLowerCase();
-          if (ih && ih !== currentHost) cachedImageHosts = [ih];
+          if (ih && ih !== host) foundHosts = [ih];
         }
       } catch { /* content script not injected yet — page host is enough to try */ }
     }
   }
   if (stale()) return; // a newer refresh owns cachedImageHosts now
+  cachedImageHosts = foundHosts;
   try {
     // Scoped to THIS site: a previous site's missing hosts must never
     // merge into this site's grant ask.
     const got = await chrome.storage.local.get(MISSING_HOSTS_KEY);
-    for (const h of missingHostsForSite(got[MISSING_HOSTS_KEY], currentHost)) {
+    if (stale()) return;
+    for (const h of missingHostsForSite(got[MISSING_HOSTS_KEY], host)) {
       const lh = sanitizeHost(h);
-      if (lh && lh !== currentHost && !cachedImageHosts.includes(lh)) cachedImageHosts.push(lh);
+      if (lh && lh !== host && !cachedImageHosts.includes(lh)) cachedImageHosts.push(lh);
     }
   } catch { /* no recorded hosts — the content-script list is enough */ }
+  if (stale()) return;
   // The last failed run (the permission gate) named EVERY host that needs a
   // grant, not just the first. Merge the full list in so the one grant click
   // covers every picture on the page — ask once, not once per host. Only
@@ -727,22 +743,22 @@ async function refreshSite(settings) {
   // must not leak into this site's ask. A recorded owner must match
   // (grantStatusOwnedBySite): the same tab navigated elsewhere keeps
   // its tabId, so tabId alone is never proof once an owner exists.
-  const lastStatusOwnsGrant = grantStatusOwnedBySite(lastStatus, currentHost, tab && tab.id);
+  const lastStatusOwnsGrant = grantStatusOwnedBySite(lastStatus, host, tab && tab.id);
   if (lastStatusOwnsGrant && Array.isArray(lastStatus.grantHosts)) {
     for (const h of lastStatus.grantHosts) {
       const lh = sanitizeHost(h);
-      if (lh && lh !== currentHost && !cachedImageHosts.includes(lh)) cachedImageHosts.push(lh);
+      if (lh && lh !== host && !cachedImageHosts.includes(lh)) cachedImageHosts.push(lh);
     }
   }
   // The single grantHost too, for runs that named only one host.
   if (lastStatusOwnsGrant && lastStatus.grantHost) {
     const lh = sanitizeHost(lastStatus.grantHost);
-    if (lh && lh !== currentHost && !cachedImageHosts.includes(lh)) cachedImageHosts.push(lh);
+    if (lh && lh !== host && !cachedImageHosts.includes(lh)) cachedImageHosts.push(lh);
   }
   if (stale()) return;
   const list = settings.siteWhitelist || [];
   const btn = $('whitelistBtn');
-  if (!currentHost) {
+  if (!host) {
     currentSiteAllowed = null;
     $('site').textContent = ctMsg('no_site') || 'no site detected';
     btn.disabled = true;
@@ -750,9 +766,9 @@ async function refreshSite(settings) {
     return;
   }
   const allowAll = !!settings.allowAllSites;
-  const ok = allowAll || isSiteAllowed(currentHost, list);
+  const ok = allowAll || isSiteAllowed(host, list);
   currentSiteAllowed = ok;
-  const hostHtml = `<b>${escHtml(currentHost)}</b>`;
+  const hostHtml = `<b>${escHtml(host)}</b>`;
   const statusHtml = allowAll
     ? `<span class="ok">${escHtml(ctMsg('all_sites_on') || 'all sites allowed ✓')}</span>`
     : ok
@@ -780,26 +796,26 @@ async function refreshSite(settings) {
   // every one; the click grants all of them at once.
   const grantRow = $('grantRow');
   grantRow.style.display = 'none';
-  if (ok && currentHost && chrome.permissions && chrome.permissions.contains) {
-    const pageHas = await hasOriginAccess(currentHost);
+  if (ok && host && chrome.permissions && chrome.permissions.contains) {
+    const pageHas = await hasOriginAccess(host);
     let missingHost = null;
     const missingHosts = [];
-    for (const ih of cachedImageHosts) {
+    for (const ih of [...cachedImageHosts]) {
       if (!(await hasOriginAccess(ih))) { if (!missingHost) missingHost = ih; missingHosts.push(ih); }
     }
     if (stale()) return;
-    const missing = !pageHas ? currentHost : missingHost;
+    const missing = !pageHas ? host : missingHost;
     if (missing) {
       grantRow.style.display = '';
       $('grantBtn').classList.add('remind'); grantRow.scrollIntoView({ block: 'nearest' });
       // Name the base domain for a picture's host: the exact hostname is
       // random per visit on some sites, and the grant covers the base.
-      const missingLabel = missingHosts.length > 1 ? missingHosts.map(h => displayHost(h, currentHost)).join(', ') : ((missing === missingHost) ? displayHost(missing, currentHost) : missing);
+      const missingLabel = missingHosts.length > 1 ? missingHosts.map(h => displayHost(h, host)).join(', ') : ((missing === missingHost) ? displayHost(missing, host) : missing);
       $('grantBtn').textContent = ctMsg('grant_access_to', [missingLabel]) || `Grant access to ${missingLabel}`;
       $('grantBtn').onclick = () => {
         // Request synchronously in the click: no awaits before
         // permissions.request() or Firefox drops the user gesture.
-        requestSiteAccessNow(currentHost).then(() => {
+        requestSiteAccessNow(host).then(() => {
           refreshSite(settings);
           // Re-register + inject the content script now, so the
           // right-click unlock works without a refresh.
@@ -819,7 +835,7 @@ async function refreshSite(settings) {
       lastStatus.grantHost && chrome.permissions && chrome.permissions.request) {
     const gh = lastStatus.grantHost;
     if (!(await hasOriginAccess(gh).catch(() => true)) && !stale()) {
-      const gl = lastStatus.grantLabel || displayHost(gh, currentHost);
+      const gl = lastStatus.grantLabel || displayHost(gh, host);
       grantRow.style.display = '';
       $('grantBtn').classList.add('remind'); grantRow.scrollIntoView({ block: 'nearest' });
       $('grantBtn').textContent = ctMsg('grant_access_to', [gl]) || `Grant access to ${gl}`;
@@ -827,7 +843,7 @@ async function refreshSite(settings) {
         // Synchronous in the click — no awaits before permissions.request().
         // requestSiteAccessNow grants the page host plus every picture host
         // in cachedImageHosts (including the failed run's full grantHosts).
-        requestSiteAccessNow(currentHost).then(() => {
+        requestSiteAccessNow(host).then(() => {
           refreshSite(settings);
           // Re-register + inject the content script now, so the
           // right-click unlock works without a refresh.
@@ -836,9 +852,10 @@ async function refreshSite(settings) {
       };
     }
   }
+  if (stale()) return;
   btn.onclick = () => {
     const wl = new Set(settings.siteWhitelist || []);
-    const granting = !isSiteAllowed(currentHost, [...wl]);
+    const granting = !isSiteAllowed(host, [...wl]);
     if (granting) {
       // Optimistic list write FIRST, without awaiting: the permission prompt
       // can close the popup and kill this context before the .then() below
@@ -855,7 +872,7 @@ async function refreshSite(settings) {
       // writes. Still un-awaited and issued synchronously in the click
       // turn: the chain entry runs as a microtask, long before the
       // permission prompt (which needs user interaction) resolves.
-      wl.add(currentHost);
+      wl.add(host);
       writeSettings({ siteWhitelist: [...wl] }).catch(() => {});
     }
     // Granting host access here (a user gesture) lets auto-translate and
@@ -865,7 +882,7 @@ async function refreshSite(settings) {
     // activation and the prompt silently never fires.
     let req = null;
     if (granting) {
-      try { req = requestSiteAccessNow(currentHost); } catch { /* keep going */ }
+      try { req = requestSiteAccessNow(host); } catch { /* keep going */ }
     }
     Promise.resolve(req).catch(() => false).then(async granted => {
       // Re-read: the optimistic write above (or a Settings-page edit) may
@@ -875,11 +892,11 @@ async function refreshSite(settings) {
       const wl2 = new Set((cur && cur.siteWhitelist) || []);
       const removedEntries = [];
       if (granting) {
-        wl2.add(currentHost);
+        wl2.add(host);
         if (!granted) $('error').textContent = 'Access declined — tap Grant access to allow this site and its picture hosts.';
       } else for (const e of [...wl2]) {
         const w = String(e).toLowerCase();
-        if (currentHost === w || currentHost.endsWith('.' + w)) { wl2.delete(e); removedEntries.push(e); }
+        if (host === w || host.endsWith('.' + w)) { wl2.delete(e); removedEntries.push(e); }
       }
       const next = { ...(cur || {}), siteWhitelist: [...wl2] };
       // writeSettings now rejects on a storage failure (2.4.35 Tier 1):
