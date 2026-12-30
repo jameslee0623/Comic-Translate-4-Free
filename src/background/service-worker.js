@@ -8122,6 +8122,8 @@ async function runPipeline(tabId, opts = {}) {
         if (h) picHosts.push(h);
       } catch { /* unparsable src — skipped by the contains check below */ }
     }
+    for (const h of inventoryHosts || []) if (h) picHosts.push(h);
+    try { const mh = hostOf(manualSrc || ''); if (mh) picHosts.push(mh); } catch {}
     for (const o of siteGrantOrigins(pageHost, picHosts)) allOrigins.add(o);
     // Only prompt from a user gesture (manual Translate). On an auto run
     // permissions.request always fails ("may only be called from a user
@@ -8170,28 +8172,8 @@ async function runPipeline(tabId, opts = {}) {
     }
     const missingHosts = opts.cacheOnlyAuto ? [] : await checkImageHostPermissions(images, tabUrl);
     if (missingHosts.length) {
-      for (const h of missingHosts) await recordMissingHost('https://' + h + '/');
-      diagPush('Host permission missing for ' + missingHosts.join(', ') + ' — open the popup and tap Grant access.');
-      const label = displayHost(missingHosts[0]);
-      if (!opts.drivePre) try {
-        await withTimeout(chrome.tabs.sendMessage(tabId, {
-          type: MSG.PILL_NOTICE,
-          text: `Pictures on ${label} need permission — open the popup and tap Grant access, then run translate again.`,
-          sticky: true,
-        }), MSG_TIMEOUT_MS, 'pill notice');
-      } catch { /* pill is best-effort */ }
-      // Bring the popup to the user: a picture host nobody knew at
-      // allow time needs its own related-host grant, and
-      // permissions.request from the worker has no user gesture, so
-      // the second grant must at least present itself instead of
-      // hiding behind a pill notice. Best-effort: some browsers
-      // refuse programmatic popup opening.
-      if (!opts.drivePre) try {
-        const tab = await chrome.tabs.get(tabId).catch(() => null);
-        const open = (chrome.action && chrome.action.openPopup) || (chrome.browserAction && chrome.browserAction.openPopup);
-        if (open) await open.call(chrome.action || chrome.browserAction, tab && tab.windowId != null ? { windowId: tab.windowId } : undefined);
-        diagPush('Opened the popup for the remaining grant.');
-      } catch { diagPush('Could not open the popup automatically — open it and tap Grant access.'); }
+      const label = missingHosts.map(displayHost).join(', ');
+      await surfaceMissingHosts(tabId, missingHosts, opts);
       const gateErr = new Error(
         `Pictures on ${label} need permission — open the extension popup and tap "Grant access", then run translate again. (${missingHosts.length} host${missingHosts.length > 1 ? 's' : ''} missing permission)`,
       );
@@ -8211,7 +8193,7 @@ async function runPipeline(tabId, opts = {}) {
       // (e.g. still loading) does not block this run — it is not being
       // translated — but it is logged, so the reason it never appears is
       // visible. (The old "inventory-diag big-pic hosts" line did this.)
-      if (inventoryMissing && inventoryMissing.length) diagPush('Host permission missing for ' + inventoryMissing.join(', ') + ' (pictures not in this run).');
+      if (inventoryMissing && inventoryMissing.length) { diagPush('Host permission missing for ' + inventoryMissing.join(', ') + ' (pictures not in this run).'); await surfaceMissingHosts(tabId, inventoryMissing, opts); }
       // Pipelined: more pictures may still load, so the header count
       // is "so far", not the final total (SW-C M5).
       diagPush(`Run (v${BUILD} ${COMMIT}): ${runTotal} picture${runTotal === 1 ? '' : 's'}${pipe ? ' so far' : ''} on ${headerHosts}, ${runAlreadyDone} already translated, all hosts allowed`);
@@ -9364,19 +9346,11 @@ async function runPipeline(tabId, opts = {}) {
         if (pipe && imgIdx >= pipe.gatedCount && !opts.cacheOnlyAuto) {
           const lateMissing = await checkImageHostPermissions([img], tabUrl);
           if (lateMissing.length) {
-            for (const h of lateMissing) await recordMissingHost('https://' + h + '/');
-            diagPush('Host permission missing for ' + lateMissing.join(', ') + ' — open the popup and tap Grant access.');
-            if (!pipe.pillSent) {
-              pipe.pillSent = true;
-              try {
-                await withTimeout(chrome.tabs.sendMessage(tabId, {
-                  type: MSG.PILL_NOTICE,
-                  text: `Pictures on ${displayHost(lateMissing[0])} need permission — open the popup and tap Grant access, then run translate again.`,
-                  sticky: true,
-                }), MSG_TIMEOUT_MS, 'pill notice');
-              } catch { /* pill is best-effort */ }
-            }
-            throw new Error(`Pictures on ${displayHost(lateMissing[0])} need permission — open the extension popup and tap "Grant access", then run translate again.`);
+            if (!pipe.pillSent) { pipe.pillSent = true; await surfaceMissingHosts(tabId, lateMissing, opts); }
+            else for (const h of lateMissing) await recordMissingHost('https://' + h + '/');
+            const lateErr = new Error(`Pictures on ${lateMissing.map(displayHost).join(', ')} need permission — open the extension popup and tap the highlighted "Grant access", then run translate again.`);
+            lateErr.grantHost = lateMissing[0]; lateErr.grantHosts = lateMissing;
+            throw lateErr;
           }
         }
         const r = await runOneImage(img, imgSetProgress, imgEmitDebug, imgTimings, imgPxKeys, imgT0, undefined, imgIdx + 1);
@@ -11238,6 +11212,29 @@ async function promptForHostPermissions(allOrigins) {
   return promptGranted;
 }
 // records failures for the popup grant.
+// Hidden host later (James, 2026-12-30): browser forbids an automatic
+// grant without a user gesture, so never silent-fail — record it, pill
+// naming every host, and open the popup with the highlighted grant row.
+async function surfaceMissingHosts(tabId, missingHosts, opts = {}) {
+  const hosts = [...new Set((missingHosts || []).filter(Boolean))];
+  if (!hosts.length) return;
+  for (const h of hosts) await recordMissingHost('https://' + h + '/');
+  const label = hosts.map(displayHost).join(', ');
+  diagPush('Host permission missing for ' + hosts.join(', ') + ' — popup grant row highlighted; tap Grant access once for all of them.');
+  if (opts.drivePre) return; // background pre: recorded for popup; switch/auto surfaces it
+  try {
+    await withTimeout(chrome.tabs.sendMessage(tabId, {
+      type: MSG.PILL_NOTICE,
+      text: `Pictures on ${label} need permission — tap Grant access in the popup (highlighted), then run translate again.`,
+      sticky: true,
+    }), MSG_TIMEOUT_MS, 'pill notice');
+  } catch { /* pill best-effort; popup below is the ask */ }
+  try {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    const open = (chrome.action && chrome.action.openPopup) || (chrome.browserAction && chrome.browserAction.openPopup);
+    if (open) await open.call(chrome.action || chrome.browserAction, tab && tab.windowId != null ? { windowId: tab.windowId } : undefined);
+  } catch { diagPush('Could not open the popup automatically — open it and tap the highlighted Grant access.'); }
+}
 async function checkImageHostPermissions(images, pageUrl) {
   const hosts = [];
   for (const im of images || []) {

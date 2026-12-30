@@ -1222,6 +1222,49 @@
     }
   }
 
+  // Keep in sync with popup.js collectPageHostsInFrame.
+  function collectPageHostsInFrame() {
+    const hosts = new Set();
+    const addUrl = (raw) => {
+      try {
+        const s = String(raw || '').trim();
+        if (!s || /^(data|blob|javascript|about):/i.test(s)) return;
+        const u = new URL(s, location.href);
+        if (/^https?:$/.test(u.protocol) && u.hostname) hosts.add(u.hostname.toLowerCase());
+      } catch {}
+    };
+    const addSrcset = (raw) => {
+      for (const part of String(raw || '').split(',')) addUrl(part.trim().split(/\s+/)[0]);
+    };
+    const addCss = (raw) => {
+      for (const m of String(raw || '').matchAll(/url\(\s*['"]?([^'")]+)['"]?\s*\)/gi)) addUrl(m[1]);
+    };
+    let seen = 0;
+    const scan = (root, depth) => {
+      if (!root || depth > 4 || seen > 8000) return;
+      let els = [];
+      try { els = root.querySelectorAll('*'); } catch { return; }
+      for (const el of els) {
+        if (++seen > 8000) return;
+        try {
+          for (const attr of el.attributes || []) {
+            const n = attr.name.toLowerCase(), v = attr.value;
+            if (n === 'srcset' || n.endsWith('srcset')) addSrcset(v);
+            else if (n === 'style') addCss(v);
+            else if (n === 'src' || n === 'poster' || n === 'href' || n === 'data' || n.startsWith('data-')) addUrl(v);
+            else if (n === 'content' && /^(meta)$/i.test(el.tagName || '')) addUrl(v);
+          }
+          if (el.currentSrc) addUrl(el.currentSrc);
+          if (el.poster) addUrl(el.poster);
+          try { const cs = getComputedStyle(el); addCss(cs.backgroundImage); addCss(cs.background); } catch {}
+          if (el.shadowRoot) scan(el.shadowRoot, depth + 1);
+        } catch {}
+      }
+    };
+    try { addUrl(location.href); scan(document, 0); } catch {}
+    return [...hosts].slice(0, 200);
+  }
+  
   function allImages() {
     if (_imgScanCache) return _imgScanCache;
     const out = [...document.images];
@@ -4413,14 +4456,13 @@
       return false;
     }
     if (msg.type === 'ct/list-image-hosts') {
-      if (window.top !== window.self) return false;
       // Distinct hosts of every picture's real address (src or data-src),
       // loaded or not — the access grant must cover ALL of them, not just
       // the biggest picture's host. The background-tab fallback injects
       // into a tab on the picture's host, so a host missing from the
       // grant fails there with "Missing host permission for the tab".
       try {
-        const hosts = new Set();
+        const hosts = new Set(collectPageHostsInFrame());
         for (const im of allImages()) {
           try {
             const u = realSrc(im);
