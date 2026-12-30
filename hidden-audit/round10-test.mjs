@@ -104,13 +104,18 @@ if (branch) {
   const at = content.indexOf('const placeholderNeedsScroll = (im) => {');
   const end = content.indexOf('const needsScroll = () => {', at);
   check('D1 placeholderNeedsScroll exists', at >= 0 && end > at);
-  const src = content.slice(at, end);
+  const couldAt = content.indexOf('    const couldBecomeListedWork = (im) => {');
+  const couldSeg = content.slice(couldAt,
+    content.indexOf('    const countPending', couldAt));
+  const src = couldSeg + content.slice(at, end);
   const isPlaceholderUrl = (u) => !u || /^data:/i.test(u) || /placeholder|spacer|1x1/i.test(u);
   const run = (im) => new Function(
     'translatedMarkerStale', 'isPlaceholderUrl', 'dataStamp', 'skipForceLoad', 'imgStyleHidden',
+    'ctMainFloor', 'imgAncestorDisplayNone',
     src + '; return placeholderNeedsScroll;')(
     () => false, isPlaceholderUrl, (s) => 'stamp:' + s,
-    (x) => x._skip || null, (x) => !!x._hidden)(im);
+    (x) => x._skip || null, (x) => !!x._hidden,
+    () => 460, () => false)(im);
   const mk = (o) => ({
     dataset: {}, currentSrc: '', src: '', _skip: null, _hidden: false,
     getBoundingClientRect: () => ({ width: o.boxW || 0, height: o.boxH || 0 }),

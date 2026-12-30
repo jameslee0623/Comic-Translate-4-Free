@@ -646,9 +646,21 @@ export async function verifyDownloadedModelFiles() {
     try { ok = await verifyStoredChunkSizes(db, f.id, rec); } catch { ok = true; }
     if (!ok) {
       try {
-        await deleteChunksByPrefix(db, f.id);
-        await idbDel(db, f.id);
-        repaired.push(f.id);
+        // Round15 C1: delete only if the manifest is still
+        // the one just verified, in the same transaction
+        // as the chunk deletes.
+        const did = await idbConditionalFile(db, f.id,
+          ({ manifest, keys }) => {
+            if (!manifest || manifest.attempt !== rec.attempt ||
+                manifest.downloadedAt !== rec.downloadedAt) {
+              return { result: false };
+            }
+            const deletes = keys.filter(k =>
+              typeof k === 'string' && k.startsWith(f.id + '#'));
+            deletes.push(f.id);
+            return { deletes, result: true };
+          });
+        if (did) repaired.push(f.id);
       } catch { /* next startup retries */ }
     }
   }
@@ -663,6 +675,13 @@ export async function verifyDownloadedModelFiles() {
 // put and aborts instead of resurrecting the deleted model. One tiny
 // record per deleted file, cleared by the next successful download.
 const deletedKey = (fileId) => 'ct-deleted~' + fileId;
+// Round15 C2: a manifest's ordering key is the attempt
+// stamp that produced it (attemptAt), falling back to
+// downloadedAt for legacy manifests. Millisecond equality
+// used to make a same-ms fresh manifest / tombstone /
+// attempt indistinguishable from the zombie's own.
+const manifestOrderingOf = (rec) => rec
+  ? (Number(rec.attemptAt) || Number(rec.downloadedAt) || 0) : 0;
 async function deletedAt(db, fileId) {
   const rec = await idbGet(db, deletedKey(fileId)).catch(() => null);
   return rec && Number.isFinite(rec.at) ? rec.at : 0;
@@ -673,13 +692,22 @@ export async function deleteModelGroup(groupId) {
   const g = MODEL_GROUPS.find(x => x.id === groupId);
   if (!g) return;
   for (const f of g.files) {
-    await idbPut(db, { id: deletedKey(f.id), at: Date.now() });
-    // 2.2.12: delete chunks by key prefix even when there is no manifest
-    // (a mid-download file has chunks but no manifest — the old code left
-    // them behind forever). Failures propagate (M16 class): the caller
-    // must not report a delete that did not happen.
-    await deleteChunksByPrefix(db, f.id);
-    await idbDel(db, f.id);
+    // Round15 C1/C2: ONE readwrite transaction per file —
+    // tombstone stamp (strictly ordered above the prior
+    // tombstone, the live attempt, and the manifest) plus
+    // chunk/manifest deletes apply atomically. The old
+    // stamp-then-delete sequence let a zombie's conditional
+    // write land between them. Failures propagate (M16).
+    await idbConditionalFile(db, f.id, ({ attempt, manifest, tombstone, keys }) => {
+      const at = Math.max(Date.now(),
+        (Number(tombstone && tombstone.at) || 0) + 1,
+        (Number(attempt && attempt.at) || 0) + 1,
+        manifestOrderingOf(manifest) + 1);
+      const deletes = keys.filter(k =>
+        typeof k === 'string' && k.startsWith(f.id + '#'));
+      deletes.push(f.id);
+      return { puts: [{ id: deletedKey(f.id), at }], deletes, result: at };
+    });
   }
 }
 
@@ -780,19 +808,53 @@ function deleteKeys(db, keys) {
   });
 }
 
-async function deleteChunks(db, fileId, n) {
-  const keys = [];
-  for (let i = 0; i < n; i++) keys.push(chunkKey(fileId, i));
-  await deleteKeys(db, keys);
-}
-
-// Delete every chunk record for a file by key prefix, whether or not a
-// manifest exists. Used by prune/delete so a mid-download file (chunks
-// but no manifest) is actually cleaned up.
-async function deleteChunksByPrefix(db, fileId) {
-  const keys = await idbKeys(db);
-  const prefix = fileId + '#';
-  await deleteKeys(db, keys.filter(k => typeof k === 'string' && k.startsWith(prefix)));
+// Round15 C1: conditional write in ONE readwrite
+// transaction. The attempt record, manifest, delete
+// tombstone, and key list are re-read INSIDE the
+// transaction; decide() runs on that snapshot and its
+// puts/deletes apply in the same transaction. The old
+// check-then-act (await idbGet guards, then a separate
+// put/delete transaction) let a fresh attempt or a delete
+// land between the check and the write — a zombie then
+// overwrote/deleted the fresh records it had just proven
+// were not there. IDB serializes readwrite transactions
+// on the store, so decide+apply is atomic against every
+// other conditional write and delete.
+function idbConditionalFile(db, fileId, decide) {
+  return new Promise((resolve, reject) => {
+    let result;
+    const tx = db.transaction(MODELS_STORE, 'readwrite');
+    const st = tx.objectStore(MODELS_STORE);
+    const got = {};
+    let pending = 4;
+    const step = () => {
+      if (--pending) return;
+      try {
+        const plan = decide(got) || {};
+        result = plan.result;
+        for (const rec of plan.puts || []) st.put(rec);
+        for (const k of plan.deletes || []) st.delete(k);
+      } catch (e) {
+        try { tx.abort(); } catch {}
+        reject(e);
+      }
+    };
+    const get = (key, name) => {
+      const r = st.get(key);
+      r.onsuccess = () => { got[name] = r.result || null; step(); };
+      r.onerror = () => reject(r.error);
+    };
+    get('ct-download~' + fileId, 'attempt');
+    get(fileId, 'manifest');
+    get(deletedKey(fileId), 'tombstone');
+    const kr = st.getAllKeys();
+    kr.onsuccess = () => { got.keys = kr.result || []; step(); };
+    kr.onerror = () => reject(kr.error);
+    tx.oncomplete = () => resolve(result);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error ||
+      new DOMException('storage write aborted', 'AbortError'));
+  });
 }
 
 export async function readChunked(db, fileId, manifest) {
@@ -1023,38 +1085,80 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
   // record + its token on the manifest; cleanup deletes only
   // records no newer attempt owns. The delete itself already
   // removed the pre-delete bytes, so skipping is safe.
-  const attemptStartedAt = Date.now();
-  const attemptToken = attemptStartedAt.toString(36) + '-' +
+  const attemptStart0 = Date.now();
+  let attemptStartedAt = attemptStart0;
+  const attemptToken = attemptStart0.toString(36) + '-' +
     Math.random().toString(36).slice(2, 10);
   const attemptKey = 'ct-download~' + fileId;
   try {
-    // Round13 C1: never overwrite a NEWER attempt's ownership
-    // record — a zombie suspended before this put and waking
-    // after a fresh attempt started would erase its proof.
-    const priorAttempt = await idbGet(db, attemptKey).catch(() => null);
-    if (!priorAttempt || !(Number(priorAttempt.at) > attemptStartedAt)) {
-      await idbPut(db, { id: attemptKey, at: attemptStartedAt, token: attemptToken });
-    }
+    // Round13 C1 + round15 C1/C2: stamp ownership in one
+    // conditional transaction, strictly ordered above any
+    // same-ms prior attempt/tombstone/manifest — and never
+    // overwrite a NEWER attempt's record (a zombie waking
+    // after a fresh attempt started keeps its old start,
+    // so every guard still sees the fresh attempt as newer).
+    attemptStartedAt = await idbConditionalFile(db, fileId,
+      ({ attempt, manifest, tombstone }) => {
+        const priorAt = Number(attempt && attempt.at) || 0;
+        if (priorAt > attemptStart0) return { result: attemptStart0 };
+        const at = Math.max(attemptStart0,
+          priorAt === attemptStart0 ? attemptStart0 + 1 : 0,
+          (Number(tombstone && tombstone.at) || 0) === attemptStart0
+            ? attemptStart0 + 1 : 0,
+          manifestOrderingOf(manifest) === attemptStart0
+            ? attemptStart0 + 1 : 0);
+        return {
+          puts: [{ id: attemptKey, at, token: attemptToken }],
+          result: at,
+        };
+      });
   } catch {}
+  const isForeignFresh = (rec) => !!(rec && rec.bytes === spec.bytes &&
+    Number.isInteger(rec.chunks) && rec.chunks > 0 &&
+    rec.attempt !== attemptToken &&
+    manifestOrderingOf(rec) >= attemptStart0);
   const foreignFreshManifest = async () => {
     const rec = await idbGet(db, fileId).catch(() => null);
-    return (rec && rec.bytes === spec.bytes &&
-      Number.isInteger(rec.chunks) && rec.chunks > 0 &&
-      rec.attempt !== attemptToken &&
-      Number(rec.downloadedAt) > attemptStartedAt) ? rec : null;
+    return isForeignFresh(rec) ? rec : null;
   };
   const newerAttemptOwns = async () => {
     if (await foreignFreshManifest()) return true;
     const a = await idbGet(db, attemptKey).catch(() => null);
     return !!(a && a.token && a.token !== attemptToken &&
-      Number(a.at) > attemptStartedAt);
+      Number(a.at) >= attemptStartedAt);
   };
-  const deleteOwnRecords = async () => {
-    if (await newerAttemptOwns()) return false;
-    await deleteChunksByPrefix(db, fileId);
-    await idbDel(db, fileId);
-    return true;
-  };
+  // Round15 C1: every guarded write/delete below routes
+  // through conditionalOwns/deleteOwnRecords — ownership
+  // is re-decided inside the write transaction itself.
+  const conditionalOwns = (planFn) =>
+    idbConditionalFile(db, fileId, (snap) => {
+      if (isForeignFresh(snap.manifest)) return { result: 'fresh' };
+      const a = snap.attempt;
+      if (a && a.token && a.token !== attemptToken &&
+          Number(a.at) >= attemptStartedAt) {
+        return { result: 'superseded' };
+      }
+      const tombAt = Number(snap.tombstone && snap.tombstone.at) || 0;
+      if (tombAt !== deleteStampAtStart) {
+        const deletes = snap.keys.filter(k =>
+          typeof k === 'string' && k.startsWith(fileId + '#'));
+        if (snap.manifest) deletes.push(fileId);
+        return { deletes, result: 'deleted' };
+      }
+      return planFn(snap);
+    });
+  const deleteOwnRecords = async () =>
+    idbConditionalFile(db, fileId, ({ attempt, manifest, keys }) => {
+      if (isForeignFresh(manifest)) return { result: false };
+      if (attempt && attempt.token && attempt.token !== attemptToken &&
+          Number(attempt.at) >= attemptStartedAt) {
+        return { result: false };
+      }
+      const deletes = keys.filter(k =>
+        typeof k === 'string' && k.startsWith(fileId + '#'));
+      deletes.push(fileId);
+      return { deletes, result: true };
+    });
   // Round13 C1: round12 guarded zombie DELETIONS, but its
   // chunk WRITES were unconditional — a zombie waking after a
   // fresh re-download completed overwrote the fresh chunks
@@ -1072,7 +1176,7 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
     if (await foreignFreshManifest()) return 'fresh';
     const a = await idbGet(db, attemptKey).catch(() => null);
     if (a && a.token && a.token !== attemptToken &&
-        Number(a.at) > attemptStartedAt) throw supersededError();
+        Number(a.at) >= attemptStartedAt) throw supersededError();
     if (await deletedAt(db, fileId) !== deleteStampAtStart) {
       await deleteOwnRecords().catch(() => {});
       throw new Error(`download cancelled: ${fileId} was deleted during download`);
@@ -1108,10 +1212,16 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
       // are verified below when the hash check will not read them.
       const keys = await idbKeys(db).catch(() => []);
       const stray = strayChunkKeys(keys, fileId, existing.chunks);
-      if (stray.length && !(await newerAttemptOwns())) {
-        // Round13 C1: stray sweep is a delete — a zombie must
-        // not sweep a fresh attempt's chunks as "stray".
-        try { await deleteKeys(db, stray); } catch { /* reported by status; usable set unaffected */ }
+      if (stray.length) {
+        // Round13/15 C1: stray sweep is a conditional
+        // delete — a zombie must not sweep a fresh
+        // attempt's chunks as "stray".
+        try {
+          await conditionalOwns(({ keys: nowKeys }) => ({
+            deletes: strayChunkKeys(nowKeys, fileId, existing.chunks),
+            result: 'ok',
+          }));
+        } catch { /* reported by status; usable set unaffected */ }
       }
       intact = hasExactChunkSet(keys, fileId, existing.chunks) &&
         manifestChunkSizesOk(existing) !== false;
@@ -1167,8 +1277,16 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
             // manifest write — a zombie stamping its stale
             // `existing` spread over a fresh manifest would
             // revert its layout/attempt, so ownership first.
-            if (await assertAttemptOwns() === 'fresh') return spec.bytes;
-            try { await idbPut(db, { ...existing, verifiedSha256: spec.sha256 }); } catch { /* re-verified next time */ }
+            const stampRes = await conditionalOwns(({ manifest }) => ({
+              puts: [{ ...(manifest || existing),
+                verifiedSha256: spec.sha256 }],
+              result: 'ok',
+            })).catch(() => 'ok');
+            if (stampRes === 'fresh') return spec.bytes;
+            if (stampRes === 'superseded') throw supersededError();
+            if (stampRes === 'deleted') {
+              throw new Error(`download cancelled: ${fileId} was deleted during download`);
+            }
           }
           // ok null = no usable hash (no pinned hash, or crypto.subtle
           // missing): size check only, as before — the flag stays
@@ -1187,9 +1305,6 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
   } else if (existing) {
     // Stale or wrong-version records: the file changed, so the old
     // chunks belong to another version — clear before writing.
-    if (existing.chunks && !(await newerAttemptOwns())) {
-      await deleteChunks(db, fileId, existing.chunks);
-    }
     await deleteOwnRecords();
   }
   // L16: fresh bytes must pass the pinned SHA-256, which needs
@@ -1270,8 +1385,14 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
         // Round13 C1: the resume last-chunk delete is a delete
         // like any other — a zombie resuming over a fresh
         // completed download must not delete its last chunk.
-        if (await assertAttemptOwns() === 'fresh') return spec.bytes;
-        await idbDel(db, chunkKey(fileId, idx - 1));
+        const delRes = await conditionalOwns(() => ({
+          deletes: [chunkKey(fileId, idx - 1)], result: 'ok',
+        }));
+        if (delRes === 'fresh') return spec.bytes;
+        if (delRes === 'superseded') throw supersededError();
+        if (delRes === 'deleted') {
+          throw new Error(`download cancelled: ${fileId} was deleted during download`);
+        }
         resumeFrom -= kept.lastBytes;
         idx -= 1;
         chunkSizes.pop();
@@ -1441,13 +1562,23 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
       // chunk write (see assertAttemptOwns). 'fresh' = a newer
       // attempt already completed the file; the caller returns
       // its result instead of overwriting its chunks.
-      if (await assertAttemptOwns() === 'fresh') return 'fresh';
       const buf = new Uint8Array(pendingLen);
       let off = 0;
       for (const c of pending) { buf.set(c, off); off += c.length; }
       pending = []; pendingLen = 0;
       try {
-        await idbPut(db, { id: chunkKey(fileId, idx), data: buf.buffer });
+        // Round15 C1: chunk write is conditional in its
+        // own transaction (fresh/superseded/deleted are
+        // decided on the in-transaction snapshot).
+        const putRes = await conditionalOwns(() => ({
+          puts: [{ id: chunkKey(fileId, idx), data: buf.buffer }],
+          result: 'ok',
+        }));
+        if (putRes === 'fresh') return 'fresh';
+        if (putRes === 'superseded') throw supersededError();
+        if (putRes === 'deleted') {
+          throw new Error(`download cancelled: ${fileId} was deleted during download`);
+        }
       } catch (e) {
         // M17: classify a quota failure instead of propagating the raw
         // IDB error. Retrying into a full disk cannot help; chunks
@@ -1557,7 +1688,7 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
       if (loaded > spec.bytes) {
         // More bytes than the file should be: wrong file, not resumable.
         if (await foreignFreshManifest()) return spec.bytes;
-        if (!(await newerAttemptOwns())) await deleteChunks(db, fileId, idx);
+        await deleteOwnRecords();
         throw new Error(
           `downloaded ${fileId} is ${loaded} bytes but should be ${spec.bytes} — ` +
           `the download was truncated or is the wrong file. Please try again.`);
@@ -1617,44 +1748,51 @@ export async function downloadFileToIdb(fileId, url, onProgress) {
     // early-exit path and the first load skip re-hashing this install.
     // Only stamped when the hash actually passed (hashVerified) — a
     // size-only pass (no usable hash) leaves the flag unset.
-    const manifest = { id: fileId, bytes: loaded, chunks: idx, chunkSizes: chunkSizes.slice(0, idx), downloadedAt: Date.now(), attempt: attemptToken };
+    const manifest = { id: fileId, bytes: loaded, chunks: idx, chunkSizes: chunkSizes.slice(0, idx), downloadedAt: Date.now(), attempt: attemptToken, attemptAt: attemptStartedAt };
     if (hashVerified && spec && spec.sha256) manifest.verifiedSha256 = spec.sha256;
-    // L16: if the user deleted this model while it downloaded, do not
-    // resurrect it with this manifest put. Check before AND after the
-    // put: a delete landing between check and put deletes the chunks,
-    // and the second check then removes the orphaned manifest.
-    // Round13 C1: manifest put is the write that makes chunks
-    // "the file" — a zombie must not put its manifest over a
-    // fresh completed one (or while a newer attempt owns the
-    // records / after a delete).
-    if (await assertAttemptOwns() === 'fresh') return spec.bytes;
-    await idbPut(db, manifest);
-    await assertNotDeleted();
-    // M15: sweep stray chunk records (indices the manifest does not
-    // reference — leftovers of an interrupted earlier layout) so they
-    // do not linger as unreachable megabytes. Best effort: the model
-    // is complete either way, and status reports any that remain.
-    // Round13 C1: sweep + tombstone delete only while the
-    // manifest in IDB is still THIS attempt's — a zombie
-    // waking here after a fresh completion would otherwise
-    // sweep the fresh chunks past its own idx as "stray" and
-    // clear a delete tombstone that is not its to clear.
-    const manifestNow = await idbGet(db, fileId).catch(() => null);
-    if (manifestNow && manifestNow.attempt === attemptToken) {
-      try {
-        const keys = await idbKeys(db);
-        const stray = strayChunkKeys(keys, fileId, idx);
-        if (stray.length) await deleteKeys(db, stray);
-      } catch { /* stray sweep is hygiene */ }
-      // Successful download supersedes an old delete tombstone.
-      try { await idbDel(db, deletedKey(fileId)); } catch { /* stamp comparison still guards */ }
+    // Round15 C1/C2: manifest put is conditional in its
+    // transaction — a delete or fresh attempt landing
+    // first wins atomically, no check-then-put window.
+    // downloadedAt is strictly ordered above the prior
+    // manifest/tombstone/attempt stamps.
+    const putRes = await conditionalOwns(({ manifest: prior, tombstone }) => ({
+      puts: [{ ...manifest,
+        downloadedAt: Math.max(Date.now(),
+          manifestOrderingOf(prior) + 1,
+          (Number(tombstone && tombstone.at) || 0) + 1,
+          attemptStartedAt + 1) }],
+      result: 'ok',
+    }));
+    if (putRes === 'fresh') return spec.bytes;
+    if (putRes === 'superseded') throw supersededError();
+    if (putRes === 'deleted') {
+      throw new Error(`download cancelled: ${fileId} was deleted during download`);
     }
-    // Clear our attempt record only if it is still ours — a
-    // newer attempt's record is its ownership proof.
+    // Round15 C1/C2: stray sweep + tombstone clear +
+    // attempt clear in one conditional transaction, only
+    // while the manifest is still this attempt's. The
+    // tombstone clears only if it is still the snapshot
+    // this download started under (at === snapshot) — a
+    // newer delete's tombstone is not ours to clear, and
+    // clearing it would let a zombie reuse the stamp.
+    // The attempt record clears only if still our token.
     try {
-      const a = await idbGet(db, attemptKey).catch(() => null);
-      if (a && a.token === attemptToken) await idbDel(db, attemptKey);
-    } catch {}
+      await idbConditionalFile(db, fileId,
+        ({ attempt, manifest: nowManifest, tombstone, keys }) => {
+          if (!nowManifest || nowManifest.attempt !== attemptToken) {
+            return { result: false };
+          }
+          const deletes = strayChunkKeys(keys, fileId, idx);
+          if (tombstone &&
+              (Number(tombstone.at) || 0) === deleteStampAtStart) {
+            deletes.push(deletedKey(fileId));
+          }
+          if (attempt && attempt.token === attemptToken) {
+            deletes.push(attemptKey);
+          }
+          return { deletes, result: true };
+        });
+    } catch { /* stray sweep is hygiene */ }
     return loaded;
   }
   throw lastError || new Error(`download failed for ${fileId}`);

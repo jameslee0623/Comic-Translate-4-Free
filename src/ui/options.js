@@ -2,7 +2,7 @@
 import { BUILD } from '../shared/version.js';
 import { storeUrlForFirefox } from '../shared/contracts.js';
 import { DEFAULT_SETTINGS, NATIVE_LANGS as LANGS, TARGET_LANGS, getSettings, updateSettings, normalizeSettings, browserTargetLang } from '../shared/settings.js';
-import { parseManualHostInput, siteGrantOrigins, recordGrantOwners, revokeRemovedOrigins, writePendingSiteGrant, clearPendingSiteGrant, stopPendingSiteGrantHeartbeat, reconcilePendingSiteGrant, readPendingSiteGrants, normalizePendingMarkers, PENDING_SITE_GRANT_KEY } from '../shared/site-access.js';
+import { parseManualHostInput, siteGrantOrigins, recordGrantOwners, revokeRemovedOrigins, writePendingSiteGrant, clearPendingSiteGrant, stopPendingSiteGrantHeartbeat, reconcilePendingSiteGrant, readPendingSiteGrants, removeSiteGrant, siteRemovedAfterIntent, normalizePendingMarkers, PENDING_SITE_GRANT_KEY } from '../shared/site-access.js';
 import { PRO_FREE_DAILY_LIMIT, DODO_CHECKOUT_URL, DODO_PORTAL_URL, getProUsageCount, proIsActive, proCheckDue, canAutoOrPre, activateProLicense, validateProLicense, deactivateProLicense } from '../shared/pro.js';
 import { readBenchLog, clearBenchLog, formatBenchTable } from '../shared/bench.js';
 const $ = id => document.getElementById(id);
@@ -196,15 +196,16 @@ function renderSiteList() {
     b.onclick = async () => {
       allowedSites = allowedSites.filter(x => x !== h);
       renderSiteList();
-      const saved = await saveNow();
-      // Reaudit UI-2: when the whitelist save failed, storage (and
-      // the reverted list) still shows the site allowed — revoking
-      // its host permission anyway left an allowed site with no
-      // grant. Only revoke after the removal actually persisted.
-      if (!saved) return;
-      // A pending marker for the removed entry must not
-      // reconcile later and re-add a site just removed.
-      await clearPendingSiteGrant(h).catch(() => {});
+      // Round15 B3: atomic remove (markers + tombstone +
+      // whitelist in one grant-store queue step). Only
+      // revoke after the removal actually persisted
+      // (reaudit UI-2).
+      try { await removeSiteGrant([h]); }
+      catch {
+        if (!allowedSites.includes(h)) allowedSites.push(h);
+        renderSiteList();
+        return;
+      }
       // Give the site's host permission back (audit M10): revoke the
       // granted patterns provably owned by this entry (recorded
       // provenance — page + picture-CDN grants), keeping any a
@@ -286,6 +287,7 @@ $('wlAddBtn').onclick = () => {
   // granting, reconcile (popup/background/options start)
   // adds the site + provenance; a decline adds nothing and
   // prunes nothing typed.
+  const intentAt = Date.now();
   const markerToken = writePendingSiteGrant(h, origins, [], 'options-add');
   pendingGrantMarkers = [...pendingGrantMarkers,
     { token: markerToken, host: h, kind: 'options-add' }];
@@ -298,6 +300,12 @@ $('wlAddBtn').onclick = () => {
     // Only add the site if the permission was actually granted — otherwise
     // it shows as "allowed" but translation can never start there. The
     // typed text stays so the user can retry (audit M28).
+    // Round15 B3: removed while the prompt was open —
+    // the resolver must not re-add the site.
+    if (await siteRemovedAfterIntent(h, intentAt).catch(() => false)) {
+      await clearPendingSiteGrant(h, markerToken).catch(() => {});
+      return;
+    }
     if (!granted) {
       // Decline settles this intent here, leaving a typed-
       // intent proof: no entry was added by this click, and
@@ -305,7 +313,7 @@ $('wlAddBtn').onclick = () => {
       // intent — it stays (round13 B4). Clearing by token
       // leaves a newer same-host intent untouched (B3).
       await clearPendingSiteGrant(h,
-        { token: markerToken, proof: true }).catch(() => {});
+        { token: markerToken, proof: true, outcome: 'declined' }).catch(() => {});
       const el = $('error');
       if (el) el.textContent = 'Access declined — site not added. Allow it again to grant this site and its picture hosts.';
       return;
@@ -323,9 +331,16 @@ $('wlAddBtn').onclick = () => {
     // intent proof guarding the typed entry from an older
     // popup marker's decline); a failed save leaves it for
     // reconcile to add from the grant.
+    if (saved && await siteRemovedAfterIntent(h, intentAt).catch(() => false)) {
+      allowedSites = allowedSites.filter(x => x !== h);
+      renderSiteList();
+      await removeSiteGrant([h]).catch(() => {});
+      await clearPendingSiteGrant(h, markerToken).catch(() => {});
+      return;
+    }
     if (saved) {
       await clearPendingSiteGrant(h,
-        { token: markerToken, proof: true }).catch(() => {});
+        { token: markerToken, proof: true, outcome: 'granted' }).catch(() => {});
     }
     syncAutoStart();
   });

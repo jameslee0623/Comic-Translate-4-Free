@@ -51,7 +51,9 @@ const modelSpecs = read('../src/shared/model-specs.js');
   const idSeg = sw.slice(idAt, sw.indexOf('\nfunction ', sameAt));
   const at = sw.indexOf('    if (drivePreviewRun) {');
   const end = sw.indexOf('    total = r?.total', at);
-  const seg = sw.slice(at, end);
+  const seg = `let viewerMainSizeOk = !!(r &&
+      (Math.max(r.viewerMainW || 0, r.viewerMainH || 0) >= minSize ||
+       (!opts.auto && r.viewerMainSmall)));\n` + sw.slice(at, end);
   const run = async ({ claimPic = '', expectedDriveId = '', list = [], r = null, minSize = 460 }) => {
     const state = { list, r };
     const fn = new Function(
@@ -392,7 +394,7 @@ const modelSpecs = read('../src/shared/model-specs.js');
     options.includes("writePendingSiteGrant(h, origins, [], 'options-add')") &&
     options.includes('reconcilePendingSiteGrant(Date.now() - optionsOpenedAt + 1)') &&
     options.includes('typedOverPopupMarker') &&
-    options.includes('await clearPendingSiteGrant(h)'));
+    options.includes('await removeSiteGrant([h])'));
   check('B3 SW + popup startup reconcile preserved',
     sw.includes('reconcilePendingSiteGrant(120000)') &&
     popup.includes('reconcilePendingSiteGrant(Date.now() - popupOpenedAt + 1)'));
@@ -402,19 +404,29 @@ const modelSpecs = read('../src/shared/model-specs.js');
 {
   const fnAt = modelSpecs.indexOf('export async function downloadFileToIdb');
   const fn = modelSpecs.slice(fnAt);
-  const segAt = fn.indexOf('const foreignFreshManifest');
+  const segAt = fn.indexOf('const isForeignFresh');
   const seg = fn.slice(segAt, fn.indexOf('const assertNotDeleted', segAt));
   const run = async (records, deleteStamp = 0) => {
     const deleted = [];
     const api = new Function(
       'idbGet', 'db', 'fileId', 'spec', 'attemptToken', 'attemptStartedAt',
       'attemptKey', 'deleteChunksByPrefix', 'idbDel', 'deletedAt',
-      'deleteStampAtStart',
+      'deleteStampAtStart', 'attemptStart0', 'manifestOrderingOf',
+      'idbConditionalFile',
       seg + '; return { assertAttemptOwns, deleteOwnRecords };')(
       async (_db, k) => records[k] || null, {}, 'f1', { bytes: 100 },
       'mine', 1000, 'ct-download~f1',
       async () => deleted.push('chunks'), async () => deleted.push('manifest'),
-      async () => deleteStamp, 0);
+      async () => deleteStamp, 0, 1000,
+      (rec) => rec ? (Number(rec.attemptAt) || Number(rec.downloadedAt) || 0) : 0,
+      async (_db, fid, decide) => {
+        const plan = decide({ attempt: records['ct-download~f1'] || null,
+          manifest: records[fid] || null,
+          tombstone: deleteStamp ? { at: deleteStamp } : null,
+          keys: Object.keys(records) }) || {};
+        for (const k of plan.deletes || []) deleted.push(k);
+        return plan.result;
+      });
     try { return { result: await api.assertAttemptOwns(), deleted }; }
     catch (e) { return { error: String(e.message || e), deleted }; }
   };
@@ -434,12 +446,17 @@ const modelSpecs = read('../src/shared/model-specs.js');
     let pending = [new Uint8Array([1, 2, 3])], pendingLen = 3, idx = 0;
     const chunkSizes = [];
     const flush = new Function(
-      'pending', 'pendingLen', 'idx', 'chunkSizes', 'assertAttemptOwns',
-      'idbPut', 'db', 'chunkKey', 'fileId',
+      'pending', 'pendingLen', 'idx', 'chunkSizes', 'conditionalOwns',
+      'supersededError', 'db', 'chunkKey', 'fileId',
       flushSeg + '; return flushChunk;')(
       pending, pendingLen, idx, chunkSizes,
-      async () => owns,
-      async (_db, rec) => puts.push(rec.id),
+      async (planFn) => {
+        if (owns) return owns;
+        const plan = planFn({});
+        for (const rec of plan.puts || []) puts.push(rec.id);
+        return plan.result;
+      },
+      () => new Error('download superseded by a newer attempt for f1'),
       {}, (f, i) => f + '#' + i, 'f1');
     return { result: await flush(), puts };
   };
@@ -449,12 +466,10 @@ const modelSpecs = read('../src/shared/model-specs.js');
   r = await flushRun(null);
   check('C1 own flush still writes chunk', r.result === null && r.puts.length === 1);
   check('C1 every write/delete site ownership-guarded',
-    (fn.match(/assertAttemptOwns\(\)/g) || []).length >= 6 &&
-    fn.includes('if (stray.length && !(await newerAttemptOwns()))') &&
-    fn.includes('manifestNow.attempt === attemptToken') &&
-    fn.includes('priorAttempt') &&
-    fn.indexOf('assertAttemptOwns() === \'fresh\'') <
-      fn.indexOf('await idbPut(db, { id: chunkKey(fileId, idx)'));
+    (fn.match(/conditionalOwns\(/g) || []).length >= 5 &&
+    fn.includes('nowManifest.attempt !== attemptToken') &&
+    fn.includes('idbConditionalFile(db, fileId') &&
+    !fn.includes('await idbPut(db, { id: chunkKey(fileId, idx)'));
   check('C1 delete no resurrect + main signal stop preserved',
     fn.includes('await assertNotDeleted();') &&
     (!fn.includes('signal.aborted') || fn.includes('throw stoppedError(fileId)')));

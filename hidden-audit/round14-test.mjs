@@ -38,8 +38,8 @@ const siteAccess = read('../src/shared/site-access.js');
   const idAt = sw.indexOf('function drivePicId(url)');
   const sameAt = sw.indexOf('function sameDrivePic', idAt);
   const idSeg = sw.slice(idAt, sw.indexOf('\nfunction ', sameAt));
-  const badAt = sw.indexOf('      const viewerEmptyProof');
-  const badSeg = sw.slice(badAt,
+  const badAt = sw.indexOf('      viewerMainSizeOk = ');
+  const badSeg = 'let viewerMainSizeOk = false;\n' + sw.slice(badAt,
     sw.indexOf('    if (!r && !drivePreviewRun)', badAt)).replace(/\}\s*$/, '');
   const at = sw.indexOf('    if (drivePreviewRun) {');
   const seg = sw.slice(at, sw.indexOf('    total = r?.total', at));
@@ -346,7 +346,8 @@ const siteAccess = read('../src/shared/site-access.js');
   await tick();
   await ui.clearPendingSiteGrant('example.com');
   check('B3 remove parent clears sub markers, unrelated kept',
-    markers().length === 1 && markers()[0].host === 'other.example');
+    markers().filter(m => !m.state).length === 1 &&
+    markers().some(m => m.state === 'removed' && m.host === 'example.com'));
   // B3 sub marker cannot resurrect removed parent.
   reset({ siteWhitelist: [] });
   owner.writePendingSiteGrant('sub.example.com', ['*://sub.example.com/*'], [], 'popup-allow');
@@ -425,8 +426,8 @@ const siteAccess = read('../src/shared/site-access.js');
     options.includes('stopPendingSiteGrantHeartbeat(markerToken)'));
   check('B3 token clears at entry points, remove clears host+sub',
     popup.includes('clearPendingSiteGrant(host, markerToken)') &&
-    options.includes('{ token: markerToken, proof: true }') &&
-    options.includes('await clearPendingSiteGrant(h).catch'));
+    options.includes("{ token: markerToken, proof: true, outcome: 'declined' }") &&
+    options.includes('await removeSiteGrant([h])'));
 }
 
 // ---------- D1/D2/D3 functional: content ----------
@@ -491,22 +492,25 @@ const siteAccess = read('../src/shared/site-access.js');
     });
     const count = (imgs) => new Function(
       'allImages', 'ctMainFloor', 'translatedMarkerStale', 'imgStyleHidden',
-      'isPlaceholderUrl', 'dataStamp',
+      'isPlaceholderUrl', 'dataStamp', 'realSrc', 'imgAncestorDisplayNone',
       cSeg + '; return { loaded, total };')(
       () => imgs, () => 460, () => false, (im) => im._hidden,
-      (u) => /placeholder/.test(u), () => 'stamp');
+      (u) => /placeholder/.test(u), () => 'stamp',
+      (im) => im.src, () => false);
     const churn = count([
       img(32, 32), img(200, 150), img(300, 250), // icon/thumb/ad below minimum
       img(900, 1200, { dataset: { ctOriginal: 'https://cdn.example/old.jpg' } }),
       img(0, 0, { hidden: true, attrs: { width: 900, height: 1200 } }),
     ]);
-    check('D1 churn/translated/hidden-declared not counted',
-      churn.total === 0 && churn.loaded === 0);
+    check('D1 churn/hidden-declared not counted, translated counts',
+      churn.total === 1 && churn.loaded === 1);
     const genuine = count([
-      img(900, 1200), img(800, 100), // eligible + eligible slice
-      img(900, 1200, { complete: false }),
-      img(0, 0, { attrs: { width: 900, height: 1200 }, complete: false }),
-      ...Array.from({ length: 55 }, () => img(700, 1000)),
+      img(900, 1200, { src: 'https://cdn.example/a.jpg' }),
+      img(800, 100, { src: 'https://cdn.example/b.jpg' }),
+      img(900, 1200, { complete: false, src: 'https://cdn.example/c.jpg' }),
+      img(0, 0, { attrs: { width: 900, height: 1200 }, complete: false, src: 'https://cdn.example/d.jpg' }),
+      ...Array.from({ length: 55 }, (_, i) =>
+        img(700, 1000, { src: 'https://cdn.example/tail' + i + '.jpg' })),
     ]);
     check('D1 eligible loaded/total incl slice/declared/>50 tail',
       genuine.total === 59 && genuine.loaded === 57);
@@ -522,10 +526,12 @@ const siteAccess = read('../src/shared/site-access.js');
     const needs = (imgs) => new Function(
       'allImages', 'invalidateImageCache', 'triggered', 'translatedMarkerStale',
       'imgStyleHidden', 'skipForceLoad', 'placeholderNeedsScroll', 'forceLoadTarget',
+      'couldBecomeListedWork',
       nSeg + '; return needsScroll();')(
       () => imgs, () => {}, new Set(), () => false,
       (im) => im._hidden, (im) => im._skip,
-      (im) => !!im._placeholder, (im) => im._target ? {} : null);
+      (im) => !!im._placeholder, (im) => im._target ? {} : null,
+      (im) => im._could !== false);
     check('D3 hung tiny-attrs does not scroll',
       needs([img({ skip: 'tiny-attrs' })]) === false);
     check('D3 hung style-hidden does not scroll',
@@ -541,7 +547,7 @@ const siteAccess = read('../src/shared/site-access.js');
     check('D3 complete style-hidden target does not scroll',
       needs([img({ complete: true, hidden: true })]) === false);
     check('D3 countPending + containers share eligibility gate',
-      content.includes('!imgStyleHidden(im) &&\n            (!im.complete || !triggered.has(im))') &&
+      content.includes('couldBecomeListedWork(im) &&\n            (!im.complete || !triggered.has(im))') &&
       content.includes('!scrollWorkPic(im)) continue;'));
   }
 }

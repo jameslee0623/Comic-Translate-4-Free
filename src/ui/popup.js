@@ -1,5 +1,5 @@
 // Popup: trigger runs, show progress, backend + language quick-switch, whitelist.
-import { siteGrantOrigins, originAccessPatterns, displayHost, hostOf, isSiteAllowed, sanitizeHost, recordGrantOwners, clearMissingHostsForSite, revokeRemovedOrigins, writePendingSiteGrant, clearPendingSiteGrant, stopPendingSiteGrantHeartbeat, reconcilePendingSiteGrant, readPendingSiteGrants, grantStatusOwnedBySite, MISSING_HOSTS_KEY, missingHostsForSite, isCrossHostPrivateHost } from '../shared/site-access.js';
+import { siteGrantOrigins, originAccessPatterns, displayHost, hostOf, isSiteAllowed, sanitizeHost, recordGrantOwners, clearMissingHostsForSite, revokeRemovedOrigins, writePendingSiteGrant, clearPendingSiteGrant, stopPendingSiteGrantHeartbeat, reconcilePendingSiteGrant, readPendingSiteGrants, pendingIntentSupersedesPopup, removeSiteGrant, siteRemovedAfterIntent, grantStatusOwnedBySite, MISSING_HOSTS_KEY, missingHostsForSite, isCrossHostPrivateHost } from '../shared/site-access.js';
 import { NATIVE_LANGS as LANGS, TARGET_LANGS, getSettings, updateSettings as writeSettings } from '../shared/settings.js';
 import { PRO_FREE_DAILY_LIMIT, DODO_CHECKOUT_URL, getProUsageCount, proIsActive } from '../shared/pro.js';
 import { PROMO_CALENDAR, getActivePromo } from '../shared/promo.js';
@@ -799,11 +799,18 @@ function requestSiteAccessNow(host, kind) {
   const markerKind = kind === 'popup-allow' ? 'popup-allow' : 'grant';
   // Round14 B3: keep this intent's token — clearing by host
   // alone killed a newer same-host intent of another kind.
+  const markerAt = Date.now();
   const markerToken = writePendingSiteGrant(host, unique, requestedHosts, markerKind);
   if (chrome.permissions && chrome.permissions.request) {
     const req = chrome.permissions.request({ origins: unique }).catch(() => false)
       .then(async granted => {
         stopPendingSiteGrantHeartbeat(markerToken);
+        // Round15 B3: removed while the prompt was open —
+        // record nothing for a site the user just removed.
+        if (granted && await siteRemovedAfterIntent(host, markerAt)) {
+          await clearPendingSiteGrant(host, markerToken).catch(() => {});
+          return false;
+        }
         if (granted) {
           await recordGrantOwners(unique, 'site:' + host);
           // Granted hosts are no longer missing for this site.
@@ -1098,6 +1105,7 @@ async function refreshSite(settings) {
     // awaits before permissions.request() or Firefox drops the transient
     // activation and the prompt silently never fires.
     let req = null;
+    const intentAt = Date.now();
     // No permissions API = no prompt to decline; the whitelist
     // add stands. A real prompt answered no rolls it back below.
     const canRequest = !!(chrome.permissions && chrome.permissions.request);
@@ -1118,7 +1126,13 @@ async function refreshSite(settings) {
       try { (cur = await getSettings()); } catch { /* keep going */ }
       const wl2 = new Set((cur && cur.siteWhitelist) || []);
       const removedEntries = [];
-      if (granting) {
+      // Round15 B3: a remove tombstone newer than this
+      // intent wins over the prompt answer — never re-add.
+      const removedAfterIntent = granting &&
+        await siteRemovedAfterIntent(host, intentAt).catch(() => false);
+      if (granting && removedAfterIntent) {
+        wl2.delete(host);
+      } else if (granting) {
         if (canRequest && !granted) {
           // Round11 B1: declining the permission prompt must roll
           // back the optimistic whitelist add — the site stayed
@@ -1128,9 +1142,11 @@ async function refreshSite(settings) {
           // the prompt was open — that entry is typed, keep it.
           let typedIntent = false;
           try {
-            typedIntent = (await readPendingSiteGrants()).some(m =>
-              m.token !== markerToken && m.kind === 'options-add' &&
-              String(m.host).toLowerCase() === host.toLowerCase());
+            const markers = await readPendingSiteGrants();
+            const own = markers.find(m => m.token === markerToken) ||
+              { token: markerToken, host, at: intentAt, kind: 'popup-allow' };
+            typedIntent = markers.some(m =>
+              pendingIntentSupersedesPopup(m, own));
           } catch {}
           if (!typedIntent) wl2.delete(host);
           $('error').textContent = 'Access declined — site not allowed. Tap Allow again to grant this site and its picture hosts.';
@@ -1143,7 +1159,13 @@ async function refreshSite(settings) {
       // writeSettings now rejects on a storage failure (2.4.35 Tier 1):
       // surface it and do not refresh the list to a state that was not
       // saved.
-      try { await writeSettings({ siteWhitelist: next.siteWhitelist }); }
+      try {
+        // Round15 B3: removal is one atomic grant-store op
+        // (markers + tombstone + whitelist), never a save
+        // followed by a separate marker clear.
+        if (removedEntries.length) await removeSiteGrant(removedEntries);
+        else await writeSettings({ siteWhitelist: next.siteWhitelist });
+      }
       catch (e) { $('error').textContent = 'Could not save settings: ' + String((e && e.message) || e).slice(0, 100); return; }
       // The prompt answered in this popup: this intent's
       // marker is settled either way (grant kept / decline
@@ -1152,15 +1174,19 @@ async function refreshSite(settings) {
       // newer same-host intent must survive. A granted
       // Allow leaves an intent proof so an older popup
       // marker's decline cannot prune the granted entry.
+      if (granting && !removedAfterIntent &&
+          await siteRemovedAfterIntent(host, intentAt).catch(() => false)) {
+        await removeSiteGrant([host]).catch(() => {});
+      }
       if (granting && canRequest && markerToken) {
-        await clearPendingSiteGrant(host, granted
-          ? { token: markerToken, proof: true } : markerToken).catch(() => {});
+        await clearPendingSiteGrant(host, granted && !removedAfterIntent
+          ? { token: markerToken, proof: true, outcome: 'granted' }
+          : markerToken).catch(() => {});
       }
       // Disallowed: give the site's host permission back too (M10).
       // A pending marker for a removed entry (or a subdomain
       // of it) must not reconcile later and re-add a site
       // the user just removed.
-      for (const e of removedEntries) await clearPendingSiteGrant(e).catch(() => {});
       if (removedEntries.length) await revokeRemovedSiteOrigins(removedEntries, next.siteWhitelist);
       refreshSite(next);
       try { chrome.runtime.sendMessage({ type: 'ct/sync-auto-start' }).catch(() => {}); } catch {}
