@@ -6346,19 +6346,68 @@ function forgetDriveViewer(tabId, frameId) {
 // '' when no open preview is proven.
 async function drivePreviewLive(tabId, picId) {
   const want = picId || ((typeof lastDriveFileId !== 'undefined') ? lastDriveFileId.get(tabId) : '') || '';
+  const lastId = (typeof lastDriveFileId !== 'undefined') ? (lastDriveFileId.get(tabId) || '') : '';
+  // A newer claim already named a different picture: the preview
+  // flipped, so an open token viewer cannot prove the old source.
+  if (want && lastId && lastId !== want) return '';
   const ask = async (frameId) => {
     try { return await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/drive-current-picture' }, { frameId }), MSG_TIMEOUT_MS, 'drive current'); }
     catch { return null; }
   };
-  const frame = driveViewerFrameFor(tabId, want);
-  let r = frame != null ? await ask(frame) : null;
-  if (!r || !r.viewer || !(r.open ?? r.visible) || (want && r.id !== want)) {
-    const top = await ask(0);
-    if (top && top.viewer) r = top;
+  const rec0 = (typeof driveViewerFrames !== 'undefined') ? driveViewerFrames.get(tabId) : null;
+  const recPicId = (rec0 && typeof rec0 === 'object') ? (rec0.picId || '') : '';
+  const claimConflict = !!(want && recPicId && recPicId !== want);
+  const probe = async () => {
+    const frame = driveViewerFrameFor(tabId, want);
+    let r = frame != null ? await ask(frame) : null;
+    let provenClosed = false;
+    let provenDifferent = false;
+    const viewerOpen = !!(r && r.viewer && (r.open ?? r.visible));
+    const viewerId = (r && r.id) || '';
+    // Ask the top frame when the viewer cannot name the picture
+    // (token viewer URL: auto proved the file id from its claim and
+    // fetched by that id, but the viewer/top iframe URL carries no
+    // id to echo back), when it does not answer, or when it names a
+    // different picture (it may be a stale frame; the top iframe is
+    // the current preview). Top layout also proves a retained
+    // viewer document is really closed, not merely token-named.
+    if (!viewerOpen || !viewerId || (want && viewerId !== want)) {
+      const top = await ask(0);
+      if (top && top.viewer && (top.open ?? top.visible)) {
+        if (want && top.id && top.id !== want) provenDifferent = true;
+        else r = top;
+      } else if (top && top.viewer === false) {
+        provenClosed = true;
+      } else if (top && top.viewer && !(top.open ?? top.visible)) {
+        provenClosed = true;
+      } else if (viewerOpen && want && viewerId && viewerId !== want) {
+        provenDifferent = true;
+      }
+    }
+    return { r, provenClosed, provenDifferent };
+  };
+  let { r, provenClosed, provenDifferent } = await probe();
+  const liveOpen = !!(r && r.viewer && (r.open ?? r.visible));
+  if (!liveOpen && !provenClosed && !provenDifferent &&
+      typeof ensureContent === 'function') {
+    // Stale/absent content registration (the Settings-tab switch
+    // used to be what injected it): inject once, then re-probe the
+    // same preview instead of skipping pre-translate.
+    const injected = await ensureContent(tabId, { log: false }).catch(() => false);
+    if (injected) ({ r, provenClosed, provenDifferent } = await probe());
   }
+  if (provenClosed || provenDifferent) return '';
   if (!r || !r.viewer || !(r.open ?? r.visible)) return '';
-  if (want && r.id !== want) return '';
-  return r.id || 'open';
+  if (want && r.id && r.id !== want) return '';
+  // A registered viewer claim for a different picture vetoes token
+  // acceptance (known-id proof above still wins over a stale frame).
+  if (want && !r.id && claimConflict) return '';
+  // Token preview proven open with no conflicting id anywhere:
+  // identity comes from the claim that just ran auto (lastDriveFileId
+  // / registered viewer frame / source claim), exactly the state
+  // auto used for its file-id fallback. Returning want lets pre
+  // queue the next picture cache-only from that same state.
+  return r.id || want || 'open';
 }
 let driveSwitchPending = new Map(); // tabId -> {source, claimUrl, picId, at}
 let preSettingsGeneration = 0;

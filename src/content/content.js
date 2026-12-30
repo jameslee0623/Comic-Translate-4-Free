@@ -4619,8 +4619,11 @@
         id = m ? m[1] : '';
         // open = preview has layout size (closed preview iframe is
         // removed or zero-size), independent of tab visibility: a
-        // background tab's preview is still open.
-        if (id) sendResponse({ ok: true, id, viewer: true, open: window.innerWidth > 0 && window.innerHeight > 0, visible: window.innerWidth > 0 && window.innerHeight > 0 && document.visibilityState === 'visible' });
+        // background tab's preview is still open. Answer even when
+        // the token viewer URL carries no file id: silence made a
+        // proven-open preview look dead, so pre-translate skipped
+        // the next picture auto had just served by claim file id.
+        sendResponse({ ok: true, id, viewer: true, open: window.innerWidth > 0 && window.innerHeight > 0, visible: window.innerWidth > 0 && window.innerHeight > 0 && document.visibilityState === 'visible' });
       } else if (window.top === window.self && /drive\.google\.com$/i.test(location.hostname)) {
         const frame = document.querySelector('iframe[src*="/viewer/"]');
         if (frame) {
