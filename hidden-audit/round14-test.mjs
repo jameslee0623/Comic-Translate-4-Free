@@ -333,10 +333,14 @@ const siteAccess = read('../src/shared/site-access.js');
   await tick();
   settled = await ui.reconcilePendingSiteGrant(0);
   owners = await owner.readGrantOwners();
+  // Round20 B2: the granted proof marker is kept for
+  // its lease (non-popup resolvers check it); no pending
+  // intent may remain.
   check('B3 decline A + grant B: rollback + add + provenance',
     JSON.stringify(store.settings.siteWhitelist) === JSON.stringify(['b.example']) &&
     (owners['*://b.example/*'] || []).includes('site:b.example') &&
-    markers().length === 0);
+    markers().every(m => m.state === 'declined-typed' &&
+      m.outcome === 'granted'));
   // B3 token clear same host different kind; kind clear; parent clear.
   reset({ siteWhitelist: ['site.example'] });
   const tokGrant = owner.writePendingSiteGrant('site.example', ['*://site.example/*'], [], 'grant');
@@ -402,7 +406,8 @@ const siteAccess = read('../src/shared/site-access.js');
     settled.action === 'granted' &&
     JSON.stringify(store.settings.siteWhitelist) === JSON.stringify(['prompt.example']) &&
     (owners['*://prompt.example/*'] || []).includes('site:prompt.example') &&
-    markers().length === 0);
+    markers().every(m => m.state === 'declined-typed' &&
+      m.outcome === 'granted'));
   // B4 decline eventually reconciles after lease expiry.
   reset({ siteWhitelist: ['declined.example', 'keep.example'] });
   owner.writePendingSiteGrant('declined.example', ['*://declined.example/*'], [], 'popup-allow');
@@ -425,7 +430,8 @@ const siteAccess = read('../src/shared/site-access.js');
   await tick(); await tick();
   check('B4 onAdded grant settles site add despite fresh lease',
     JSON.stringify(store.settings.siteWhitelist) === JSON.stringify(['added.example']) &&
-    markers().length === 0);
+    markers().every(m => m.state === 'declined-typed' &&
+      m.outcome === 'granted'));
   check('B4 heartbeat + lease wired',
     siteAccess.includes('PENDING_HEARTBEAT_MS') &&
     siteAccess.includes("grantStoreOp('touch-pending'") &&

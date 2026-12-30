@@ -4459,6 +4459,28 @@ function captureModelWantGens() {
   return new Map(MODEL_GROUPS.map(g =>
     [g.id, modelGroupDeleteGen.get(g.id) || 0]));
 }
+// Round20 C2: delete generation the latest attempt for a
+// file was triggered under. A wait loop captures its want
+// generations once at entry; a delete during the wait
+// bumps the generation, and a proven post-delete restart
+// (the user re-downloaded) starts an attempt under the
+// NEW generation — but every loop restart trigger still
+// passed the pre-delete generation and returned null, so
+// a restart attempt that then died left the wait stuck
+// to its cap. Refresh the loop's want for a group only
+// on that proof: latest attempt made under the current
+// generation. A delete with no restart proves nothing
+// and still wins.
+const modelDownloadLatestAttemptGen = new Map(); // fileId -> delete gen
+function refreshModelWaitWantGen(wantGenMap, fileId) {
+  const group = modelGroupOf(fileId);
+  if (!group || !wantGenMap) return;
+  const cur = modelGroupDeleteGen.get(group) || 0;
+  if ((wantGenMap.get(group) || 0) === cur) return;
+  if (modelDownloadLatestAttemptGen.get(fileId) === cur) {
+    wantGenMap.set(group, cur);
+  }
+}
 const modelDownloadGaveUp = new Map(); // fileId -> { reason, at } (watchdog gave up this lifetime)
 const modelWatchdogRestarts = new Map(); // fileId -> consecutive restarts without progress
 const MODEL_MAX_RESTARTS = 3; // restarts per file per run, then give up
@@ -4955,6 +4977,7 @@ function clearModelDownloadStateForGroup(groupId) {
     modelByteProgress.delete(f.id);
     modelDownloadCompleted.delete(f.id);
     modelDownloadLatestAttempt.delete(f.id);
+    modelDownloadLatestAttemptGen.delete(f.id);
     modelWatchdogRestarts.delete(f.id);
     modelWatchdogProgress.delete(f.id);
     if (modelDownloadGaveUp.delete(f.id)) gaveUpChanged = true;
@@ -5050,11 +5073,27 @@ function triggerModelDownload(fileId, wantDeleteGen) {
       // Round18 C4: a deferred trigger settling null
       // (delete/stopped after the restore) started
       // nothing and announced nothing — Settings kept
-      // the file in-flight forever. Announce the
-      // not-started settle (only when no live attempt
-      // owns the file; that attempt announces itself).
-      if (!inner && !modelDownloadInflight.has(fileId) &&
-          !modelDownloadAttemptLive(fileId)) {
+      // the file in-flight forever.
+      // Round20 C1: null behind a LIVE attempt announced
+      // nothing either — the row stayed bound to this
+      // want, so the live attempt's progress/terminal
+      // (a different identity) never settled it. Bind
+      // the row to the live attempt. With no live
+      // attempt — a restored/timeout mark included —
+      // announce the not-started settle so the row
+      // clears and refreshes instead of sticking.
+      if (!inner && modelDownloadAttemptLive(fileId)) {
+        const live = modelDownloadLiveAttempts.get(fileId);
+        if (live && live.attempt) {
+          deferred.attemptId = live.attempt;
+          try {
+            chrome.runtime.sendMessage({
+              type: MSG.MODEL_PROGRESS, fileId, started: true,
+              attemptId: live.attempt, wantId,
+            }).catch(() => {});
+          } catch {}
+        }
+      } else if (!inner) {
         try {
           chrome.runtime.sendMessage({
             type: MSG.MODEL_PROGRESS, fileId, notStarted: true,
@@ -5085,6 +5124,7 @@ function triggerModelDownload(fileId, wantDeleteGen) {
   // 2.4.41 M3-F1b: stamp this attempt's identity on the mark (see above).
   const attempt = modelDownloadLifetimeId + '-' + (++modelDownloadAttemptSeq);
   modelDownloadLatestAttempt.set(fileId, attempt);
+  modelDownloadLatestAttemptGen.set(fileId, modelDeleteGenFor(fileId));
   const deleteGenAtTrigger = modelDeleteGenFor(fileId);
   modelDownloadInflight.set(fileId, { startedAt: Date.now(), attempt });
   modelDownloadLiveAttempts.set(fileId, { attempt, startedAt: Date.now() });
@@ -5444,6 +5484,13 @@ async function waitForModels(runId, includeDistil, includeInpaint, onlyGroups) {
     // at once with the remedy instead of stalling to the 15-min cap.
     if (modelDownloadStopped) {
       throw new Error('model download stopped — resume it from the guide page (Settings > Show guide page) or Settings > Models');
+    }
+    // Round20 C2: a delete during this wait followed by a
+    // proven restart refreshes the loop's want generation
+    // before any restart trigger below (all loop triggers
+    // read wantGenAtState); a delete alone never does.
+    for (const f of state.missing) {
+      refreshModelWaitWantGen(wantGenAtWait, f.id);
     }
     // Start anything not downloading yet (covers a failed ensureMlHost
     // at the top, and a download that died before writing a chunk).
