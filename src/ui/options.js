@@ -387,7 +387,13 @@ async function load() {
   $('copyDiagLog').onclick = copyDiagLog;
   $('copyDiagLogFull').onclick = copyDiagLogFull;
   $('copyDiagLogAll').onclick = copyDiagLogAll;
-  $('clearDiagLog').onclick = async () => { await chrome.storage.local.set({ diagTrace: [], 'ct-active-runs': [] }); try { await chrome.runtime.sendMessage({ type: 'ct/clear-diag-log' }); } catch {} $('clearDiagLog').textContent = 'Cleared'; setTimeout(() => { $('clearDiagLog').textContent = 'Clear log'; }, 1500); };
+  // The worker owns the clear: it serializes through the trace /
+  // run-record chains and preserves a live run's record. A direct
+  // storage write here raced those chains (resurrected log/records)
+  // and wrote ct-active-runs as an ARRAY where every reader expects
+  // an object. Direct write is only the fallback for an unreachable
+  // worker, with the object shape.
+  $('clearDiagLog').onclick = async () => { try { await chrome.runtime.sendMessage({ type: 'ct/clear-diag-log' }); } catch { try { await chrome.storage.local.set({ diagTrace: [], 'ct-active-runs': {} }); } catch {} } $('clearDiagLog').textContent = 'Cleared'; setTimeout(() => { $('clearDiagLog').textContent = 'Clear log'; }, 1500); try { refreshDiagLog(); } catch {} };
   $('clearCache').onclick = onClearCacheClick;
   const s = await getSettings();
   lastSettings = s;

@@ -70,8 +70,11 @@ function makeSandbox(state) {
     pickRunImages: (eligible) => ({
       picked: eligible.slice(0, 50), overCapList: [],
       settledSkipped: 0, settledFailedSkipped: 0,
+      translatedImages: eligible.filter((im) => im.translated),
     }),
-    progressMarkerKind: () => null,
+    // Slice B occurrence markers: getPipelineImages assigns markers
+    // before the pick; no markers in this harness.
+    assignProgressMarkers: () => new Map(),
     MAX_IMAGES_PER_PAGE: 50,
     checkCancelled: () => {},
   };

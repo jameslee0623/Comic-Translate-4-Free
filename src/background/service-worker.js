@@ -219,7 +219,18 @@ let diagTraceChain = Promise.resolve();
 // next one. Worst case a worker kill loses the last <250ms of
 // lines; the in-memory buffer and the run-end accounting (written
 // after, flushing its own batch) are unaffected in normal operation.
-const diagTracePending = [];
+const diagTracePending = []; // entries {s, g}: line + clear generation
+// Clear-log generation + barrier (round-2 slice D): a clear must win
+// against every write already in flight without wiping lines pushed
+// AFTER the clear press. Pending entries carry the generation they
+// were pushed in; a flush drops entries from an older generation
+// (a write-failure requeue landing after the clear must not
+// resurrect cleared lines). A flush queued BEFORE the clear that
+// splices lines pushed after it defers those lines (barrier) until
+// the clear's own storage write has landed, so the clear cannot
+// wipe them from the persisted trace.
+let diagGeneration = 0;
+let diagTraceBarrierGen = null;
 let diagTraceFlushTimer = null;
 let diagTraceFlushQueued = false;
 // Write-failure backoff (re-audit L3): a permanently failing storage
@@ -249,25 +260,47 @@ function diagTraceFlush() {
     // has run, so a fresh line can neither be wiped by the clear nor
     // land in the old version's trace.
     if (!diagReplayDone) return;
-    const batch = diagTracePending.splice(0);
-    if (!batch.length) return;
+    const gen = (typeof diagGeneration !== 'undefined') ? diagGeneration : 0;
+    const barrier = (typeof diagTraceBarrierGen !== 'undefined') ? diagTraceBarrierGen : null;
+    const batch = [];
+    const defer = [];
+    for (const e of diagTracePending.splice(0)) {
+      const entry = (e && typeof e === 'object') ? e : { s: String(e), g: gen };
+      if (entry.g !== gen) continue; // cleared generation: never resurrect
+      if (barrier != null && entry.g === barrier) defer.push(entry);
+      else batch.push(entry);
+    }
+    if (defer.length) diagTracePending.unshift(...defer);
+    if (!batch.length) return; // the clear op re-schedules the flush
+    const lines = batch.map((e) => e.s);
     // typeof guard: diag-trace-test.mjs extracts this function
     // without the module retry state; there the old 250ms retry
     // behaviour stands. In the real worker it is always defined.
     const retry = (typeof diagTraceRetry !== 'undefined') ? diagTraceRetry : null;
     try {
       const saved = await chrome.storage.local.get(DIAG_TRACE_KEY);
+      // A clear pressed while this flush was reading: the clear op
+      // is queued behind this flush on the chain and wipes the
+      // trace, so writing the pre-clear batch now is wasted work
+      // and noting it known would resurrect the dedupe set the
+      // clear emptied. Abort; post-clear lines stay pending and
+      // the clear op re-schedules their flush.
+      if ((typeof diagGeneration !== 'undefined' ? diagGeneration : 0) !== gen) return;
       const arr = (saved && Array.isArray(saved[DIAG_TRACE_KEY])) ? saved[DIAG_TRACE_KEY] : [];
-      arr.push(...batch);
+      arr.push(...lines);
       await chrome.storage.local.set({ [DIAG_TRACE_KEY]: arr.slice(-2000) });
-      diagTraceNoteKnown(batch);
+      diagTraceNoteKnown(lines);
       if (retry) { retry.failures = 0; retry.retryAt = 0; }
     } catch {
       // Write failed: keep the lines for the next flush instead of
       // dropping them (bounded by the trace cap), and back the
       // retry off (see diagTraceRetry) instead of churning at
       // 250ms against a permanently failing store.
-      diagTracePending.unshift(...batch.slice(-2000));
+      // Requeue only if no clear landed meanwhile — a cleared
+      // generation's lines must not come back on the retry flush.
+      if ((typeof diagGeneration !== 'undefined' ? diagGeneration : 0) === gen) {
+        diagTracePending.unshift(...batch.slice(-2000));
+      }
       if (retry) {
         retry.failures++;
         retry.retryAt = Date.now() + Math.min(30000, 250 * (2 ** retry.failures));
@@ -278,7 +311,7 @@ function diagTraceFlush() {
   return diagTraceChain;
 }
 function diagTracePersist(line) {
-  if (line != null) diagTracePending.push(String(line));
+  if (line != null) diagTracePending.push({ s: String(line), g: (typeof diagGeneration !== 'undefined') ? diagGeneration : 0 });
   if (diagTracePending.length > 2000) diagTracePending.splice(0, diagTracePending.length - 2000);
   if (diagTraceFlushTimer || diagTraceFlushQueued) return;
   // A line arriving during failure backoff rides the backed-off
@@ -289,6 +322,62 @@ function diagTracePersist(line) {
     diagTraceFlushTimer = null;
     diagTraceFlush();
   }, delay);
+}
+// Clear the diagnostic log + run records, serialized through the
+// SAME chains as the writers it races (round-2 slice D). The old
+// direct storage write lost to an in-flight trace flush (read old
+// trace, clear landed, flush wrote old+batch back) and to a queued
+// run-record persist (same read-modify-write resurrection), left
+// diagEarlyBuf holding pre-clear lines for the replay to splice
+// back in, and deleted the record of a run still in flight — a
+// background death after the clear then had no orphan record to
+// recover from. Now: buffers (incl. early) empty at press time,
+// the trace wipe queues on diagTraceChain behind any in-flight
+// flush, the record wipe queues on the record chain and keeps
+// records whose run is still live in this worker, and lines
+// pushed after the press survive both (generation + barrier).
+async function clearDiagLog() {
+  const gen = ++diagGeneration;
+  diagTraceBarrierGen = gen;
+  diagLogBuf.length = 0;
+  diagEarlyBuf.length = 0;
+  diagTracePending.length = 0;
+  diagTraceKnown = new Set();
+  if (typeof diagTraceReplayedCount !== 'undefined') diagTraceReplayedCount = 0;
+  const traceClear = diagTraceChain.then(async () => {
+    try {
+      // Bounded retry: lifting the barrier after a failed wipe
+      // would let the next flush append post-clear lines onto the
+      // old trace, resurrecting it on the next replay.
+      let wiped = false;
+      for (let attempt = 0; attempt < 3 && !wiped; attempt++) {
+        try { await chrome.storage.local.set({ [DIAG_TRACE_KEY]: [] }); wiped = true; }
+        catch { if (attempt < 2) await new Promise((r) => setTimeout(r, 250 * (attempt + 1))); }
+      }
+    } finally {
+      if (diagTraceBarrierGen === gen) {
+        diagTraceBarrierGen = null;
+        if (diagTracePending.length) diagTracePersist(null);
+      }
+    }
+  });
+  diagTraceChain = traceClear.catch(() => {});
+  const recordClear = (typeof queueRecordOp === 'function')
+    ? queueRecordOp(async () => {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            const all = (await chrome.storage.local.get(ACTIVE_RUNS_KEY))[ACTIVE_RUNS_KEY] || {};
+            const kept = {};
+            for (const [id, rec] of Object.entries(all)) {
+              if (typeof runs !== 'undefined' && runs.has(id)) kept[id] = rec;
+            }
+            await chrome.storage.local.set({ [ACTIVE_RUNS_KEY]: kept });
+            return;
+          } catch { /* retry once; then a stale record ages out on recovery */ }
+        }
+      })
+    : Promise.resolve();
+  await Promise.all([traceClear, recordClear]);
 }
 async function readDiagTrace() {
   try {
@@ -304,6 +393,7 @@ async function readDiagTrace() {
 // already there. Old repeats already in the trace age out (last 2000).
 async function diagPushOnce(line, dedupePrefix) {
   const s = String(line);
+  const genAtStart = (typeof diagGeneration !== 'undefined') ? diagGeneration : 0;
   // Fast path from the known-lines cache / live buffer: no storage
   // read at all once the trace has been seen this lifetime.
   const knownHas = (pred) => {
@@ -314,6 +404,9 @@ async function diagPushOnce(line, dedupePrefix) {
   if (dedupePrefix && knownHas((l) => l.startsWith(dedupePrefix))) return;
   try {
     const arr = await readDiagTrace();
+    // Cleared while reading: the old trace must neither dedupe
+    // this line away nor refill the known set the clear emptied.
+    if ((typeof diagGeneration !== 'undefined' ? diagGeneration : 0) !== genAtStart) { diagPush(line); return; }
     diagTraceNoteKnown(arr);
     // Old stored lines still carry the '[ct-diag] ' prefix until they
     // age out, so strip it when comparing. 2.4.28: also strip the
@@ -354,6 +447,9 @@ async function replayDiagTrace() {
   return diagReplayPromise;
 }
 async function replayDiagTraceInner() {
+  const genAtStart = (typeof diagGeneration !== 'undefined') ? diagGeneration : 0;
+  const clearedDuringReplay = () =>
+    (typeof diagGeneration !== 'undefined' ? diagGeneration : 0) !== genAtStart;
   try {
     // 2.4.18: clean empty log for every version (James). A stored log from
     // an old version is stale — it would mix old-version lines into the
@@ -366,6 +462,18 @@ async function replayDiagTraceInner() {
     if (cur) {
       const verSaved = await chrome.storage.local.get('diagLogVersion');
       const storedVersion = verSaved && typeof verSaved.diagLogVersion === 'string' ? verSaved.diagLogVersion : '';
+      if (storedVersion !== cur && clearedDuringReplay()) {
+        // The user cleared the log while the replay was reading:
+        // their clear already wiped trace + stale records (keeping
+        // live ones). Only stamp the version, through the chain,
+        // so the next restart does not clear the fresh log again.
+        diagTraceChain = diagTraceChain.then(async () => {
+          await chrome.storage.local.set({ diagLogVersion: cur });
+        }).catch(() => {});
+        await diagTraceChain;
+        diagTraceReplayedCount = 0;
+        return 0;
+      }
       if (storedVersion !== cur) {
         // 2.4.28: also clear the run records (ct-active-runs). The
         // trace clear alone left stale runs in the log's "runs in
@@ -393,6 +501,9 @@ async function replayDiagTraceInner() {
       }
     }
     const recovered = await readDiagTrace();
+    // Cleared while reading: recovered pre-clear lines must not
+    // splice back into the emptied buffer.
+    if (clearedDuringReplay()) { diagTraceReplayedCount = 0; return 0; }
     diagTraceNoteKnown(recovered);
     if (!recovered.length) { diagTraceReplayedCount = 0; return 0; }
     diagLogBuf.push('--- log from before the restart (recovered) ---');
@@ -2147,9 +2258,23 @@ function clearPageProgress(tabId, tabUrl, img) {
   if (tabId == null || !tabUrl) return;
   progressMarkers.clear(progressMarkerPageKey(tabId, tabUrl), img);
 }
-function pageHasFailedMarker(tabId, tabUrl) {
+// Failed-marker proof for a done record, scoped to the CURRENT
+// picture/inventory (round-2 slice D): the page bucket alone let
+// one Drive picture's failed marker block a different picture's
+// done record on the same tab (same folder URL), and a failed
+// picture since removed from the page blocked the page record for
+// the whole session. scopeImages = the current inventory's
+// eligible occurrences, or the single current picture; undefined
+// (scope unknown) keeps the whole-bucket check, fail-closed.
+function pageHasFailedMarker(tabId, tabUrl, scopeImages) {
   if (tabId == null || !tabUrl) return false;
-  return progressMarkers.hasFailed(progressMarkerPageKey(tabId, tabUrl));
+  return progressMarkers.hasFailed(progressMarkerPageKey(tabId, tabUrl), scopeImages);
+}
+function failedMarkerScope(picId, inventoryImages, manualSrc, manualUid) {
+  if (picId) return [{ src: 'https://lh3.googleusercontent.com/u/0/d/' + picId }];
+  if (Array.isArray(inventoryImages) && inventoryImages.length) return inventoryImages;
+  if (manualSrc) return [{ src: manualSrc, uid: manualUid || '' }];
+  return undefined;
 }
 
 // Inventory: every picture on the page worth translating, top to bottom.
@@ -2223,7 +2348,7 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
     // with that URL. A pasted log must show which path ran; the old
     // silent fallback is what let "run done, screen unchanged" hide.
     if (!opts.quiet) diagPush('Manual send: picture matched by ' + (info.match === 'uid' ? 'the pressed picture (uid)' : 'URL (visible copy)') + (manualUid && info.match !== 'uid' ? ' — the uid did not match any element' : ''));
-    return { images: [info], skipped: [], ignored: 0 };
+    return { images: [info], skipped: [], ignored: 0, inventoryImages: [info] };
   }
   let list = [], total = 0, unresolved = null, blockedBig = null;
   let listFailed = false;
@@ -2423,7 +2548,7 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
   }
   // Pictures the inventory never considered (icons, spacers, hidden or
   // still-loading <img>) — reported so untranslated ones are accounted for.
-  return { images: picked, skipped, skippedDetail, ignored: Math.max(0, total - list.length), inventoryHosts, inventoryMissing, inventoryTotal: total, unresolved, blockedBig, settledSkipped: pick.settledSkipped, settledFailedSkipped: pick.settledFailedSkipped, translatedImages: pick.translatedImages, translatedCount: pick.translatedImages.length };
+  return { images: picked, skipped, skippedDetail, ignored: Math.max(0, total - list.length), inventoryHosts, inventoryMissing, inventoryTotal: total, unresolved, blockedBig, settledSkipped: pick.settledSkipped, settledFailedSkipped: pick.settledFailedSkipped, translatedImages: pick.translatedImages, translatedCount: pick.translatedImages.length, inventoryImages: eligible };
 }
 
 // One picture's pixels, loaded just before its stages run and released after.
@@ -5612,9 +5737,33 @@ async function observeNextPageChange(tabId, oldUrl, newUrl) {
   } catch {}
 }
 
-// Extract <img> URLs from a page's HTML: src / data-src / data-original /
-// data-lazy-src, plus the first srcset candidate. Relative URLs resolve
-// against the page. SVGs are UI, not content. Pure (tested).
+// Placeholder-name test, same token rules as content
+// isPlaceholderUrl: a shared sprite/blank/pixel placeholder is many
+// different pictures, never one picture's identity or fetch target
+// when a real lazy URL exists (round-2 slice D).
+function isPlaceholderPicUrl(url) {
+  const s = String(url || '');
+  if (/^data:/i.test(s)) return true;
+  const segs = s.split(/[?#]/)[0].split('/').filter(Boolean);
+  const file = (segs[segs.length - 1] || '').toLowerCase();
+  const tokens = file.replace(/\.[a-z0-9]+$/, '').split(/[-_.]+/).filter(Boolean);
+  if (tokens.includes('1x1')) return true;
+  for (const seg of segs.slice(0, -1)) {
+    if (/^(placeholder|blank|spacer)$/i.test(seg)) return true;
+  }
+  if (!tokens.length) return false;
+  const GENERIC = /^(image|img|photo|pic|picture|thumb|thumbnail|small|medium|large|full|original|gif|png|jpe?g|webp|svg|\d+|\d+x\d+)$/;
+  if (['placeholder', 'blank', 'spacer', 'transparent', 'empty', 'sprite'].includes(tokens[0])) {
+    return tokens.slice(1).every((t) => GENERIC.test(t));
+  }
+  if (tokens[0] === 'pixel') return tokens.slice(1).every((t) => /^(\d+|\d+x\d+)$/.test(t));
+  return false;
+}
+
+// Extract <img> URLs from a page's HTML: data-src / data-original /
+// data-lazy-src / data-lazy / data-url, src, plus srcset candidates.
+// Relative URLs resolve against the page. SVGs are UI, not content.
+// Pure (tested).
 function extractNextPageImages(html, baseUrl) {
   const out = [];
   const seen = new Set();
@@ -5643,10 +5792,29 @@ function extractNextPageImages(html, baseUrl) {
       const a = r.exec(tag);
       return a ? decodeEntities(a[2] || a[3] || a[4] || '') : '';
     };
-    let src = attr('data-src') || attr('data-original') || attr('data-lazy-src') || attr('src');
+    // Real URL first: every lazy attribute the content script
+    // reads (data-lazy / data-url included — missing them extracted
+    // the shared sprite placeholder src for every picture, and the
+    // identity dedupe below collapsed the chapter to that one
+    // sprite). A placeholder-valued candidate never beats a real
+    // one; srcset counts before a placeholder src.
+    const isPh = (typeof isPlaceholderPicUrl === 'function') ? isPlaceholderPicUrl : () => false;
+    const lazyCands = ['data-src', 'data-original', 'data-lazy-src', 'data-lazy', 'data-url']
+      .map((n) => attr(n)).filter(Boolean);
+    let src = lazyCands.find((v) => !isPh(v)) || '';
+    if (!src && attr('src') && !isPh(attr('src'))) src = attr('src');
     if (!src) {
-      const srcset = attr('srcset');
-      if (srcset) { const cands = srcset.split(',').map(x=>x.trim().split(/\s+/)).filter(x=>x[0]); cands.sort((a,b)=>((parseFloat((b[1]||'').replace(/[^0-9.]/g,''))||0)-(parseFloat((a[1]||'').replace(/[^0-9.]/g,''))||0))); src = cands.length ? cands[0][0] : ''; }
+      const srcset = attr('data-srcset') || attr('srcset');
+      if (srcset) { const cands = srcset.split(',').map(x=>x.trim().split(/\s+/)).filter(x=>x[0] && !isPh(x[0])); cands.sort((a,b)=>((parseFloat((b[1]||'').replace(/[^0-9.]/g,''))||0)-(parseFloat((a[1]||'').replace(/[^0-9.]/g,''))||0))); src = cands.length ? cands[0][0] : ''; }
+    }
+    if (!src) {
+      // Placeholder only: keep it only when the declared size says
+      // it is plainly the real picture (a big sprite sheet), like
+      // content storeOriginal's natural-size exception. A small /
+      // undeclared shared placeholder is not a picture to fetch.
+      const cand = lazyCands[0] || attr('src');
+      const declared = Math.max(parseInt(attr('width'), 10) || 0, parseInt(attr('height'), 10) || 0);
+      if (cand && declared >= 500) src = cand;
     }
     if (!src || /^data:/i.test(src)) continue;
     let abs;
@@ -5671,8 +5839,18 @@ function extractNextPageImages(html, baseUrl) {
 // (and one quota count) across re-signing instead of reading as a
 // new picture / refusing render.
 function picIdentityKey(url) {
+  const raw = String(url || '');
+  if (!raw) return '';
   try {
-    const u = new URL(String(url || ''));
+    // Relative lazy URL: parse against a dummy origin so the same
+    // stable-query rules apply as content imageIdentity (which
+    // resolves against the page). The old fallback stripped the
+    // whole query, merging ?token=page1 / ?token=page2 showings
+    // the content identity keeps distinct. Identity is then
+    // path+stable query (no origin to name).
+    let u = null;
+    let relative = false;
+    try { u = new URL(raw); } catch { u = new URL(raw, 'https://relative.invalid'); relative = true; }
     const host = u.hostname.toLowerCase();
     const fid = /(?:^|\.)google(?:usercontent)?\.com$/i.test(host) && /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(u.pathname);
     if (fid) return 'drive:' + fid[1];
@@ -5690,27 +5868,37 @@ function picIdentityKey(url) {
       path = path.replace(/=[^/]*$/, '');
       origin = origin.replace('lh3.google.com', 'lh3.googleusercontent.com');
     }
-    const vol = new Set(['w','h','width','height','size','quality','token','expires','signature','sig','policy','key-pair-id','auditcontext','utm_source','utm_medium','utm_campaign','awsaccesskeyid','googleaccessid','hdnea','hdntl','hdnts','__gda__','__token__','imwidth','imheight','imdensity','imformat','impolicy','ixlib','keystamp']);
+    // 'token' is NOT volatile by itself: a generic ?token=page1 /
+    // ?token=page2 distinguishes pictures. It is stripped only in
+    // a proven signed context (below), like 'auth'.
+    const vol = new Set(['w','h','width','height','size','quality','expires','signature','sig','policy','key-pair-id','auditcontext','utm_source','utm_medium','utm_campaign','awsaccesskeyid','googleaccessid','hdnea','hdntl','hdnts','__gda__','__token__','imwidth','imheight','imdensity','imformat','impolicy','ixlib','keystamp']);
     // Azure SAS and imgix params are stripped only in their proven
     // context — bare st/se/sp/s/fit can be meaningful elsewhere.
     // Akamai token names (hdnea/hdntl/__gda__/imwidth) are
     // distinctive anywhere. Same sets as branch/pro/content.
     const azureQ = new Set(['sv','ss','srt','sp','se','st','spr','sr','si','sip','ses','sdd','skoid','sktid','skt','ske','sks','skv']);
-    const imgixQ = new Set(['fit','crop','auto','fm','format','dpr','ar','q','sat','bri','con','exp','gam','sharp','blur','px','palette','colors','cs','chromasub','dl','dpi','fill','fill-color','invert','mask','nr','nrs','orient','rot','flip','bg','blend','blend-mode','blend-alpha','txt','txt-size','txt-color','s','usm','usmrad','vib','high','shad','trim','trimcolor','trimtol','lossless','min-w','min-h','max-w','max-h','fp-x','fp-y','fp-z']);
+    // Imgix delivery params only (size/format/adjustment/signature).
+    // Content-defining params stay in identity: crop / fp-* pick
+    // the region, blend / txt / mask overlay other content,
+    // rot / flip / orient change orientation, trim changes the
+    // frame — stripping them merged distinct showings into one
+    // settled identity (false done / tail re-pick).
+    const imgixQ = new Set(['fit','auto','fm','format','dpr','ar','q','sat','bri','con','exp','gam','sharp','blur','px','palette','colors','cs','chromasub','dl','dpi','fill','fill-color','invert','nr','nrs','bg','s','usm','usmrad','vib','high','shad','lossless','min-w','min-h','max-w','max-h']);
     const isSas = /(^|\.)(blob\.core\.windows\.net|azureedge\.net|azurefd\.net)$/.test(host) ||
       (u.searchParams.has('sig') && u.searchParams.has('sv'));
     const isImgix = host.endsWith('.imgix.net') || u.searchParams.has('ixlib');
-    const signed = isSas || isImgix || [...u.searchParams.keys()].some(k => { const lk = k.toLowerCase(); return ['expires','signature','policy','key-pair-id','hdnea','hdntl','hdnts','__token__','__gda__'].includes(lk) || lk.startsWith('x-amz-') || lk.startsWith('x-goog-'); });
+    const signed = isSas || isImgix || [...u.searchParams.keys()].some(k => { const lk = k.toLowerCase(); return ['expires','signature','sig','policy','key-pair-id','hdnea','hdntl','hdnts','__token__','__gda__','awsaccesskeyid','googleaccessid'].includes(lk) || lk.startsWith('x-amz-') || lk.startsWith('x-goog-'); });
     const q = [...u.searchParams].filter(([k]) => {
       const lk = k.toLowerCase();
-      if ((lk === 'auth' && signed) || vol.has(lk) || lk.startsWith('utm_') || lk.startsWith('x-amz-') || lk.startsWith('x-goog-')) return false;
+      if (((lk === 'auth' || lk === 'token') && signed) || vol.has(lk) || lk.startsWith('utm_') || lk.startsWith('x-amz-') || lk.startsWith('x-goog-')) return false;
       if (isSas && azureQ.has(lk)) return false;
       if (isImgix && imgixQ.has(lk)) return false;
       return true;
     }).sort();
     const query = q.length ? '?' + new URLSearchParams(q).toString() : '';
-    return isHath ? 'hath:' + path + query : origin + path + query;
-  } catch { return String(url || '').split('#')[0].split('?')[0]; }
+    if (isHath) return 'hath:' + path + query;
+    return relative ? path + query : origin + path + query;
+  } catch { return raw.split('#')[0]; }
 }
 function samePageUrl(a, b) {
   const identity = (href) => {
@@ -8002,7 +8190,7 @@ async function runPipeline(tabId, opts = {}) {
     let pipe = null;
     let refillPipelineQueue = null;
     if (isPipelined) {
-      pipe = { seen: new Set(), pickedCount: 0, skippedDetail: [], skippedSeen: new Set(), alreadyDone: 0, ignored: 0, lastProgress: 0, gatedCount: 0, lateMissingHosts: [], unresolved: null, blockedBig: null, inventoryMissing: null, settledFailedSkipped: 0 };
+      pipe = { seen: new Set(), pickedCount: 0, skippedDetail: [], skippedSeen: new Set(), alreadyDone: 0, ignored: 0, lastProgress: 0, gatedCount: 0, lateMissingHosts: [], unresolved: null, blockedBig: null, inventoryMissing: null, settledFailedSkipped: 0, inventoryImages: null };
       pipeRef = pipe;
     }
     if (opts.auto && !manualSrc) {
@@ -8087,6 +8275,7 @@ async function runPipeline(tabId, opts = {}) {
       }
       if (typeof r.ignored === 'number') pipe.ignored = r.ignored;
       if (typeof r.settledFailedSkipped === 'number') pipe.settledFailedSkipped = r.settledFailedSkipped;
+      if (Array.isArray(r.inventoryImages)) pipe.inventoryImages = r.inventoryImages;
       if (typeof r.unresolved === 'number') pipe.unresolved = r.unresolved;
       if (typeof r.blockedBig === 'number') pipe.blockedBig = r.blockedBig;
       if (Array.isArray(r.inventoryMissing)) { pipe.inventoryMissing = r.inventoryMissing; pipe.inventoryHostsChecked = new Set(r.inventoryHosts || []); }
@@ -8168,7 +8357,7 @@ async function runPipeline(tabId, opts = {}) {
       result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], noText: true, ...(forceLoadPartial ? { partial: true } : {}) };
       return result;
     }
-    let { images, skipped, skippedDetail, ignored, inventoryHosts, inventoryMissing, inventoryTotal, unresolved: invUnresolved, blockedBig: invBlockedBig, settledFailedSkipped: invSettledFailed, translatedImages: invTranslatedImages, translatedCount: invTranslatedCount } = inv;
+    let { images, skipped, skippedDetail, ignored, inventoryHosts, inventoryMissing, inventoryTotal, unresolved: invUnresolved, blockedBig: invBlockedBig, settledFailedSkipped: invSettledFailed, translatedImages: invTranslatedImages, translatedCount: invTranslatedCount, inventoryImages: invInventoryImages } = inv;
     if (isPipelined) {
       // First batch through the queue state: already-translated pictures
       // are dropped here (counted in pipe.alreadyDone) instead of by the
@@ -8177,7 +8366,7 @@ async function runPipeline(tabId, opts = {}) {
       // is known. skippedDetail here IS pipe.skippedDetail (same array),
       // so later polls keep accumulating into it.
       const firstBatch = [];
-      takeNewPipelineImages({ images, skippedDetail, ignored, unresolved: invUnresolved, blockedBig: invBlockedBig, inventoryMissing, inventoryHosts, settledFailedSkipped: invSettledFailed, translatedImages: invTranslatedImages }, firstBatch);
+      takeNewPipelineImages({ images, skippedDetail, ignored, unresolved: invUnresolved, blockedBig: invBlockedBig, inventoryMissing, inventoryHosts, settledFailedSkipped: invSettledFailed, translatedImages: invTranslatedImages, inventoryImages: invInventoryImages }, firstBatch);
       images = firstBatch;
       skipped = [];
       skippedDetail = pipe.skippedDetail;
@@ -8258,7 +8447,7 @@ async function runPipeline(tabId, opts = {}) {
             // A Drive picture record needs no page proof.
             const pipeDonePicId = drivePicId(drivePicFromClaimUrl(runPageUrl || ''));
             if (!opts.drivePre && !forceLoadPartial && pipe.alreadyDone > 0 &&
-                !pipe.settledFailedSkipped && !pageHasFailedMarker(tabId, tabUrl) &&
+                !pipe.settledFailedSkipped && !pageHasFailedMarker(tabId, tabUrl, failedMarkerScope(pipeDonePicId, pipe.inventoryImages, manualSrc, opts.uid)) &&
                 !pipe.skippedDetail.some(d => !d.translated && String(d.reason || '').startsWith('over ')) &&
                 (pipeDonePicId || (pipe.unresolved === 0 && pipe.blockedBig === 0 &&
                   pipe.inventoryMissing && !pipe.inventoryMissing.length))) {
@@ -8306,7 +8495,7 @@ async function runPipeline(tabId, opts = {}) {
         // unresolved/blocked-big/missing-host proof too.
         const donePicId = drivePicId(manualSrc || '') || drivePicId(drivePicFromClaimUrl(runPageUrl || ''));
         if (!opts.drivePre && !forceLoadPartial && alreadyDone > 0 &&
-            !invSettledFailed && !pageHasFailedMarker(tabId, tabUrl) &&
+            !invSettledFailed && !pageHasFailedMarker(tabId, tabUrl, failedMarkerScope(donePicId, invInventoryImages, manualSrc, opts.uid)) &&
             !(Array.isArray(skippedDetail) && skippedDetail.some(d => !d.translated && String(d.reason || '').startsWith('over '))) &&
             (donePicId || (!manualSrc && invUnresolved === 0 && invBlockedBig === 0 &&
               inventoryMissing && !inventoryMissing.length))) {
@@ -9813,7 +10002,7 @@ async function runPipeline(tabId, opts = {}) {
           (pipeRef ? (pipeRef.unresolved === 0 && pipeRef.blockedBig === 0 && pipeRef.inventoryMissing && !pipeRef.inventoryMissing.length)
                    : (invUnresolved === 0 && invBlockedBig === 0 && inventoryMissing && !inventoryMissing.length)));
         if (!opts.drivePre && !opts.cacheOnlyAuto && !forceLoadPartial && !overCapTail &&
-            !pageHasFailedMarker(tabId, tabUrl) && noTextProof) {
+            !pageHasFailedMarker(tabId, tabUrl, failedMarkerScope(noTextDonePicId, pipeRef ? pipeRef.inventoryImages : invInventoryImages, manualSrc, opts.uid)) && noTextProof) {
           notePretranslateDone(noTextDonePicId ? 'https://lh3.googleusercontent.com/u/0/d/' + noTextDonePicId : tabUrl);
         }
         // Continuation first: pre-translate waits for the tail.
@@ -9918,7 +10107,7 @@ async function runPipeline(tabId, opts = {}) {
     // on this page does — that picture is still untranslated.
     if (!opts.drivePre && !opts.cacheOnlyAuto && !forceLoadPartial &&
         !failedImgs.length && !missedDetail.length && !overCapSkipped &&
-        !pageHasFailedMarker(tabId, tabUrl) &&
+        !pageHasFailedMarker(tabId, tabUrl, failedMarkerScope(donePicId, pipeRef ? pipeRef.inventoryImages : invInventoryImages, manualSrc, opts.uid)) &&
         doneProof) {
       // A manual single non-Drive picture, a cache-only serve with
       // misses, and a hidden-tab partial finish do NOT prove the
@@ -12570,7 +12759,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           sendResponse({ ok: true, stopped });
           break;
         }
-        case 'ct/clear-diag-log': { diagLogBuf.length = 0; diagTracePending.length = 0; diagTraceKnown = new Set(); await chrome.storage.local.set({ [DIAG_TRACE_KEY]: [], [ACTIVE_RUNS_KEY]: {} }); sendResponse({ ok: true }); break; }
+        case 'ct/clear-diag-log': { await clearDiagLog(); sendResponse({ ok: true }); break; }
         case MSG.DELETE_MODEL: {
           await deleteModelGroup(msg.id);
           clearModelDownloadStateForGroup(msg.id);
