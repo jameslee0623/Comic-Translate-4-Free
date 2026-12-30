@@ -2,7 +2,7 @@
 import { BUILD } from '../shared/version.js';
 import { storeUrlForFirefox } from '../shared/contracts.js';
 import { DEFAULT_SETTINGS, NATIVE_LANGS as LANGS, TARGET_LANGS, getSettings, updateSettings, normalizeSettings, browserTargetLang } from '../shared/settings.js';
-import { parseManualHostInput, siteGrantOrigins, originsToRevoke, recordGrantOwners, readGrantOwners, forgetGrantOwners } from '../shared/site-access.js';
+import { parseManualHostInput, siteGrantOrigins, recordGrantOwners, revokeRemovedOrigins } from '../shared/site-access.js';
 import { PRO_FREE_DAILY_LIMIT, DODO_CHECKOUT_URL, DODO_PORTAL_URL, getProUsageCount, proIsActive, proCheckDue, canAutoOrPre, activateProLicense, validateProLicense, deactivateProLicense } from '../shared/pro.js';
 import { readBenchLog, clearBenchLog, formatBenchTable } from '../shared/bench.js';
 const $ = id => document.getElementById(id);
@@ -193,16 +193,12 @@ function renderSiteList() {
       // is shown.
       try {
         if (chrome.permissions && chrome.permissions.getAll) {
-          const all = await chrome.permissions.getAll();
-          const origins = originsToRevoke(all && all.origins, [h], allowedSites, {
-            owners: await readGrantOwners(),
+          // Decision + remove + forget as one serialized
+          // background op (round12 B3).
+          await revokeRemovedOrigins([h], allowedSites, {
             manifestOrigins: (chrome.runtime.getManifest() || {}).host_permissions || [],
             protectedPatterns: lmStudioGrantPatterns(),
           });
-          if (origins.length) {
-            await chrome.permissions.remove({ origins });
-            await forgetGrantOwners(origins);
-          }
         }
       } catch (e) {
         const el = $('error');
