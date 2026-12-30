@@ -490,9 +490,13 @@ function collectPageHostsInFrame(minSize) {
     const known = Math.max(nat,
       parseInt(attr(im, 'width') || '0', 10) || 0,
       parseInt(attr(im, 'height') || '0', 10) || 0);
-    // Displayed at inventory size and at/above the worker minimum:
-    // this picture can be translated.
-    if (w >= 120 && h >= 120 && Math.max(w, h) >= min) return true;
+    // Long dimension at/above the worker minimum: this picture can
+    // be translated — including a long-strip slice displayed
+    // 800x100 (one dimension under the old 120px floor). Thumbnails
+    // and icons stay out: both dimensions under the limit means the
+    // long dimension is too. Keep in sync with
+    // displayedPictureEligible in site-access.js.
+    if (w > 0 && h > 0 && Math.max(w, h) >= min) return true;
     const live = im.currentSrc || im.src || '';
     const lazyReal = attr(im, 'data-src') || attr(im, 'data-original') ||
       attr(im, 'data-lazy-src') || attr(im, 'data-lazy') ||
@@ -500,12 +504,11 @@ function collectPageHostsInFrame(minSize) {
     const placeholder = !live || /^(data|blob):/i.test(live) ||
       /(placeholder|blank|spacer|transparent|1x1)/i.test(String(live).split(/[?#]/)[0]);
     if (w > 0 && h > 0) {
-      // Final displayed box below the gate (avatar, thumbnail, thin
-      // banner): not eligible, however big the file is. The one
-      // exception is a lazy placeholder whose width is already
-      // page-sized and whose height is not laid out yet.
-      return !!(placeholder && lazyReal && !nat &&
-        Math.max(w, h) >= min && Math.min(w, h) < 120);
+      // Final displayed box below the gate (avatar, thumbnail): not
+      // eligible, however big the file is. (A slice above the limit
+      // already returned true above, placeholder or not — its host
+      // must be in the one grant ask.)
+      return false;
     }
     // A dimension is unknown (not laid out / height auto before
     // load): a known-big picture, or a page-width picture still
@@ -671,7 +674,7 @@ async function refreshSite(settings) {
     } catch { /* content script not injected yet — page host is enough to try */ }
     if (!cachedImageHosts.length) {
       try {
-        const r = await chrome.tabs.sendMessage(tab.id, { type: 'ct/find-image' }, { frameId: 0 }).catch(() => null);
+        const r = await chrome.tabs.sendMessage(tab.id, { type: 'ct/find-image', minImageSize: settings.minImageSize }, { frameId: 0 }).catch(() => null);
         const src = r && r.image && r.image.src;
         if (src && /^https?:\/\//i.test(src)) {
           const ih = new URL(src).hostname.toLowerCase();

@@ -520,12 +520,69 @@ export function clearMissingHosts(stored, ownerHost, hosts = null) {
   return store;
 }
 
+// A displayed picture is eligible when its LONG dimension reaches
+// the user's minimum (James, long page: translate every picture
+// above the size limit). A long-strip slice displayed 800x100 is a
+// real picture even though one dimension is under the old 120px
+// floor; a thumbnail/icon is excluded because BOTH dimensions are
+// under the limit, so its long dimension is too. A wide logo/banner
+// is geometrically the same as a slice and runs too — it settles as
+// no-text and is then marked done-for-ordering (below), so it can
+// never block the tail. Zero in either dimension is not displayed.
+export function displayedPictureEligible(w, h, minSize) {
+  const min = Math.min(4000, Math.max(100, Number(minSize) || 460));
+  return w > 0 && h > 0 && Math.max(w, h) >= min;
+}
+// Inventory listing floor (content twin): the old 120x120 listing
+// stays (below-minimum pictures are still reported as skipped), and
+// a slice above the limit lists even when one dimension is < 120.
+export function inventoryListedSize(w, h, minSize) {
+  return (w >= 120 && h >= 120) || displayedPictureEligible(w, h, minSize);
+}
+// Pick one run's batch from the eligible pictures. markerKind(im)
+// is the session/page progress marker: 'noText' (finished, no text)
+// or 'failed' (finished with an error this visit), else null.
+// Settled pictures never block the tail: unmarked untranslated
+// pictures pick first, so a head of >= cap no-text/failed pictures
+// is skipped over and the tail runs in the next batch. A manual run
+// retries failed pictures after the unmarked tail (user action is
+// the retry; failed is never permanently done). No-text pictures
+// re-pick only when nothing else is left (a fresh manual/auto visit
+// with only settled pictures re-checks them, as before markers).
+// overCapList = pictures past the cap worth a skipped-detail line;
+// unmarkedOverCap = unmarked untranslated past the cap (the tail a
+// continuation must still reach). Settled pictures past the cap are
+// neither: counting them would refire continuations forever.
+export function pickRunImages(eligible, { cap, manual, markerKind }) {
+  const tier = (im) => {
+    const kind = markerKind ? markerKind(im) : null;
+    if (!kind && !im.translated) return 0;
+    if (kind === 'failed' && manual) return 1;
+    if (!kind && im.translated) return 2;
+    if (kind === 'failed') return 3;
+    return 4; // noText
+  };
+  const ordered = [...eligible].sort((a, b) => tier(a) - tier(b));
+  const main = ordered.filter(im => tier(im) <= 2);
+  const settled = ordered.filter(im => tier(im) > 2);
+  const picked = (main.length ? main : settled).slice(0, cap);
+  const pickedSet = new Set(picked);
+  const overCapList = main.filter(im => !pickedSet.has(im));
+  return {
+    picked,
+    overCapList,
+    unmarkedOverCap: overCapList.filter(im => tier(im) === 0).length,
+    settledSkipped: settled.filter(im => !pickedSet.has(im)).length,
+    settledFailedSkipped: settled.filter(im => !pickedSet.has(im) && markerKind && markerKind(im) === 'failed').length,
+  };
+}
 // Over-cap continuation guard: a >50-picture auto run may refire for
-// the tail ONLY when this batch made real progress (at least one
-// picture finished). A head of no-text / failed pictures stays at the
-// head of the next inventory, so refiring without progress would redo
-// the same head forever and never reach the tail — stop instead; the
-// tail is reached on a later visit / after the head is marked done.
+// the tail ONLY when this batch made real progress — at least one
+// picture newly settled (translated, or first no-text/failed marker
+// this visit). Settled head pictures are skipped by pickRunImages,
+// so each continuation batch picks unmarked tail pictures and the
+// tail is reached in the same visit; a batch that settles nothing
+// new would redo the same pictures forever, so it stops instead.
 export function overCapContinuationWanted(result) {
   return !!(result && result.ok && !result.cancelled &&
     Number(result.overCap) > 0 && Number(result.progress) > 0);
