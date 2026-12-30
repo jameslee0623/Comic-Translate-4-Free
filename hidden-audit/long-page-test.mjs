@@ -78,8 +78,9 @@ check('119x119 does not list', !inventoryListedSize(119, 119, 460));
   ];
   const markers = new Map([['f0', 'failed'], ['n0', 'noText']]);
   const pick = pickRunImages(pics, { cap: 50, manual: false, markerKind: (im) => markers.get(im.src) || null });
-  check('translated+settled auto: picks translated only', pick.picked.length === 5);
-  check('translated+settled auto: 1 failed skipped (blocks done)', pick.settledFailedSkipped === 1);
+  check('translated+settled auto: settled picks before translated (round7 B1)',
+    pick.picked.length === 7 && pick.picked[0].src === 'f0');
+  check('translated+settled auto: no settled skipped', pick.settledFailedSkipped === 0);
 }
 
 // --- only settled left: re-pick (fresh visit re-check / failed retry) ---

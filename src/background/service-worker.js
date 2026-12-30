@@ -5,7 +5,7 @@ import { MSG, STORE_URLS, FEEDBACK_URL } from '../shared/contracts.js';
 import { BUILD, COMMIT } from '../shared/version.js';
 import { MODEL_GROUPS, getModelStatus, getModelDownloadState, deleteModelGroup, computeModelFingerprint, verifyDownloadedModelFiles, isModelDownloadStoppedError } from '../shared/model-specs.js';
 import { getSettings, updateSettingsField } from '../shared/settings.js';
-import { canAutoOrPre, addProUsageForImages, anyProFeatureOn, proIsActive, proCheckDue, validateProLicense, DODO_CHECKOUT_URL, dateStr, PRO_FREE_DAILY_LIMIT } from '../shared/pro.js';
+import { canAutoOrPre, addProUsageForImages, recordPendingProUsage, anyProFeatureOn, proIsActive, proCheckDue, validateProLicense, DODO_CHECKOUT_URL, dateStr, PRO_FREE_DAILY_LIMIT } from '../shared/pro.js';
 import { recordBenchRun } from '../shared/bench.js';
 import {
   makeTextBlock, mergeOverlappingBoxes, sortBlocks,
@@ -8158,6 +8158,24 @@ async function runPipeline(tabId, opts = {}) {
       diagPush('Quota count write failed (' + entries.length + ' picture(s) not counted yet): ' + String((e && e.message) || e).slice(0, 120));
     }
   };
+  // Record one finished picture's quota entry AND persist it as
+  // pending debt right now (round7 B3): doneCountEntries alone is
+  // memory-only, so a worker death before countFinishedQuota lost
+  // the count and the cache-served retry was free forever. The
+  // debt flushes distinct-once on the next count/gate, so the
+  // run-end count landing first never double-counts. Auto only —
+  // manual never counts and never persists debt — and only when
+  // the count would apply (not Pro, a Pro feature on), matching
+  // countFinishedQuota's gate. Incognito keys are hashed inside
+  // recordPendingProUsage before anything is stored.
+  const pushDoneCountEntry = (img) => {
+    const entry = { key: quotaKeyFor(img), w: img.w, h: img.h, incognito: runIncognito };
+    doneCountEntries.push(entry);
+    if (opts.auto && settings && !proIsActive(settings) && anyProFeatureOn(settings) &&
+        typeof recordPendingProUsage === 'function') {
+      recordPendingProUsage([entry]).catch(() => {});
+    }
+  };
   try {
     // 2.2.12: getSettings() lives inside the try now. It used to run before
     // the try, so a throw leaked the run record (persisted above) and the
@@ -8872,7 +8890,12 @@ async function runPipeline(tabId, opts = {}) {
       // (e.g. still loading) does not block this run — it is not being
       // translated — but it is logged, so the reason it never appears is
       // visible. (The old "inventory-diag big-pic hosts" line did this.)
-      if (tailMissing.length) { diagPush('Host permission missing for ' + tailMissing.join(', ') + ' (pictures not in this run).'); await surfaceMissingHosts(tabId, tailMissing, { ...opts, runId, pageUrl: tabUrl }); }
+      if (tailMissing.length) { diagPush('Host permission missing for ' + tailMissing.join(', ') + ' (pictures not in this run).');
+        // Cache-only auto (round7 B2): the tail hosts were never
+        // permission-checked (cache serve needs no fetch grant) and
+        // this run must not pill/open the grant popup over pictures
+        // it is not translating — record only, like a background pre.
+        await surfaceMissingHosts(tabId, tailMissing, { ...opts, runId, pageUrl: tabUrl, recordOnly: !!opts.cacheOnlyAuto }); }
       // Pipelined: more pictures may still load, so the header count
       // is "so far", not the final total (SW-C M5).
       diagPush(`Run (v${BUILD} ${COMMIT}): ${runTotal} picture${runTotal === 1 ? '' : 's'}${pipe ? ' so far' : ''} on ${headerHosts}, ${runAlreadyDone} already translated, all hosts allowed`);
@@ -8925,7 +8948,7 @@ async function runPipeline(tabId, opts = {}) {
       const noteWorkDone = () => {
         if (quotaEntryPushed || !opts.auto || !img.src) return;
         quotaEntryPushed = true;
-        doneCountEntries.push({ key: quotaKeyFor(img), w: img.w, h: img.h, incognito: runIncognito });
+        pushDoneCountEntry(img);
       };
       // ---- 1. capture: the page's own picture (min-size gated), else viewport
       imgSetProgress('capture', 0.02);
@@ -10074,7 +10097,7 @@ async function runPipeline(tabId, opts = {}) {
           doneImgs.push(imgIdx + 1);
           if (img.src) {
             doneSrcs.push(img.src);
-            if ((!r || !r.cached) && !(r && r.quotaCounted)) doneCountEntries.push({ key: quotaKeyFor(img), w: img.w, h: img.h, incognito: runIncognito });
+            if ((!r || !r.cached) && !(r && r.quotaCounted)) pushDoneCountEntry(img);
           }
         } else { noTextImgs++; markSettled(img, 'noText'); }
         if (r && r.doneExtra) lastDoneExtra = r.doneExtra;
@@ -10136,7 +10159,7 @@ async function runPipeline(tabId, opts = {}) {
               doneImgs.push(imgIdx + 1);
               if (img.src) {
                 doneSrcs.push(img.src);
-                if ((!r2 || !r2.cached) && !(r2 && r2.quotaCounted)) doneCountEntries.push({ key: quotaKeyFor(img), w: img.w, h: img.h, incognito: runIncognito });
+                if ((!r2 || !r2.cached) && !(r2 && r2.quotaCounted)) pushDoneCountEntry(img);
               }
             } else { noTextImgs++; markSettled(img, 'noText'); }
             if (r2 && r2.doneExtra) lastDoneExtra = r2.doneExtra;
@@ -12087,7 +12110,7 @@ async function surfaceMissingHosts(tabId, missingHosts, opts = {}) {
   if (!fresh.length) return cumulative; // already surfaced this run
   const label = cumulative.map(h => displayHost(h, ownerHost)).join(', ');
   diagPush('Host permission missing for ' + cumulative.join(', ') + ' — popup grant row highlighted; tap Grant access once for all of them.');
-  if (opts.drivePre) return cumulative; // background pre: recorded for popup; switch/auto surfaces it
+  if (opts.drivePre || opts.recordOnly) return cumulative; // background pre / cache-only tail: recorded for popup; switch/auto surfaces it
   try {
     await withTimeout(chrome.tabs.sendMessage(tabId, {
       type: MSG.PILL_NOTICE,

@@ -253,18 +253,11 @@ export function anyProFeatureOn(settings) {
 // The chain is per-JS-context; both callers live in the service worker,
 // so they share this chain.
 let proUsageChain = Promise.resolve();
-// onResult (optional): called once with the outcome — { added, total }
-// on a count, { added: 0, total, reason } when nothing was added
-// (already counted today / write failed / nothing countable). The
-// service worker turns it into a diag log line: before this, a count
-// that did not move (distinct-URL rule, write failure) left no trace
-// anywhere the user can copy (2026-12-17 quota investigation).
-export function addProUsageForImages(entries, onResult) {
-  const report = (r) => { try { if (onResult) onResult(r); } catch {} };
-  // Each entry is a URL string (counts as 1 image) or { key/url/src, w, h }
-  // (counts as 1 image — long strips are 1:1, see pagesForImage).
-  // Distinct images only: a re-translation of the same URL is free.
-  const list = (Array.isArray(entries) ? entries : [entries])
+// Normalize count entries to { key, pages }: URL string, or
+// { key/url/src, w, h, incognito?, cached? }. Incognito keys are
+// hashed here, before anything is persisted (round7 B3).
+function usageEntryList(entries) {
+  return (Array.isArray(entries) ? entries : [entries])
     .map(e => {
       if (typeof e === 'string') {
         const key = proUsageKey(e);
@@ -288,6 +281,57 @@ export function addProUsageForImages(entries, onResult) {
       return null;
     })
     .filter(Boolean);
+}
+// Persist finished pictures as pending quota debt the moment their
+// work is done (round7 B3), before the run-end count: the entries
+// used to live only in the run's memory, so a worker death mid-run
+// lost them and the cache-served retry counted zero forever. The
+// next count/gate flush lands the debt distinct-once (a key the
+// run-end count already landed is dropped, never double-counted).
+// Serialized on the same chain as counts, so a debt write and a
+// count write cannot interleave. A read failure keeps the stored
+// debt untouched (memory only), like the count path.
+export function recordPendingProUsage(entries) {
+  const list = usageEntryList(entries);
+  if (!list.length) return Promise.resolve(0);
+  const w = proUsageChain.then(async () => {
+    const today = dateStr();
+    let storedKeys = [];
+    let readOk = false;
+    try {
+      const stored = await chrome.storage.local.get(PENDING_USAGE_KEY);
+      readOk = true;
+      const pend = stored[PENDING_USAGE_KEY];
+      if (pend && pend.date === today && Array.isArray(pend.keys)) {
+        storedKeys = pend.keys.map(k => proUsageKey(k)).filter(Boolean);
+      }
+    } catch { /* stored debt unread: memory only below */ }
+    const keep = [...new Set([
+      ...storedKeys,
+      ...(pendingUsageMemory.date === today ? [...pendingUsageMemory.keys] : []),
+      ...list.map(e => e.key),
+    ])].slice(-200);
+    pendingUsageMemory = { date: today, keys: new Set(keep) };
+    if (readOk) {
+      try { await chrome.storage.local.set({ [PENDING_USAGE_KEY]: { date: today, keys: keep } }); } catch {}
+    }
+    return keep.length;
+  });
+  proUsageChain = w.then(() => {}, () => {});
+  return w;
+}
+// onResult (optional): called once with the outcome — { added, total }
+// on a count, { added: 0, total, reason } when nothing was added
+// (already counted today / write failed / nothing countable). The
+// service worker turns it into a diag log line: before this, a count
+// that did not move (distinct-URL rule, write failure) left no trace
+// anywhere the user can copy (2026-12-17 quota investigation).
+export function addProUsageForImages(entries, onResult) {
+  const report = (r) => { try { if (onResult) onResult(r); } catch {} };
+  // Each entry is a URL string (counts as 1 image) or { key/url/src, w, h }
+  // (counts as 1 image — long strips are 1:1, see pagesForImage).
+  // Distinct images only: a re-translation of the same URL is free.
+  const list = usageEntryList(entries);
   const w = proUsageChain.then(async () => {
   const today = dateStr();
   let combinedKeys = list.map(e => e.key);

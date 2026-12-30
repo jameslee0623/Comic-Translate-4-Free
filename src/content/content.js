@@ -2304,7 +2304,14 @@
       // made appended lazy pictures invisible to the wait/scroll.
       invalidateImageCache();
       let n = 0;
-      for (const im of allImages()) if (im.isConnected && !im.complete && !skipForceLoad(im)) n++;
+      for (const im of allImages()) {
+        // Complete placeholder/failed pictures that still have a
+        // real URL to trigger count pending until triggered
+        // (round7 D2); once triggered and complete again (loaded
+        // or failed again) they are settled for this force-load.
+        if (im.isConnected && forceLoadTarget(im) && !skipForceLoad(im) &&
+            (!im.complete || !triggered.has(im))) n++;
+      }
       return n;
     };
     let steps = 0, directTriggered = 0, scrolled = false, scrollAborted = false, scrollTruncated = false;
@@ -2313,35 +2320,82 @@
     // slow (or broken) — the scroll cannot help it. Only a picture
     // the direct phase could not trigger at all needs the scroll.
     const triggered = new Set();
-    // Phase 0: trigger every picture to load directly, without moving
-    // the viewport. Skip pictures already loaded, and never touch a
-    // translated picture (its src is our rendered data URL, complete).
-    for (const im of allImages()) {
-      // A stale marker (reused element, new lazy picture) must not
-      // skip force-load: the new picture is incomplete behind our
-      // old render/placeholder and would never list.
-      if (!im.isConnected || im.complete ||
-          (im.dataset.ctOriginal && !translatedMarkerStale(im, im.dataset.ctOriginal))) continue;
-      if (skipForceLoad(im)) { filterSkipped++; continue; }
+    // Complete is not loaded (round7 D2): a placeholder that
+    // finished loading (data-URI spacer, real URL in a lazy
+    // attribute) and a failed picture (complete, naturalWidth 0)
+    // were skipped by the old !complete gate, never triggered,
+    // and never listed. forceLoadTarget names every picture with
+    // a load still to trigger/fetch; a translated picture (valid
+    // original marker, not stale) is never a target.
+    const forceLoadTarget = (im) => {
+      if (!im.isConnected) return null;
+      if ((im.dataset.ctOriginal && !translatedMarkerStale(im, im.dataset.ctOriginal))) return null;
       const cur = im.src || '';
       const real = realSrc(im);
-      if (im.loading === 'lazy') {
-        try { im.loading = 'eager'; } catch {}
-        directTriggered++; triggered.add(im);
-      }
-      // A placeholder src with a real URL in a data attribute: point src
-      // at the real URL so the browser fetches it now.
-      if (real && real !== cur && (isPlaceholderUrl(cur) || !cur)) {
-        try { im.src = real; } catch {}
-        directTriggered++; triggered.add(im);
-      }
-      // Responsive lazy-load: point srcset at the real set.
       const ds = im.dataset.srcset || im.getAttribute('data-srcset');
-      if (ds && ds !== (im.srcset || '')) {
-        try { im.srcset = ds; } catch {}
-        directTriggered++; triggered.add(im);
+      if (!im.complete) return { cur, real, ds, retry: false };
+      if ((!cur || isPlaceholderUrl(cur)) &&
+          ((real && real !== cur && !isPlaceholderUrl(real)) ||
+           (ds && ds !== (im.srcset || '') && cur.length <= 4096))) {
+        return { cur, real, ds, retry: false };
       }
-    }
+      if (!im.naturalWidth && real && !isPlaceholderUrl(real) && !/^data:/i.test(real)) {
+        // Failed load: refetch only a picture that could list
+        // (displayed or declared at/above the 120px inventory
+        // floor) — a broken icon must not be refetched every run.
+        let box = 0, attr = 0;
+        try { const r = im.getBoundingClientRect(); box = Math.max(r.width || 0, r.height || 0); } catch {}
+        try { attr = Math.max(parseInt(im.getAttribute('width') || '0', 10) || 0, parseInt(im.getAttribute('height') || '0', 10) || 0); } catch {}
+        if (Math.max(box, attr) >= 120) return { cur, real, ds, retry: true };
+      }
+      return null;
+    };
+    const filterCounted = new Set();
+    // Phase 0: trigger every picture to load directly, without moving
+    // the viewport. Called again after the scroll-through so
+    // pictures appended during the waits get the same direct
+    // trigger; the triggered set keeps a failed picture to one
+    // refetch per force-load.
+    const triggerDirect = () => {
+      invalidateImageCache();
+      for (const im of allImages()) {
+        if (triggered.has(im)) continue;
+        const target = forceLoadTarget(im);
+        if (!target) continue;
+        if (skipForceLoad(im)) {
+          if (!filterCounted.has(im)) { filterCounted.add(im); filterSkipped++; }
+          continue;
+        }
+        const { cur, real, ds } = target;
+        if (target.retry) {
+          // Failed picture: reassigning the same src does not
+          // refetch, so clear src/srcset first, then point both
+          // at the real URL/set.
+          const liveSet = im.srcset || '';
+          try { im.removeAttribute('src'); } catch {}
+          if (ds || liveSet) { try { im.srcset = ''; im.srcset = ds || liveSet; } catch {} }
+          try { im.src = real; } catch {}
+          directTriggered++; triggered.add(im);
+          continue;
+        }
+        if (im.loading === 'lazy') {
+          try { im.loading = 'eager'; } catch {}
+          directTriggered++; triggered.add(im);
+        }
+        // A placeholder src with a real URL in a data attribute: point src
+        // at the real URL so the browser fetches it now.
+        if (real && real !== cur && (isPlaceholderUrl(cur) || !cur)) {
+          try { im.src = real; } catch {}
+          directTriggered++; triggered.add(im);
+        }
+        // Responsive lazy-load: point srcset at the real set.
+        if (ds && ds !== (im.srcset || '')) {
+          try { im.srcset = ds; } catch {}
+          directTriggered++; triggered.add(im);
+        }
+      }
+    };
+    triggerDirect();
     // Wait for the direct triggers to finish: stop when all are loaded,
     // when nothing finished for DIRECT_STALL_MS (the rest were never
     // triggered and need the scroll), or at DIRECT_WAIT_MS.
@@ -2372,7 +2426,12 @@
     const needsScroll = () => {
       invalidateImageCache(); // fresh scan, same reason as countPending
       for (const im of allImages()) {
-        if (im.isConnected && !im.complete && !triggered.has(im)) return true;
+        if (!im.isConnected || triggered.has(im)) continue;
+        if (!im.complete) return true;
+        // Complete placeholder/failed appended since the direct
+        // phase: the scroll may swap it in; triggerDirect runs
+        // again after the scroll either way (round7 D2).
+        if (forceLoadTarget(im) && !skipForceLoad(im)) return true;
       }
       return false;
     };
@@ -2435,7 +2494,7 @@
         const containers = new Set();
         try {
           for (const im of allImages()) {
-            if (!im.isConnected || im.complete || triggered.has(im)) continue;
+            if (!im.isConnected || triggered.has(im) || (im.complete && !forceLoadTarget(im))) continue;
             let el = im.parentElement;
             while (el) {
               try {
@@ -2492,6 +2551,10 @@
     // invisible — the pictures download in the background. Poll until
     // all are complete (or errored — complete is true then too), or the
     // budget runs out; then translate whatever loaded.
+    // Pictures appended during the waits/scroll (complete
+    // placeholder/failed included) get their direct trigger now,
+    // before the final wait (round7 D2).
+    triggerDirect();
     // Fresh scan: the scroll-through may have appended new pictures.
     invalidateImageCache();
     for (;;) {
@@ -4834,7 +4897,7 @@
     if (msg.type === 'ct/find-image' || msg.type === 'ct/find-image-by-src' ||
         msg.type === 'ct/get-image-pixels' || msg.type === 'ct/force-load-images' ||
         msg.type === 'ct/list-images' || msg.type === 'ct/list-image-hosts' ||
-        msg.type === 'ct/get-image-pixels-by-uid' || msg.type === 'ct/run-started' || msg.type === 'ct/drive-current-picture' ||
+        msg.type === 'ct/get-image-pixels-by-uid' || msg.type === 'ct/run-started' || msg.type === 'ct/frame-has-picture' || msg.type === 'ct/drive-current-picture' ||
         msg.type === 'ct/render') {
       invalidateImageCache();
     }
@@ -5348,16 +5411,7 @@
       // only for a picture it provably holds; unproven frames stay
       // silent. Top frame likewise answers only on proof, so a
       // grid miss cannot beat the holding frame.
-      const identityProven = !!msg.identityOnly &&
-        (frameHasPicture(msg.srcUrl, msg.uid, true) ||
-         (isViewerFrame && msg.srcUrl &&
-          imageIdentity(msg.srcUrl).startsWith('google-file:') &&
-          (() => { const vm = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(location.href)) || /[?&]id=([A-Za-z0-9_-]{10,})/.exec(location.href); return !!vm && imageIdentity(msg.srcUrl) === 'google-file:' + vm[1]; })()));
-      if (msg.identityOnly && !msg.targetedFrame && !identityProven) return false;
-      if (!frameAllowed && !identityProven) return false;
-      const isDriveViewerFrame = window.top !== window.self && /(^|\.)drive\.google\.com$/i.test(location.hostname) && /^\/viewer\//.test(location.pathname);
-      const canRefuse = window.top === window.self || isDriveViewerFrame || !!msg.targetedFrame;
-      if (msg.runId !== latestRunId) { if (canRefuse && !isDriveViewerFrame) sendResponse({ ok: false, error: 'stale run' }); return false; } // broadcast stale reply: worker non-terminal, top frame still tried (round6 A2)
+      const isDriveViewerFrame = isViewerFrame;
       // Drive identity is recomputed at paint time, never cached from
       // entry: the compose awaits are long enough for the user to flip
       // the viewer to another picture, and the entry-time proof then
@@ -5369,18 +5423,43 @@
           return vm ? vm[1] : '';
         } catch { return ''; }
       };
-      const driveViewerProvenNow = () => !!(isDriveViewerFrame && driveWantId && driveFrameIdNow() === driveWantId);
       if (isDriveViewerFrame) {
-        const vmId = driveFrameIdNow();
         const want = /#pic=([^&]+)/.exec(String(msg.pageUrl || ''));
         try { const wm = want && /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(want[1])); driveWantId = wm ? wm[1] : ''; } catch {}
         if (!driveWantId && msg.srcUrl) { const sm = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(String(msg.srcUrl)); driveWantId = sm ? sm[1] : ''; }
+      }
+      const driveViewerProvenNow = () => !!(isDriveViewerFrame && driveWantId && driveFrameIdNow() === driveWantId);
+      // Reply proof (round7 A): a proven holding frame, the Drive
+      // viewer showing this file (or, with no file id to check, the
+      // open viewer), the targeted frame, and the top frame ALWAYS
+      // reply — hit, miss, stale, or error. Their silence hung the
+      // worker for the full 30s render timeout. An unproven frame
+      // (different-picture retained viewer, identity miss) stays
+      // silent so its fast refusal cannot beat the holding frame.
+      const holdingProven = (window.top !== window.self || !!msg.identityOnly) &&
+        (frameHasPicture(msg.srcUrl, msg.uid, true) || driveViewerProvenNow());
+      const identityProven = !!msg.identityOnly && holdingProven;
+      const viewerProven = isDriveViewerFrame && (driveWantId
+        ? driveViewerProvenNow()
+        : (window.innerWidth > 0 && window.innerHeight > 0 && document.visibilityState === 'visible'));
+      const canRefuse = window.top === window.self
+        ? (!msg.identityOnly || holdingProven)
+        : (!!msg.targetedFrame || holdingProven || viewerProven);
+      if (msg.identityOnly && !msg.targetedFrame && !identityProven) return false;
+      if (!frameAllowed && !identityProven) return false;
+      if (msg.runId !== latestRunId) { if (canRefuse) sendResponse({ ok: false, error: 'stale run' }); return false; } // broadcast stale reply: worker non-terminal, top frame still tried (round6 A2)
+      if (isDriveViewerFrame) {
+        const vmId = driveFrameIdNow();
         if ((driveWantId && vmId && driveWantId !== vmId) || window.innerWidth <= 0 || window.innerHeight <= 0 || document.visibilityState !== 'visible') {
           // frameClosed is proof for the worker's top-frame
           // fallback: zero layout size = closed retained viewer.
-          // A different picture / hidden tab is NOT closed.
+          // A different picture / hidden tab is NOT closed. Only a
+          // proven/targeted viewer replies (round7 A, above); on a
+          // viewerOnly broadcast a different-picture viewer stays
+          // silent even if it holds a thumbnail copy, so its fast
+          // refusal cannot beat the proven viewer's paint.
           const frameClosed = window.innerWidth <= 0 || window.innerHeight <= 0;
-          sendResponse({ ok: false, error: 'stale Drive viewer frame', ...(frameClosed ? { frameClosed: true } : {}) }); // broadcast: worker non-terminal (round6 A2)
+          if (canRefuse && (!msg.viewerOnly || viewerProven || msg.targetedFrame)) sendResponse({ ok: false, error: 'stale Drive viewer frame', ...(frameClosed ? { frameClosed: true } : {}) }); // broadcast: worker non-terminal (round6 A2)
           return false;
         }
       }
@@ -5686,7 +5765,7 @@
             if (pill) pill.style.display = 'none';
             renderDebugTab('render');
           }
-          if (replaced || (canRefuse && !isDriveViewerFrame)) sendResponse({ ok: true, replaced, renderMs: allTimings.render, ...(renderMissDiag ? { diag: renderMissDiag } : {}) });
+          if (replaced || canRefuse) sendResponse({ ok: true, replaced, renderMs: allTimings.render, ...(renderMissDiag ? { diag: renderMissDiag } : {}) });
           // The keep-alive stays open: a multi-pic run renders once per
           // picture, and closing here killed the tab-held port after the
           // first render, leaving the rest of the run on the worker-side

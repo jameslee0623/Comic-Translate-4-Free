@@ -158,7 +158,7 @@ for (const [name, src] of [['content', content], ['popup', popup]]) {
 
   check('content: force-load guard is stale-aware',
     content.includes('!translatedMarkerStale(im,') &&
-    /force-load[\s\S]{0,400}translatedMarkerStale/.test(content));
+    /forceLoadTarget[\s\S]{0,400}translatedMarkerStale/.test(content));
   check('content: dedupe key uses wasTranslatedEl, not marker alone',
     content.includes('dedupeKey(wasTranslatedEl(im, rs,'));
 }

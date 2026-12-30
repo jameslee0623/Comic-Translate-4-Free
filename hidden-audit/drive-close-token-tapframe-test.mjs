@@ -265,10 +265,10 @@ const listReply = (images) => ({
 // Drive-viewer only; targeted render can refuse/reply.
 check('content: frameAllowed targeted exception',
   content.includes('? (isViewerFrame || !!msg.targetedFrame)'));
-check('content: targeted render canRefuse',
-  content.includes('const canRefuse = window.top === window.self || isDriveViewerFrame || !!msg.targetedFrame;'));
+check('content: targeted render canRefuse (round7 A proven-reply)',
+  content.includes('!!msg.targetedFrame || holdingProven || viewerProven'));
 check('content: targeted render replies on miss',
-  content.includes('if (replaced || (canRefuse && !isDriveViewerFrame))'));
+  content.includes('if (replaced || canRefuse) sendResponse({ ok: true, replaced,'));
 check('sw: capture targetedFrame', sw.includes('targetedFrame: info.frameId != null'));
 check('sw: menu verify tap frame first',
   sw.includes('for (const f of [info.frameId, vf, 0])'));

@@ -786,21 +786,30 @@ export function createProgressMarkers({ identityKey, maxPages = 20, maxEntriesPe
 // per picture, in eligible order, so an occurrence assigner
 // behind them cannot be consumed twice.
 // Tiers: unmarked untranslated first (a settled head never blocks
-// the tail), then manual failed retry, then translated (auto:
-// already done; manual: fresh re-translate), then settled
-// failed/no-text only when nothing else is left. Within a tier
-// the OLDEST attempt picks first: a >cap head of failed (manual)
-// or translated pictures re-attempted last batch moves behind
-// the tail, so the next batch reaches the tail instead of
-// re-picking the same head forever — and rotation terminates
-// because settled/translated pictures past the cap are not
-// over-cap work (below).
+// the tail), then manual failed retry. Auto settled failed/no-text
+// wait while unmarked work exists (no re-OCR of a settled head on
+// every batch), but a translated picture is NOT work that can
+// suppress them: auto translated needs nothing, so settled picks
+// before it, and a page of translated+settled retries the settled
+// instead of abandoning them forever (round7 B1/D3). Manual
+// translated (fresh re-translate) and manual no-text share one
+// revisit tier, oldest attempt first, so neither starves the
+// other past the cap. Within a tier the OLDEST attempt picks
+// first: a >cap head re-attempted last batch moves behind the
+// tail, so the next batch reaches the tail instead of re-picking
+// the same head forever.
 // overCapList = untranslated pictures past the cap worth a
-// skipped-detail line and a continuation: unmarked tail and
-// manual failed tail. Translated past the cap counts DONE, not
-// over-cap: counting it blocked the done record and fired
-// continuations over pictures that need nothing. Settled
-// pictures past the cap are likewise neither.
+// skipped-detail line and a continuation: unmarked/manual-failed
+// tail, plus settled pictures the cap cut when they were pickable
+// (no auto work ahead of them, or manual) — the summary names
+// them missed/partial instead of silently dropping them, and a
+// batch that made progress refires for them. Translated past the
+// cap counts DONE, not over-cap: counting it blocked the done
+// record and fired continuations over pictures that need nothing.
+// Auto settled suppressed by unmarked work are not over-cap
+// either: they pick on the next visit once the work settles, and
+// counting them refired batches that only re-checked settled
+// pictures.
 // translatedImages = every translated occurrence (picked or
 // past the cap), so the caller counts done by occurrence.
 export function pickRunImages(eligible, { cap, manual, markerKind, markerSeq }) {
@@ -812,11 +821,11 @@ export function pickRunImages(eligible, { cap, manual, markerKind, markerSeq }) 
   }]));
   const tier = (im) => {
     const kind = info.get(im).kind;
-    if (im.translated) return 2;
+    if (im.translated) return manual ? 2 : 5;
     if (!kind || kind === 'done') return 0;
     if (kind === 'failed' && manual) return 1;
     if (kind === 'failed') return 3;
-    return 4; // noText
+    return manual ? 2 : 4; // noText: manual revisit tier, auto settled
   };
   // Seq order in EVERY tier, tier 0 included (round5 B1): a
   // done-marked-but-untranslated head (seq > 0) sorted by page
@@ -827,11 +836,16 @@ export function pickRunImages(eligible, { cap, manual, markerKind, markerSeq }) 
     (tier(a) - tier(b)) ||
     (info.get(a).seq - info.get(b).seq) ||
     (info.get(a).at - info.get(b).at));
-  const main = ordered.filter(im => tier(im) <= 2);
-  const settled = ordered.filter(im => tier(im) > 2);
-  const picked = (main.length ? main : settled).slice(0, cap);
+  const work = ordered.filter(im => tier(im) <= 1);
+  const settled = ordered.filter(im => !im.translated &&
+    (info.get(im).kind === 'failed' || info.get(im).kind === 'noText'));
+  // Auto with unmarked work: work only, settled wait (above).
+  // Otherwise fill the cap in tier order — settled before auto
+  // translated, manual revisit rotating by attempt order.
+  const picked = (!manual && work.length ? work : ordered).slice(0, cap);
   const pickedSet = new Set(picked);
-  const overCapList = main.filter(im => !pickedSet.has(im) && !im.translated);
+  const overCapList = ordered.filter(im => !pickedSet.has(im) && !im.translated &&
+    (manual || !work.length || tier(im) <= 1));
   return {
     picked,
     overCapList,
