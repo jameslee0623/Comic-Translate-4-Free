@@ -128,6 +128,9 @@ async function refreshModelsReady() {
   // Korean OCR (optional) gates only when requiredForRun (ko/auto
   // source, not user-deleted); its row is always listed in Settings.
   const required = r.models.filter(g => g.id !== 'ocr-distil' && g.requiredForRun !== false);
+  const hayai = r.models.find(g => g.id === 'ocr-hayai');
+  const krRow = $('koreanRedownloadRow');
+  if (krRow) krRow.style.display = ($('sourceLang').value === 'ko' && hayai && (!hayai.downloaded || hayai.deletedOptOut || hayai.sizeMismatch)) ? '' : 'none';
   const ready = required.every(g => g.downloaded && !g.sizeMismatch);
   if (ready === modelsReady) return;
   modelsReady = ready;
@@ -450,7 +453,7 @@ async function hasOriginAccess(host) {
   }
   return false;
 }
-function requestSiteAccessNow(host) {
+function requestSiteAccessNow(host, allUrlsOnly) {
   // pageHostOrigins: exact host always; the subdomain wildcard only
   // for a real site — never a public suffix/TLD ('com', 'co.uk'),
   // localhost, or an IP literal (audit M9).
@@ -471,7 +474,7 @@ function requestSiteAccessNow(host) {
   // <all_urls> — once, forever, no second grant. The allow list still
   // decides where the extension runs; allowAllSites stays a separate
   // user choice and is never inferred from this grant.
-  origins.push('<all_urls>');
+  if (allUrlsOnly) origins.splice(0, origins.length, '<all_urls>');
   const unique = [...new Set(origins)];
   if (!unique.length) return Promise.resolve(false);
   if (chrome.permissions && chrome.permissions.request) {
@@ -714,7 +717,7 @@ async function refreshSite(settings) {
     // activation and the prompt silently never fires.
     let req = null;
     if (granting) {
-      try { req = requestSiteAccessNow(currentHost); } catch { /* keep going */ }
+      try { req = requestSiteAccessNow(currentHost, true); } catch { /* keep going */ }
     }
     Promise.resolve(req).catch(() => false).then(async granted => {
       // Re-read: the optimistic write above (or a Settings-page edit) may
@@ -724,10 +727,8 @@ async function refreshSite(settings) {
       const wl2 = new Set((cur && cur.siteWhitelist) || []);
       const removedEntries = [];
       if (granting) {
-        if (!granted) {
-          wl2.delete(currentHost); // denied: roll back the optimistic add
-          $('error').textContent = ctMsg('whitelist_grant_denied') || 'Permission denied — site was not added.';
-        } else wl2.add(currentHost);
+        wl2.add(currentHost);
+        if (!granted) $('error').textContent = 'All-sites access declined — site allowed. Tap Grant access for this site only.';
       } else for (const e of [...wl2]) {
         const w = String(e).toLowerCase();
         if (currentHost === w || currentHost.endsWith('.' + w)) { wl2.delete(e); removedEntries.push(e); }
@@ -886,7 +887,13 @@ $('clearCacheBtn').onclick = async () => {
   btn.disabled = false;
 };
 
-$('sourceLang').onchange = e => saveControl('sourceLang', e.target);
+$('sourceLang').onchange = e => { saveControl('sourceLang', e.target); setTimeout(() => refreshModelsReady().catch(() => {}), 300); };
+$('koreanRedownload').onclick = async () => {
+  $('koreanRedownload').disabled = true;
+  await chrome.runtime.sendMessage({ type: 'ct/download-all-models', groups: ['ocr-hayai'] }).catch(() => {});
+  $('koreanRedownload').disabled = false;
+  refreshModelsReady().catch(() => {});
+};
 $('targetLang').onchange = e => saveControl('targetLang', e.target);
 
 // Sync with the Settings page (and any other settings writer): re-render when

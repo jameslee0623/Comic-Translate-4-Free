@@ -258,7 +258,7 @@ $('wlAddBtn').onclick = () => {
   // inferred from this grant, and <all_urls> is never revoked by
   // site removal (originsToRevoke). pageHostOrigins never wildcards
   // a suffix/TLD/localhost/IP, and brackets IPv6 literals.
-  const origins = [...pageHostOrigins(h), '<all_urls>'];
+  const origins = ['<all_urls>'];
   wlAddBusy = true;
   let req;
   try { req = chrome.permissions.request({ origins }); }
@@ -270,8 +270,7 @@ $('wlAddBtn').onclick = () => {
     // typed text stays so the user can retry (audit M28).
     if (!granted) {
       const el = $('error');
-      if (el) el.textContent = ctMsg('whitelist_grant_denied') || 'Permission denied — site was not added.';
-      return;
+      if (el) el.textContent = 'All-sites access declined — site allowed. Grant access for this site only from the popup.';
     }
     // Record provenance so removing this site later can revoke
     // exactly its own patterns (reaudit UI-1).
@@ -1217,6 +1216,12 @@ async function refreshModels() {
   // stays deleted — only its own Download button (or selecting
   // Korean source) brings it back, not a Download-all for others.
   const missing = r.models.filter(g => !g.downloaded && !g.deletedOptOut);
+  const hayai = r.models.find(g => g.id === 'ocr-hayai');
+  const krRow = $('koreanRedownloadRow');
+  if (krRow) {
+    krRow.style.display = ($('sourceLang').value === 'ko' && hayai && (!hayai.downloaded || hayai.deletedOptOut || hayai.sizeMismatch)) ? '' : 'none';
+    $('koreanRedownload').onclick = () => { downloadGroups([hayai]); refreshModels(); };
+  }
   for (const g of r.models) for (const f of g.files) fileToGroup[f.id] = g.id;
   // Download one or more groups; progress arrives via ct/model-progress.
   // 2.4.29: one message starts every missing file through the same

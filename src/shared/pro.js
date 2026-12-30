@@ -102,9 +102,9 @@ export function dateStr(d = new Date()) {
 // distinguishing images only by query counts them once, in the user's
 // favour), and anything still long (data:/blob:/huge path) counts by
 // a short content hash. Stored keys are therefore always bounded.
-const VOLATILE_Q = new Set(['w','h','width','height','size','quality','q','token','expires','signature','sig','auth','policy','key-pair-id','auditcontext','awsaccesskeyid','googleaccessid','hdnea','hdntl','hdnts','__gda__','__token__','imwidth','imheight','imdensity','imformat','impolicy','ixlib','keystamp']);
+const VOLATILE_Q = new Set(['w','h','width','height','size','quality','token','expires','signature','sig','policy','key-pair-id','auditcontext','awsaccesskeyid','googleaccessid','hdnea','hdntl','hdnts','__gda__','__token__','imwidth','imheight','imdensity','imformat','impolicy','ixlib','keystamp']);
 const AZURE_SAS_Q = new Set(['sv','ss','srt','sp','se','st','spr','sr','si','sip','ses','sdd','skoid','sktid','skt','ske','sks','skv']);
-const IMGIX_Q = new Set(['fit','crop','auto','fm','format','dpr','ar','rect','sat','bri','con','exp','gam','sharp','blur','px','palette','colors','cs','chromasub','dl','dpi','fill','fill-color','invert','mask','nr','nrs','orient','rot','flip','bg','blend','blend-mode','blend-alpha','txt','txt-size','txt-color','s','usm','usmrad','vib','high','shad','trim','trimcolor','trimtol','page','lossless','min-w','min-h','max-w','max-h','fp-x','fp-y','fp-z']);
+const IMGIX_Q = new Set(['fit','crop','auto','fm','format','dpr','ar','q','sat','bri','con','exp','gam','sharp','blur','px','palette','colors','cs','chromasub','dl','dpi','fill','fill-color','invert','mask','nr','nrs','orient','rot','flip','bg','blend','blend-mode','blend-alpha','txt','txt-size','txt-color','s','usm','usmrad','vib','high','shad','trim','trimcolor','trimtol','lossless','min-w','min-h','max-w','max-h','fp-x','fp-y','fp-z']);
 function stableQuery(u) {
   const host = u.hostname.toLowerCase();
   // Azure SAS / Akamai / imgix volatile params: SAS names are short
@@ -114,9 +114,10 @@ function stableQuery(u) {
   const azure = /(^|\.)(blob\.core\.windows\.net|azureedge\.net|azurefd\.net)$/.test(host) ||
     (u.searchParams.has('sig') && u.searchParams.has('sv'));
   const imgix = host.endsWith('.imgix.net') || u.searchParams.has('ixlib');
+  const signed = azure || imgix || [...u.searchParams.keys()].some(k => { const lk = k.toLowerCase(); return ['expires','signature','policy','key-pair-id','hdnea','hdntl','hdnts','__token__','__gda__'].includes(lk) || lk.startsWith('x-amz-') || lk.startsWith('x-goog-'); });
   const p = [...u.searchParams].filter(([k]) => {
     const lk = k.toLowerCase();
-    return !VOLATILE_Q.has(lk) && !lk.startsWith('utm_') &&
+    return !(lk === 'auth' && signed) && !VOLATILE_Q.has(lk) && !lk.startsWith('utm_') &&
       !lk.startsWith('x-amz-') && !lk.startsWith('x-goog-') &&
       !(azure && AZURE_SAS_Q.has(lk)) && !(imgix && IMGIX_Q.has(lk));
   }).sort();

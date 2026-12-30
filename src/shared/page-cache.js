@@ -101,7 +101,7 @@ export function initPageCache() {
           // failover + backend-identity = 14 segments (2026-12-14
           // audit M13); shorter Tier-2 keys predate the identity
           // components and can never be looked up again.
-          if (t2 >= 0 && (seg.length !== 14 || !ids.has(seg.slice(0, 8).join('~')))) dead.push(m.id);
+          if ((t2 >= 0 && (seg.length !== 15 || !ids.has(seg.slice(0, 9).join('~')))) || (t2 < 0 && seg.length !== 9)) dead.push(m.id);
         }
         if (dead.length) {
           await new Promise((resolve, reject) => {
@@ -206,6 +206,13 @@ function modelsKeyComponent() {
     .join('|');
 }
 
+export function cacheOcrEngineSegment(settings) {
+  const e = settings && settings.cacheOcrEngine;
+  if (e === 'hayai' || e === 'distil' || e === 'baberu') return 'ocr-' + e;
+  if (settings && (settings.sourceLang === 'ko' || settings.sourceLang === 'auto')) return 'ocr-hayai';
+  if (settings && settings.ocrDistilTest && settings.sourceLang === 'ja') return 'ocr-distil';
+  return 'ocr-baberu';
+}
 export async function buildCacheKey(rgba, w, h, settings) {
   const hash = await contentDigest(rgba);
   const models = modelsKeyComponent();
@@ -238,6 +245,7 @@ export async function buildCacheKey(rgba, w, h, settings) {
     // shorter keys simply miss).
     String(settings.backendFailover !== false),
     backendIdentity(settings, settings.translationBackend),
+    cacheOcrEngineSegment(settings),
   ].join('~');
 }
 
@@ -289,6 +297,7 @@ export async function buildCacheKeyTier1(rgba, w, h, settings) {
     models,
     String(!!settings.ocrDistilTest),
     String(!!settings.bypassInpaint),
+    cacheOcrEngineSegment(settings),
   ].join('~');
 }
 
@@ -570,13 +579,13 @@ export function baseImageKey(id) {
   // The lmStudioModelId segment is the 11th and is dropped here — the
   // base is the image identity, which is model-independent.
   if (seg[0] === 'v2' && seg.length >= 10) {
-    return ['v2t3', seg[1], seg[2], seg[3], seg[6], seg[7], seg[8], seg[9]].join('~');
+    return ['v2t3', seg[1], seg[2], seg[3], seg[6], seg[7], seg[8], seg[9], /^ocr-(hayai|distil|baberu)$/.test(seg[seg.length-1]) ? seg[seg.length-1] : 'ocr-baberu'].join('~');
   }
   // Pre-toggle v1 keys (v1~hash~WxH~src~target~backend~thr~models): map
   // onto the default-toggle Tier-1 base, so an old v1 entry and its
   // Tier-1 counterpart do not count as two images.
   if (seg[0] === 'v1' && seg.length >= 8) {
-    return ['v2t3', seg[1], seg[2], seg[3], seg[6], seg[7], 'false', 'false'].join('~');
+    return ['v2t3', seg[1], seg[2], seg[3], seg[6], seg[7], 'false', 'false', 'ocr-baberu'].join('~');
   }
   const t2 = seg.indexOf('t2');
   const end = t2 >= 0 ? t2 : seg.length;

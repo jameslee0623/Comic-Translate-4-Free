@@ -1450,16 +1450,17 @@
   // imgix params rotate per signing. Content identity missing them
   // refused renders / left the visible copy unpainted while SW/pro
   // treated the copies as one picture (quota counted).
-  const VOLATILE_Q=new Set(['w','h','width','height','size','quality','q','token','expires','signature','sig','auth','policy','key-pair-id','auditcontext','awsaccesskeyid','googleaccessid','hdnea','hdntl','hdnts','__gda__','__token__','imwidth','imheight','imdensity','imformat','impolicy','ixlib','keystamp']);
+  const VOLATILE_Q=new Set(['w','h','width','height','size','quality','token','expires','signature','sig','policy','key-pair-id','auditcontext','awsaccesskeyid','googleaccessid','hdnea','hdntl','hdnts','__gda__','__token__','imwidth','imheight','imdensity','imformat','impolicy','ixlib','keystamp']);
   const AZURE_SAS_Q=new Set(['sv','ss','srt','sp','se','st','spr','sr','si','sip','ses','sdd','skoid','sktid','skt','ske','sks','skv']);
-  const IMGIX_Q=new Set(['fit','crop','auto','fm','format','dpr','ar','rect','sat','bri','con','exp','gam','sharp','blur','px','palette','colors','cs','chromasub','dl','dpi','fill','fill-color','invert','mask','nr','nrs','orient','rot','flip','bg','blend','blend-mode','blend-alpha','txt','txt-size','txt-color','s','usm','usmrad','vib','high','shad','trim','trimcolor','trimtol','page','lossless','min-w','min-h','max-w','max-h','fp-x','fp-y','fp-z']);
+  const IMGIX_Q=new Set(['fit','crop','auto','fm','format','dpr','ar','q','sat','bri','con','exp','gam','sharp','blur','px','palette','colors','cs','chromasub','dl','dpi','fill','fill-color','invert','mask','nr','nrs','orient','rot','flip','bg','blend','blend-mode','blend-alpha','txt','txt-size','txt-color','s','usm','usmrad','vib','high','shad','trim','trimcolor','trimtol','lossless','min-w','min-h','max-w','max-h','fp-x','fp-y','fp-z']);
   function stableQuery(u){
     const host=u.hostname.toLowerCase();
     const azure=/(^|\.)(blob\.core\.windows\.net|azureedge\.net|azurefd\.net)$/.test(host)||
       (u.searchParams.has('sig')&&u.searchParams.has('sv'));
     const imgix=host.endsWith('.imgix.net')||u.searchParams.has('ixlib');
+    const signed=azure||imgix||[...u.searchParams.keys()].some(k=>{const lk=k.toLowerCase();return ['expires','signature','policy','key-pair-id','hdnea','hdntl','hdnts','__token__','__gda__'].includes(lk)||lk.startsWith('x-amz-')||lk.startsWith('x-goog-');});
     const p=[...u.searchParams].filter(([k])=>{const lk=k.toLowerCase();
-      return !VOLATILE_Q.has(lk)&&!lk.startsWith('utm_')&&
+      return !(lk==='auth'&&signed)&&!VOLATILE_Q.has(lk)&&!lk.startsWith('utm_')&&
         !lk.startsWith('x-amz-')&&!lk.startsWith('x-goog-')&&
         !(azure&&AZURE_SAS_Q.has(lk))&&!(imgix&&IMGIX_Q.has(lk));}).sort();
     return p.length?'?'+new URLSearchParams(p).toString():'';}
@@ -1879,7 +1880,7 @@
       for (const im of allImages()) if (im.isConnected && !im.complete && !skipForceLoad(im)) n++;
       return n;
     };
-    let steps = 0, directTriggered = 0, scrolled = false;
+    let steps = 0, directTriggered = 0, scrolled = false, scrollAborted = false;
     // Which pictures the direct phase actually triggered. A picture
     // still loading after the direct wait that WAS triggered is just
     // slow (or broken) — the scroll cannot help it. Only a picture
@@ -1967,7 +1968,7 @@
         let lastH = 0;
         for (;;) {
           if (lastSetY !== null && Math.abs((window.scrollY || 0) - lastSetY) > 2) {
-            userScrolled = true;
+            userScrolled = true; scrollAborted = true;
             break;
           }
           // Fresh scan each step: the scroll-through appends new <img>
@@ -2076,7 +2077,7 @@
     }
     ctPartialForceLoadPending = !!hiddenPartial;
     if (!ctPartialForceLoadPending) ctPartialRefireCount = 0;
-    return { loaded, total, ms: Date.now() - t0, steps, directTriggered, scrolled, containersScrolled, filterSkipped, partial: !!hiddenPartial };
+    return { loaded, total, ms: Date.now() - t0, steps, directTriggered, scrolled, containersScrolled, filterSkipped, partial: !!(hiddenPartial || scrollAborted || countPending() > 0 || needsScroll()) };
   }
 
   // Diagnostic for the last inventory, read by the ct/list-images handler.
@@ -2386,6 +2387,11 @@
       return ua.href === ub.href;
     } catch { return false; }
   }
+  function driveFullSrc(src) {
+    const m = /(?:^|\.)google(?:usercontent)?\.com$/i.test((() => { try { return new URL(src, location.href).hostname; } catch { return ''; } })()) &&
+      /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(String(src || ''));
+    return m ? 'https://lh3.googleusercontent.com/u/0/d/' + m[1] : '';
+  }
   function findImageBySrc(srcUrl, uid) {
     if (uid) {
       const byUid = imgElByUid(uid);
@@ -2393,12 +2399,14 @@
         const cur = realSrc(byUid);
         const live = byUid.currentSrc || byUid.src || '';
         const wasTranslated = wasTranslatedEl(byUid, cur, validOriginal(byUid));
-        const outSrc = wasTranslated ? validOriginal(byUid) : cur;
+        const outSrc0 = wasTranslated ? validOriginal(byUid) : cur;
+        const outSrc = driveFullSrc(outSrc0) || driveFullSrc(srcUrl) || outSrc0;
         return {
           uid: ensureImgUid(byUid),
           src: outSrc,
           w: Math.round(byUid.getBoundingClientRect().width), h: Math.round(byUid.getBoundingClientRect().height),
           nw: outSrc !== live ? 0 : (byUid.naturalWidth || 0), nh: outSrc !== live ? 0 : (byUid.naturalHeight || 0),
+          liveSrc: live,
           translated: wasTranslated,
           match: 'uid',
         };
@@ -2439,15 +2447,16 @@
       // capturing the thumbnail would OCR a tiny picture. Identity
       // already proved they are the same picture; uid renders back
       // onto the element.
-      src: wasTranslated ? validOriginal(im) : (imageIdentity(srcUrl) === imageIdentity(cur) ? srcUrl : cur),
+      src: driveFullSrc(wasTranslated ? validOriginal(im) : (imageIdentity(srcUrl) === imageIdentity(cur) ? srcUrl : cur)) || (wasTranslated ? validOriginal(im) : (imageIdentity(srcUrl) === imageIdentity(cur) ? srcUrl : cur)),
+      liveSrc: live,
       w: Math.round(im.getBoundingClientRect().width), h: Math.round(im.getBoundingClientRect().height),
       // Element natural size describes the live copy, not the
       // reported src when they differ — clicked full picture OR
       // already-translated original (Drive 200x190 thumbnail crop
       // vs 612x962 file, James 2026-12-30): reporting it makes
       // decoded-size sanity reject the real file. Unknown then.
-      nw: ((wasTranslated ? validOriginal(im) : (imageIdentity(srcUrl) === imageIdentity(cur) ? srcUrl : cur)) !== live) ? 0 : (im.naturalWidth || 0),
-      nh: ((wasTranslated ? validOriginal(im) : (imageIdentity(srcUrl) === imageIdentity(cur) ? srcUrl : cur)) !== live) ? 0 : (im.naturalHeight || 0),
+      nw: (driveFullSrc(srcUrl) || driveFullSrc(cur) || ((wasTranslated ? validOriginal(im) : (imageIdentity(srcUrl) === imageIdentity(cur) ? srcUrl : cur)) !== live)) ? 0 : (im.naturalWidth || 0),
+      nh: (driveFullSrc(srcUrl) || driveFullSrc(cur) || ((wasTranslated ? validOriginal(im) : (imageIdentity(srcUrl) === imageIdentity(cur) ? srcUrl : cur)) !== live)) ? 0 : (im.naturalHeight || 0),
       translated: wasTranslated,
       match: 'url',
     };
@@ -4569,6 +4578,7 @@
            (viewerFrame && wantPicId && driveViewerPicId() === wantPicId) ||
            (viewerFrame && !msg.srcUrl && !msg.uid && latestRunMainSrc &&
             frameHasPicture(latestRunMainSrc, null, true)));
+      const driveViewerProven = viewerFrame && !!wantPicId && driveViewerPicId() === wantPicId;
       if (!frameProven) return false;
       const canRefuse = true;
       if (msg.runId !== latestRunId) { if (canRefuse) sendResponse({ ok: false, error: 'stale run' }); return false; }
@@ -4699,7 +4709,7 @@
                   /^\/viewer\//.test(location.pathname)) {
                 const mainNow = findMainImage();
                 const mainSrcNow = mainNow ? (mainNow.src || '') : '';
-                if (mainNow && ((latestRunMainSrc && (sameSrcUrl(mainSrcNow, latestRunMainSrc) || identityMatch(mainSrcNow, latestRunMainSrc))) ||
+                if (mainNow && (driveViewerProven || (latestRunMainSrc && (sameSrcUrl(mainSrcNow, latestRunMainSrc) || identityMatch(mainSrcNow, latestRunMainSrc))) ||
                     (msg.srcUrl && identityMatch(mainSrcNow, msg.srcUrl)))) {
                   replacedEl = replaceMainImage(dataUrl, msg.srcUrl || latestRunMainSrc);
                 }
