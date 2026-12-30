@@ -1747,11 +1747,17 @@
     const live = im.currentSrc || im.src || '';
     const wasTranslated = wasTranslatedEl(im, cur, im.dataset.ctOriginal);
     const r = im.getBoundingClientRect();
+    const outSrc = wasTranslated ? (im.dataset.ctOriginal || '') : cur;
     return {
       uid: ensureImgUid(im),
-      src: wasTranslated ? (im.dataset.ctOriginal || '') : cur,
+      src: outSrc,
       w: Math.round(r.width), h: Math.round(r.height),
-      nw: (cur !== live && !wasTranslated) ? 0 : (im.naturalWidth || 0), nh: (cur !== live && !wasTranslated) ? 0 : (im.naturalHeight || 0),
+      // Natural size describes the LIVE loaded copy only. When src
+      // is a different URL (translated original, Drive full-size
+      // vs thumbnail copy) it is unknown — reporting the copy's
+      // size makes decoded-size sanity reject the real file
+      // (Drive manual re-send, James 2026-12-30).
+      nw: outSrc !== live ? 0 : (im.naturalWidth || 0), nh: outSrc !== live ? 0 : (im.naturalHeight || 0),
       translated: wasTranslated,
     };
   }
@@ -2373,11 +2379,12 @@
         const cur = realSrc(byUid);
         const live = byUid.currentSrc || byUid.src || '';
         const wasTranslated = wasTranslatedEl(byUid, cur, byUid.dataset.ctOriginal);
+        const outSrc = wasTranslated ? (byUid.dataset.ctOriginal || '') : cur;
         return {
           uid: ensureImgUid(byUid),
-          src: wasTranslated ? (byUid.dataset.ctOriginal || '') : cur,
+          src: outSrc,
           w: Math.round(byUid.getBoundingClientRect().width), h: Math.round(byUid.getBoundingClientRect().height),
-          nw: byUid.naturalWidth || 0, nh: byUid.naturalHeight || 0,
+          nw: outSrc !== live ? 0 : (byUid.naturalWidth || 0), nh: outSrc !== live ? 0 : (byUid.naturalHeight || 0),
           translated: wasTranslated,
           match: 'uid',
         };
@@ -2426,12 +2433,13 @@
       // onto the element.
       src: wasTranslated ? im.dataset.ctOriginal : (imageIdentity(srcUrl) === imageIdentity(cur) ? srcUrl : cur),
       w: Math.round(im.getBoundingClientRect().width), h: Math.round(im.getBoundingClientRect().height),
-      // Element natural size describes the thumbnail copy, not the
-      // clicked full picture (Drive 200x190 crop vs 612x963 file):
-      // reporting it makes decoded-size sanity reject the real file
-      // as a different picture. Unknown when src is the clicked URL.
-      nw: (!wasTranslated && srcUrl !== cur) ? 0 : (im.naturalWidth || 0),
-      nh: (!wasTranslated && srcUrl !== cur) ? 0 : (im.naturalHeight || 0),
+      // Element natural size describes the live copy, not the
+      // reported src when they differ — clicked full picture OR
+      // already-translated original (Drive 200x190 thumbnail crop
+      // vs 612x962 file, James 2026-12-30): reporting it makes
+      // decoded-size sanity reject the real file. Unknown then.
+      nw: ((wasTranslated ? im.dataset.ctOriginal : (imageIdentity(srcUrl) === imageIdentity(cur) ? srcUrl : cur)) !== live) ? 0 : (im.naturalWidth || 0),
+      nh: ((wasTranslated ? im.dataset.ctOriginal : (imageIdentity(srcUrl) === imageIdentity(cur) ? srcUrl : cur)) !== live) ? 0 : (im.naturalHeight || 0),
       translated: wasTranslated,
       match: 'url',
     };
