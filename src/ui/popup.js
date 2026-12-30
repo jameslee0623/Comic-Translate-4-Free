@@ -535,10 +535,11 @@ function collectPageHostsInFrame(minSize) {
           !(isPrivateCollectorHost(hn) && hn !== String(location.hostname || '').toLowerCase())) hosts.add(hn);
     } catch {}
   };
-  const addSrcset = (raw) => {
+  const srcsetUrls = (raw) => {
     // Spec-shaped scan: a candidate URL runs to the next whitespace
     // (commas inside it stay part of the URL); descriptors then run
     // to the next comma. data: candidates are skipped whole.
+    const urls = [];
     const s = String(raw || '');
     let i = 0;
     while (i < s.length) {
@@ -553,8 +554,24 @@ function collectPageHostsInFrame(minSize) {
         while (k < s.length && s[k] !== ',') k++;
         i = k + 1;
       }
-      if (url && !/^(data|blob):/i.test(url)) addUrl(url);
+      if (url && !/^(data|blob):/i.test(url)) urls.push(url);
     }
+    return urls;
+  };
+  const addSrcset = (raw) => { for (const u of srcsetUrls(raw)) addUrl(u); };
+  // Picture identity for the translated-marker check below:
+  // origin + path + query, relative resolved. A placeholder lazy
+  // value names no picture (identity ''), but the marker itself may
+  // be a placeholder-NAMED real picture (stored only when big), so
+  // it is judged with allowPlaceholder.
+  const picIdentity = (raw, allowPlaceholder) => {
+    const s = String(raw || '').trim();
+    if (!s || /^(data|blob|javascript|about):/i.test(s)) return '';
+    if (!allowPlaceholder && isPlaceholderHostUrl(s)) return '';
+    try {
+      const u = new URL(s, location.href);
+      return /^https?:$/.test(u.protocol) ? u.origin + u.pathname + u.search : '';
+    } catch { return ''; }
   };
   const attr = (el, n) => {
     try { return el.getAttribute ? el.getAttribute(n) : null; } catch { return null; }
@@ -601,12 +618,51 @@ function collectPageHostsInFrame(minSize) {
     // the grant ask — a translated-only host surfaced a grant row
     // for work already done. A host with an untranslated picture
     // still joins via that picture. A live http src is a new
-    // picture on a reused element, never skipped.
+    // picture on a reused element, never skipped. The skip needs a
+    // VALID marker whose identity still matches every real lazy /
+    // srcset identity on the element (round-4 HIGH D1): a reused
+    // element keeps our data: render + stale marker while the site
+    // points data-src/srcset at the NEXT picture on a new host —
+    // skipping then kept that host out of the one grant ask and
+    // the new picture could never fetch. A stale marker also must
+    // not add its old host below.
     const liveSrc = im.currentSrc || im.src || '';
-    if (/^data:/i.test(liveSrc) && attr(im, 'data-ct-original')) return;
+    const markerId = picIdentity(attr(im, 'data-ct-original'), true);
+    let staleMarker = false;
+    if (markerId) {
+      const lazyIds = ['src', 'data-src', 'data-original', 'data-lazy-src',
+        'data-lazy', 'data-url'].map((n) => picIdentity(attr(im, n))).filter(Boolean);
+      const setIds = [...srcsetUrls(attr(im, 'srcset')),
+        ...srcsetUrls(attr(im, 'data-srcset'))]
+        .map((u) => picIdentity(u)).filter(Boolean);
+      try {
+        const pic = im.parentElement;
+        if (pic && (pic.tagName || '').toLowerCase() === 'picture' && pic.querySelectorAll) {
+          for (const src of pic.querySelectorAll('source')) {
+            for (const n of ['src', 'data-src']) {
+              const id = picIdentity(attr(src, n));
+              if (id) lazyIds.push(id);
+            }
+            for (const u of [...srcsetUrls(attr(src, 'srcset')),
+              ...srcsetUrls(attr(src, 'data-srcset'))]) {
+              const id = picIdentity(u);
+              if (id) setIds.push(id);
+            }
+          }
+        }
+      } catch {}
+      const liveId = picIdentity(liveSrc);
+      staleMarker = (!!liveId && liveId !== markerId) ||
+        lazyIds.some((id) => id !== markerId) ||
+        (setIds.length > 0 && !setIds.includes(markerId));
+      if (/^data:/i.test(liveSrc) && !staleMarker) return;
+    }
     addUrl(im.currentSrc);
     for (const n of ['src', 'data-src', 'data-original', 'data-lazy-src',
-      'data-lazy', 'data-url', 'data-ct-original']) addUrl(attr(im, n));
+      'data-lazy', 'data-url', 'data-ct-original']) {
+      if (staleMarker && n === 'data-ct-original') continue;
+      addUrl(attr(im, n));
+    }
     addSrcset(attr(im, 'srcset'));
     addSrcset(attr(im, 'data-srcset'));
     // <picture><source> candidates for this same eligible picture.

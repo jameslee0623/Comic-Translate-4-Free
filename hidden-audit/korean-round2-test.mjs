@@ -48,7 +48,7 @@ check('2: auto/ja/en/zh delete sticks (no auto re-download)',
 check('2: DELETE_MODEL re-downloads after delete when ko',
   /hayaiDeleteAutoRestart\(settingsNow\.sourceLang\)[\s\S]{0,300}downloadAllMissingModels\('korean-selected', \['ocr-hayai'\]\)/.test(sw));
 check('2: GET_MODELS self-heals ko+deleted, guarded vs delete-in-progress',
-  /hayaiDeleteAutoRestart\(opt\.sourceLang\) && !hayaiDeleteInProgress/.test(sw));
+  /hayaiDeleteAutoRestart\(opt\.sourceLang\) && !modelDeleteInProgress\.has\('ocr-hayai'\)/.test(sw));
 
 // --- 3. manual tap after delete-mid-download queues restart ---
 check('3: manual tap, was deleted, blocked attempt queues',
@@ -62,18 +62,18 @@ check('3: other groups never queue',
 check('3: download-all queues blocked Hayai files',
   /hayaiManualRestartWanted\(\{ explicitWant: hayaiManual, wasDeleted: hayaiWasDeleted/.test(sw));
 check('3: per-file manual download queues too',
-  /queueHayaiManualRestart\(msg\.fileId\)/.test(sw));
+  /queueHayaiManualRestart\(msg\.fileId, 'manual'\)/.test(sw));
 check('3: settle hook restarts queued file',
   (sw.match(/maybeRestartPendingHayai\(fileId\)\.catch/g) || []).length >= 3);
 check('3: fresh attempt start consumes queue (genuine failure not auto-restarted)',
-  /hayaiManualRestartPending\.delete\(fileId\)\) persistHayaiManualRestart/.test(sw));
+  /hayaiManualRestartPending\.delete\(fileId\)\) \{[\s\S]{0,160}persistHayaiManualRestart\(\)/.test(sw));
 check('3: queue persisted + restored + watchdog-swept (ja/en/zh watchdog excludes Hayai)',
   /ctHayaiManualRestart/.test(sw) &&
   /hayaiManualRestartRestore = restoreHayaiManualRestart\(\)/.test(sw) &&
   /for \(const id of \[\.\.\.hayaiManualRestartPending\]\) await maybeRestartPendingHayai/.test(sw));
 check('3: delete again drops the queue',
-  /clearHayaiManualRestartForGroup\(msg\.id\)/.test(sw) &&
-  /if \(await hayaiDeletedOptOut\(\)\) \{ \/\/ deleted again after the tap/.test(sw));
+  /clearHayaiManualRestartForGroup\(groupId\)/.test(sw) &&
+  /group === 'ocr-hayai' && await hayaiDeletedOptOut\(\)/.test(sw));
 
 // --- 4. delete mid-run during detect / OCR load, current picture ---
 check('4: auto + Hayai missing recovers with Baberu',

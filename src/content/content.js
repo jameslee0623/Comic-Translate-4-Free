@@ -1323,10 +1323,11 @@
             !(isPrivateCollectorHost(hn) && hn !== String(location.hostname || '').toLowerCase())) hosts.add(hn);
       } catch {}
     };
-    const addSrcset = (raw) => {
+    const srcsetUrls = (raw) => {
       // Spec-shaped scan: a candidate URL runs to the next whitespace
       // (commas inside it stay part of the URL); descriptors then run
       // to the next comma. data: candidates are skipped whole.
+      const urls = [];
       const s = String(raw || '');
       let i = 0;
       while (i < s.length) {
@@ -1341,8 +1342,24 @@
           while (k < s.length && s[k] !== ',') k++;
           i = k + 1;
         }
-        if (url && !/^(data|blob):/i.test(url)) addUrl(url);
+        if (url && !/^(data|blob):/i.test(url)) urls.push(url);
       }
+      return urls;
+    };
+    const addSrcset = (raw) => { for (const u of srcsetUrls(raw)) addUrl(u); };
+    // Picture identity for the translated-marker check below:
+    // origin + path + query, relative resolved. A placeholder lazy
+    // value names no picture (identity ''), but the marker itself may
+    // be a placeholder-NAMED real picture (stored only when big), so
+    // it is judged with allowPlaceholder.
+    const picIdentity = (raw, allowPlaceholder) => {
+      const s = String(raw || '').trim();
+      if (!s || /^(data|blob|javascript|about):/i.test(s)) return '';
+      if (!allowPlaceholder && isPlaceholderHostUrl(s)) return '';
+      try {
+        const u = new URL(s, location.href);
+        return /^https?:$/.test(u.protocol) ? u.origin + u.pathname + u.search : '';
+      } catch { return ''; }
     };
     const attr = (el, n) => {
       try { return el.getAttribute ? el.getAttribute(n) : null; } catch { return null; }
@@ -1389,12 +1406,51 @@
       // the grant ask — a translated-only host surfaced a grant row
       // for work already done. A host with an untranslated picture
       // still joins via that picture. A live http src is a new
-      // picture on a reused element, never skipped.
+      // picture on a reused element, never skipped. The skip needs a
+      // VALID marker whose identity still matches every real lazy /
+      // srcset identity on the element (round-4 HIGH D1): a reused
+      // element keeps our data: render + stale marker while the site
+      // points data-src/srcset at the NEXT picture on a new host —
+      // skipping then kept that host out of the one grant ask and
+      // the new picture could never fetch. A stale marker also must
+      // not add its old host below.
       const liveSrc = im.currentSrc || im.src || '';
-      if (/^data:/i.test(liveSrc) && attr(im, 'data-ct-original')) return;
+      const markerId = picIdentity(attr(im, 'data-ct-original'), true);
+      let staleMarker = false;
+      if (markerId) {
+        const lazyIds = ['src', 'data-src', 'data-original', 'data-lazy-src',
+          'data-lazy', 'data-url'].map((n) => picIdentity(attr(im, n))).filter(Boolean);
+        const setIds = [...srcsetUrls(attr(im, 'srcset')),
+          ...srcsetUrls(attr(im, 'data-srcset'))]
+          .map((u) => picIdentity(u)).filter(Boolean);
+        try {
+          const pic = im.parentElement;
+          if (pic && (pic.tagName || '').toLowerCase() === 'picture' && pic.querySelectorAll) {
+            for (const src of pic.querySelectorAll('source')) {
+              for (const n of ['src', 'data-src']) {
+                const id = picIdentity(attr(src, n));
+                if (id) lazyIds.push(id);
+              }
+              for (const u of [...srcsetUrls(attr(src, 'srcset')),
+                ...srcsetUrls(attr(src, 'data-srcset'))]) {
+                const id = picIdentity(u);
+                if (id) setIds.push(id);
+              }
+            }
+          }
+        } catch {}
+        const liveId = picIdentity(liveSrc);
+        staleMarker = (!!liveId && liveId !== markerId) ||
+          lazyIds.some((id) => id !== markerId) ||
+          (setIds.length > 0 && !setIds.includes(markerId));
+        if (/^data:/i.test(liveSrc) && !staleMarker) return;
+      }
       addUrl(im.currentSrc);
       for (const n of ['src', 'data-src', 'data-original', 'data-lazy-src',
-        'data-lazy', 'data-url', 'data-ct-original']) addUrl(attr(im, n));
+        'data-lazy', 'data-url', 'data-ct-original']) {
+        if (staleMarker && n === 'data-ct-original') continue;
+        addUrl(attr(im, n));
+      }
       addSrcset(attr(im, 'srcset'));
       addSrcset(attr(im, 'data-srcset'));
       // <picture><source> candidates for this same eligible picture.
@@ -1587,11 +1643,23 @@
     // in another attribute (data-src=sprite, data-url=page): the
     // shared placeholder is not this picture. It remains the
     // fallback below when nothing real exists.
-    let lazy = dsVals.find(v => v && !/^data:/i.test(v) && !isPlaceholderUrl(v));
-    if (lazy === undefined) {
-      lazy = ['data-src', 'data-original', 'data-lazy-src', 'data-lazy', 'data-url']
-        .map((n) => { try { return im.getAttribute(n); } catch { return null; } })
-        .find(v => v && !/^data:/i.test(v) && !isPlaceholderUrl(v));
+    const realLazyVals = (vals) => vals.filter(v => v && !/^data:/i.test(v) && !isPlaceholderUrl(v));
+    let lazyVals = realLazyVals(dsVals);
+    if (!lazyVals.length) {
+      lazyVals = realLazyVals(['data-src', 'data-original', 'data-lazy-src', 'data-lazy', 'data-url']
+        .map((n) => { try { return im.getAttribute(n); } catch { return null; } }));
+    }
+    let lazy = lazyVals[0];
+    if (lazyVals.length > 1 && im.dataset.ctOriginal) {
+      // Round-4 HIGH D1: stickReplacedImage poisoned every lazy
+      // attribute that existed at render time, so a real lazy value
+      // whose identity DIFFERS from the marker was set after the
+      // render — the site reused this element for a new picture.
+      // It wins over a same-identity leftover in an earlier
+      // attribute, which otherwise shadowed the new picture and
+      // inventory re-reported the old original.
+      const origId = imageIdentity(im.dataset.ctOriginal);
+      lazy = lazyVals.find(v => imageIdentity(abs(v)) !== origId) || lazy;
     }
     if (lazy === undefined) {
       // data-srcset-only lazy images: the real URL lives only in
@@ -1632,11 +1700,50 @@
     const live = im.currentSrc || im.src || '';
     return /^data:/i.test(live) && im.dataset.ctRendered === dataStamp(live);
   }
+  // Stale translated marker (round-4 HIGH D1): stickReplacedImage
+  // poisoned src/lazy/srcset at render time, so any REAL identity
+  // left on the element that differs from the marker was put there
+  // after the render — the site reused the element for a new
+  // picture (data-src/srcset swapped, live src still our data:
+  // render or a small placeholder). The marker must not vouch for
+  // that picture. No marker at all is likewise not proof when a
+  // real lazy identity names a picture to run. Same-identity
+  // values (swap-back to the original, token/size variants via
+  // imageIdentity) are not stale.
+  function translatedMarkerStale(im, orig) {
+    try {
+      const origId = orig ? imageIdentity(orig) : '';
+      const ds = im.dataset || {};
+      const vals = [ds.src, ds.original, ds.lazySrc, ds.lazy, ds.url];
+      if (im.getAttribute) {
+        for (const n of ['src', 'data-src', 'data-original', 'data-lazy-src', 'data-lazy', 'data-url']) {
+          try { vals.push(im.getAttribute(n)); } catch {}
+        }
+      }
+      for (const v of vals) {
+        if (v && !/^(data|blob):/i.test(v) && !isPlaceholderUrl(v) &&
+            (!origId || imageIdentity(v) !== origId)) return true;
+      }
+      const best = (typeof srcsetBestUrl === 'function')
+        ? (srcsetBestUrl(ds.srcset) ||
+           srcsetBestUrl(im.getAttribute ? im.getAttribute('data-srcset') : '') ||
+           srcsetBestUrl(im.srcset))
+        : '';
+      if (best && !isPlaceholderUrl(best) &&
+          (!origId || imageIdentity(best) !== origId)) return true;
+      return false;
+    } catch { return false; }
+  }
   // Already-translated test for inventory/manual: our stamped render
   // (original known, or no real URL to run instead), or a small data:
   // placeholder over a known original (the element is between swaps;
   // a real canvas picture is large and unstamped, handled above).
+  // Only a valid marker with the SAME identity as every real lazy
+  // identity counts (translatedMarkerStale above).
   function wasTranslatedEl(im, cur, orig) {
+    if (translatedMarkerStale(im, orig)) return false;
+    if (cur && /^https?:\/\//i.test(cur) && orig &&
+        imageIdentity(cur) !== imageIdentity(orig)) return false;
     if (showingOurRender(im)) return !!orig || /^data:/i.test(cur || '');
     const live = im.currentSrc || im.src || '';
     return !!orig && /^data:/i.test(live) && live.length <= 4096;
@@ -2121,7 +2228,11 @@
     // the viewport. Skip pictures already loaded, and never touch a
     // translated picture (its src is our rendered data URL, complete).
     for (const im of allImages()) {
-      if (!im.isConnected || im.complete || validOriginal(im)) continue;
+      // A stale marker (reused element, new lazy picture) must not
+      // skip force-load: the new picture is incomplete behind our
+      // old render/placeholder and would never list.
+      if (!im.isConnected || im.complete ||
+          (validOriginal(im) && !translatedMarkerStale(im, validOriginal(im)))) continue;
       if (skipForceLoad(im)) { filterSkipped++; continue; }
       const cur = im.src || '';
       const real = realSrc(im);
@@ -2527,7 +2638,12 @@
     }
     const imgs = all.filter(im => {
       if (!im.isConnected || !im.complete || !im.naturalWidth) return false;
-      { const lv = im.currentSrc || im.src || ''; if (/^data:/i.test(lv) && !validOriginal(im) && im.dataset.ctRendered === dataStamp(lv)) return false; }
+      { const lv = im.currentSrc || im.src || '';
+        // Stamped render with no valid marker lists again when a
+        // real lazy identity names a NEW picture on this reused
+        // element; otherwise it is the old translation itself.
+        if (/^data:/i.test(lv) && !validOriginal(im) && im.dataset.ctRendered === dataStamp(lv) &&
+            !translatedMarkerStale(im, '')) return false; }
       const r = im.getBoundingClientRect();
       return listedSize(r.width, r.height);
     });
@@ -2560,7 +2676,8 @@
     const dedupeScore = (im) => [copyUsable(im) ? 1 : 0, ...copyScore(im)];
     for (const im of imgs) {
       const live = im.currentSrc || im.src || '';
-      const key = dedupeKey(showingOurRender(im) && validOriginal(im) ? validOriginal(im) : realSrc(im));
+      const rs = realSrc(im);
+      const key = dedupeKey(wasTranslatedEl(im, rs, validOriginal(im)) ? validOriginal(im) : rs);
       // Exact large data: = same canvas picture (payload is identity):
       // dedupe it like a URL, or the second copy lists again and its
       // render refuses after identity copies already painted both.
@@ -2722,7 +2839,7 @@
       const idMatches = !wantId ? [] : imgs.filter(im =>
         (imageIdentity(realSrc(im)) && imageIdentity(realSrc(im)) === wantId) ||
         (imageIdentity(im.currentSrc || im.src || '') && imageIdentity(im.currentSrc || im.src || '') === wantId) ||
-        (validOriginal(im) && imageIdentity(validOriginal(im)) === wantId));
+        (validOriginal(im) && !translatedMarkerStale(im, validOriginal(im)) && imageIdentity(validOriginal(im)) === wantId));
       // Identity ignores the query, so two different pictures whose
       // ids live in the query share an identity — only trust it when
       // every match is the same URL modulo auditContext.

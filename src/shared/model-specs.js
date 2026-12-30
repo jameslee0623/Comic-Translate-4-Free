@@ -169,10 +169,57 @@ export function sourceSelectDownloadSource(oldLang, newLang) {
 //    a failing download and defeat the give-up. Never heal while
 //    Baberu is not required (explicit Korean) or while its delete
 //    is in progress (the heal would race the delete).
+//    Round-4 HIGH C exception: a delete-tombstone error/give-up
+//    ("deleted during download") is not a download failure — the
+//    delete doomed the old attempt, and Baberu has no delete
+//    opt-out: while it is required it must download again. That
+//    file is stranded exactly like the no-error case, so the heal
+//    fires for it too (downloadAllMissingModels clears the
+//    tombstone for the 'models-heal' source, see 7).
 export function requiredBaberuHealWanted({ includeBaberu, deleteInProgress, files } = {}) {
   if (includeBaberu === false || deleteInProgress) return false;
   return (Array.isArray(files) ? files : []).some(f =>
-    f && !f.gaveUp && !f.hasError && !f.downloading);
+    f && (!f.gaveUp || f.tombstoneGaveUp) &&
+    (!f.hasError || f.tombstoneError) && !f.downloading);
+}
+// 7. Round-4 HIGH C: Baberu deleted mid-download. The live attempt
+//    settles on the delete tombstone, the error classified
+//    permanent, and the persisted give-up stranded Translate for
+//    24h — source-selected/manual download-all could not clear a
+//    permanent give-up, and the GET_MODELS heal refused a file
+//    with an error/give-up. Baberu is the required OCR for every
+//    source except explicit Korean and has no delete opt-out
+//    (unlike Hayai), so its tombstone is clearable whenever the
+//    want is explicit or required: a manual download, selecting a
+//    Baberu source, the required-Baberu heal, or a restart already
+//    queued behind the doomed attempt. Automatic run/watchdog/
+//    install starts keep the permanent treatment — those paths
+//    recover through the heal/queue, never by resurrecting a
+//    model on their own. Other groups keep permanent-until-manual
+//    (Hayai has its own opt-out rule in the worker).
+export function baberuTombstoneClearable({ group, reason, source, includeBaberu, queued } = {}) {
+  if (group !== 'ocr-baberu') return false;
+  if (!String(reason || '').includes('deleted during download')) return false;
+  if (queued) return true;
+  if (source === 'manual') return true;
+  return includeBaberu !== false &&
+    (source === 'source-selected' || source === 'korean-selected' ||
+     source === 'models-heal');
+}
+// 8. A Baberu want blocked by a delete in flight or by the live
+//    (delete-doomed) attempt queues its restart for that attempt's
+//    settle, like the Hayai manual queue (3): without it the tap /
+//    source select / heal was silently skipped and nothing
+//    restarted the required model once the old attempt died on
+//    the tombstone. Manual queues even under explicit Korean
+//    (explicit download); required-source queues only while
+//    Baberu is actually required.
+export function baberuRestartWanted({ group, source, includeBaberu, blocked } = {}) {
+  if (group !== 'ocr-baberu' || !blocked) return false;
+  if (source === 'manual') return true;
+  return includeBaberu !== false &&
+    (source === 'source-selected' || source === 'korean-selected' ||
+     source === 'models-heal');
 }
 
 // Baberu character vocab, bundled (JSON array; id>=4 -> charset[id-4]).
