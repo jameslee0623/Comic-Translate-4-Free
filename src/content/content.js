@@ -91,9 +91,31 @@
       });
     } catch {}
     const fireViewer = () => {
-      const imgs = [...document.images].filter(im => im.isConnected && im.naturalWidth > 0);
+      // Visibility filter (branch parity): a closed/hidden preview
+      // keeps its viewer document and picture in the DOM — firing
+      // on it translated (and counted quota for) a picture nobody
+      // was looking at. Only a picture with layout size and
+      // display/visibility shown counts as the preview picture.
+      const imgs = [...document.images].filter(im => {
+        if (!im.isConnected || !(im.naturalWidth > 0)) return false;
+        try {
+          const r = im.getBoundingClientRect();
+          if (!(r.width > 0 && r.height > 0)) return false;
+          const cs = getComputedStyle(im);
+          return cs.display !== 'none' && cs.visibility !== 'hidden' && cs.visibility !== 'collapse';
+        } catch { return false; }
+      });
       imgs.sort((a,b)=>(b.getBoundingClientRect().width*b.getBoundingClientRect().height)-(a.getBoundingClientRect().width*a.getBoundingClientRect().height));
       const src = imgs[0] ? (imgs[0].currentSrc || imgs[0].src || '') : '';
+      // Preview closed/hidden: unlatch. Reopening the same picture
+      // in this same viewer document must fire again — a latched
+      // lastPic left it untranslated forever.
+      if (!src) {
+        lastPic = ''; viewerRetryAt = 0; viewerFiredAt = 0;
+        viewerServed = false; viewerAttemptSrc = ''; viewerAttempts = 0;
+        viewerPendingRetry = false; viewerDedupeRetryAt = 0;
+        return;
+      }
       if (/^data:/i.test(src)) { if (lastPic) viewerServed = true; return; }
       if (src && src === lastPic) {
         // Transient failure / stale dedupe / dead pending must not latch
@@ -4326,7 +4348,12 @@
       return false;
     }
     if (msg.type === 'ct/find-image-by-src') {
-      if (!frameAllowed) return false;
+      // Identity/tap-frame find (branch parity): a non-top frame
+      // answers only on proven identity below, so the worker can
+      // ask the Drive viewer / tap frame and broadcast identity-
+      // only when the grid thumbnail is virtualized out. Other
+      // messages keep the frameAllowed race guard.
+      if (!frameAllowed && !msg.identityOnly && !msg.uid && !msg.targetedFrame && !isViewerFrame) return false;
       try {
         const image = findImageBySrc(msg.srcUrl, msg.uid);
         // Miss diag (Drive manual send, James 2026-12-27): name what
@@ -4343,8 +4370,29 @@
         }
         // All-frames: empty iframe must not win response race over
         // top frame thumbnail (Drive, James 2026-12-28: 0 imgs miss).
-        if (image || window.top === window.self) sendResponse({ ok: true, image, diag, viewerVisible: window.top === window.self || (window.innerWidth > 0 && window.innerHeight > 0 && document.visibilityState === 'visible') });
-      } catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
+        // Proven-identity answers only outside the top frame: uid
+        // match, viewerOnly viewer, Drive viewer showing this file,
+        // or a visible copy on an identity-only broadcast. Top
+        // answers a targeted ask always; on identity-only its miss
+        // stays silent so the holding frame can win.
+        const viewerPicId = (() => {
+          if (!isViewerFrame) return '';
+          const vm = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(location.href)) || /[?&]id=([A-Za-z0-9_-]{10,})/.exec(location.href);
+          return vm ? vm[1] : '';
+        })();
+        let mayAnswer = false;
+        // A targeted ask reaches only the frame the worker named:
+        // it always answers (hit or miss), so the worker never
+        // waits out a timeout on a silent frame.
+        if (msg.targetedFrame && !msg.identityOnly) mayAnswer = true;
+        else if (window.top === window.self) mayAnswer = !msg.identityOnly || !!image;
+        else if (image && msg.uid && image.match === 'uid') mayAnswer = true;
+        else if (image && msg.viewerOnly && isViewerFrame) mayAnswer = true;
+        else if (image && isViewerFrame && viewerPicId &&
+                 imageIdentity(msg.srcUrl) === 'google-file:' + viewerPicId) mayAnswer = true;
+        else if (image && msg.identityOnly && image.w > 0 && image.h > 0) mayAnswer = true;
+        if (mayAnswer) sendResponse({ ok: true, image, diag, viewerVisible: window.top === window.self || (window.innerWidth > 0 && window.innerHeight > 0 && document.visibilityState === 'visible') });
+      } catch (e) { if (window.top === window.self && !msg.identityOnly) sendResponse({ ok: false, error: String((e && e.message) || e) }); }
       return false;
     }
     if (msg.type === 'ct/get-image-pixels') {
@@ -4411,7 +4459,24 @@
       invalidateImageCache();
       if (window.top !== window.self) return false;
       // Next file in grid order = right-arrow next preview.
-      const thumbId = (im) => { const m = /drive-usercontent\/([A-Za-z0-9_-]{10,})/.exec(realSrc(im) || ''); return m ? m[1] : ''; };
+      // A thumbnail already painted translated reports its original
+      // as the full lh3 .../d/<id> URL (ctOriginal), not a
+      // drive-usercontent thumbnail URL. Parsing only the latter
+      // dropped that thumb from the grid list: the current picture
+      // was not found (idx=-1, no pre) or the successor skipped to
+      // the file after next. /d/<id> counts only on a Google host,
+      // same discipline as drivePicId in the worker.
+      const thumbId = (im) => {
+        const s = realSrc(im) || '';
+        const m = /drive-usercontent\/([A-Za-z0-9_-]{10,})/.exec(s);
+        if (m) return m[1];
+        try {
+          const u = new URL(s);
+          if (!/(?:^|\.)google(?:usercontent)?\.com$/i.test(u.hostname)) return '';
+          const d = /\/d\/([A-Za-z0-9_-]{10,})/.exec(u.pathname);
+          return d ? d[1] : '';
+        } catch { return ''; }
+      };
       const seenThumbIds = new Set();
       const thumbs = allImages().filter(im => {
         const id = thumbId(im);

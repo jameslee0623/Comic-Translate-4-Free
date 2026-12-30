@@ -2108,17 +2108,47 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
     let info = null;
     let findFailed = false;
     try {
-      const driveSrc = (typeof drivePicId === 'function' && drivePicId(manualSrc)) || /google(usercontent)?\.com/i.test(manualSrc || '');
+      const driveSrc = (typeof drivePicId === 'function' && drivePicId(manualSrc)) || /google(usercontent)?\.com/i.test(manualSrc || '') ||
+        /drive\.google\.com/i.test(tabUrl || '');
       const vf = (!opts.drivePre && driveSrc && typeof driveViewerFrameFor === 'function') ? driveViewerFrameFor(tabId, manualSrc) : null;
-      let r = null; let hiddenViewerInfo = null;
-      if (vf != null) {
-        r = await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/find-image-by-src', srcUrl: manualSrc, uid: manualUid, viewerOnly: true }, { frameId: vf }), MSG_TIMEOUT_MS, 'find-image-by-src').catch(()=>null);
-        if (r && r.image && r.viewerVisible === false) { hiddenViewerInfo = { ...r.image, frameId: vf }; r = null; }
-        else if (r && r.image) r = { ...r, image: { ...r.image, frameId: vf } };
+      // Tap frame first (branch parity): right-click in the Drive
+      // preview, grid thumbnail virtualized out — frame 0 alone
+      // missed the picture the user just tapped. Then the live
+      // viewer frame, then top (grid), then an identity-only
+      // broadcast (only a frame holding a visible copy answers, so
+      // a miss cannot beat the holding frame). Non-Drive manual
+      // keeps the old top-frame find exactly.
+      const attempts = [];
+      if (driveSrc) {
+        for (const f of [opts.frameId, vf, 0]) {
+          if (f != null && !attempts.includes(f)) attempts.push(f);
+        }
+      } else attempts.push(0);
+      let r = null; let hiddenViewerInfo = null; let answered = false;
+      for (const f of attempts) {
+        r = await withTimeout(chrome.tabs.sendMessage(tabId,
+          { type: 'ct/find-image-by-src', srcUrl: manualSrc, uid: manualUid, targetedFrame: true, ...(f !== 0 && f === vf ? { viewerOnly: true } : {}) },
+          { frameId: f }), MSG_TIMEOUT_MS, 'find-image-by-src').catch(() => null);
+        if (r) answered = true;
+        if (r && r.image && f !== 0 && r.viewerVisible === false) {
+          // Hidden viewer copy: keep as fallback, a visible grid
+          // copy wins (existing rule).
+          hiddenViewerInfo = { ...r.image, frameId: f }; r = null; continue;
+        }
+        if (r && r.image) { info = { ...r.image, ...(f !== 0 ? { frameId: f } : {}) }; break; }
       }
-      if (!r || !r.image) r = await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/find-image-by-src', srcUrl: manualSrc, uid: manualUid }, { frameId: 0 }), MSG_TIMEOUT_MS, 'find-image-by-src');
-      info = r?.image || hiddenViewerInfo || null;
+      if (!info && driveSrc) {
+        r = await withTimeout(chrome.tabs.sendMessage(tabId,
+          { type: 'ct/find-image-by-src', srcUrl: manualSrc, uid: manualUid, identityOnly: true }),
+          MSG_TIMEOUT_MS, 'find-image-by-src').catch(() => null);
+        if (r) answered = true;
+        if (r && r.image) {
+          info = { ...r.image, ...(opts.frameId != null && opts.frameId !== 0 ? { frameId: opts.frameId } : {}) };
+        }
+      }
+      if (!info) info = hiddenViewerInfo || null;
       if (!info && r?.diag) diagPush(String(r.diag).slice(0, 700));
+      if (!info && !answered) findFailed = true;
     }
     catch { info = null; findFailed = true; }
     if (!info || !info.src) {
@@ -2194,11 +2224,25 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
       const usable = expectedDriveId && list.some(im => im && im.src &&
         drivePicId(im.src) === expectedDriveId && Math.max(im.w || 0, im.h || 0) >= minSize);
       if (!usable) {
-        if (!expectedDriveId) throw new Error('Drive preview picture is not ready yet — reopen the preview or try again');
+        if (!expectedDriveId) {
+          // Token/no-file-id claim: nothing to fetch by id, but the
+          // viewer inventory itself may hold the usable main
+          // picture — serve it (largest only, never the filmstrip)
+          // instead of throwing "not ready" over a picture that is
+          // right there. The list here can only be the viewer
+          // inventory: a preview run never falls back to the grid.
+          const viewerPics = list.filter(im => im && im.src &&
+            Math.max(im.w || 0, im.h || 0) >= minSize);
+          if (!viewerPics.length) throw new Error('Drive preview picture is not ready yet — reopen the preview or try again');
+          viewerPics.sort((a, b) => ((b.w || 0) * (b.h || 0)) - ((a.w || 0) * (a.h || 0)));
+          list = [viewerPics[0]];
+          if (!opts.quiet) diagPush('Drive preview: token claim with no file id — using the usable viewer picture from inventory.');
+        } else {
         const src = 'https://lh3.googleusercontent.com/u/0/d/' + expectedDriveId;
         list = [{ src, w: minSize, h: minSize, nw: 0, nh: 0, frameId: viewerFrame, drivePreviewClaim: true }];
         r = { ok: true, images: list, total: 1, unresolved: 0, blockedBig: 0, diag: '', bigSrcs: [src], bigHosts: ['lh3.googleusercontent.com'] };
         if (!opts.quiet) diagPush('Drive preview: viewer inventory had no usable main picture — using the preview picture by its Drive file id.');
+        }
       } else {
         // Viewer listed other pictures too (filmstrip): the preview
         // picture is the run, never the strip.
@@ -6261,36 +6305,39 @@ async function joinOrCancelPretranslate(runId, tabUrl, isAuto = true, tabId = nu
   } else decision = (job.aliases && job.aliases.some(a=>samePageUrl(a, tabUrl))) ? 'join' : (cacheOnly && joinOrCancelDecision(job.url, tabUrl, isAuto) === 'cancel' ? 'keep' : joinOrCancelDecision(job.url, tabUrl, isAuto));
   if (decision === 'join') {
     try { setProgress(runId, 'capture', 0.01); } catch { /* pill is best-effort */ }
-    // 2.4.30 (Defect 6): the join waits for the background job, but the
-    // job can stall (a hung ML call, a model download stuck) — without a
-    // bound the foreground run hangs with it and the pill sits at
-    // capture 1% forever. Race the wait against 60s; on timeout stop
-    // waiting and do the work ourselves. 60s is generous: the job already
-    // had a head start while the user read the previous page, and a full
-    // page translation on a phone takes ~30-60s. The job is NOT cancelled
-    // — it keeps running in the background, and its cache write still
-    // helps a later run.
-    // Cancel during the join stops the wait at once (SW-B M5): the
-    // old wait ignored Cancel for up to the full 60s.
+    // Flip to the picture/page the pre job is already translating
+    // (James, 2026-12-30): the pre is only cancelled on a switch to
+    // a NON-queued, non-cached target — never here. The old 60s join
+    // timeout cancelled the running pre and restarted the same work
+    // in the foreground. Wait for the job to settle instead: its
+    // cache write serves this run, with no concurrent duplicate and
+    // no retry loop. The job's own ML/network waits are bounded, and
+    // Cancel / flip-away abort this wait at once (flip-away cancels
+    // the pre through the switch path, as before). The liveness
+    // beat keeps this run from looking wedged during a long pre, so
+    // a later trigger cannot start a duplicate on top of the join.
     const joinSignal = runs.get(runId)?.abortController?.signal;
     let onJoinAbort = null;
+    const waitForJob = () => Promise.race([
+      job.done,
+      new Promise((_, rej) => {
+        if (!joinSignal) return;
+        const abortErr = () => Object.assign(new Error('cancelled'), { cancelled: true, joinAbort: true });
+        if (joinSignal.aborted) { rej(abortErr()); return; }
+        onJoinAbort = () => rej(abortErr());
+        joinSignal.addEventListener('abort', onJoinAbort, { once: true });
+      }),
+    ]);
     try {
-      await Promise.race([
-        withTimeout(job.done, 60000, 'pre-translate join'),
-        new Promise((_, rej) => {
-          if (!joinSignal) return;
-          if (joinSignal.aborted) { rej(Object.assign(new Error('cancelled'), { cancelled: true })); return; }
-          onJoinAbort = () => rej(Object.assign(new Error('cancelled'), { cancelled: true }));
-          joinSignal.addEventListener('abort', onJoinAbort, { once: true });
-        }),
-      ]);
-    } catch (e) {
-      if (e && e.cancelled) throw e;
-      if (/timed out/.test(String((e && e.message) || ''))) {
-        diagPush('Pre-translate join timed out after 60s — cancelling pre, foreground owns picture.');
-        if (!cacheOnly) cancelPretranslate();
+      if (typeof withLivenessBeat === 'function' && typeof touchRun === 'function') {
+        await withLivenessBeat(() => touchRun(runId), waitForJob);
+      } else {
+        await waitForJob();
       }
-      // a failed job just means this run does the work
+    } catch (e) {
+      if (e && e.joinAbort) throw e;
+      // The job itself ended in failure/cancel: it is no longer
+      // running, so this run doing the work is not a duplicate.
     } finally {
       if (joinSignal && onJoinAbort) { try { joinSignal.removeEventListener('abort', onJoinAbort); } catch {} }
     }
@@ -7887,7 +7934,7 @@ async function runPipeline(tabId, opts = {}) {
     // (e.g. its displayed size grew once loaded).
     const pollPipelineImages = async () => {
       try {
-        return await getPipelineImages(tabId, settings, tabUrl, { srcUrl: manualSrc, uid: opts.uid || null, quiet: true, auto: !!opts.auto });
+        return await getPipelineImages(tabId, settings, tabUrl, { srcUrl: manualSrc, uid: opts.uid || null, frameId: opts.frameId, quiet: true, auto: !!opts.auto });
       } catch (e) {
         if (!forceLoadSettled) return null;
         throw e;
@@ -7965,7 +8012,7 @@ async function runPipeline(tabId, opts = {}) {
     // bad picture never kills the rest of the run.
     let inv;
     try {
-      inv = await getPipelineImages(tabId, settings, tabUrl, { srcUrl: manualSrc, uid: opts.uid || null, auto: !!opts.auto });
+      inv = await getPipelineImages(tabId, settings, tabUrl, { srcUrl: manualSrc, uid: opts.uid || null, frameId: opts.frameId, auto: !!opts.auto });
     } catch (e) {
       if (!opts.cacheOnlyAuto) throw e;
       diagPush('Cache-only: no loaded picture inventory — staying quiet.');
@@ -8008,7 +8055,7 @@ async function runPipeline(tabId, opts = {}) {
           }
           if (forceLoadSettled) {
             let extra = null;
-            try { extra = await getPipelineImages(tabId, settings, tabUrl, { srcUrl: manualSrc, uid: opts.uid || null, quiet: true, auto: !!opts.auto }); } catch { extra = null; }
+            try { extra = await getPipelineImages(tabId, settings, tabUrl, { srcUrl: manualSrc, uid: opts.uid || null, frameId: opts.frameId, quiet: true, auto: !!opts.auto }); } catch { extra = null; }
             if (extra) takeNewPipelineImages(extra, images);
             return;
           }
@@ -11101,7 +11148,7 @@ async function showExtensionOffPill(tabId) {
 
 // Manual send: the right-clicked image goes through the pipeline like a page
 // run — same gate, same stages, same page cache, in-place replace.
-async function handleTranslateImage(tabId, srcUrl, uid, tabUrl) {
+async function handleTranslateImage(tabId, srcUrl, uid, tabUrl, frameId) {
   // 2.4.31: log every tap at the top — a menu/pill tap that dies before
   // the pipeline starts must leave a log line, or the failure is
   // invisible (the old code returned silently when the tab URL was
@@ -11166,7 +11213,7 @@ async function handleTranslateImage(tabId, srcUrl, uid, tabUrl) {
     }
     await cancelRunsForTab(tabId);
     if (manualGen !== manualStartGeneration) return;
-    const r = await runPipeline(tabId, { srcUrl, uid, manualPageUrl: url });
+    const r = await runPipeline(tabId, { srcUrl, uid, frameId, manualPageUrl: url });
     // 403 fallback: the image server refused our download, but opening the
     // image URL directly makes it same-origin, so the canvas tier can read it
     // with no download at all. Capture the pixels in a background tab, then
@@ -11177,7 +11224,7 @@ async function handleTranslateImage(tabId, srcUrl, uid, tabUrl) {
         const preCaptured = await fallbackCaptureViaTab(tabId, r.fallbackUrl, false, url);
         if (manualGen !== manualStartGeneration) return;
         const fg = foregroundRunState(tabId); if (fg.own || fg.other) { diagPush('Manual fallback skipped — a newer run owns the tab.'); return; }
-        await runPipeline(tabId, { srcUrl, uid, preCaptured, manualPageUrl: url });
+        await runPipeline(tabId, { srcUrl, uid, preCaptured, frameId, manualPageUrl: url });
       } catch (e) {
         // Fallback failed — the 403 error pill from the first attempt is
         // already showing; leave it, but log why the rescue died.
@@ -11537,7 +11584,29 @@ if (chrome.contextMenus && chrome.contextMenus.onClicked) {
         } else {
           let found = null;
           try {
-            found = (await withTimeout(chrome.tabs.sendMessage(tab.id, { type: 'ct/find-image-by-src', srcUrl: info.srcUrl }, { frameId: 0 }), MSG_TIMEOUT_MS, 'find-image-by-src'))?.image || null;
+            // Drive preview tap: the picture may exist only in the
+            // viewer frame (grid thumbnail virtualized out), so
+            // frame 0 alone could not verify it. Ask the tap frame
+            // and the live viewer, then an identity-only broadcast.
+            const driveTap = /google(usercontent)?\.com/i.test(info.srcUrl || '') ||
+              /drive\.google\.com/i.test(tab.url || '');
+            const vf = (driveTap && typeof driveViewerFrameFor === 'function')
+              ? driveViewerFrameFor(tab.id, info.srcUrl) : null;
+            const frames = [];
+            for (const f of (driveTap ? [info.frameId, vf, 0] : [0])) {
+              if (f != null && !frames.includes(f)) frames.push(f);
+            }
+            for (const f of frames) {
+              found = (await withTimeout(chrome.tabs.sendMessage(tab.id,
+                { type: 'ct/find-image-by-src', srcUrl: info.srcUrl, targetedFrame: true, ...(f !== 0 && f === vf ? { viewerOnly: true } : {}) },
+                { frameId: f }), MSG_TIMEOUT_MS, 'find-image-by-src').catch(() => null))?.image || null;
+              if (found) break;
+            }
+            if (!found && driveTap) {
+              found = (await withTimeout(chrome.tabs.sendMessage(tab.id,
+                { type: 'ct/find-image-by-src', srcUrl: info.srcUrl, identityOnly: true }),
+                MSG_TIMEOUT_MS, 'find-image-by-src').catch(() => null))?.image || null;
+            }
           } catch { found = null; }
           if (found && ((lp.uid && found.uid === lp.uid) || found.src === lp.srcUrl)) {
             // Same picture: menu URL placeholder, or Drive full-size
@@ -11560,7 +11629,7 @@ if (chrome.contextMenus && chrome.contextMenus.onClicked) {
       if (!lpUid) diagPush('Menu send: no fresh long-press on this tab, matching by URL (no uid)');
       // 2.4.31: pass the tab URL the menu event already carries —
       // handleTranslateImage must not depend on tabs.get for it.
-      return handleTranslateImage(tab.id, srcUrl, lpUid, tab.url);
+      return handleTranslateImage(tab.id, srcUrl, lpUid, tab.url, (info && info.frameId != null) ? info.frameId : undefined);
     })();
   });
 }
@@ -11731,7 +11800,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         // 2.4.31: pass the tab URL the message already carries
         // (sender.tab) — handleTranslateImage must not depend on
         // tabs.get for it.
-        handleTranslateImage(tab.id, msg.srcUrl, msg.uid, tab.url).catch(() => {});
+        handleTranslateImage(tab.id, msg.srcUrl, msg.uid, tab.url, sender.frameId).catch(() => {});
         try { sendResponse({ ok: true }); } catch {}
         return false;
       }
