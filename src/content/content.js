@@ -1925,6 +1925,22 @@
     if (!cur) return false;
     return cur === srcUrl || identityMatch(cur, srcUrl);
   }
+  // Proven holding frame (round6 A1, branch parity): uid element
+  // still showing the picture, or a visible identity copy. Only
+  // such a frame answers identity probes / identity-only renders;
+  // every other frame stays silent so it cannot win the reply race.
+  function frameHasPicture(srcUrl, uid, visibleOnly) {
+    try {
+      if (uid) {
+        const im = imgElByUid(uid);
+        if (im && uidIdentityMatches(im, srcUrl)) return true;
+      }
+      if (!srcUrl) return false;
+      return allImages().some(im => im.isConnected &&
+        identityMatch(elementIdentitySrc(im), srcUrl) &&
+        (!visibleOnly || !copyHidden(im)));
+    } catch { return false; }
+  }
   // Last uid-identity miss, for the render reply diag: a fallback
   // re-find by src can still succeed, and that success must not be
   // silent about the recycled element it avoided.
@@ -3360,6 +3376,38 @@
   // previous guard instead of stacking observers that fight over
   // different translations.
   const stickGuards = new WeakMap();
+  // <picture><source> variant attrs (round6 D): src/data-src were
+  // left pointing at the original variant while srcset/data-srcset
+  // were poisoned — realSrc then read the variant as a different
+  // picture, inventory re-ran it and quota counted it again.
+  const PICTURE_SOURCE_ATTRS = ['src', 'data-src', 'srcset', 'data-srcset'];
+  function poisonPictureSources(im, dataUrl) {
+    const pic = im && im.parentElement;
+    if (!pic || pic.tagName !== 'PICTURE') return;
+    for (const src of pic.querySelectorAll('source')) {
+      for (const attr of PICTURE_SOURCE_ATTRS) {
+        if (src.hasAttribute(attr)) src.setAttribute(attr, dataUrl);
+      }
+    }
+  }
+  function pictureSourceValues(im, dataUrl) {
+    const pic = im && im.parentElement;
+    if (!pic || pic.tagName !== 'PICTURE') return [];
+    const vals = [];
+    for (const src of pic.querySelectorAll('source')) {
+      for (const attr of PICTURE_SOURCE_ATTRS) {
+        const v = src.getAttribute && src.getAttribute(attr);
+        if (!v || v === dataUrl) continue;
+        vals.push(v);
+        if ((attr === 'srcset' || attr === 'data-srcset') &&
+            typeof srcsetBestUrl === 'function') {
+          const best = srcsetBestUrl(v);
+          if (best && best !== v && best !== dataUrl) vals.push(best);
+        }
+      }
+    }
+    return vals;
+  }
   function stickReplacedImage(im, dataUrl) {
     im.removeAttribute('srcset');
     // Lazy attributes the page's observer reads — if left pointing at
@@ -3375,14 +3423,12 @@
     }
     im.setAttribute('loading', 'eager');
     // A <picture> <source> with the original srcset wins over the <img>
-    // src for matching viewports — point it at the translation too.
-    const pic = im.parentElement;
-    if (pic && pic.tagName === 'PICTURE') {
-      for (const src of pic.querySelectorAll('source')) {
-        if (src.hasAttribute('srcset')) src.setAttribute('srcset', dataUrl);
-        if (src.hasAttribute('data-srcset')) src.setAttribute('data-srcset', dataUrl);
-      }
-    }
+    // src for matching viewports — point it at the translation too,
+    // src/data-src variants included (round6 D). Record the values
+    // being poisoned: the guard tells a swap-back to one of them
+    // from a post-render change to a new picture (reuse, stale).
+    const sourceOriginals = new Set(pictureSourceValues(im, dataUrl));
+    poisonPictureSources(im, dataUrl);
     im.dataset.ctRendered = dataStamp(dataUrl);
     im.src = dataUrl;
     // Swap-back guard. The old guard disconnected after 5s — a lazy
@@ -3475,7 +3521,28 @@
       const obs = new MutationObserver(() => {
         if (!im.isConnected) { obs.disconnect(); return; }
         const cur = im.currentSrc || im.src || '';
-        if (cur === dataUrl) return;
+        const sourceVals = pictureSourceValues(im, dataUrl);
+        if (cur === dataUrl && !sourceVals.length) return;
+        if (cur === dataUrl && sourceVals.length) {
+          // Source-only post-render change (round6 D): back to a
+          // poisoned original value / same picture / placeholder
+          // is a swap-back — re-poison. A value never seen is the
+          // site reusing <picture> for a new picture: disconnect
+          // and leave it; the marker reads stale and inventory
+          // runs the new picture, never fought as the old render.
+          const swapBack = sourceVals.every(v =>
+            sourceOriginals.has(v) || samePicture(v) ||
+            isKnownPlaceholderSwap(v));
+          if (!swapBack) {
+            obs.disconnect();
+            if (guards && guards.get(im) === obs) guards.delete(im);
+            return;
+          }
+          if (reapplies >= MAX_REAPPLIES) { obs.disconnect(); return; }
+          reapplies++;
+          poisonPictureSources(im, dataUrl);
+          return;
+        }
         const reuse = () => {
           obs.disconnect();
           if (guards && guards.get(im) === obs) guards.delete(im);
@@ -3497,11 +3564,11 @@
         reapplies++;
         im.removeAttribute('srcset');
         for (const attr of ['data-src','data-srcset','data-original','data-lazy-src','data-lazy-srcset','data-lazy','data-url']) if (im.hasAttribute(attr)) im.setAttribute(attr, dataUrl);
-        { const pic2 = im.parentElement; if (pic2 && pic2.tagName === 'PICTURE') for (const src2 of pic2.querySelectorAll('source')) { if (src2.hasAttribute('srcset')) src2.setAttribute('srcset', dataUrl); if (src2.hasAttribute('data-srcset')) src2.setAttribute('data-srcset', dataUrl); } }
+        poisonPictureSources(im, dataUrl);
         im.src = dataUrl;
       });
       obs.observe(im, { attributes: true, attributeFilter: ['src', 'srcset'] });
-      { const pic3 = im.parentElement; if (pic3 && pic3.tagName === 'PICTURE') for (const src3 of pic3.querySelectorAll('source')) obs.observe(src3, { attributes: true, attributeFilter: ['srcset', 'data-srcset'] }); }
+      { const pic3 = im.parentElement; if (pic3 && pic3.tagName === 'PICTURE') { obs.observe(pic3, { childList: true }); for (const src3 of pic3.querySelectorAll('source')) obs.observe(src3, { attributes: true, attributeFilter: PICTURE_SOURCE_ATTRS }); } }
       if (guards) guards.set(im, obs);
     } catch { /* MutationObserver unavailable — the attribute fixes above still hold */ }
   }
@@ -3660,7 +3727,7 @@
         if (/^data:/i.test(lv2) && lv2.length > 512 && lv2 !== dataUrl && el.dataset.ctRendered !== dataStamp(lv2)) return false;
         if (srcUrl && !uidIdentityMatches(el, srcUrl) && !/^data:/i.test(lv2)) return false; }
       try { el.removeAttribute('srcset');
-        const pic4 = el.parentElement; if (pic4 && pic4.tagName === 'PICTURE') for (const src4 of pic4.querySelectorAll('source')) { if (src4.hasAttribute('srcset')) src4.setAttribute('srcset', dataUrl); if (src4.hasAttribute('data-srcset')) src4.setAttribute('data-srcset', dataUrl); }
+        poisonPictureSources(el, dataUrl);
         el.src = dataUrl; } catch {}
       await new Promise(r => setTimeout(r, 500));
       return shows();
@@ -5258,11 +5325,39 @@
       sendResponse({ ok: true });
       return false;
     }
+    if (msg.type === 'ct/frame-has-picture') {
+      // Identity probe (round6 A1): only a proven holding frame
+      // answers, so the worker knows a broadcast render will land.
+      const wantPicId = (() => {
+        const fromSrc = imageIdentity(msg.srcUrl || '');
+        return fromSrc.startsWith('google-file:') ? fromSrc.slice('google-file:'.length) : '';
+      })();
+      const viewerPicId = (() => {
+        if (!isViewerFrame) return '';
+        const vm = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(location.href)) || /[?&]id=([A-Za-z0-9_-]{10,})/.exec(location.href);
+        return vm ? vm[1] : '';
+      })();
+      if (frameHasPicture(msg.srcUrl, msg.uid, true) ||
+          (isViewerFrame && wantPicId && viewerPicId === wantPicId)) {
+        sendResponse({ ok: true });
+      }
+      return false;
+    }
     if (msg.type === 'ct/render') {
-      if (!frameAllowed) return false;
+      // Identity-only broadcast (round6 A1): a non-top frame paints
+      // only for a picture it provably holds; unproven frames stay
+      // silent. Top frame likewise answers only on proof, so a
+      // grid miss cannot beat the holding frame.
+      const identityProven = !!msg.identityOnly &&
+        (frameHasPicture(msg.srcUrl, msg.uid, true) ||
+         (isViewerFrame && msg.srcUrl &&
+          imageIdentity(msg.srcUrl).startsWith('google-file:') &&
+          (() => { const vm = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(location.href)) || /[?&]id=([A-Za-z0-9_-]{10,})/.exec(location.href); return !!vm && imageIdentity(msg.srcUrl) === 'google-file:' + vm[1]; })()));
+      if (msg.identityOnly && !msg.targetedFrame && !identityProven) return false;
+      if (!frameAllowed && !identityProven) return false;
       const isDriveViewerFrame = window.top !== window.self && /(^|\.)drive\.google\.com$/i.test(location.hostname) && /^\/viewer\//.test(location.pathname);
       const canRefuse = window.top === window.self || isDriveViewerFrame || !!msg.targetedFrame;
-      if (msg.runId !== latestRunId) { if (canRefuse && !isDriveViewerFrame) sendResponse({ ok: false, error: 'stale run' }); return false; }
+      if (msg.runId !== latestRunId) { if (canRefuse && !isDriveViewerFrame) sendResponse({ ok: false, error: 'stale run' }); return false; } // broadcast stale reply: worker non-terminal, top frame still tried (round6 A2)
       // Drive identity is recomputed at paint time, never cached from
       // entry: the compose awaits are long enough for the user to flip
       // the viewer to another picture, and the entry-time proof then
@@ -5285,7 +5380,7 @@
           // fallback: zero layout size = closed retained viewer.
           // A different picture / hidden tab is NOT closed.
           const frameClosed = window.innerWidth <= 0 || window.innerHeight <= 0;
-          sendResponse({ ok: false, error: 'stale Drive viewer frame', ...(frameClosed ? { frameClosed: true } : {}) });
+          sendResponse({ ok: false, error: 'stale Drive viewer frame', ...(frameClosed ? { frameClosed: true } : {}) }); // broadcast: worker non-terminal (round6 A2)
           return false;
         }
       }

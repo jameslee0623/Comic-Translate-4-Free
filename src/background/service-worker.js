@@ -2348,7 +2348,12 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
           MSG_TIMEOUT_MS, 'find-image-by-src').catch(() => null);
         if (r) answered = true;
         if (r && r.image) {
-          info = { ...r.image, ...(opts.frameId != null && opts.frameId !== 0 ? { frameId: opts.frameId } : {}) };
+          // Identity broadcast: the holding frame answered but its
+          // frameId is not in the reply — frame UNKNOWN, never top.
+          // Stamping the tap frame / leaving it absent sent render
+          // to frame 0 while the picture lived in another frame
+          // (round6 A1, branch parity: frameId null + frameUnknown).
+          info = { ...r.image, frameId: null, frameUnknown: true };
         }
       }
       if (!info) info = hiddenViewerInfo || null;
@@ -2448,7 +2453,7 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
           if (!opts.quiet) diagPush('Drive preview: token claim with no file id — using the usable viewer picture from inventory.');
         } else {
         const src = 'https://lh3.googleusercontent.com/u/0/d/' + expectedDriveId;
-        list = [{ src, w: minSize, h: minSize, nw: 0, nh: 0, frameId: viewerFrame, drivePreviewClaim: true }];
+        list = [{ src, w: minSize, h: minSize, nw: 0, nh: 0, frameId: viewerFrame, frameUnknown: viewerFrame == null, drivePreviewClaim: true }];
         r = { ok: true, images: list, total: 1, unresolved: 0, blockedBig: 0, diag: '', bigSrcs: [src], bigHosts: ['lh3.googleusercontent.com'] };
         if (!opts.quiet) diagPush('Drive preview: viewer inventory had no usable main picture — using the preview picture by its Drive file id.');
         }
@@ -3696,14 +3701,14 @@ async function sendRender(tabId, runId, mode, imageDataUrl, w, h, blocks, timing
           ? extra.frameId : null;
       }
     } else if (!extra.noViewer && extra.frameId != null) viewerFrame = extra.frameId;
-    const attemptRender = (frameId, broadcastViewer) => { checkCancelled(runId); return withTimeout(chrome.tabs.sendMessage(tabId, {
-      type: MSG.RENDER, runId, mode, viewerOnly: frameId != null || !!broadcastViewer, targetedFrame: !broadcastViewer && frameId != null,
+    const attemptRender = (frameId, broadcastViewer, identityOnly) => { checkCancelled(runId); return withTimeout(chrome.tabs.sendMessage(tabId, {
+      type: MSG.RENDER, runId, mode, viewerOnly: !identityOnly && (frameId != null || !!broadcastViewer), targetedFrame: !broadcastViewer && !identityOnly && frameId != null, identityOnly: !!identityOnly,
       imageDataUrl, width: w, height: h,
       blocks, timings, debug,
       ...(extra.srcUrl ? { srcUrl: extra.srcUrl } : {}),
       ...(extra.uid ? { uid: extra.uid } : {}),
       ...(pageUrl ? { pageUrl } : {}),
-    }, broadcastViewer ? undefined : { frameId: frameId != null ? frameId : 0 }), DATA_TIMEOUT_MS, 'render'); };
+    }, (broadcastViewer || identityOnly) ? undefined : { frameId: frameId != null ? frameId : 0 }), DATA_TIMEOUT_MS, 'render'); };
     if (drivePreviewOpen) {
       // Viewer is the picture on screen: it must confirm. A top-frame
       // thumbnail confirm alone reported done, screen unchanged.
@@ -3725,6 +3730,26 @@ async function sendRender(tabId, runId, mode, imageDataUrl, w, h, blocks, timing
         } else if (viewerError) throw viewerError;
       } else {
         await attemptRender(null).catch(() => null); // grid thumbnail copy, best effort
+      }
+    } else if (extra.frameUnknown && viewerFrame == null) {
+      // Frame-unknown (identity-broadcast find, round6 A1): probe
+      // first (only a frame holding this picture answers), then an
+      // identity-only broadcast render — only the proven holding
+      // frame paints/answers. A stale/non-proven broadcast reply
+      // is NON-terminal (round6 A2): the known top frame 0 still
+      // gets its targeted attempt before this render can fail.
+      const probe = await withTimeout(chrome.tabs.sendMessage(tabId,
+        { type: 'ct/frame-has-picture', srcUrl: extra.srcUrl || '', uid: extra.uid || '' }),
+        700, 'frame has picture').catch(() => null);
+      if (probe && probe.ok) {
+        renderRes = await attemptRender(null, false, true).catch(() => null);
+      }
+      if (!renderRes || renderRes.ok === false || renderRes.replaced === false) {
+        const topRes = await attemptRender(null); // top stale/refusal is authoritative
+        // Top confirm wins over a stale broadcast refusal; a top
+        // refusal keeps the broadcast diag/error shape below.
+        if (topRes && topRes.ok !== false && topRes.replaced !== false) renderRes = topRes;
+        else if (!renderRes) renderRes = topRes;
       }
     } else {
       let tapError = null;
@@ -3801,7 +3826,7 @@ async function sendRender(tabId, runId, mode, imageDataUrl, w, h, blocks, timing
 // skipping detect/OCR/inpaint entirely. Stores the Tier-2 entry for next time.
 // uid names the <img> for the multi-pic render; onProgress maps the stage
 // onto this image's slice of the run (defaults to the whole run).
-async function renderFromTier1(tabId, runId, tier1Entry, tier1Key, settings, timings, srcUrl, rgba, w, h, mode, tier, uid, onProgress, onWorkDone, frameId) {
+async function renderFromTier1(tabId, runId, tier1Entry, tier1Key, settings, timings, srcUrl, rgba, w, h, mode, tier, uid, onProgress, onWorkDone, frameId, frameUnknown) {
   checkCancelled(runId);
   const progress = onProgress || ((stage, frac, extra) => setProgress(runId, stage, frac, extra || {}));
   progress('translate', 0.5);
@@ -3908,7 +3933,7 @@ async function renderFromTier1(tabId, runId, tier1Entry, tier1Key, settings, tim
   }
   checkCancelled(runId);
   try {
-    const renderRes = await renderFromPageCache(tabId, runId, { ...tier1Entry, blocks }, settings, timings, srcUrl, { uid, onProgress: progress, frameId });
+    const renderRes = await renderFromPageCache(tabId, runId, { ...tier1Entry, blocks }, settings, timings, srcUrl, { uid, onProgress: progress, frameId, frameUnknown: !!frameUnknown });
     if (tier2Saved || (renderRes && renderRes.ok !== false)) { if (typeof onWorkDone === 'function') onWorkDone(); }
     return renderRes;
   } catch (e) { if (tier2Saved && typeof onWorkDone === 'function') onWorkDone(); throw e; }
@@ -3928,7 +3953,7 @@ async function renderFromPageCache(tabId, runId, entry, settings, timings, srcUr
   await withLivenessBeat(() => progress('render', 0.96), () => sendRender(tabId, runId, entry.mode || 'replace',
     entry.imageDataUrl, entry.width, entry.height, entry.blocks,
     timings,
-    settings.debugMode, { srcUrl, uid: opts.uid, frameId: opts.frameId }));
+    settings.debugMode, { srcUrl, uid: opts.uid, frameId: opts.frameId, frameUnknown: !!opts.frameUnknown }));
   // Label the pill so a cache serve never looks like a fresh translate:
   // full hits say "from cache"; Tier-1-after-translate says which backend
   // actually translated (its blocks carry backendUsed from translateBlocks).
@@ -6731,10 +6756,10 @@ async function drainGeneralSwitchPending(tabId) {
   if (expired) { drop('Pending auto dropped — expired: ' + pend.claimUrl.slice(0, 120)); return; }
   scheduleGeneralPendingDrain(tabId); // live-own / error retry, bounded by expiry
 }
-function startDrivePretranslateJob(picUrl, sourceTabId, sourceUrl, settings, attempts = 0, startedAt = Date.now()) {
+function startDrivePretranslateJob(picUrl, sourceTabId, sourceUrl, settings, attempts = 0, startedAt = Date.now(), manualPicId = null) {
   if (pretranslateJob && pretranslateJob.drive && sameDrivePic(pretranslateJob.url, picUrl)) {
     if (!preJobCancelled(pretranslateJob)) return pretranslateJob;
-    return queuePreRestart(pretranslateJob, (fresh) => startDrivePretranslateJob(picUrl, sourceTabId, sourceUrl, fresh || settings, attempts, startedAt), { sourceTabId, sourceUrl, drive: true });
+    return queuePreRestart(pretranslateJob, (fresh) => startDrivePretranslateJob(picUrl, sourceTabId, sourceUrl, fresh || settings, attempts, startedAt, manualPicId), { sourceTabId, sourceUrl, drive: true, manualPicId: manualPicId || null });
   }
   if (pretranslateJob && !preJobCancelled(pretranslateJob) && preTargetDone(picUrl)) return pretranslateJob;
   const oldJob = pretranslateJob;
@@ -6744,7 +6769,7 @@ function startDrivePretranslateJob(picUrl, sourceTabId, sourceUrl, settings, att
   pretranslateJob = job; preJobGeneration++;
   runs.set(runId, { cancelled: false, tabId: null, sourceTabId, drivePre: true, stage: 'pretranslate', abortController: new AbortController(), startedAt: Date.now(), lastProgressAt: Date.now(), seq: ++runSeq, auto: true });
   keepAliveStart(runId);
-  persistPretranslateJob({ nextUrl: picUrl, sourceUrl, sourceTabId, drive: true, startedAt, attempts });
+  persistPretranslateJob({ nextUrl: picUrl, sourceUrl, sourceTabId, drive: true, startedAt, attempts, manualPicId: manualPicId || null });
   job.done = (async () => {
     try {
       await awaitOldPreJob(oldJob, runId);
@@ -6961,7 +6986,7 @@ async function pretranslateNextPageInner(sourceTabId, sourceUrl, settings, opts 
             if (!(await drivePreviewLive(sourceTabId, srcPicId))) return;
           } }
         diagPush('Pre-translate: Drive next picture ' + r.url.slice(0, 100));
-        startDrivePretranslateJob(r.url, sourceTabId, sourceUrl, settings);
+        startDrivePretranslateJob(r.url, sourceTabId, sourceUrl, settings, 0, Date.now(), opts.manualPicId || null);
       } else diagPush('Pre-translate: no Drive next picture found (' + ((r && r.diag) || 'no answer') + ').');
     } catch (e) { diagPush('Pre-translate Drive next failed: ' + String((e && e.message) || e).slice(0, 120)); }
     return;
@@ -7096,14 +7121,19 @@ async function recoverPretranslateJob() {
         } catch {}
       }
       if (settings.pretranslateNextPage === false || (rec.attempts || 0) >= MAX_PRETRANSLATE_RESUMES || !tab || !/drive\.google\.com/.test(tab.url || '') || (srcId && curId && srcId !== curId)) { await clearPretranslateJob(rec.nextUrl); return; }
-      if (!(await drivePreviewLive(rec.sourceTabId, srcId))) { await clearPretranslateJob(rec.nextUrl); return; }
+      // Manual-grid source (round6 A3): persisted manualPicId is
+      // the source proof discovery already made — tab still on
+      // Drive + source picture matches (gates above) resumes with
+      // NO preview proof. Preview sources keep preview-live proof.
+      const manualGridProof = !!(rec.manualPicId && srcId && rec.manualPicId === srcId);
+      if (!manualGridProof && !(await drivePreviewLive(rec.sourceTabId, srcId))) { await clearPretranslateJob(rec.nextUrl); return; }
       const gate2 = await canAutoOrPre(settings);
       if (!gate2.ok) { await clearPretranslateJob(rec.nextUrl); return; }
       if (pretranslateJob) return;
       if (await extensionOffFresh()) { await clearPretranslateJob(rec.nextUrl); return; }
       if (pretranslateJob) return;
       diagPush('Pre-translate: resuming Drive picture after background restart.');
-      startDrivePretranslateJob(rec.nextUrl, rec.sourceTabId, rec.sourceUrl, settings, (rec.attempts || 0) + 1, rec.startedAt);
+      startDrivePretranslateJob(rec.nextUrl, rec.sourceTabId, rec.sourceUrl, settings, (rec.attempts || 0) + 1, rec.startedAt, rec.manualPicId || null);
       return;
     }
     const [decision, reason] = pretranslateResumeDecision(rec, tab, settings.pretranslateNextPage !== false);
@@ -9026,7 +9056,7 @@ async function runPipeline(tabId, opts = {}) {
           // Translate to the new targetLang, store Tier-2, render.
           if (opts.drivePre) { const ok = await pretranslateTier1Only({ runId }, cacheHit.entry, cacheHit.tier1Key, settings, manualSrc || img.src); return { ok, cached: ok }; }
           const tier1Res = await renderFromTier1(tabId, runId, cacheHit.entry, cacheHit.tier1Key,
-            settings, imgTimings, manualSrc || img.src, rgba, w, h, mode, tier, img.uid, imgSetProgress, noteWorkDone, img.frameId);
+            settings, imgTimings, manualSrc || img.src, rgba, w, h, mode, tier, img.uid, imgSetProgress, noteWorkDone, img.frameId, !!img.frameUnknown);
           if (tier1Res) tier1Res.quotaCounted = quotaEntryPushed;
           const restoredPre = await restorePreDebugStages(imgEmitDebug, rgba, w, h, settings);
           await imgEmitDebug('cached', {
@@ -9053,7 +9083,7 @@ async function runPipeline(tabId, opts = {}) {
           w, h, ms: imgTimings.capture,
         });
         if (opts.drivePre) return { ok: true, cached: true };
-        return await renderFromPageCache(tabId, runId, cacheHit, settings, imgTimings, manualSrc || img.src, { fromCache: true, uid: img.uid, onProgress: imgSetProgress, frameId: img.frameId });
+        return await renderFromPageCache(tabId, runId, cacheHit, settings, imgTimings, manualSrc || img.src, { fromCache: true, uid: img.uid, onProgress: imgSetProgress, frameId: img.frameId, frameUnknown: !!img.frameUnknown });
       }
 
       // ---- 2. detection (+ tall-image slicing). Skipped on a
@@ -9944,7 +9974,7 @@ async function runPipeline(tabId, opts = {}) {
       // 2.4.35 (T1-17): heartbeat — same render round-trip silence as
       // renderFromPageCache above (a dead content script that never
       // replies keeps the run silent past the staleness bound).
-      const renderRes = opts.drivePre ? { renderMs: 0 } : await withLivenessBeat(() => imgSetProgress('render', 0.96), () => sendRender(tabId, runId, mode, finalDataUrl, w, h, blocks, imgTimings, settings.debugMode, { srcUrl: manualSrc || img.src, uid: img.uid, noViewer: !!opts.drivePre, frameId: img.frameId }));
+      const renderRes = opts.drivePre ? { renderMs: 0 } : await withLivenessBeat(() => imgSetProgress('render', 0.96), () => sendRender(tabId, runId, mode, finalDataUrl, w, h, blocks, imgTimings, settings.debugMode, { srcUrl: manualSrc || img.src, uid: img.uid, noViewer: !!opts.drivePre, frameId: img.frameId, frameUnknown: !!img.frameUnknown }));
       // The content script measures the render (canvas compose + text draw)
       // and returns it on the RENDER reply; the benchmark log needs it.
       if (!cacheProven && opts.drivePre) return { ok: false, cached: false, error: 'cache write not proven' };
