@@ -249,7 +249,8 @@ if (branch) {
     runs.get('source').cancelled === false && runs.get('otherTab').cancelled === false);
 }
 {
-  // Switch to the queued page itself / source page: nothing cancelled.
+  // Queued page itself: nothing cancelled. Source page switch-back
+  // (round4 A1): pre kept, joining run for the left page cancelled.
   for (const target of [page(2), page(1)]) {
     const runs = new Map([
       ['join', { tabId: 1, auto: true, pageUrl: page(2), tabUrl: page(2), cancelled: false }],
@@ -262,8 +263,10 @@ if (branch) {
     const sb = makeSandbox(state);
     if (branch) await sb.maybeAutoStart(1, { id: 1, url: target, active: true }, 'content:url-change', false);
     else sb.cancelPreOnSwitch(1, target, 'content:url-change');
-    check('general no-switch ' + target + ': pre and joining kept',
-      state.events.length === 0 && runs.get('join').cancelled === false);
+    check('general switch-back ' + target + ': pre kept, joining ' +
+        (target === page(2) ? 'kept (queued)' : 'cancelled (source)'),
+      !state.events.includes('pre') &&
+      runs.get('join').cancelled === (target !== page(2)));
   }
 }
 

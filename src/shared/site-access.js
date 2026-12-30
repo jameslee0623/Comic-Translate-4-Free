@@ -393,9 +393,20 @@ function pictureHostSharesSiteBase(host, siteHost) {
   const base = baseDomain(site);
   return !!base && baseDomain(h) === base && whitelistEntryCanParentMatch(base);
 }
+// A private/localhost picture host on a DIFFERENT host than the
+// page can never be fetched (same-host rule), so no grant ask may
+// name it: Allow / grant row / pill / manual gate asking for it
+// sent the user on an errand that fixes nothing. Unknown page
+// host fails closed for private hosts. Same-host private (the
+// user navigated to that LAN host) is a normal grant.
+export function isCrossHostPrivateHost(host, siteHost) {
+  const h = sanitizeHost(host);
+  return !!h && isPrivateHost(h) && !isSameHost(h, siteHost);
+}
 export function pictureHostGrantOrigins(host, siteHost = '') {
   const h = sanitizeHost(host);
   if (!h) return [];
+  if (isCrossHostPrivateHost(h, siteHost)) return [];
   // Same base domain as the page: one wildcard covers the related
   // picture subdomains (nhentai i1-i4, img.example.com). An unrelated
   // CDN gets its EXACT host only — widening it to base+*.base granted
@@ -500,7 +511,7 @@ export function addMissingHosts(stored, ownerHost, hosts, now = Date.now()) {
   const store = missingHostsStore(stored);
   if (!owner) return store;
   const add = [...new Set((Array.isArray(hosts) ? hosts : [hosts])
-    .map(sanitizeHost).filter(Boolean))];
+    .map(sanitizeHost).filter(h => h && !isCrossHostPrivateHost(h, ownerHost)))];
   if (!add.length) return store;
   const cur = store[owner] ? store[owner].hosts : [];
   store[owner] = { hosts: [...new Set([...cur, ...add])], at: now };
@@ -518,7 +529,7 @@ export function missingHostsForSite(stored, siteHost) {
   const owner = grantOwnerSite(siteHost);
   if (!owner) return [];
   const rec = missingHostsStore(stored)[owner];
-  return rec ? [...rec.hosts] : [];
+  return rec ? rec.hosts.filter(h => !isCrossHostPrivateHost(h, siteHost)) : [];
 }
 // Clear granted hosts for one owner site (all of them when hosts is
 // null). Other sites' records are untouched.
@@ -813,6 +824,92 @@ export function pickRunImages(eligible, { cap, manual, markerKind, markerSeq }) 
 export function overCapContinuationWanted(result) {
   return !!(result && result.ok && !result.cancelled &&
     Number(result.overCap) > 0 && Number(result.progress) > 0);
+}
+
+// Private / loopback / link-local host (main twin): a private
+// target is grantable only on the exact source-page host.
+function isPrivateIPv4(a, b) {
+  return a === 127 || a === 10 || a === 0 ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 169 && b === 254) ||
+    (a === 100 && b >= 64 && b <= 127);
+}
+
+// Expand an IPv6 literal to its 8 hextets, or null when unparsable.
+// Handles '::' compression and an embedded dotted-IPv4 tail
+// ('::ffff:127.0.0.1'). A regex over the text form misses compressed
+// forms like 'fd::1' (unique-local) and mapped forms like
+// '::ffff:7f00:1' (127.0.0.1), which is how URL.hostname spells them.
+function parseIPv6(h) {
+  let s = h.split('%')[0]; // drop zone id ('fe80::1%eth0')
+  const v4 = /(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(s);
+  if (v4) {
+    const o = v4.slice(1).map(Number);
+    if (o.some(n => n > 255)) return null;
+    s = s.slice(0, v4.index) +
+      ((o[0] << 8) | o[1]).toString(16) + ':' + ((o[2] << 8) | o[3]).toString(16);
+  }
+  const halves = s.split('::');
+  if (halves.length > 2) return null;
+  const part = t => (t === '' ? [] : t.split(':'));
+  let groups;
+  if (halves.length === 2) {
+    const left = part(halves[0]), right = part(halves[1]);
+    if (left.length + right.length > 7) return null;
+    groups = [...left, ...Array(8 - left.length - right.length).fill('0'), ...right];
+  } else {
+    groups = part(s);
+    if (groups.length !== 8) return null;
+  }
+  const nums = groups.map(g => (/^[0-9a-f]{1,4}$/.test(g) ? parseInt(g, 16) : NaN));
+  return nums.some(Number.isNaN) ? null : nums;
+}
+
+export function isPrivateHost(host) {
+  let h = String(host || '').toLowerCase().trim().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!h) return false;
+  // Names that only resolve on the local network: localhost, mDNS
+  // '.local' (printer.local), and the private-use '.internal' /
+  // '.home.arpa' namespaces.
+  if (h === 'localhost' || h.endsWith('.localhost') ||
+      h === 'local' || h.endsWith('.local') ||
+      h.endsWith('.internal') || h.endsWith('.home.arpa')) return true;
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (m) return isPrivateIPv4(Number(m[1]), Number(m[2]));
+  if (h.includes(':')) {
+    const g = parseIPv6(h);
+    if (!g) return false;
+    if (g.every(n => n === 0)) return true; // '::' unspecified
+    if (g.slice(0, 7).every(n => n === 0) && g[7] === 1) return true; // '::1'
+    // IPv4-mapped / compatible ('::ffff:7f00:1', '::7f00:1'): judge
+    // the embedded IPv4 address.
+    if (g.slice(0, 5).every(n => n === 0) && (g[5] === 0xffff || g[5] === 0)) {
+      return isPrivateIPv4(g[6] >> 8, g[6] & 0xff);
+    }
+    // 6to4 ('2002:7f00:1::') and Teredo ('2001:0:...') embed an
+    // IPv4 address in the next hextets — judge that address.
+    if (g[0] === 0x2002) return isPrivateIPv4(g[1] >> 8, g[1] & 0xff);
+    if (g[0] === 0x2001 && g[1] === 0) return isPrivateIPv4(g[2] >> 8, g[2] & 0xff);
+    // Global unicast is 2000::/3. Everything else — unique-local
+    // fc00::/7 (incl. compressed spellings like 'fd::1', whose first
+    // hextet is 0x00fd), link-local fe80::/10, multicast, discard,
+    // documentation, unallocated — is not a public host.
+    return (g[0] & 0xe000) !== 0x2000;
+  }
+  return false;
+}
+
+/**
+ * Exact-host comparison for the same-host private rule. Hostnames
+ * only: port and scheme do not matter (the user navigated to and
+ * granted this host), subdomains do NOT count (img.lan.example is
+ * a different host from lan.example), and an empty side never
+ * matches (fail closed when the source is unknown).
+ */
+export function isSameHost(a, b) {
+  const x = normalizeHost(a), y = normalizeHost(b);
+  return !!x && !!y && x === y;
 }
 
 /**
