@@ -3202,6 +3202,38 @@
   // previous guard instead of stacking observers that fight over
   // different translations.
   const stickGuards = new WeakMap();
+  // <picture><source> variant attrs (round6 D): src/data-src were
+  // left pointing at the original variant while srcset/data-srcset
+  // were poisoned — realSrc then read the variant as a different
+  // picture, inventory re-ran it and quota counted it again.
+  const PICTURE_SOURCE_ATTRS = ['src', 'data-src', 'srcset', 'data-srcset'];
+  function poisonPictureSources(im, dataUrl) {
+    const pic = im && im.parentElement;
+    if (!pic || pic.tagName !== 'PICTURE') return;
+    for (const src of pic.querySelectorAll('source')) {
+      for (const attr of PICTURE_SOURCE_ATTRS) {
+        if (src.hasAttribute(attr)) src.setAttribute(attr, dataUrl);
+      }
+    }
+  }
+  function pictureSourceValues(im, dataUrl) {
+    const pic = im && im.parentElement;
+    if (!pic || pic.tagName !== 'PICTURE') return [];
+    const vals = [];
+    for (const src of pic.querySelectorAll('source')) {
+      for (const attr of PICTURE_SOURCE_ATTRS) {
+        const v = src.getAttribute && src.getAttribute(attr);
+        if (!v || v === dataUrl) continue;
+        vals.push(v);
+        if ((attr === 'srcset' || attr === 'data-srcset') &&
+            typeof srcsetBestUrl === 'function') {
+          const best = srcsetBestUrl(v);
+          if (best && best !== v && best !== dataUrl) vals.push(best);
+        }
+      }
+    }
+    return vals;
+  }
   function stickReplacedImage(im, dataUrl) {
     // A stale-page marker must not survive this paint and vouch for
     // the new translation as the old page's picture.
@@ -3221,13 +3253,8 @@
     im.setAttribute('loading', 'eager');
     // A <picture> <source> with the original srcset wins over the <img>
     // src for matching viewports — point it at the translation too.
-    const pic = im.parentElement;
-    if (pic && pic.tagName === 'PICTURE') {
-      for (const src of pic.querySelectorAll('source')) {
-        if (src.hasAttribute('srcset')) src.setAttribute('srcset', dataUrl);
-        if (src.hasAttribute('data-srcset')) src.setAttribute('data-srcset', dataUrl);
-      }
-    }
+    const sourceOriginals = new Set(pictureSourceValues(im, dataUrl));
+    poisonPictureSources(im, dataUrl);
     im.dataset.ctRendered = dataStamp(dataUrl);
     im.src = dataUrl;
     // Swap-back guard. The old guard disconnected after 5s — a lazy
@@ -3320,7 +3347,26 @@
       const obs = new MutationObserver(() => {
         if (!im.isConnected) { obs.disconnect(); return; }
         const cur = im.currentSrc || im.src || '';
-        if (cur === dataUrl) return;
+        const sourceVals = pictureSourceValues(im, dataUrl);
+        if (cur === dataUrl && !sourceVals.length) return;
+        if (cur === dataUrl && sourceVals.length) {
+          // Source-only post-render change (round6 D): back to a
+          // poisoned original / same picture / placeholder is a
+          // swap-back — re-poison. A value never seen is reuse
+          // for a new picture: disconnect, marker reads stale.
+          const swapBack = sourceVals.every(v =>
+            sourceOriginals.has(v) || samePicture(v) ||
+            isKnownPlaceholderSwap(v));
+          if (!swapBack) {
+            obs.disconnect();
+            if (guards && guards.get(im) === obs) guards.delete(im);
+            return;
+          }
+          if (reapplies >= MAX_REAPPLIES) { obs.disconnect(); return; }
+          reapplies++;
+          poisonPictureSources(im, dataUrl);
+          return;
+        }
         const reuse = () => {
           obs.disconnect();
           if (guards && guards.get(im) === obs) guards.delete(im);
@@ -3342,11 +3388,11 @@
         reapplies++;
         im.removeAttribute('srcset');
         for (const attr of ['data-src','data-srcset','data-original','data-lazy-src','data-lazy-srcset','data-lazy','data-url']) if (im.hasAttribute(attr)) im.setAttribute(attr, dataUrl);
-        { const pic2 = im.parentElement; if (pic2 && pic2.tagName === 'PICTURE') for (const src2 of pic2.querySelectorAll('source')) { if (src2.hasAttribute('srcset')) src2.setAttribute('srcset', dataUrl); if (src2.hasAttribute('data-srcset')) src2.setAttribute('data-srcset', dataUrl); } }
+        poisonPictureSources(im, dataUrl);
         im.src = dataUrl;
       });
       obs.observe(im, { attributes: true, attributeFilter: ['src', 'srcset'] });
-      { const pic3 = im.parentElement; if (pic3 && pic3.tagName === 'PICTURE') for (const src3 of pic3.querySelectorAll('source')) obs.observe(src3, { attributes: true, attributeFilter: ['srcset', 'data-srcset'] }); }
+      { const pic3 = im.parentElement; if (pic3 && pic3.tagName === 'PICTURE') { obs.observe(pic3, { childList: true }); for (const src3 of pic3.querySelectorAll('source')) obs.observe(src3, { attributes: true, attributeFilter: PICTURE_SOURCE_ATTRS }); } }
       if (guards) guards.set(im, obs);
     } catch { /* MutationObserver unavailable — the attribute fixes above still hold */ }
   }
@@ -3509,7 +3555,7 @@
         if (/^data:/i.test(lv2) && lv2.length > 512 && lv2 !== dataUrl && el.dataset.ctRendered !== dataStamp(lv2)) return false;
         if (srcUrl && !uidIdentityMatches(el, srcUrl) && !/^data:/i.test(lv2)) return false; }
       try { el.removeAttribute('srcset');
-        const pic4 = el.parentElement; if (pic4 && pic4.tagName === 'PICTURE') for (const src4 of pic4.querySelectorAll('source')) { if (src4.hasAttribute('srcset')) src4.setAttribute('srcset', dataUrl); if (src4.hasAttribute('data-srcset')) src4.setAttribute('data-srcset', dataUrl); }
+        poisonPictureSources(el, dataUrl);
         el.src = dataUrl; } catch {}
       await new Promise(r => setTimeout(r, 500));
       return shows();

@@ -3414,10 +3414,15 @@ async function sendRender(tabId, runId, mode, imageDataUrl, w, h, blocks, timing
       if (r && r.diag) diagPush(String(r.diag).slice(0, 800));
       lastRefusal = { frameId, res: r || null, error: null };
       lastError = new Error('render failed: ' + String((r && r.error) || 'could not find the page image to replace'));
-      if (r && /stale run/.test(String(r.error || ''))) throw lastError;
+      // Stale reply from a BROADCAST attempt (round6 A2): some
+      // stale/non-proven frame won the reply race — non-terminal.
+      // The known top frame 0 (and other fallbacks) still get
+      // their attempt; only a targeted frame's stale is proof
+      // this run itself is stale.
+      if (frameId != null && r && /stale run/.test(String(r.error || ''))) throw lastError;
       return false;
     } catch (e) {
-      if (e && /stale run/.test(String((e && e.message) || ''))) throw e;
+      if (frameId != null && e && /stale run/.test(String((e && e.message) || ''))) throw e;
       lastRefusal = { frameId, res: null, error: e };
       lastError = e;
       return false;
@@ -6962,10 +6967,10 @@ async function drainGeneralSwitchPending(tabId) {
   if (expired) { drop('Pending auto dropped — expired: ' + pend.claimUrl.slice(0, 120)); return; }
   scheduleGeneralPendingDrain(tabId); // live-own / error retry, bounded by expiry
 }
-function startDrivePretranslateJob(picUrl, sourceTabId, sourceUrl, settings, attempts = 0, startedAt = Date.now()) {
+function startDrivePretranslateJob(picUrl, sourceTabId, sourceUrl, settings, attempts = 0, startedAt = Date.now(), manualPicId = null) {
   if (pretranslateJob && pretranslateJob.drive && sameDrivePic(pretranslateJob.url, picUrl)) {
     if (!preJobCancelled(pretranslateJob)) return pretranslateJob;
-    return queuePreRestart(pretranslateJob, (fresh) => startDrivePretranslateJob(picUrl, sourceTabId, sourceUrl, fresh || settings, attempts, startedAt), { sourceTabId, sourceUrl, drive: true });
+    return queuePreRestart(pretranslateJob, (fresh) => startDrivePretranslateJob(picUrl, sourceTabId, sourceUrl, fresh || settings, attempts, startedAt, manualPicId), { sourceTabId, sourceUrl, drive: true, manualPicId: manualPicId || null });
   }
   if (pretranslateJob && !preJobCancelled(pretranslateJob) && preTargetDone(picUrl)) return pretranslateJob;
   const oldJob = pretranslateJob;
@@ -6975,7 +6980,7 @@ function startDrivePretranslateJob(picUrl, sourceTabId, sourceUrl, settings, att
   pretranslateJob = job; preJobGeneration++;
   runs.set(runId, { cancelled: false, tabId: null, sourceTabId, drivePre: true, stage: 'pretranslate', abortController: new AbortController(), startedAt: Date.now(), lastProgressAt: Date.now(), seq: ++runSeq, auto: true });
   keepAliveStart(runId);
-  persistPretranslateJob({ nextUrl: picUrl, sourceUrl, sourceTabId, drive: true, startedAt, attempts });
+  persistPretranslateJob({ nextUrl: picUrl, sourceUrl, sourceTabId, drive: true, startedAt, attempts, manualPicId: manualPicId || null }); // manual-grid proof (round6 A3)
   job.done = (async () => {
     try {
       await awaitOldPreJob(oldJob, runId);
@@ -7195,7 +7200,7 @@ async function pretranslateNextPageInner(sourceTabId, sourceUrl, settings, opts 
             if ((await drivePreviewLive(sourceTabId, t1, srcPicId)) !== true) return;
           } }
         diagPush('Pre-translate: Drive next picture ' + r.url.slice(0, 100));
-        startDrivePretranslateJob(r.url, sourceTabId, sourceUrl, settings);
+        startDrivePretranslateJob(r.url, sourceTabId, sourceUrl, settings, 0, Date.now(), opts.manualPicId || null);
       } else diagPush('Pre-translate: no Drive next picture found (' + ((r && r.diag) || 'no answer') + ').');
     } catch (e) { diagPush('Pre-translate Drive next failed: ' + String((e && e.message) || e).slice(0, 120)); }
     return;
@@ -7323,8 +7328,18 @@ async function recoverPretranslateJob() {
       // it cannot be the proof. Live proof instead: the viewer
       // iframe answers for srcId (grid selection is not proof —
       // it persists after the preview closes).
-      let stillSource = !srcId;
-      if (srcId) {
+      // Manual-grid source (round6 A3): persisted manualPicId is
+      // the source proof discovery already made — tab still on
+      // Drive (gate above) + source matches resumes with NO
+      // preview proof. A preview proven open on a DIFFERENT
+      // picture is a switch away and still drops it.
+      const manualGridProof = !!(rec.manualPicId && srcId && rec.manualPicId === srcId);
+      let stillSource = !srcId || manualGridProof;
+      if (manualGridProof) {
+        const cur = await withTimeout(chrome.tabs.sendMessage(rec.sourceTabId,
+          { type: 'ct/drive-current-picture' }, { frameId: 0 }), MSG_TIMEOUT_MS, 'drive current').catch(() => null);
+        if (cur && cur.viewer && (cur.open ?? cur.visible) && cur.id && cur.id !== srcId) stillSource = false;
+      } else if (srcId) {
         await withTimeout(chrome.scripting.executeScript({ target: { tabId: rec.sourceTabId, allFrames: true }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection').catch(() => {});
         stillSource = (await drivePreviewLive(rec.sourceTabId, tab, srcId)) === true;
       }
@@ -7336,7 +7351,7 @@ async function recoverPretranslateJob() {
       if (await extensionOffFresh()) { await clearPretranslateJob(rec.nextUrl); return; }
       if (pretranslateJob) return;
       diagPush('Pre-translate: resuming Drive picture after background restart.');
-      startDrivePretranslateJob(rec.nextUrl, rec.sourceTabId, rec.sourceUrl, settings, (rec.attempts || 0) + 1, rec.startedAt);
+      startDrivePretranslateJob(rec.nextUrl, rec.sourceTabId, rec.sourceUrl, settings, (rec.attempts || 0) + 1, rec.startedAt, rec.manualPicId || null);
       return;
     }
     const [decision, reason] = pretranslateResumeDecision(rec, tab, settings.pretranslateNextPage !== false);
