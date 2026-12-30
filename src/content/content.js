@@ -1232,7 +1232,13 @@
   }
 
   // Keep in sync with popup.js collectPageHostsInFrame.
-  function collectPageHostsInFrame() {
+  function collectPageHostsInFrame(minSize) {
+    // Eligible page pictures only (James, 2026-12-30): an Allow asks
+    // once for the site + hosts of pictures that could actually be
+    // translated. Backgrounds, avatars/thumbnails below the size gate,
+    // video posters, inputs, links/scripts/iframes never contribute a
+    // host. Keep in sync between popup.js and content.js.
+    const min = Math.min(4000, Math.max(100, Number(minSize) || 460));
     const hosts = new Set();
     const addUrl = (raw) => {
       try {
@@ -1243,39 +1249,99 @@
       } catch {}
     };
     const addSrcset = (raw) => {
-      for (const part of String(raw || '').split(',')) addUrl(part.trim().split(/\s+/)[0]);
+      // Spec-shaped scan: a candidate URL runs to the next whitespace
+      // (commas inside it stay part of the URL); descriptors then run
+      // to the next comma. data: candidates are skipped whole.
+      const s = String(raw || '');
+      let i = 0;
+      while (i < s.length) {
+        while (i < s.length && /[\s,]/.test(s[i])) i++;
+        if (i >= s.length) break;
+        let j = i;
+        while (j < s.length && !/\s/.test(s[j])) j++;
+        let url = s.slice(i, j);
+        if (url.endsWith(',')) { url = url.replace(/,+$/, ''); i = j; }
+        else {
+          let k = j;
+          while (k < s.length && s[k] !== ',') k++;
+          i = k + 1;
+        }
+        if (url && !/^(data|blob):/i.test(url)) addUrl(url);
+      }
     };
-    const addCss = (raw) => {
-      for (const m of String(raw || '').matchAll(/url\(\s*['"]?([^'")]+)['"]?\s*\)/gi)) addUrl(m[1]);
+    const attr = (el, n) => {
+      try { return el.getAttribute ? el.getAttribute(n) : null; } catch { return null; }
     };
-    let seen = 0;
+    const eligible = (im) => {
+      let w = 0, h = 0;
+      try { const r = im.getBoundingClientRect(); w = r.width || 0; h = r.height || 0; } catch {}
+      const nat = Math.max(im.naturalWidth || 0, im.naturalHeight || 0);
+      const known = Math.max(nat,
+        parseInt(attr(im, 'width') || '0', 10) || 0,
+        parseInt(attr(im, 'height') || '0', 10) || 0);
+      // Displayed at inventory size and at/above the worker minimum:
+      // this picture can be translated.
+      if (w >= 120 && h >= 120 && Math.max(w, h) >= min) return true;
+      const live = im.currentSrc || im.src || '';
+      const lazyReal = attr(im, 'data-src') || attr(im, 'data-original') ||
+        attr(im, 'data-lazy-src') || attr(im, 'data-lazy') ||
+        attr(im, 'data-url') || attr(im, 'data-srcset');
+      const placeholder = !live || /^(data|blob):/i.test(live) ||
+        /(placeholder|blank|spacer|transparent|1x1)/i.test(String(live).split(/[?#]/)[0]);
+      if (w > 0 && h > 0) {
+        // Final displayed box below the gate (avatar, thumbnail, thin
+        // banner): not eligible, however big the file is. The one
+        // exception is a lazy placeholder whose width is already
+        // page-sized and whose height is not laid out yet.
+        return !!(placeholder && lazyReal && !nat &&
+          Math.max(w, h) >= min && Math.min(w, h) < 120);
+      }
+      // A dimension is unknown (not laid out / height auto before
+      // load): a known-big picture, or a page-width picture still
+      // loading, can become eligible. Unknown-size hidden pictures
+      // are not proven eligible — if one appears later, its host is
+      // asked for then (popup/pill), never silently.
+      if (known >= min) return true;
+      return Math.max(w, h) >= min && !!((live && !placeholder) || lazyReal);
+    };
+    const addImg = (im) => {
+      if (!eligible(im)) return;
+      addUrl(im.currentSrc);
+      for (const n of ['src', 'data-src', 'data-original', 'data-lazy-src',
+        'data-lazy', 'data-url', 'data-ct-original']) addUrl(attr(im, n));
+      addSrcset(attr(im, 'srcset'));
+      addSrcset(attr(im, 'data-srcset'));
+      // <picture><source> candidates for this same eligible picture.
+      try {
+        const pic = im.parentElement;
+        if (pic && (pic.tagName || '').toLowerCase() === 'picture' && pic.querySelectorAll) {
+          for (const src of pic.querySelectorAll('source')) {
+            addUrl(attr(src, 'src')); addUrl(attr(src, 'data-src'));
+            addSrcset(attr(src, 'srcset')); addSrcset(attr(src, 'data-srcset'));
+          }
+        }
+      } catch {}
+    };
     const scan = (root, depth) => {
-      if (!root || depth > 4 || seen > 8000) return;
+      if (!root || depth > 4) return;
+      // Pictures first, with no element cap: thousands of filler
+      // elements before the comic pictures cannot starve the scan,
+      // and no computed-style read over every element is needed.
+      let imgs = [];
+      try { imgs = root.querySelectorAll('img'); } catch { return; }
+      for (const im of imgs) { try { addImg(im); } catch {} }
+      // Shadow roots (reader pages render inside them): checking the
+      // shadowRoot property only is cheap even on a huge page.
       let els = [];
       try { els = root.querySelectorAll('*'); } catch { return; }
       for (const el of els) {
-        if (++seen > 8000) return;
-        try {
-          for (const attr of el.attributes || []) {
-            const n = attr.name.toLowerCase(), v = attr.value;
-            // Picture-bearing sources only: Allow never asks unrelated hosts.
-            const tag = (el.tagName || '').toLowerCase();
-            if ((tag === 'img' || tag === 'source') && (n === 'srcset' || n.endsWith('srcset'))) addSrcset(v);
-            else if (n === 'style') addCss(v);
-            else if ((tag === 'img' || tag === 'source' || tag === 'input') && ['src','data-src','data-original','data-lazy-src','data-lazy','data-url'].includes(n)) addUrl(v);
-            else if (tag === 'video' && n === 'poster') addUrl(v);
-          }
-          if (el.currentSrc) addUrl(el.currentSrc);
-          if (el.poster) addUrl(el.poster);
-          try { const cs = getComputedStyle(el); addCss(cs.backgroundImage); } catch {}
-          if (el.shadowRoot) scan(el.shadowRoot, depth + 1);
-        } catch {}
+        try { if (el.shadowRoot) scan(el.shadowRoot, depth + 1); } catch {}
       }
     };
-    try { addUrl(location.href); scan(document, 0); } catch {}
-    return [...hosts].slice(0, 200);
+    try { scan(document, 0); } catch {}
+    return [...hosts];
   }
-  
+
   function allImages() {
     if (_imgScanCache) return _imgScanCache;
     const out = [...document.images];
@@ -2072,7 +2138,12 @@
             let boxSteps = 0, lastBoxH = 0;
             for (;;) {
               if (boxLastSet !== null && Math.abs((box.scrollTop || 0) - boxLastSet) > 2) {
+                // User wins, but the container scan is incomplete:
+                // pictures further down may not even be in the DOM
+                // yet, so this is a partial force-load, never a
+                // proven-complete one.
                 boxUserMoved = true;
+                scrollAborted = true;
                 break;
               }
               const maxY = Math.max(0, (box.scrollHeight || 0) - boxVh);
@@ -3285,7 +3356,8 @@
       // Guarded: if the send throws (extension context invalidated) the
       // button re-enables instead of staying disabled with no recovery.
       try {
-        chrome.runtime.sendMessage({ type: 'ct/grant-image-host', host: grant.host }, r => {
+        chrome.runtime.sendMessage({ type: 'ct/grant-image-host', host: grant.host,
+          hosts: (Array.isArray(grant.hosts) && grant.hosts.length) ? grant.hosts : [grant.host] }, r => {
           if (r && r.ok) {
             // Granted — the worker re-runs the pipeline; hide the error.
             p.style.display = 'none';
@@ -4353,19 +4425,12 @@
       return false;
     }
     if (msg.type === 'ct/list-image-hosts') {
-      // Distinct hosts of every picture's real address (src or data-src),
-      // loaded or not — the access grant must cover ALL of them, not just
-      // the biggest picture's host. The background-tab fallback injects
-      // into a tab on the picture's host, so a host missing from the
-      // grant fails there with "Missing host permission for the tab".
+      if (window.top !== window.self) return false;
+      // Distinct hosts of every ELIGIBLE picture (loaded or not) —
+      // the access grant must cover ALL of them in one ask, and no
+      // unrelated host (avatar/background/ad) may ride along.
       try {
-        const hosts = new Set(collectPageHostsInFrame());
-        for (const im of allImages()) {
-          try {
-            const u = realSrc(im);
-            if (u && /^https?:\/\//i.test(u)) hosts.add(new URL(u).hostname.toLowerCase());
-          } catch {}
-        }
+        const hosts = new Set(collectPageHostsInFrame(msg.minImageSize));
         sendResponse({ ok: true, hosts: [...hosts] });
       } catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
       return false;
@@ -4527,7 +4592,8 @@
         }
       }
       if (st === 'error') showPillError(msg.error || stageLabel('error'),
-        msg.grantHost ? { host: msg.grantHost, label: msg.grantLabel } : null);
+        msg.grantHost ? { host: msg.grantHost, label: msg.grantLabel,
+          hosts: (Array.isArray(msg.grantHosts) && msg.grantHosts.length) ? msg.grantHosts : [msg.grantHost] } : null);
       else if (st === 'done') { showPill('Comic Translate 4 Free — ' + esc(stageLabel('done')) + ' ✓' + (msg.cached ? ' (from cache)' : msg.backendLabel ? ' (' + esc(msg.backendLabel) + ')' : '')); maybeDing(); }
       else if (st === 'cancelled') showPill('Comic Translate 4 Free — ' + esc(stageLabel('cancelled')));
       else if (st && st !== 'idle') pillProgress(st, msg.progress);
