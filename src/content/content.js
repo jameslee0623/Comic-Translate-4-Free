@@ -1883,16 +1883,21 @@
     // Round19 D1: <picture> with a data:/placeholder
     // <source> chosen as currentSrc hides the real
     // <img src> — cur never consulted im.src, so the
-    // picture inventoried as its placeholder. A real,
-    // differing im.src is the picture. Guard: our own
-    // stamped render in currentSrc is not a placeholder
-    // hiding anything — the marker path below owns it.
+    // picture inventoried as its placeholder.
+    // Round20 D1: im.src is only the FALLBACK, after
+    // lazy/source/marker resolution below. Returning it
+    // first bypassed lazy reuse: an element reused for a
+    // new picture (real lazy/source value, stale img src
+    // leftover) inventoried as the old picture. Guard:
+    // our own stamped render in currentSrc is not a
+    // placeholder hiding anything — the marker path
+    // below owns it.
     const imgSrc = im.src || '';
-    if (imgSrc && imgSrc !== cur && !isPlaceholderUrl(imgSrc) &&
+    const imgSrcFallback = () => (imgSrc && imgSrc !== cur &&
+        !isPlaceholderUrl(imgSrc) &&
         !(/^data:/i.test(cur) &&
-          im.dataset.ctRendered === dataStamp(cur))) {
-      return abs(imgSrc);
-    }
+          im.dataset.ctRendered === dataStamp(cur)))
+      ? abs(imgSrc) : '';
     // Every lazy attribute the collector/force-load read —
     // data-lazy / data-url included (missing them resolved to the
     // shared sprite placeholder for every picture).
@@ -1965,6 +1970,12 @@
     }
     if (lazy === undefined) {
       const marker = validOriginal(im); if (marker) return abs(marker);
+      // Round20 D1: no lazy/source/marker picture — the
+      // real <img src> hidden by a placeholder currentSrc
+      // is the picture (round19), before placeholder
+      // lazy values below.
+      const fromImgSrc = imgSrcFallback();
+      if (fromImgSrc) return fromImgSrc;
       lazy = dsVals.find(v => v) ||
         ['data-src', 'data-original', 'data-lazy-src', 'data-lazy', 'data-url']
           .map((n) => { try { return im.getAttribute(n); } catch { return null; } })

@@ -188,8 +188,10 @@ check('B1 resolver queue-settles + click-time cached snapshot',
     at: now + 10, kind: 'options-add',
     leaseUntil: now + 600000,
   });
-  check('B4 pending re-add intent cancels delete',
-    await sa.siteRemovedAfterIntent('gone2.example', now - 1) === false);
+  // Round20 B2: a pending (ungranted) re-add is NOT
+  // proof — only a granted exact-host proof cancels.
+  check('B4 pending re-add intent does not cancel delete',
+    await sa.siteRemovedAfterIntent('gone2.example', now - 1) === true);
 }
 
 // ---------- A1 ----------
@@ -225,7 +227,7 @@ if (!isMain) {
     sw.includes('wantGenForDownloadAll'));
   check('C3 branch deferred null queues restart + notStarted no live attempt',
     sw.includes('Round19 C3') &&
-    sw.includes('queueHayaiManualRestart(fileId, \'manual\', wantDeleteGen)') &&
+    sw.includes("queueKind || 'required'") &&
     !sw.includes('!inner && !modelDownloadInflight.has(fileId)'));
 }
 

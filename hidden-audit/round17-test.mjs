@@ -187,12 +187,14 @@ check('C3 want origin threaded install+wait into downloadAll',
     'modelDownloadLifetimeId', 'modelDownloadAttemptSeq',
     'queueHayaiManualRestart', 'modelDeleteGenFor',
     'modelDeleteInProgress', 'modelGroupForFile',
+    'queueKind', 'modelDownloadLiveAttempts',
     seg + '\n return null;')(
     Promise.resolve(), () => inner, 'detector', 0,
     new Map(), () => false,
     { runtime: { sendMessage: async () => {} } },
     { MODEL_PROGRESS: 'ct/model-progress' },
-    'life', 0, () => {}, () => 0, new Map(), () => '');
+    'life', 0, () => {}, () => 0, new Map(), () => '',
+    'required', new Map());
   const innerP = Promise.resolve({ ok: true });
   innerP.attemptId = 'life-7';
   const deferred = mk(innerP);
