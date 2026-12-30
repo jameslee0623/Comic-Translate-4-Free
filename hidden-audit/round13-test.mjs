@@ -51,10 +51,14 @@ const modelSpecs = read('../src/shared/model-specs.js');
   const idSeg = sw.slice(idAt, sw.indexOf('\nfunction ', sameAt));
   const at = sw.indexOf('    if (drivePreviewRun) {');
   const end = sw.indexOf('    total = r?.total', at);
-  const badAt = sw.indexOf('    const viewerMainSizeOk');
+  const badAt = sw.indexOf('    let viewerMainSizeOk');
   const badSeg = sw.slice(badAt,
     sw.indexOf('    if (viewerFrame != null && r && Array.isArray', badAt));
-  const seg = badSeg + sw.slice(at, end);
+  // Round17: manual bind block is covered by round17-test;
+  // strip it from this claim/manual synthetic extraction.
+  const round17ManualStrip = (segIn) => segIn.replace(
+    /[ ]*\/\/ Round17 A: (inventory failed|stale registered frame)[\s\S]*?(?=[ ]*const viewerEmptyProof)/, '');
+  const seg = round17ManualStrip(badSeg) + sw.slice(at, end);
   const run = async ({ claimPic = '', expectedDriveId = '', list = [], r = null, minSize = 460 }) => {
     const state = { list, r };
     const fn = new Function(

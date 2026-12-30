@@ -2429,7 +2429,28 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
     // "no usable pictures, 28 below minimum" while preview open).
     // Proven live only — a closed preview keeps the grid inventory.
     let drivePreviewRun = isDriveTab && !opts.drivePre && (!!claimPic || !!opts.auto);
-    if (isDriveTab && !opts.drivePre && !drivePreviewRun &&
+    // Round17 A: a manual no-claim proof must not bind the
+    // stale lastDriveFileId. Flipping to a small token
+    // preview left that id naming the PREVIOUS picture;
+    // drivePreviewLive(token open) returned it, and the
+    // inventory's proven small main was then ignored for a
+    // synthetic fetch of the previous file (or, when the
+    // registered frame conflicted, the run fell to the
+    // grid). The candidate id is only a canvas/blob
+    // fallback now: discover/inventory below bind the
+    // proven current main (small included) and clear the
+    // stale id when that main differs.
+    const manualDriveProof = isDriveTab && !opts.drivePre &&
+      !claimPic && !opts.auto;
+    let manualCandidateId = '';
+    let manualPreviewOpen = false;
+    if (manualDriveProof && typeof drivePreviewLive === 'function') {
+      manualCandidateId = (typeof lastDriveFileId !== 'undefined')
+        ? (lastDriveFileId.get(tabId) || '') : '';
+      const liveId = await drivePreviewLive(tabId, manualCandidateId)
+        .catch(() => '');
+      if (liveId) manualPreviewOpen = true;
+    } else if (isDriveTab && !opts.drivePre && !drivePreviewRun &&
         typeof drivePreviewLive === 'function') {
       const lastId = (typeof lastDriveFileId !== 'undefined') ? (lastDriveFileId.get(tabId) || '') : '';
       const liveId = await drivePreviewLive(tabId, lastId).catch(() => '');
@@ -2439,14 +2460,20 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
       // popup Translate to the grid behind the open preview.
       if (liveId) { if (liveId !== 'open') expectedDriveId = liveId; drivePreviewRun = true; }
     }
-    let viewerFrame = (!opts.drivePre && isDriveTab && typeof driveViewerFrameFor === 'function') ? driveViewerFrameFor(tabId, expectedDriveId || claimPic) : null;
+    let viewerFrame = (!opts.drivePre && isDriveTab && typeof driveViewerFrameFor === 'function')
+      ? driveViewerFrameFor(tabId, manualDriveProof ? '' : (expectedDriveId || claimPic)) : null;
     // Round16 A: never-registered viewer (small token
     // preview below the claim floor) — discover it by
     // broadcast before giving up on the preview inventory.
-    if (viewerFrame == null && drivePreviewRun && !opts.drivePre &&
+    // Round17 A: manual discovery expects no id — expecting
+    // the stale candidate refused the flipped viewer.
+    if (viewerFrame == null && (drivePreviewRun || manualDriveProof) &&
+        !opts.drivePre &&
         typeof discoverDriveViewerFrame === 'function') {
       viewerFrame = await discoverDriveViewerFrame(
-        tabId, expectedDriveId || claimPic).catch(() => null);
+        tabId, manualDriveProof ? '' : (expectedDriveId || claimPic))
+        .catch(() => null);
+      if (viewerFrame != null && manualDriveProof) manualPreviewOpen = true;
     }
     let r = viewerFrame != null ? await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/list-images', viewerOnly: true, minImageSize: minSize }, { frameId: viewerFrame }), DATA_TIMEOUT_MS, 'list-images').catch(()=>null) : null;
     // Round14 A1: an EMPTY inventory is not a bad viewer when
@@ -2467,9 +2494,76 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
     // (viewerMainSmall) is usable for a MANUAL run only —
     // manual bypasses the user minimum for the picture on
     // screen; auto still refuses it.
-    const viewerMainSizeOk = !!(r &&
+    let viewerMainSizeOk = !!(r &&
       (Math.max(r.viewerMainW || 0, r.viewerMainH || 0) >= minSize ||
        (!opts.auto && r.viewerMainSmall)));
+    // Round17 A: inventory failed and the candidate proof
+    // conflicted — broadcast discovery still proves the
+    // preview open (or closed), so the run does not fall
+    // to the grid behind an open preview on a timeout.
+    if (manualDriveProof && (!r || r.ok !== true) &&
+        typeof discoverDriveViewerFrame === 'function') {
+      const found = await discoverDriveViewerFrame(tabId, '')
+        .catch(() => null);
+      if (found != null) {
+        manualPreviewOpen = true;
+        if (found !== viewerFrame) {
+          // Stale registered frame: inventory the viewer
+          // discovery just proved, not the candidate.
+          viewerFrame = found;
+          r = await withTimeout(chrome.tabs.sendMessage(tabId,
+            { type: 'ct/list-images', viewerOnly: true, minImageSize: minSize },
+            { frameId: viewerFrame }), DATA_TIMEOUT_MS, 'list-images')
+            .catch(() => null);
+          viewerMainSizeOk = !!(r &&
+            (Math.max(r.viewerMainW || 0, r.viewerMainH || 0) >= minSize ||
+             (!opts.auto && r.viewerMainSmall)));
+        }
+      }
+    }
+    // Round17 A: bind the proven current main for a manual
+    // run (see manualDriveProof above). A main that differs
+    // from the stale candidate clears that candidate from
+    // both records; a token main binds by its src below
+    // (expectedDriveId ''), a named main by its file id.
+    // No main proof (canvas/blob) keeps the candidate as
+    // the only identity, and a proven-open preview with
+    // neither stays a preview run (not-ready), never grid.
+    if (manualDriveProof && r && r.ok === true &&
+        r.viewerVisible !== false && r.viewerMainSrc &&
+        viewerMainSizeOk) {
+      const mainId = (typeof drivePicId === 'function'
+        ? drivePicId(r.viewerMainSrc) : '') || r.viewerPicId || '';
+      const differs = !!(manualCandidateId &&
+        mainId !== manualCandidateId &&
+        !(typeof sameDrivePic === 'function' && sameDrivePic(
+          r.viewerMainSrc,
+          'https://lh3.googleusercontent.com/u/0/d/' + manualCandidateId)));
+      if (differs) {
+        try {
+          if (typeof lastDriveFileId !== 'undefined') {
+            if (mainId) lastDriveFileId.set(tabId, mainId);
+            else lastDriveFileId.delete(tabId);
+          }
+          if (typeof driveViewerFrames !== 'undefined' &&
+              viewerFrame != null) {
+            driveViewerFrames.set(tabId,
+              { frameId: viewerFrame, picId: mainId, at: Date.now() });
+          }
+        } catch {}
+      } else if (mainId) {
+        try {
+          if (typeof lastDriveFileId !== 'undefined') {
+            lastDriveFileId.set(tabId, mainId);
+          }
+        } catch {}
+      }
+      expectedDriveId = mainId;
+      drivePreviewRun = true;
+    } else if (manualDriveProof && manualPreviewOpen) {
+      drivePreviewRun = true;
+      if (manualCandidateId) expectedDriveId = manualCandidateId;
+    }
     const viewerEmptyProof = !!(r && r.ok === true && Array.isArray(r.images) &&
       !r.images.length && r.viewerVisible !== false && r.viewerMainSrc &&
       viewerMainSizeOk);
@@ -4285,6 +4379,16 @@ function modelGroupOf(fileId) {
 function modelDeleteGenFor(fileId) {
   return modelGroupDeleteGen.get(modelGroupOf(fileId)) || 0;
 }
+// Round17 C3: want generations captured at the want's
+// ORIGIN (install listener entry, wait entry, GET_MODELS
+// entry), threaded into downloadAllMissingModels. Entry
+// capture inside download-all read a delete landing
+// during the caller's earlier awaits (install verify,
+// wait settings/opt-out reads) as the want itself.
+function captureModelWantGens() {
+  return new Map(MODEL_GROUPS.map(g =>
+    [g.id, modelGroupDeleteGen.get(g.id) || 0]));
+}
 const modelDownloadGaveUp = new Map(); // fileId -> { reason, at } (watchdog gave up this lifetime)
 const modelWatchdogRestarts = new Map(); // fileId -> consecutive restarts without progress
 const MODEL_MAX_RESTARTS = 3; // restarts per file per run, then give up
@@ -4851,7 +4955,14 @@ function triggerModelDownload(fileId, wantDeleteGen) {
     const restoreP = modelDownloadInflightRestore;
     const deferred = restoreP.then(() => {
       if (modelDownloadInflightRestore === restoreP) modelDownloadInflightRestore = null;
-      return triggerModelDownload(fileId, wantDeleteGen);
+      const inner = triggerModelDownload(fileId, wantDeleteGen);
+      // Round17 C4: carry the inner attempt's identity on
+      // the deferred promise. Without it the DOWNLOAD_MODEL
+      // done announce carried attemptId undefined — and a
+      // null inner (delete/inflight/stopped) resolved the
+      // deferred as a false done.
+      if (inner && inner.attemptId) deferred.attemptId = inner.attemptId;
+      return inner;
     });
     deferred.catch(() => {});
     return deferred;
@@ -5010,12 +5121,12 @@ async function includeDistilModels() {
 // the log proves it ran. A live download is never duplicated: a file
 // with a fresh mark is skipped. A file the watchdog gave up on, or one
 // with a permanent failure (404), is skipped too.
-async function downloadAllMissingModels(source, groupIds, includeDistil, includeInpaint) {
+async function downloadAllMissingModels(source, groupIds, includeDistil, includeInpaint, wantGenOrigin) {
   // Round16 C4: capture delete generations at ENTRY, before
   // any await — capturing after the stopped/distil awaits
   // let a delete landing during them read as the want.
-  const wantGenAtDownloadAll = new Map(MODEL_GROUPS.map(g =>
-    [g.id, modelGroupDeleteGen.get(g.id) || 0]));
+  const wantGenAtDownloadAll = (wantGenOrigin instanceof Map)
+    ? wantGenOrigin : captureModelWantGens();
   await loadModelDownloadStopped();
   if (modelDownloadStopped) {
     if (source === 'manual' || source === 'distil-enabled') {
@@ -5166,8 +5277,7 @@ async function waitForModels(runId, includeDistil, includeInpaint, onlyGroups) {
   // Round16 C4: want generations captured at wait entry;
   // a delete during the wait must not be re-triggered by a
   // later poll capturing the post-delete generation.
-  const wantGenAtWait = new Map(MODEL_GROUPS.map(g =>
-    [g.id, modelGroupDeleteGen.get(g.id) || 0]));
+  const wantGenAtWait = captureModelWantGens();
   // 2.4.31 (R6): the Distil flag is snapshotted ONCE for the whole run
   // — the caller (runPipeline) passes its run-start snapshot in, so the
   // download-all below, this wait loop, and the post-wait re-check all
@@ -5177,7 +5287,7 @@ async function waitForModels(runId, includeDistil, includeInpaint, onlyGroups) {
   // attempted to load a missing Distil model after it was toggled off.
   // No snapshot passed (no other caller) reads it fresh once, here.
   const useDistil = (typeof includeDistil === 'boolean') ? includeDistil : await includeDistilModels();
-  await downloadAllMissingModels('run', onlyGroups, useDistil, includeInpaint);
+  await downloadAllMissingModels('run', onlyGroups, useDistil, includeInpaint, wantGenAtWait);
   const t0 = Date.now();
   // 2.2.12: stall is tracked PER FILE, not on the aggregate byte sum.
   // The old aggregate check false-fired on a healthy slow file (its own
@@ -11154,6 +11264,9 @@ setUninstallFeedbackPage();
 
 chrome.runtime.onInstalled.addListener(details => {
   if (!details || (details.reason !== 'install' && details.reason !== 'update')) return;
+  // Round17 C3: want origin is the listener entry, before
+  // the fingerprint/verify awaits below.
+  const wantGenAtInstall = captureModelWantGens();
   setUninstallFeedbackPage();
   // First-run welcome page (James, 2026-12-22): fresh install ONLY —
   // never on update, never on a service-worker restart (this listener
@@ -11189,7 +11302,7 @@ chrome.runtime.onInstalled.addListener(details => {
     }
     // Fire-and-forget: a run that starts before they finish waits for
     // them (see waitForModels), so a slow or failed start here is not fatal.
-    try { await downloadAllMissingModels('install'); } catch {}
+    try { await downloadAllMissingModels('install', undefined, undefined, undefined, wantGenAtInstall); } catch {}
   }).catch(() => {});
 });
 
@@ -13495,10 +13608,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             modelWatchdogProgress.delete(msg.fileId);
           }
           if (p) p.then(
-            () => chrome.runtime.sendMessage({
-              type: MSG.MODEL_PROGRESS, fileId: msg.fileId, done: true,
-              attemptId: p.attemptId,
-            }).catch(() => {}),
+            (started) => {
+              // Round17 C4: a deferred trigger resolving
+              // null (delete/inflight/stopped after the
+              // restore) is not a done download.
+              if (started === null) return;
+              return chrome.runtime.sendMessage({
+                type: MSG.MODEL_PROGRESS, fileId: msg.fileId, done: true,
+                attemptId: p.attemptId,
+              }).catch(() => {});
+            },
             e => chrome.runtime.sendMessage({
               type: MSG.MODEL_PROGRESS, fileId: msg.fileId,
               attemptId: p.attemptId,

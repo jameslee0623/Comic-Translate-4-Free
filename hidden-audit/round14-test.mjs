@@ -38,17 +38,21 @@ const siteAccess = read('../src/shared/site-access.js');
   const idAt = sw.indexOf('function drivePicId(url)');
   const sameAt = sw.indexOf('function sameDrivePic', idAt);
   const idSeg = sw.slice(idAt, sw.indexOf('\nfunction ', sameAt));
-  const badAt = sw.indexOf('    const viewerMainSizeOk');
+  const badAt = sw.indexOf('    let viewerMainSizeOk');
   const badSeg = sw.slice(badAt,
     sw.indexOf('    if (viewerFrame != null && r && Array.isArray', badAt));
   const at = sw.indexOf('    if (drivePreviewRun) {');
+  // Round17: manual bind block is covered by round17-test;
+  // strip it from this claim/manual synthetic extraction.
+  const round17ManualStrip = (segIn) => segIn.replace(
+    /[ ]*\/\/ Round17 A: (inventory failed|stale registered frame)[\s\S]*?(?=[ ]*const viewerEmptyProof)/, '');
   const seg = sw.slice(at, sw.indexOf('    total = r?.total', at));
   const run = ({ claimPic = '', expectedDriveId = '', r = null, minSize = 460 }) => {
     let forgotten = false;
     const fn = new Function(
       'drivePreviewRun', 'expectedDriveId', 'list', 'r', 'claimPic',
       'minSize', 'opts', 'diagPush', 'viewerFrame', 'forgetDriveViewer', 'tabId',
-      idSeg + '\n' + badSeg +
+      idSeg + '\n' + round17ManualStrip(badSeg) +
       '\nlist = r ? r.images : [];\n' + seg +
       '; return { list, r };');
     try {
