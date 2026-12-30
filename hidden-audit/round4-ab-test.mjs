@@ -297,9 +297,9 @@ const page = (n) => 'https://nhentai.net/g/123/' + n + '/';
   for (const [name, text, isPopup] of [['content', content, false], ['popup', popup, true]]) {
     const hosts = collect(text, isPopup, 'example.com');
     check('B1 ' + name + ' collector: cross private excluded',
-      !hosts.includes('192.168.1.5') && hosts.includes('cdn.example.net'));
+      !hosts.some((h) => h.endsWith('://192.168.1.5')) && hosts.includes('https://cdn.example.net'));
     const lan = collect(text, isPopup, '192.168.1.5');
-    check('B1 ' + name + ' collector: same-host private kept', lan.includes('192.168.1.5'));
+    check('B1 ' + name + ' collector: same-host private kept', lan.includes('http://192.168.1.5'));
   }
   void runCollector;
 }

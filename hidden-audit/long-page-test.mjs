@@ -108,7 +108,7 @@ check('content inventory: listedSize slice floor', content.includes('const liste
 check('content inventory: inList uses listedSize', content.includes('listedSize(r.width, r.height)'));
 check('content findMainImage: slice floor', content.includes('Math.max(r.width, r.height) >= min'));
 check('sw: list-images passes minImageSize', sw.includes("type: 'ct/list-images'") && sw.includes('minImageSize: minSize'));
-check('sw: cache-only never marks settled', sw.includes('if (manualSrc || opts.drivePre || opts.cacheOnlyAuto) return;'));
+check('sw: cache-only never marks settled (cacheMiss rotation only, round8 B1)', sw.includes("notePageProgress(tabId, tabUrl, img, 'cacheMiss')") && !sw.includes("opts.cacheOnlyAuto) return;\n      if (notePageProgress(tabId, tabUrl, img, kind)"));
 check('sw: no-text progress is settledNew', sw.includes('progress: settledNew'));
 check('sw: done record not blocked by no-text', !sw.includes('!missedDetail.length && !noTextImgs'));
 check('sw: failed marker blocks done record (scoped to current picture/inventory)',

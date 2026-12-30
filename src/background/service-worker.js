@@ -2151,7 +2151,7 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
     if (!opts.quiet && !inventoryHosts.length) inventoryMissing = [];
     if (!opts.quiet && inventoryHosts.length) {
       try {
-        inventoryMissing = await checkImageHostPermissions([...(Array.isArray(r.bigSrcs) ? r.bigSrcs : []).map(src => ({ src })), ...inventoryHosts.map(h => ({ src: 'https://' + h + '/' }))], tabUrl);
+        inventoryMissing = await checkImageHostPermissions([...(Array.isArray(r.bigSrcs) ? r.bigSrcs : []).map(src => ({ src })), ...(Array.isArray(r.bigHostSchemes) ? r.bigHostSchemes : []).map(e => ({ src: e + '/' })), ...inventoryHosts.filter(h => !(Array.isArray(r.bigHostSchemes) && r.bigHostSchemes.some(e => String(e).endsWith('://' + h)))).map(h => ({ src: '//' + h + '/' }))], tabUrl);
       } catch (e) { diagPush('Host permission check failed: ' + String((e && e.message) || e).slice(0, 80)); }
     }
   } catch (e) {
@@ -3394,6 +3394,16 @@ async function sendRender(tabId, runId, mode, imageDataUrl, w, h, blocks, timing
       700, 'frame has picture').catch(() => null);
     return !!(r && r.ok);
   };
+  // Round8 A1: viewer-holder probe — only the proven viewer frame
+  // answers, so a viewerOnly broadcast is never sent into silence
+  // after a flip (every frame silent = full 30s render timeout).
+  const probeViewerFrame = async () => {
+    const r = await withTimeout(chrome.tabs.sendMessage(tabId,
+      { type: 'ct/frame-has-picture', viewerOnly: true, picId: wantPicId,
+        srcUrl: extra.srcUrl || '', uid: extra.uid || '' }),
+      700, 'frame has picture').catch(() => null);
+    return !!(r && r.ok);
+  };
   // Primary: known picture frame (inventory/find/manual tap), else
   // live viewer for this picture, else top. Frame unknown (broadcast
   // find): identity-only broadcast, probed first.
@@ -3433,9 +3443,15 @@ async function sendRender(tabId, runId, mode, imageDataUrl, w, h, blocks, timing
   if (previewOpen) {
     const viewerAttemptFrame = viewerFrame != null ? viewerFrame
       : ((extra.frameId != null && extra.frameId !== 0) ? extra.frameId : null);
-    landed = viewerAttemptFrame != null
-      ? await tryAttempt(viewerAttemptFrame, false)
-      : await tryAttempt(null, true, true); // broadcast, viewer frame only may answer
+    if (viewerAttemptFrame != null) landed = await tryAttempt(viewerAttemptFrame, false);
+    else if (await probeViewerFrame()) {
+      landed = await tryAttempt(null, true, true); // broadcast, viewer frame only may answer
+    } else {
+      // No proven viewer holder (flipped/closed): skip the silent
+      // broadcast, fall through to the still-open/top fallback.
+      lastError = new Error('render failed: Drive preview frame did not confirm');
+      lastRefusal = { frameId: null, res: null, error: lastError };
+    }
     landedOnViewer = landed;
     if (!landed) {
       // Grid fallback only when the preview is no longer proven
@@ -9254,7 +9270,7 @@ async function runPipeline(tabId, opts = {}) {
     let tailMissing = [];
     if (Array.isArray(inventoryMissing) && inventoryMissing.length) {
       tailMissing = opts.cacheOnlyAuto ? [...inventoryMissing]
-        : await checkImageHostPermissions(inventoryMissing.map(h => ({ src: 'https://' + h + '/' })), tabUrl);
+        : await checkImageHostPermissions(inventoryMissing.map(h => ({ src: '//' + h + '/' })), tabUrl); // scheme unknown: legacy any-scheme recheck
       inventoryMissing = tailMissing;
     }
     if (pipe) pipe.lateMissingHosts = [...tailMissing];
@@ -10359,7 +10375,18 @@ async function runPipeline(tabId, opts = {}) {
     // proof of no text — never marked. A single-picture manual send
     // and Drive pre-translate have no page ordering to advance.
     const markSettled = (img, kind) => {
-      if (manualSrc || opts.drivePre || opts.cacheOnlyAuto) return;
+      if (manualSrc || opts.drivePre) return;
+      // Round8 B1: cache-only miss/failure is not settled proof,
+      // but with NO marker a >50 cache-miss head re-picked itself
+      // every visit (progress 0, no continuation) and the cached
+      // tail was abandoned. Note a session cacheMiss rotation
+      // marker instead: tier-0 attempt order moves the head
+      // behind the tail, and a NEW marker counts as continuation
+      // progress — never a settled/failed mark.
+      if (opts.cacheOnlyAuto) {
+        if (notePageProgress(tabId, tabUrl, img, 'cacheMiss')) settledNew++;
+        return;
+      }
       if (notePageProgress(tabId, tabUrl, img, kind)) settledNew++;
     };
     // A translated finish records its attempt order ('done'
@@ -10621,7 +10648,7 @@ async function runPipeline(tabId, opts = {}) {
       // error — auto continues to the tail in this visit, a manual
       // run reaches it on the next tap. The final batch (no tail)
       // still throws below, so real failures surface.
-      if (overCapTail > 0 && settledNew > 0 && !opts.drivePre && !opts.cacheOnlyAuto) {
+      if (overCapTail > 0 && settledNew > 0 && !opts.drivePre) { // cache-only: settledNew = new cacheMiss rotation (round8 B1)
         diagPush(`Over-cap tail: ${overCapTail} picture(s) past the ${MAX_IMAGES_PER_PAGE}-image cap — head settled (${settledNew} newly no-text/failed), tail is next.`);
         timings.total = Math.round(performance.now() - pipelineT0);
         setProgress(runId, 'done', 1, lastDoneExtra || { backendLabel: settings.translationBackend });
@@ -12492,29 +12519,39 @@ async function surfaceMissingHosts(tabId, missingHosts, opts = {}) {
   return cumulative;
 }
 async function checkImageHostPermissions(images, pageUrl) {
-  const hosts = [];
+  // Round8 B2 scheme-aware: entries are host+scheme (a wrong-scheme
+  // grant does not cover this picture). A scheme-less entry
+  // ('//host/' — recorded/tail host, scheme unknown) keeps the
+  // legacy any-scheme check.
+  const entries = [];
+  const seen = new Set();
   for (const im of images || []) {
     try {
       const src = im && im.src;
-      if (!src || !/^https?:\/\//i.test(src)) continue;
-      const h = new URL(src).hostname.toLowerCase();
-      if (h && !hosts.includes(h)) hosts.push(h);
+      if (!src || !/^(https?:)?\/\//i.test(src)) continue;
+      const u = new URL(src.startsWith('//') ? 'https:' + src : src);
+      const h = u.hostname.toLowerCase();
+      const scheme = src.startsWith('//') ? '' : u.protocol.replace(':', '');
+      const key = scheme + '|' + h;
+      if (h && !seen.has(key)) { seen.add(key); entries.push({ h, scheme }); }
     } catch { /* unparsable src — skip it, the run fails open on it */ }
   }
   const missing = [];
-  const sourceHost = hostOf(pageUrl || '') || '';
-  for (const h of hosts) {
+  const sourceHost = hostOf(pageUrl) || '';
+  for (const { h, scheme } of entries) {
     // Cross-host private picture: blocked by the same-host rule
-    // whatever grant the user gives, so do not prompt for one.
-    if (typeof isPrivateHost === 'function' && isPrivateHost(h) &&
-        !(typeof isSameHost === 'function' && isSameHost(h, sourceHost))) continue;
+    // whatever grant the user gives, so do not prompt for one
+    // (the manifest localhost grant would pass contains() anyway).
+    // Same-host private/split-DNS pictures go through the normal
+    // grant check below.
+    if (isPrivateHost(h) && !isSameHost(h, sourceHost)) continue;
     let has = false;
     try {
-      for (const p of originAccessPatterns(h)) {
+      for (const p of originAccessPatterns(h, scheme)) {
         if (await chrome.permissions.contains({ origins: [p] }).catch(() => false)) { has = true; break; }
       }
     } catch { has = true; /* check errored — fail open, do not block the run */ }
-    if (!has) missing.push(h);
+    if (!has && !missing.includes(h)) missing.push(h);
   }
   return missing;
 }

@@ -176,10 +176,10 @@ for (const [name, src] of [['content', content], ['popup', popup]]) {
     fakeImg({ src: 'https://ph5.example.com/empty.png' }, 800, 0),
   ]);
   check(name + ' collector: real hosts asked',
-    hosts.includes('cdn.example.com') && hosts.includes('cdn2.example.com') &&
-    hosts.includes('reader.example.com'));
+    hosts.includes('https://cdn.example.com') && hosts.includes('https://cdn2.example.com') &&
+    hosts.includes('https://reader.example.com'));
   check(name + ' collector: placeholder/sprite/empty/pixel hosts not asked',
-    !hosts.some((h) => /^ph\d?\.example\.com$/.test(h)));
+    !hosts.some((h) => /^(https?:\/\/)?ph\d?\.example\.com$/.test(h)));
 }
 
 // ---------- 4. scoped failed marker ----------
