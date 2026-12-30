@@ -349,32 +349,66 @@ export function pageHostOrigins(host) {
 const KNOWN_RELATED_HOSTS = new Map([
   ['drive.google.com', ['drive.google.com', 'lh3.google.com', 'lh3.googleusercontent.com', 'drive.usercontent.google.com']],
 ]);
-export function pictureHostGrantOrigins(host) {
-  const h = sanitizeHost(host);
-  if (!h) return [];
-  if (baseDomain(h) === 'google.com' || h.endsWith('.googleusercontent.com')) return exactHostOrigin(h);
-  return imageHostOrigins(h);
-}
 function exactHostOrigin(host) {
   const h = sanitizeHost(host);
   return h ? [`*://${bracketIPv6(h)}/*`] : [];
 }
+// The site a grant belongs to, for provenance / missing-host scoping:
+// the registrable base domain (www.nhentai.net and nhentai.net are the
+// same site), EXCEPT a platform base like google.com, where each
+// subdomain is a different site (drive.google.com is its own site,
+// never 'google.com'). Public-suffix bases (foo.github.io) are already
+// the site itself.
+export function grantOwnerSite(host) {
+  const h = sanitizeHost(host);
+  if (!h) return '';
+  const base = baseDomain(h);
+  if (base && base !== h && base !== 'google.com' && whitelistEntryCanParentMatch(base)) return base;
+  return h;
+}
+// True when a picture host is related to the page site by sharing its
+// registrable base domain (i1.nhentai.net for www.nhentai.net) — the
+// only case a picture-host grant may wildcard. Google hosts never
+// wildcard: drive.google.com must not grant *.drive.google.com or
+// *.google.com, and a googleusercontent host is exact.
+function pictureHostSharesSiteBase(host, siteHost) {
+  const h = sanitizeHost(host), site = sanitizeHost(siteHost);
+  if (!h || !site) return false;
+  if (baseDomain(h) === 'google.com' || baseDomain(site) === 'google.com') return false;
+  if (h.endsWith('.googleusercontent.com') || site.endsWith('.googleusercontent.com')) return false;
+  const base = baseDomain(site);
+  return !!base && baseDomain(h) === base && whitelistEntryCanParentMatch(base);
+}
+export function pictureHostGrantOrigins(host, siteHost = '') {
+  const h = sanitizeHost(host);
+  if (!h) return [];
+  // Same base domain as the page: one wildcard covers the related
+  // picture subdomains (nhentai i1-i4, img.example.com). An unrelated
+  // CDN gets its EXACT host only — widening it to base+*.base granted
+  // every subdomain of a third party the user never allowed, and a
+  // new random host later is asked for by itself (popup/pill), never
+  // silently covered.
+  if (pictureHostSharesSiteBase(h, siteHost)) return imageHostOrigins(h);
+  return exactHostOrigin(h);
+}
 export function siteGrantOrigins(siteHost, pictureHosts = []) {
   const site = sanitizeHost(siteHost);
   if (!site) return [];
-  const out = [...pageHostOrigins(site)];
+  const out = [...exactHostOrigin(site)];
   const base = baseDomain(site);
   // Related subdomains of the same site (www.nhentai.net -> the
-  // nhentai.net wildcard covers i1-i4). Never widen to a platform
-  // base like google.com: Drive gets its exact known hosts below.
-  if (base && base !== site && base !== 'google.com' && whitelistEntryCanParentMatch(base)) {
+  // nhentai.net wildcard covers i1-i4; nhentai.net -> *.nhentai.net).
+  // Never widen to a platform base like google.com, and never
+  // wildcard the page subdomain itself: Drive gets exact known hosts
+  // below, not *.drive.google.com.
+  if (base && base !== 'google.com' && whitelistEntryCanParentMatch(base)) {
     out.push(`*://${bracketIPv6(base)}/*`, `*://*.${bracketIPv6(base)}/*`);
   }
   for (const h of KNOWN_RELATED_HOSTS.get(site) || []) out.push(...exactHostOrigin(h));
   for (const raw of Array.isArray(pictureHosts) ? pictureHosts : []) {
     const h = sanitizeHost(raw);
     if (!h || h === site) continue;
-    out.push(...pictureHostGrantOrigins(h));
+    out.push(...pictureHostGrantOrigins(h, site));
   }
   return [...new Set(out)];
 }
@@ -406,14 +440,95 @@ export function originAccessPatterns(host) {
 }
 
 /**
- * Short display form for messages and the grant button: '*.hath.network'
- * when a base-domain grant applies, otherwise the host unchanged.
+ * Short display form for messages and the grant button: '*.nhentai.net'
+ * only when the grant really wildcards (picture host shares the page
+ * site's base domain); an unrelated CDN grant is exact, so it is
+ * named exactly — never '*.other-cdn.example' for an exact grant.
  */
-export function displayHost(host) {
+export function displayHost(host, siteHost = '') {
   const h = normalizeHost(host);
   if (!h) return '';
-  const base = baseDomain(h);
-  return base && base !== h ? '*.' + base : h;
+  if (pictureHostSharesSiteBase(h, siteHost)) return '*.' + baseDomain(h);
+  return h;
+}
+
+// --- Missing picture hosts, scoped to their owner site -----------------
+// A host that failed for lack of permission is remembered under the
+// SITE whose pictures need it (grantOwnerSite identity), so the popup
+// on another site never merges — and never asks to grant — a previous
+// site's hosts. Stored shape: { [ownerSite]: { hosts: [...], at } }.
+// The legacy shape was a bare array with no owner; it is dropped, not
+// merged anywhere (its hosts are rediscovered by the collector / next
+// run on their own site). The current owner's list is never capped:
+// dropping a host would lose it from the one grant ask. Only the
+// number of remembered owner sites is bounded (oldest first), as a
+// storage-hygiene limit for a hint cache.
+export const MISSING_HOSTS_KEY = 'ct-missing-hosts';
+const MISSING_HOST_OWNERS_MAX = 20;
+function missingHostsStore(stored) {
+  const out = {};
+  if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return out;
+  for (const [owner, rec] of Object.entries(stored)) {
+    const o = grantOwnerSite(owner);
+    if (!o || !rec || typeof rec !== 'object') continue;
+    const hosts = [...new Set((Array.isArray(rec.hosts) ? rec.hosts : [])
+      .map(sanitizeHost).filter(Boolean))];
+    if (hosts.length) {
+      const cur = out[o] ? out[o].hosts : [];
+      out[o] = { hosts: [...new Set([...cur, ...hosts])],
+        at: Math.max(out[o] ? out[o].at : 0, Number(rec.at) || 0) };
+    }
+  }
+  return out;
+}
+export function addMissingHosts(stored, ownerHost, hosts, now = Date.now()) {
+  const owner = grantOwnerSite(ownerHost);
+  const store = missingHostsStore(stored);
+  if (!owner) return store;
+  const add = [...new Set((Array.isArray(hosts) ? hosts : [hosts])
+    .map(sanitizeHost).filter(Boolean))];
+  if (!add.length) return store;
+  const cur = store[owner] ? store[owner].hosts : [];
+  store[owner] = { hosts: [...new Set([...cur, ...add])], at: now };
+  const owners = Object.keys(store);
+  if (owners.length > MISSING_HOST_OWNERS_MAX) {
+    owners.sort((a, b) => (store[a].at || 0) - (store[b].at || 0));
+    for (const o of owners) {
+      if (Object.keys(store).length <= MISSING_HOST_OWNERS_MAX) break;
+      if (o !== owner) delete store[o]; // never drop the current site
+    }
+  }
+  return store;
+}
+export function missingHostsForSite(stored, siteHost) {
+  const owner = grantOwnerSite(siteHost);
+  if (!owner) return [];
+  const rec = missingHostsStore(stored)[owner];
+  return rec ? [...rec.hosts] : [];
+}
+// Clear granted hosts for one owner site (all of them when hosts is
+// null). Other sites' records are untouched.
+export function clearMissingHosts(stored, ownerHost, hosts = null) {
+  const owner = grantOwnerSite(ownerHost);
+  const store = missingHostsStore(stored);
+  if (!owner || !store[owner]) return store;
+  if (hosts == null) { delete store[owner]; return store; }
+  const drop = new Set((Array.isArray(hosts) ? hosts : [hosts])
+    .map(sanitizeHost).filter(Boolean));
+  store[owner].hosts = store[owner].hosts.filter(h => !drop.has(h));
+  if (!store[owner].hosts.length) delete store[owner];
+  return store;
+}
+
+// Over-cap continuation guard: a >50-picture auto run may refire for
+// the tail ONLY when this batch made real progress (at least one
+// picture finished). A head of no-text / failed pictures stays at the
+// head of the next inventory, so refiring without progress would redo
+// the same head forever and never reach the tail — stop instead; the
+// tail is reached on a later visit / after the head is marked done.
+export function overCapContinuationWanted(result) {
+  return !!(result && result.ok && !result.cancelled &&
+    Number(result.overCap) > 0 && Number(result.progress) > 0);
 }
 
 /**
@@ -763,6 +878,15 @@ export const GRANT_OWNERS_KEY = 'ct-grant-owners';
 export async function recordGrantOwners(patterns, owner) {
   try {
     if (!Array.isArray(patterns) || !patterns.length || !owner) return;
+    // Normalise a site owner to its base site (www.nhentai.net ->
+    // nhentai.net): the whitelist entry is often the base, and an
+    // exact-host owner record poisoned revoke — removing nhentai.net
+    // kept every pattern a www-page grant had recorded.
+    if (typeof owner === 'string' && owner.startsWith('site:')) {
+      const site = grantOwnerSite(owner.slice(5));
+      if (!site) return;
+      owner = 'site:' + site;
+    }
     const stored = await chrome.storage.local.get(GRANT_OWNERS_KEY);
     const map = (stored && stored[GRANT_OWNERS_KEY]
       && typeof stored[GRANT_OWNERS_KEY] === 'object'
@@ -836,6 +960,12 @@ export function originsToRevoke(grantedOrigins, removedEntries, remainingEntries
   if (!removed.length || !Array.isArray(grantedOrigins)) return [];
   const remaining = (Array.isArray(remainingEntries) ? remainingEntries : [])
     .map(e => sanitizeHost(e)).filter(Boolean);
+  // Owner identity is the base site (grantOwnerSite): a record made
+  // from a www page ('site:www.nhentai.net', including records stored
+  // before normalisation) belongs to the nhentai.net entry, and a
+  // remaining entry under the same base keeps the pattern.
+  const removedSites = removed.map(grantOwnerSite);
+  const remainingSites = remaining.map(grantOwnerSite);
   const owners = (opts && opts.owners && typeof opts.owners === 'object') ? opts.owners : {};
   const never = new Set([
     ...(Array.isArray(opts && opts.manifestOrigins) ? opts.manifestOrigins : []),
@@ -863,13 +993,18 @@ export function originsToRevoke(grantedOrigins, removedEntries, remainingEntries
       ? owners[pattern].filter(o => typeof o === 'string') : null;
     if (recorded && recorded.length) {
       const provable = recorded.every(o =>
-        o.startsWith('site:') && removed.includes(o.slice(5))
-        && !remaining.includes(o.slice(5)));
+        o.startsWith('site:') && removedSites.includes(grantOwnerSite(o.slice(5)))
+        && !remainingSites.includes(grantOwnerSite(o.slice(5))));
       if (provable) out.push(pattern);
       continue;
     }
-    // Legacy (no provenance record): only the provable shapes.
-    if (!removed.includes(patternHost)) continue;
+    // Legacy (no provenance record): only the provable shapes. The
+    // pattern host may be a subdomain of the removed base site
+    // (www.nhentai.net pattern, nhentai.net entry removed).
+    if (!removed.includes(patternHost) &&
+        !removedSites.includes(grantOwnerSite(patternHost))) continue;
+    if (remainingSites.includes(grantOwnerSite(patternHost)) &&
+        !removed.includes(patternHost)) continue;
     if (scheme !== '*') out.push(pattern); // Firefox page-grant shape
     else if (!remaining.length) out.push(pattern); // nothing left to own a CDN grant
   }

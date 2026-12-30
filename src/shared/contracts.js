@@ -16,7 +16,7 @@ export const MSG = {
   CHECK_GEMINI: 'ct/check-gemini',       // {} -> {ok, detail} | {ok:false, error}
   PAGE_CACHE_STATS: 'ct/page-cache-stats', // {} -> {ok, count, bytes}
   CLEAR_PAGE_CACHE: 'ct/clear-page-cache', // {} -> {ok, count, bytes}
-  GRANT_IMAGE_HOST: 'ct/grant-image-host', // {host} -> {ok} | {ok:false} (pill "Allow" button; re-runs the pipeline on grant)
+  GRANT_IMAGE_HOST: 'ct/grant-image-host', // {host, hosts[]} -> {ok} | {ok:false} (pill "Allow" button, one ask for all hosts; re-runs the pipeline on grant)
   SYNC_AUTO_START: 'ct/sync-auto-start', // {} (popup/Settings -> SW one-way: re-register the content script after a grant change)
   // SW -> popup (broadcast)
   MODEL_PROGRESS: 'ct/model-progress',   // {fileId, loaded, total} (one download broadcast also carries id = the model group)

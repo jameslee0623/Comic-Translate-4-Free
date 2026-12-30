@@ -23,7 +23,7 @@ import {
   pageCacheGet, pageCachePut,
   pageCacheStats, clearPageCache,
 } from '../shared/page-cache.js';
-import { baseDomain, displayHost, fetchWithRedirectGuard, hasChromiumLocalNetworkGuard, hostOf, isPrivateHost, isSameHost, privateHostBlockedError, privateHostDnrRegexFilters, sameHostDnrAllowRegexFilter, privateBlockResourceTypeLists, isSiteAllowed, isPublicSuffix, siteGrantOrigins, pictureHostGrantOrigins, originAccessPatterns, recordGrantOwners } from '../shared/site-access.js';
+import { baseDomain, displayHost, fetchWithRedirectGuard, hasChromiumLocalNetworkGuard, hostOf, isPrivateHost, isSameHost, privateHostBlockedError, privateHostDnrRegexFilters, sameHostDnrAllowRegexFilter, privateBlockResourceTypeLists, isSiteAllowed, isPublicSuffix, siteGrantOrigins, pictureHostGrantOrigins, originAccessPatterns, recordGrantOwners, MISSING_HOSTS_KEY, addMissingHosts, clearMissingHosts, overCapContinuationWanted } from '../shared/site-access.js';
 import { newOcrCheckpoint, validOcrCheckpoint, ocrCropState, markOcrAttempt, unmarkOcrAttempt, recordOcrResult, ocrCheckpointProgress, ocrResumeCap, ocrStrategyForAttempt, checkpointKeyFor, checkpointKeyMatches, ocrCheckpointFresh } from '../shared/ocr-checkpoint.js';
 import { urlShape, applyPattern, patternNumber, observeRules, observeLinkRules, observePicLinkRules, activeRuleFor, activeLinkTexts, activePicLinkRule, noteLearnResult } from '../shared/next-page-learn.js';
 
@@ -3380,7 +3380,11 @@ function broadcastError(runId, error, grant) {
   // the next host. grant.hosts is the full list; grant.host is the first
   // (kept for the single-host fallback and the label).
   if (canOwnCurrentRun(runId)) {
+    const ownerEntry = runs.get(runId);
+    const grantOwner = hostOf((ownerEntry && (ownerEntry.pageUrl || ownerEntry.tabUrl)) || '') || '';
     currentRun = { runId, stage: 'error', progress: 0, error,
+      ...(ownerEntry && ownerEntry.tabId != null ? { tabId: ownerEntry.tabId } : {}),
+      ...(grantOwner ? { grantOwner } : {}),
       ...(grant && grant.host ? { grantHost: grant.host, grantLabel: grant.label || grant.host } : {}),
       ...(grant && Array.isArray(grant.hosts) && grant.hosts.length ? { grantHosts: grant.hosts } : {}) };
     currentRunSeq = runs.get(runId)?.seq || currentRunSeq;
@@ -8128,7 +8132,7 @@ async function runPipeline(tabId, opts = {}) {
             // 2.4.22 (SW-B-5): the normal success path pre-translates the
             // next page — this early return used to skip it entirely.
             triggerPretranslate(tabUrl);
-            result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], ...(forceLoadPartial ? { partial: true } : {}), resumed: !!opts.resume, alreadyDone };
+            result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], ...((forceLoadPartial || (Array.isArray(skippedDetail) && skippedDetail.some(d => !d.translated && String(d.reason || '').startsWith('over ')))) ? { partial: true } : {}), resumed: !!opts.resume, alreadyDone };
             return result;
           }
           // Fresh pictures arrived while waiting — fall through to the
@@ -8170,7 +8174,7 @@ async function runPipeline(tabId, opts = {}) {
         if (settings.debugMode) await sendDiagLog(tabId, runId);
         // 2.4.22 (SW-B-5): same as the pipelined branch above.
         triggerPretranslate(tabUrl);
-        result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], ...(forceLoadPartial ? { partial: true } : {}), resumed: !!opts.resume, alreadyDone };
+        result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], ...((forceLoadPartial || (Array.isArray(skippedDetail) && skippedDetail.some(d => !d.translated && String(d.reason || '').startsWith('over ')))) ? { partial: true } : {}), resumed: !!opts.resume, alreadyDone };
         return result;
       }
       }
@@ -8237,7 +8241,7 @@ async function runPipeline(tabId, opts = {}) {
       // record these patterns as owned by the page site so removing
       // that site revokes exactly them. Fire-and-forget on settle —
       // a late grant inside the grace window records too.
-      if (pageHost) promptP.then((g) => { if (g) recordGrantOwners([...allOrigins], 'site:' + pageHost).catch(() => {}); }).catch(() => {});
+      if (pageHost) promptP.then((g) => { if (g) { recordGrantOwners([...allOrigins], 'site:' + pageHost).catch(() => {}); clearMissingHostsForSite(pageHost, picHosts); } }).catch(() => {});
       try {
         await withTimeout(promptP, PERMISSION_PROMPT_TIMEOUT_MS, 'host permission prompt');
       } catch (e) {
@@ -8253,7 +8257,7 @@ async function runPipeline(tabId, opts = {}) {
     }
     const missingHosts = opts.cacheOnlyAuto ? [] : await checkImageHostPermissions(images, tabUrl);
     if (missingHosts.length) {
-      const label = missingHosts.map(displayHost).join(', ');
+      const label = missingHosts.map(h => displayHost(h, pageHost)).join(', ');
       await surfaceMissingHosts(tabId, missingHosts, opts);
       const gateErr = new Error(
         `Pictures on ${label} need permission — open the extension popup and tap "Grant access", then run translate again. (${missingHosts.length} host${missingHosts.length > 1 ? 's' : ''} missing permission)`,
@@ -9428,8 +9432,8 @@ async function runPipeline(tabId, opts = {}) {
           const lateMissing = await checkImageHostPermissions([img], tabUrl);
           if (lateMissing.length) {
             if (!pipe.pillSent) { pipe.pillSent = true; await surfaceMissingHosts(tabId, lateMissing, opts); }
-            else for (const h of lateMissing) await recordMissingHost('https://' + h + '/');
-            const lateErr = new Error(`Pictures on ${lateMissing.map(displayHost).join(', ')} need permission — open the extension popup and tap the highlighted "Grant access", then run translate again.`);
+            else await recordMissingHosts(hostOf(tabUrl) || '', lateMissing);
+            const lateErr = new Error(`Pictures on ${lateMissing.map(h => displayHost(h, hostOf(tabUrl) || '')).join(', ')} need permission — open the extension popup and tap the highlighted "Grant access", then run translate again.`);
             lateErr.grantHost = lateMissing[0]; lateErr.grantHosts = lateMissing;
             throw lateErr;
           }
@@ -9580,7 +9584,12 @@ async function runPipeline(tabId, opts = {}) {
         // without it a hidden-tab all-no-text run consumed the auto
         // dedupe window and the visible trigger never re-ran to find
         // the pictures force-load could not scroll to.
-        result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], noText: true, ...(forceLoadPartial ? { partial: true } : {}), ...(opts.resume ? { resumed: true, alreadyDone } : {}) };
+        const noTextOverCap = (Array.isArray(skippedDetail) ? skippedDetail : [])
+          .filter(d => !d.translated && String(d.reason || '').startsWith('over ')).length;
+        result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], noText: true,
+          ...((forceLoadPartial || noTextOverCap) ? { partial: true } : {}),
+          ...(noTextOverCap ? { overCap: noTextOverCap, progress: 0 } : {}),
+          ...(opts.resume ? { resumed: true, alreadyDone } : {}) };
         triggerPretranslate(tabUrl);
         return result;
       }
@@ -9625,7 +9634,19 @@ async function runPipeline(tabId, opts = {}) {
     // Pre-translate the next page (best-effort, fire-and-forget — the job
     // handles its own errors and never touches this run's result).
     if (settings.debugMode) await sendDiagLog(tabId, runId);
-    result = { runId, ok: true, images: doneImgs.length, imageSrcs: doneSrcs, failed: failedImgs, ...(forceLoadPartial ? { partial: true } : {}), ...(opts.resume ? { resumed: true, alreadyDone } : {}) };
+    // Over-cap tail (>50 auto): this batch is partial, and with real
+    // progress the caller refires auto for the tail in the same visit
+    // (queue gates re-checked there) BEFORE pre-translate starts.
+    // No progress (no-text/failed head) never refires — see
+    // overCapContinuationWanted.
+    const overCapCount = ((pipeRef && Array.isArray(pipeRef.skippedDetail)) ? pipeRef.skippedDetail : (Array.isArray(skippedDetail) ? skippedDetail : []))
+      .filter(d => !d.translated && String(d.reason || '').startsWith('over ')).length;
+    const continuationPlanned = !!(opts.auto && !manualSrc && !opts.drivePre &&
+      overCapCount > 0 && doneImgs.length > 0);
+    result = { runId, ok: true, images: doneImgs.length, imageSrcs: doneSrcs, failed: failedImgs,
+      ...((forceLoadPartial || overCapCount) ? { partial: true } : {}),
+      ...(overCapCount ? { overCap: overCapCount, progress: doneImgs.length } : {}),
+      ...(opts.resume ? { resumed: true, alreadyDone } : {}) };
     // Known-done for switch/discovery decisions: a later switch back
     // to this page/picture cache-pops and must not cancel a running
     // pre. Only a clean finish (no missed pictures) proves it.
@@ -9648,7 +9669,9 @@ async function runPipeline(tabId, opts = {}) {
     // daily quota; manual translate never counts (see
     // countFinishedQuota). A partial run counts in the catch below.
     await countFinishedQuota();
-    triggerPretranslate(tabUrl);
+    if (continuationPlanned) {
+      diagPush(`Over-cap tail: ${overCapCount} picture(s) past the ${MAX_IMAGES_PER_PAGE}-image cap — continuing on this page before pre-translate.`);
+    } else triggerPretranslate(tabUrl);
   } catch (e) {
     // No-pictures / all-below-minimum on an AUTO run is quiet
     // (ad/landing pages). No negative cache: it blocked SPA pages
@@ -9708,7 +9731,7 @@ async function runPipeline(tabId, opts = {}) {
         setProgress(runId, 'cancelled', 0);
         msg = 'cancelled';
       } else {
-        if (!opts.drivePre) broadcastError(runId, msg, err && err.grantHost ? { host: err.grantHost, label: displayHost(err.grantHost), hosts: err.grantHosts || null } : null);
+        if (!opts.drivePre) broadcastError(runId, msg, err && err.grantHost ? { host: err.grantHost, label: (err.grantHosts && err.grantHosts.length > 1) ? err.grantHosts.map(h => displayHost(h, hostOf(runTabUrl) || '')).join(', ') : displayHost(err.grantHost, hostOf(runTabUrl) || ''), hosts: err.grantHosts || null } : null);
         if (!opts.drivePre) try {
           await withTimeout(chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: CONTENT_SCRIPT_FILES }), MSG_TIMEOUT_MS, 'content script injection');
           // Show the debug panel on failure too (emitDebug sets debug:true and
@@ -10490,6 +10513,17 @@ function findLiveRunOnTab(tabId, label) {
   }
   return null;
 }
+// Over-cap continuation: refire auto for the tail through the full
+// maybeAutoStart queue gates (active tab, one-tab, master/auto/host,
+// quota/cache-only, dedupe — the caller deleted the dedupe record for
+// the partial result). Progress guard lives in
+// overCapContinuationWanted: a no-text/failed head never loops.
+async function maybeContinueOverCap(tabId, result) {
+  if (!overCapContinuationWanted(result)) return;
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab) return;
+  await maybeAutoStart(tabId, tab, 'overcap-continuation', false);
+}
 async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending = false) {
   // 2.4.35 (T1-3): claim BEFORE the first await (see the map comment
   // above). No await may sit between this claim and the function entry:
@@ -10983,6 +11017,12 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
           const cur = autoFired.get(tabId);
           if (cur && cur.url === url) autoFired.delete(tabId);
         }
+        // Over-cap tail with progress: continue this page now, in
+        // the same visit, through the queue gates.
+        if (overCapContinuationWanted(r)) {
+          maybeContinueOverCap(tabId, r).catch((e) =>
+            diagPush('Over-cap continuation failed: ' + String((e && e.message) || e).slice(0, 120)));
+        }
         if (!r.ok && !r.cancelled) {
           console.warn('[ct] auto-translate failed:', String(r.error).slice(0, 160));
           // 2.3.5: a failed auto run must not consume the dedupe window.
@@ -11254,19 +11294,30 @@ async function handleTranslateImage(tabId, srcUrl, uid, tabUrl, frameId) {
 // picture), and a multi-pic run that partly succeeds never sets
 // lastStatus.grantHost, so without this the popup never offers the grant
 // and those pictures keep failing.
-const MISSING_HOSTS_KEY = 'ct-missing-hosts';
-async function recordMissingHost(imageUrl) {
+async function recordMissingHosts(ownerHost, hosts) {
+  try {
+    if (!ownerHost || !hosts || !hosts.length) return;
+    const got = await chrome.storage.local.get(MISSING_HOSTS_KEY);
+    // Scoped to the owner site, current owner's list never capped:
+    // the popup grant ask must cover every missing host in one ask,
+    // and another site's hosts must never leak into it.
+    await chrome.storage.local.set({ [MISSING_HOSTS_KEY]:
+      addMissingHosts(got[MISSING_HOSTS_KEY], ownerHost, hosts) });
+  } catch { /* recording must never break the run */ }
+}
+async function recordMissingHost(imageUrl, ownerHost) {
   try {
     const host = new URL(imageUrl).hostname.toLowerCase();
-    if (!host) return;
-    const got = await chrome.storage.local.get(MISSING_HOSTS_KEY);
-    const list = Array.isArray(got[MISSING_HOSTS_KEY]) ? got[MISSING_HOSTS_KEY] : [];
-    if (!list.includes(host)) {
-      list.push(host);
-      // Cap the list: it is a hint for the popup, not a log.
-      await chrome.storage.local.set({ [MISSING_HOSTS_KEY]: list.slice(-10) });
-    }
+    if (host) await recordMissingHosts(ownerHost, [host]);
   } catch { /* recording must never break the run */ }
+}
+async function clearMissingHostsForSite(ownerHost, hosts) {
+  try {
+    if (!ownerHost) return;
+    const got = await chrome.storage.local.get(MISSING_HOSTS_KEY);
+    await chrome.storage.local.set({ [MISSING_HOSTS_KEY]:
+      clearMissingHosts(got[MISSING_HOSTS_KEY], ownerHost, hosts) });
+  } catch { /* stale record only re-offers a granted host */ }
 }
 
 // Permission gate (James, 2026-11-12): check permission for EVERY picture's
@@ -11299,8 +11350,13 @@ async function promptForHostPermissions(allOrigins) {
 async function surfaceMissingHosts(tabId, missingHosts, opts = {}) {
   const hosts = [...new Set((missingHosts || []).filter(Boolean))];
   if (!hosts.length) return;
-  for (const h of hosts) await recordMissingHost('https://' + h + '/');
-  const label = hosts.map(displayHost).join(', ');
+  let ownerHost = hostOf(opts.pageUrl || opts.manualPageUrl || '') || '';
+  if (!ownerHost && tabId != null) {
+    const t = await chrome.tabs.get(tabId).catch(() => null);
+    ownerHost = hostOf((t && t.url) || '') || '';
+  }
+  await recordMissingHosts(ownerHost, hosts);
+  const label = hosts.map(h => displayHost(h, ownerHost)).join(', ');
   diagPush('Host permission missing for ' + hosts.join(', ') + ' — popup grant row highlighted; tap Grant access once for all of them.');
   if (opts.drivePre) return; // background pre: recorded for popup; switch/auto surfaces it
   try {
@@ -11499,7 +11555,7 @@ async function fallbackCaptureViaTab(origTabId, imageUrl, quiet, sourceUrl = '')
     return out;
   } catch (e1) {
     logFailure(1, e1);
-    if (isMissingHost(e1)) await recordMissingHost(imageUrl);
+    if (isMissingHost(e1)) await recordMissingHost(imageUrl, hostOf(sourceUrl) || '');
     // 2.4.22 (SW-B-9): a missing-host failure is deterministic — a fresh
     // tab fails identically, so skip the retry (and its wasted tab + 1s).
     if (isMissingHost(e1)) throw e1;
@@ -11541,7 +11597,7 @@ async function fallbackCaptureViaTab(origTabId, imageUrl, quiet, sourceUrl = '')
       return out;
     } catch (e2) {
       logFailure(2, e2);
-      if (isMissingHost(e2)) await recordMissingHost(imageUrl);
+      if (isMissingHost(e2)) await recordMissingHost(imageUrl, hostOf(sourceUrl) || '');
       throw e2;
     }
   }
@@ -11970,11 +12026,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // called synchronously in the message turn — the click's user gesture only
   // survives one sync hop across sendMessage, so nothing may be awaited first
   // (same constraint as the popup's grant button; see requestSiteAccessNow).
-  if (msg && msg.type === MSG.GRANT_IMAGE_HOST && msg.host) {
-    // Related host only (James, 2026-12-30): this picture host's
-    // base domain, never <all_urls>. Recorded under the page site
-    // below, so removing that site revokes it.
-    const grantOrigins = [...new Set(pictureHostGrantOrigins(msg.host))];
+  if (msg && msg.type === MSG.GRANT_IMAGE_HOST && (msg.host || (Array.isArray(msg.hosts) && msg.hosts.length))) {
+    // ONE ask for EVERY missing picture host (James, 2026-12-30):
+    // same-base hosts wildcard, unrelated CDNs exact, never
+    // <all_urls>. Recorded under the page site below, so removing
+    // that site revokes it. Page host is read synchronously from
+    // the sender — no await before permissions.request.
+    const pageHost = sender.tab && sender.tab.url ? hostOf(sender.tab.url) : null;
+    const grantHosts = [...new Set([...(Array.isArray(msg.hosts) ? msg.hosts : []), msg.host].filter(Boolean))];
+    const grantOrigins = [...new Set(grantHosts.flatMap(h => pictureHostGrantOrigins(h, pageHost || '')))];
+    if (!grantOrigins.length) { sendResponse({ ok: false, error: 'no valid host to grant' }); return false; }
     let req;
     try {
       req = chrome.permissions.request({ origins: grantOrigins });
@@ -11987,8 +12048,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         // UI-1 provenance (2026-12-14 Tier 2): record which site this
         // picture-host grant belongs to, so removing that site can
         // revoke it and no other site's grant.
-        const pageHost = sender.tab && sender.tab.url ? hostOf(sender.tab.url) : null;
-        if (pageHost) recordGrantOwners(grantOrigins, 'site:' + pageHost).catch(() => {});
+        if (pageHost) {
+          recordGrantOwners(grantOrigins, 'site:' + pageHost).catch(() => {});
+          clearMissingHostsForSite(pageHost, grantHosts);
+        }
       }
       if (granted && sender.tab && sender.tab.id != null) {
         const tabId = sender.tab.id;
@@ -12629,7 +12692,14 @@ async function recoverOrphanedRuns() {
                   // re-stamped away. Records written before the flag
                   // existed have no auto field — those resume as auto,
                   // the pre-flag behaviour.
-                  runPipeline(rec.tabId, { resume: true, resumeCount: resumes, degraded: mlDeath || !!rec.degraded, auto: rec.auto !== false, cacheOnlyAuto: cacheOnlyResume, srcUrl: rec.srcUrl || undefined, uid: rec.uid || undefined, manualPageUrl: rec.url || '', pageUrl: (typeof navIdentityOf === 'function') ? navIdentityOf(rec.pageUrl || rec.url) : (rec.pageUrl || rec.url) }).catch(() => {});
+                  runPipeline(rec.tabId, { resume: true, resumeCount: resumes, degraded: mlDeath || !!rec.degraded, auto: rec.auto !== false, cacheOnlyAuto: cacheOnlyResume, srcUrl: rec.srcUrl || undefined, uid: rec.uid || undefined, manualPageUrl: rec.url || '', pageUrl: (typeof navIdentityOf === 'function') ? navIdentityOf(rec.pageUrl || rec.url) : (rec.pageUrl || rec.url) })
+                    .then((r) => {
+                      if (overCapContinuationWanted(r)) {
+                        const cur3 = (typeof autoFired !== 'undefined') ? autoFired.get(rec.tabId) : null;
+                        if (cur3 && cur3.url === recIdentity) autoFired.delete(rec.tabId);
+                        maybeContinueOverCap(rec.tabId, r).catch(() => {});
+                      }
+                    }).catch(() => {});
                   resumed = true;
                 }
               }
