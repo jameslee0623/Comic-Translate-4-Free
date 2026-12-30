@@ -3484,7 +3484,23 @@ function isPermanentModelDownloadError(text) {
   // model the user just deleted. Permanent until the user acts; the
   // give-up expires and a manual download clears it.
   if (text.includes('storage quota exceeded')) return true;
-  if (text.includes('deleted during download')) return true;
+  if (text.includes('deleted during download')) {
+    // Hayai tombstone (delete mid-download): permanent only while
+    // the delete opt-out stands. Explicit Korean / manual download
+    // clears the opt-out, and then this error belongs to the OLD
+    // attempt the delete doomed — classifying it permanent blocked
+    // the fresh download forever (the live attempt was skipped, the
+    // tombstone deleted its chunks at the end, and the restart then
+    // gave up on this error). With the opt-out cleared the restart
+    // decision treats it as retryable and a fresh attempt starts
+    // once the old one has settled (the live-attempt guard keeps
+    // the two from ever writing chunks at the same time, so no
+    // partial file is resurrected). Other groups keep the old
+    // permanent-until-manual behaviour.
+    if (text.includes('ocr-hayai-') &&
+        typeof hayaiDeletedCached !== 'undefined' && !hayaiDeletedCached) return false;
+    return true;
+  }
   // 'download cancelled: Korean OCR was deleted' is NOT permanent
   // (round 6): classifying it so recorded a permanent give-up that
   // Settings Download / Korean re-select could never clear, so the
@@ -4161,6 +4177,7 @@ async function includeOptionalModels() {
   const s = await getSettings().catch(() => ({}));
   const hayaiWanted = s.sourceLang === 'ko' || s.sourceLang === 'auto';
   return {
+    sourceLang: s.sourceLang,
     includeDistil: !!s.ocrDistilTest,
     includeHayai: s.sourceLang === 'ko' || (hayaiWanted && !(await hayaiDeletedOptOut())),
     // Explicit Korean never loads Baberu; auto keeps it for the
@@ -4251,8 +4268,17 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
       // 'install' are not retries and still skip gave-up files.
       // Round 6 (R5-1): for 'distil-enabled' the clear applies only
       // to ocr-distil files — see retryApplies above.
-      if (retryApplies && (!gave.permanent ||
-          String(gave.reason || '').includes('download cancelled: Korean OCR was deleted'))) {
+      if ((retryApplies && (!gave.permanent ||
+          String(gave.reason || '').includes('download cancelled: Korean OCR was deleted'))) ||
+          // Hayai deleted mid-download, then explicit Korean/manual
+          // wants it again: the tombstone give-up belongs to the
+          // doomed old attempt, not to the fresh download (see
+          // isPermanentModelDownloadError). hayaiManual means the
+          // opt-out was just cleared above; a 'run' under explicit
+          // Korean counts, so the run's own download-all clears it
+          // too, not only Settings/Korean-select.
+          (hayaiManual && f.group === 'ocr-hayai' &&
+           String(gave.reason || '').includes('deleted during download'))) {
         modelDownloadGaveUp.delete(f.id);
         modelDownloadErrors.delete(f.id); // a fresh attempt, not the stale error
         gaveUpChanged = true;
@@ -4344,10 +4370,21 @@ async function waitForModels(runId, includeDistil, includeHayai, onlyGroups, gat
   const sourceLang = gate.sourceLang || '';
   // Auto + Hayai download failure: fall back to Baberu (already in
   // the gate) instead of blocking every language. Explicit ko fails.
-  const hayaiFailureFallback = (state) => {
+  // failedFile is the file that just gave up: when it is a Hayai
+  // file, fall back even while OTHER models are still downloading
+  // (fresh install: Baberu/inpaint in flight + Hayai permanent
+  // failure used to throw at once). Flipping useHayai off here does
+  // not skip those models — the loop keeps waiting on everything
+  // else in the gate, and only returns once they are ready, with
+  // Baberu as the OCR engine. The timeout call passes no file: a
+  // timeout with other models still missing is their failure too,
+  // so it only falls back when Hayai is all that is left.
+  const hayaiFailureFallback = (state, failedFile) => {
     if (sourceLang !== 'auto' || !useHayai) return false;
     const missing = (state && state.missing) || [];
-    if (!missing.length || !missing.every(f => f.group === 'ocr-hayai')) return false;
+    if (!missing.length) return false;
+    if (!(failedFile && failedFile.group === 'ocr-hayai') &&
+        !missing.every(f => f.group === 'ocr-hayai')) return false;
     useHayai = false;
     diagPush('Korean OCR download failed — auto falls back to Baberu.');
     return true;
@@ -4448,7 +4485,7 @@ async function waitForModels(runId, includeDistil, includeHayai, onlyGroups, gat
         let counted = false;
         if (modelDownloadErrors.has(f.id)) {
           const decision = modelRestartDecision(f.id, restartCounts, gaveUp);
-          if (decision === 'gaveup') { if (hayaiFailureFallback(state)) continue; throw new Error(modelWaitGiveUpMessage(f.id, gaveUp)); }
+          if (decision === 'gaveup') { if (hayaiFailureFallback(state, f)) continue; throw new Error(modelWaitGiveUpMessage(f.id, gaveUp)); }
           if (decision === 'backoff') continue;
           counted = decision === 'restart';
         }
@@ -4467,7 +4504,7 @@ async function waitForModels(runId, includeDistil, includeHayai, onlyGroups, gat
         let counted = false;
         if (modelDownloadErrors.has(f.id)) {
           const decision = modelRestartDecision(f.id, restartCounts, gaveUp);
-          if (decision === 'gaveup') { if (hayaiFailureFallback(state)) continue; throw new Error(modelWaitGiveUpMessage(f.id, gaveUp)); }
+          if (decision === 'gaveup') { if (hayaiFailureFallback(state, f)) continue; throw new Error(modelWaitGiveUpMessage(f.id, gaveUp)); }
           if (decision === 'backoff') continue;
           counted = decision === 'restart';
         }
@@ -4479,7 +4516,7 @@ async function waitForModels(runId, includeDistil, includeHayai, onlyGroups, gat
       // settled attempt's stale mark means the trigger died.
       if (!modelDownloadAttemptLive(f.id) && Date.now() - modelDownloadLastActive(inflight) > MODEL_DOWNLOAD_STALL_MS) {
         const decision = modelRestartDecision(f.id, restartCounts, gaveUp);
-        if (decision === 'gaveup') { if (hayaiFailureFallback(state)) continue; throw new Error(modelWaitGiveUpMessage(f.id, gaveUp)); }
+        if (decision === 'gaveup') { if (hayaiFailureFallback(state, f)) continue; throw new Error(modelWaitGiveUpMessage(f.id, gaveUp)); }
         if (decision === 'backoff') continue;
         diagPush('Model download never started, restarting: ' + f.id);
         modelDownloadInflight.delete(f.id);
@@ -4524,7 +4561,7 @@ async function waitForModels(runId, includeDistil, includeHayai, onlyGroups, gat
         // stamp stays, so a settled-then-silent file restarts at once.
         if (modelDownloadAttemptLive(f.id)) continue;
         const decision = modelRestartDecision(f.id, restartCounts, gaveUp);
-        if (decision === 'gaveup') { if (hayaiFailureFallback(state)) continue; throw new Error(modelWaitGiveUpMessage(f.id, gaveUp)); }
+        if (decision === 'gaveup') { if (hayaiFailureFallback(state, f)) continue; throw new Error(modelWaitGiveUpMessage(f.id, gaveUp)); }
         if (decision === 'backoff') continue; // keep perFileProgress: restart promptly once the back-off expires
         diagPush('Model download stalled, restarting: ' + f.id);
         modelDownloadInflight.delete(f.id);
@@ -7247,6 +7284,23 @@ async function runPipeline(tabId, opts = {}) {
     // inpainter — gating it on the OCR model blocked a cached picture
     // behind a deleted/missing OCR download it will never use.
     async function ensureModels(onlyInpaint = false) {
+      // Hayai deleted mid-run, after modelsReady: the cached flag
+      // would send the next picture's OCR to a deleted model and
+      // the offscreen load throws. Re-check the delete opt-out per
+      // picture (full pictures only — a partial resume never OCRs)
+      // and drop back into the wait below when Hayai is gone: auto
+      // falls back to Baberu there, explicit Korean re-downloads
+      // (or fails clearly). Pre-translate needs no twin check: it
+      // re-derives Hayai use per picture and waits every time.
+      if (!onlyInpaint && modelsReady && runUseHayai &&
+          (settings.sourceLang === 'auto' || settings.sourceLang === 'ko') &&
+          await hayaiDeletedOptOut()) {
+        const hs = await getModelDownloadState({ includeHayai: true, onlyGroups: ['ocr-hayai'] }).catch(() => null);
+        if (hs && hs.missing.length) {
+          modelsReady = false;
+          diagPush('Korean OCR deleted mid-run — re-checking models for the next picture.');
+        }
+      }
       if (onlyInpaint ? (modelsReady || inpaintReady) : modelsReady) return;
       if (onlyInpaint ? inpaintError : modelsError) throw (onlyInpaint ? inpaintError : modelsError);
       try {
@@ -11587,14 +11641,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           for (const [id, rec] of modelDownloadErrors) errors[id] = rec.error;
           // Korean OCR row is ALWAYS listed (any source language) so
           // it can be downloaded/deleted; requiredForRun says whether
-          // it gates Translate/welcome right now (ko/auto source and
-          // not user-deleted), deletedOptOut marks the sticky delete.
+          // it gates Translate/welcome right now, deletedOptOut
+          // marks the sticky delete. Hayai gates ONLY under explicit
+          // Korean: under auto it is optional (Baberu fallback), so
+          // a missing/downloading Hayai must not disable Translate
+          // while Baberu is ready — the run's wait falls back.
           const opt = await includeOptionalModels();
           const models = await getModelStatus({ includeDistil: opt.includeDistil, includeHayai: true });
           const hayaiDeleted = await hayaiDeletedOptOut();
           for (const g of models) {
             g.deletedOptOut = g.id === 'ocr-hayai' && hayaiDeleted;
-            g.requiredForRun = g.id === 'ocr-hayai' ? !!opt.includeHayai
+            g.requiredForRun = g.id === 'ocr-hayai' ? opt.sourceLang === 'ko'
               : g.id === 'ocr-distil' ? false
               : g.id === 'inpaint' ? opt.includeInpaint !== false
               : g.id === 'ocr-baberu' ? opt.includeBaberu !== false

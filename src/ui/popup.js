@@ -125,8 +125,9 @@ async function refreshModelsReady() {
   }
   // The Distil OCR group is an optional debug test with a Baberu
   // fallback (audit M27): its download must never gate Translate.
-  // Korean OCR (optional) gates only when requiredForRun (ko/auto
-  // source, not user-deleted); its row is always listed in Settings.
+  // Korean OCR (optional) gates only when requiredForRun (explicit
+  // Korean source; under auto Baberu is the fallback, so a missing
+  // Hayai never disables Translate); its row is always in Settings.
   const required = r.models.filter(g => g.id !== 'ocr-distil' && g.requiredForRun !== false);
   const ready = required.every(g => g.downloaded && !g.sizeMismatch);
   if (ready === modelsReady) return;
