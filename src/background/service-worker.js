@@ -2144,33 +2144,67 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
   let inventoryHosts = [], inventoryMissing = null; // null = unchecked (quiet poll); [] = checked, none missing
   try {
     const claimPic = (typeof drivePicFromClaimUrl === 'function') ? drivePicFromClaimUrl(tabUrl || '') : '';
-    const expectedDriveId = (typeof drivePicId === 'function') ? drivePicId(claimPic) : '';
+    let expectedDriveId = (typeof drivePicId === 'function') ? drivePicId(claimPic) : '';
     const isDriveTab = /drive\.google\.com/i.test(tabUrl || '');
-    const viewerFrame = (!opts.drivePre && isDriveTab && typeof driveViewerFrameFor === 'function') ? driveViewerFrameFor(tabId, claimPic) : null;
-    let r = viewerFrame != null ? await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/list-images', viewerOnly: true }, { frameId: viewerFrame }), DATA_TIMEOUT_MS, 'list-images').catch(()=>null) : null;
-    const viewerBad = viewerFrame != null && (!r || r.ok !== true || !Array.isArray(r.images) || r.viewerVisible === false ||
-      (expectedDriveId && r.viewerPicId && r.viewerPicId !== expectedDriveId) || !r.images.length);
     // A Drive preview claim is a preview run even when the claim URL
     // carries no parseable file id (token viewer URL): expectedDriveId
     // is '' then, and gating the no-grid rule on it let the inventory
     // fall back to the top frame and translate every grid thumbnail.
     // An auto run on Drive only reaches here from a preview claim
     // (folder auto is gated out), so auto Drive is preview-only too.
-    const drivePreviewRun = isDriveTab && !opts.drivePre && (!!claimPic || !!opts.auto);
+    // A manual page run (popup Translate) with the preview OPEN is a
+    // preview run too: the preview is the screen, and the grid behind
+    // it is 28 thumbnails below the minimum (James, 2026-12-30:
+    // "no usable pictures, 28 below minimum" while preview open).
+    // Proven live only — a closed preview keeps the grid inventory.
+    let drivePreviewRun = isDriveTab && !opts.drivePre && (!!claimPic || !!opts.auto);
+    if (isDriveTab && !opts.drivePre && !drivePreviewRun &&
+        typeof drivePreviewLive === 'function') {
+      const lastId = (typeof lastDriveFileId !== 'undefined') ? (lastDriveFileId.get(tabId) || '') : '';
+      const liveId = await drivePreviewLive(tabId, lastId).catch(() => '');
+      if (liveId && liveId !== 'open') { expectedDriveId = liveId; drivePreviewRun = true; }
+    }
+    const viewerFrame = (!opts.drivePre && isDriveTab && typeof driveViewerFrameFor === 'function') ? driveViewerFrameFor(tabId, expectedDriveId || claimPic) : null;
+    let r = viewerFrame != null ? await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/list-images', viewerOnly: true }, { frameId: viewerFrame }), DATA_TIMEOUT_MS, 'list-images').catch(()=>null) : null;
+    const viewerBad = viewerFrame != null && (!r || r.ok !== true || !Array.isArray(r.images) || r.viewerVisible === false ||
+      (expectedDriveId && r.viewerPicId && r.viewerPicId !== expectedDriveId) || !r.images.length);
     if (viewerBad) {
       if (typeof forgetDriveViewer === 'function') forgetDriveViewer(tabId, viewerFrame);
-      // Preview run: never fall back to the Drive grid (that translates
-      // every thumbnail). Fail retryable; viewer trigger refires.
-      if (drivePreviewRun) throw new Error('Drive preview picture is not ready yet — reopen the preview or try again');
       r = null;
     }
     if (viewerFrame != null && r && Array.isArray(r.images)) r.images.forEach(im => { im.frameId = viewerFrame; });
-    if (!r) {
-      if (drivePreviewRun) throw new Error('Drive preview picture is not ready yet — reopen the preview or try again');
+    if (!r && !drivePreviewRun) {
       r = await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/list-images' }, { frameId: 0 }), DATA_TIMEOUT_MS, 'list-images');
     }
-    if (!r || r.ok !== true || !Array.isArray(r.images)) throw new Error('malformed inventory reply');
-    list = r.images;
+    if (r && (r.ok !== true || !Array.isArray(r.images))) {
+      if (!drivePreviewRun) throw new Error('malformed inventory reply');
+      r = null;
+    }
+    list = r ? r.images : [];
+    // Preview run whose viewer inventory has no usable copy of the
+    // preview picture (viewer frame lost, main picture canvas/blob,
+    // only filmstrip/grid thumbnails listed — James 2026-12-30, both
+    // "28 below minimum" and "preview not ready" on an open preview):
+    // use the claim's full Drive picture in THIS run. Capture fetches
+    // it by URL and render must still confirm the viewer, so a wrong
+    // or closed preview fails at render with the true reason, never
+    // as a grid/thumbnail run. No file id = nothing to fetch: only
+    // then is "not ready" the true reason.
+    if (drivePreviewRun) {
+      const usable = expectedDriveId && list.some(im => im && im.src &&
+        drivePicId(im.src) === expectedDriveId && Math.max(im.w || 0, im.h || 0) >= minSize);
+      if (!usable) {
+        if (!expectedDriveId) throw new Error('Drive preview picture is not ready yet — reopen the preview or try again');
+        const src = 'https://lh3.googleusercontent.com/u/0/d/' + expectedDriveId;
+        list = [{ src, w: minSize, h: minSize, nw: 0, nh: 0, frameId: viewerFrame, drivePreviewClaim: true }];
+        r = { ok: true, images: list, total: 1, unresolved: 0, blockedBig: 0, diag: '', bigSrcs: [src], bigHosts: ['lh3.googleusercontent.com'] };
+        if (!opts.quiet) diagPush('Drive preview: viewer inventory had no usable main picture — using the preview picture by its Drive file id.');
+      } else {
+        // Viewer listed other pictures too (filmstrip): the preview
+        // picture is the run, never the strip.
+        list = list.filter(im => im && im.src && drivePicId(im.src) === expectedDriveId);
+      }
+    }
     total = r?.total || list.length;
     // Pictures that could still become usable (big-but-unloaded/failed,
     // or displayed big and still loading). Icons/spacers are resolved:
@@ -2448,7 +2482,7 @@ async function loadPipelineImagePixels(tabId, info, settings, tabUrl, opts = {})
     const worst = attempts.reduce((a, b) => ((b.ms || 0) > (a.ms || 0) ? b : a), { tier: 'page-canvas', ms: 0 });
     return `overall ${Math.round(LOAD_IMAGE_OVERALL_CAP_MS / 1000)}s capture budget exhausted (consumed mostly by ${worst.tier}, ${worst.ms}ms)`;
   };
-  const driveFetchFirst = !!(typeof drivePicId === 'function' && drivePicId(info.src || '') && info.liveSrc && info.liveSrc !== info.src);
+  const driveFetchFirst = !!(typeof drivePicId === 'function' && drivePicId(info.src || '') && ((info.liveSrc && info.liveSrc !== info.src) || info.drivePreviewClaim));
   if (!info.translated && !driveFetchFirst) {
     const a0 = performance.now();
     if (opts.runId) persistDiagStage(opts.runId, 'capture-page-canvas');
