@@ -204,7 +204,7 @@ export function requiredBaberuHealWanted({ includeBaberu, deleteInProgress, file
 //    recover through the heal/queue, never by resurrecting a
 //    model on their own. Other groups keep permanent-until-manual
 //    (Hayai has its own opt-out rule in the worker).
-export function requiredTombstoneClearable({ group, reason, source, includeBaberu, includeInpaint, queued } = {}) {
+export function requiredTombstoneClearable({ group, reason, source, includeBaberu, includeInpaint, includeDistil, queued } = {}) {
   // Round-6 HIGH C1: detector (always required) and inpaint
   // (required while skip-inpaint is off) have no delete opt-out
   // either — their delete tombstone is clearable on the same
@@ -212,14 +212,20 @@ export function requiredTombstoneClearable({ group, reason, source, includeBaber
   // (explicit download, even inpaint under skip-inpaint).
   const required = group === 'detector' ||
     (group === 'inpaint' && includeInpaint !== false) ||
-    (group === 'ocr-baberu' && includeBaberu !== false);
-  if (!required && !(source === 'manual' && (group === 'inpaint' || group === 'ocr-baberu'))) return false;
+    (group === 'ocr-baberu' && includeBaberu !== false) ||
+    // Round-8 HIGH C1: Distil under ja+test (includeDistil) is
+    // the selected test engine — its delete tombstone clears
+    // on the same wants, or the aftermath re-download is
+    // skipped as a permanent give-up. Non-ja: never required.
+    (group === 'ocr-distil' && includeDistil === true);
+  if (!required && !(source === 'manual' && (group === 'inpaint' || group === 'ocr-baberu' || group === 'ocr-distil'))) return false;
   if (!String(reason || '').includes('deleted during download')) return false;
   if (queued) return true;
   if (source === 'manual') return true;
   return required &&
     (source === 'source-selected' || source === 'korean-selected' ||
-     source === 'models-heal');
+     source === 'models-heal' ||
+     (source === 'distil-enabled' && group === 'ocr-distil'));
 }
 export function baberuTombstoneClearable(opts = {}) {
   return requiredTombstoneClearable(opts);
@@ -239,18 +245,20 @@ export function baberuTombstoneClearable(opts = {}) {
 //    (404) auto-restarted once with the give-up wiped. Proof is
 //    the delete itself (in flight/queued), a live attempt the
 //    delete stamped doomed, or a recorded delete tombstone.
-export function requiredRestartWanted({ group, source, includeBaberu, includeInpaint, blocked, deleteDoomed } = {}) {
+export function requiredRestartWanted({ group, source, includeBaberu, includeInpaint, includeDistil, blocked, deleteDoomed } = {}) {
   // Round-6 HIGH C1: detector/inpaint wants blocked behind a
   // delete queue the same way Baberu's do.
   if (!blocked || !deleteDoomed) return false;
-  if (group !== 'ocr-baberu' && group !== 'detector' && group !== 'inpaint') return false;
+  if (group !== 'ocr-baberu' && group !== 'detector' && group !== 'inpaint' && group !== 'ocr-distil') return false;
   if (source === 'manual') return true;
   const required = group === 'detector' ||
     (group === 'inpaint' && includeInpaint !== false) ||
-    (group === 'ocr-baberu' && includeBaberu !== false);
+    (group === 'ocr-baberu' && includeBaberu !== false) ||
+    (group === 'ocr-distil' && includeDistil === true);
   return required &&
     (source === 'source-selected' || source === 'korean-selected' ||
-     source === 'models-heal');
+     source === 'models-heal' ||
+     (source === 'distil-enabled' && group === 'ocr-distil'));
 }
 export function baberuRestartWanted(opts = {}) {
   return requiredRestartWanted(opts);
@@ -335,11 +343,34 @@ export function hayaiQueuedRestartWanted({ kind, sourceLang } = {}) {
 //     not-required group, so nothing undoes it. Still-required
 //     proceeds: it IS the aftermath re-download. Detector is
 //     always required; Hayai has its opt-out gate instead.
-export function deletedDuringEnsureAbort({ group, genChanged, deleteInProgress, includeBaberu, includeInpaint } = {}) {
+export function deletedDuringEnsureAbort({ group, genChanged, deleteInProgress, includeBaberu, includeInpaint, includeDistil } = {}) {
   if (!genChanged && !deleteInProgress) return false;
   if (group === 'ocr-baberu') return includeBaberu === false;
   if (group === 'inpaint') return includeInpaint === false;
+  // Round-8 HIGH C1: Distil deleted while its trigger waited in
+  // ensureMlHost, under a source that does not want it (non-ja,
+  // or the test off) — starting now resurrects the delete.
+  if (group === 'ocr-distil') return includeDistil === false;
   return false;
+}
+// 15. Round-8 HIGH C1: Distil is a debug-optional Japanese test
+//     model, never a required gate (the popup already treats it
+//     that way). It downloads only while Japanese is selected
+//     AND the test is on — the watchdog/download-all gate used
+//     to check the test alone, so deleting Distil under
+//     en/zh/ko/auto resurrected it. A delete under non-ja
+//     sticks; an explicit Settings group Download still
+//     fetches it (the worker's manual-scope exception).
+export function distilDownloadWanted({ ocrDistilTest, sourceLang } = {}) {
+  return !!ocrDistilTest && sourceLang === 'ja';
+}
+//     Missing / failed / deleted Distil under ja+test falls
+//     back to Baberu for the current picture/run instead of
+//     failing it — there was no recovery path at all. A delete
+//     still in flight counts: OCR must not race the byte
+//     removal when Baberu is already gated ready.
+export function distilBaberuFallbackWanted({ useDistil, missing, deleteInProgress } = {}) {
+  return !!useDistil && (!!missing || !!deleteInProgress);
 }
 
 // Baberu character vocab, bundled (JSON array; id>=4 -> charset[id-4]).

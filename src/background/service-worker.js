@@ -3,7 +3,7 @@
 // the offscreen document; pure-JS stages (blocks, mask) run here.
 import { MSG, STORE_URLS, FEEDBACK_URL } from '../shared/contracts.js';
 import { BUILD, COMMIT } from '../shared/version.js';
-import { MODEL_GROUPS, getModelStatus, getModelDownloadState, deleteModelGroup, computeModelFingerprint, verifyDownloadedModelFiles, hayaiWaitGiveUpAction, hayaiDeleteAutoRestart, hayaiManualRestartWanted, hayaiOcrDeleteRecovery, sourceSelectDownloadSource, requiredModelHealWanted, requiredTombstoneClearable, requiredRestartWanted, baberuOcrDeleteRecovery, manualGroupDownloadRetry, queuedRestartSettleWanted, waitTombstoneRewaitWanted, hayaiQueuedRestartWanted, deletedDuringEnsureAbort } from '../shared/model-specs.js';
+import { MODEL_GROUPS, getModelStatus, getModelDownloadState, deleteModelGroup, computeModelFingerprint, verifyDownloadedModelFiles, hayaiWaitGiveUpAction, hayaiDeleteAutoRestart, hayaiManualRestartWanted, hayaiOcrDeleteRecovery, sourceSelectDownloadSource, requiredModelHealWanted, requiredTombstoneClearable, requiredRestartWanted, baberuOcrDeleteRecovery, manualGroupDownloadRetry, queuedRestartSettleWanted, waitTombstoneRewaitWanted, hayaiQueuedRestartWanted, deletedDuringEnsureAbort, distilDownloadWanted, distilBaberuFallbackWanted } from '../shared/model-specs.js';
 import { getSettings, updateSettingsField } from '../shared/settings.js';
 import { canAutoOrPre, addProUsageForImages, recordPendingProUsage, flushPendingProUsage, anyProFeatureOn, proIsActive, proCheckDue, validateProLicense, DODO_CHECKOUT_URL, dateStr, PRO_FREE_DAILY_LIMIT } from '../shared/pro.js';
 import { recordBenchRun } from '../shared/bench.js';
@@ -4373,9 +4373,12 @@ function triggerModelDownload(fileId) {
   // landing during the host start is visible at the host-call
   // gate.
   const ensureGateGroup = String(fileId || '').startsWith('ocr-baberu-') ? 'ocr-baberu'
+    : String(fileId || '').startsWith('ocr-distil-') ? 'ocr-distil'
     : fileId === 'inpaint' ? 'inpaint' : null;
   const genAtTrigger = ensureGateGroup === 'ocr-baberu' &&
       typeof baberuDeleteGeneration !== 'undefined' ? baberuDeleteGeneration
+    : ensureGateGroup === 'ocr-distil' &&
+      typeof distilDeleteGeneration !== 'undefined' ? distilDeleteGeneration
     : ensureGateGroup === 'inpaint' &&
       typeof inpaintDeleteGeneration !== 'undefined' ? inpaintDeleteGeneration
     : null;
@@ -4400,6 +4403,7 @@ function triggerModelDownload(fileId) {
       // aftermath re-download.
       if (genAtTrigger !== null) {
         const genNow = ensureGateGroup === 'ocr-baberu' ? baberuDeleteGeneration
+          : ensureGateGroup === 'ocr-distil' ? distilDeleteGeneration
           : inpaintDeleteGeneration;
         const genChanged = genNow !== genAtTrigger;
         const deleteInProgress = typeof modelDeleteInProgress !== 'undefined' &&
@@ -4412,6 +4416,7 @@ function triggerModelDownload(fileId) {
           deleteInProgress,
           includeBaberu: optNow.includeBaberu,
           includeInpaint: optNow.includeInpaint,
+          includeDistil: optNow.includeDistil,
         })) {
           throw new Error('download cancelled: ' + fileId + ' was deleted during download');
         }
@@ -4524,9 +4529,14 @@ function triggerModelDownload(fileId) {
 
 // 2.4.30 (A-D6): the Distil test model only counts toward the gate /
 // download-all when the test is on (settings.ocrDistilTest, default off).
+// Round-8 HIGH C1: AND Japanese is selected — Distil reads Japanese
+// only, so a test-on download under en/zh/ko/auto resurrected a
+// user-deleted Distil (watchdog/install/download-all). Non-ja delete
+// sticks; switching to ja (source-selected) or an explicit Settings
+// group Download fetches it again.
 async function includeDistilModels() {
   const s = await getSettings().catch(() => ({}));
-  return !!s.ocrDistilTest;
+  return distilDownloadWanted(s);
 }
 
 // Hayai Korean OCR (branch korean-hayai): "Korean OCR (optional)".
@@ -4634,6 +4644,11 @@ let hayaiDeleteGeneration = 0;
 // current picture instead of failing on deleted bytes.
 let detectorDeleteGeneration = 0;
 let inpaintDeleteGeneration = 0;
+// Round-8 HIGH C1: Distil twin — a ja+test run whose models were
+// ready before the delete re-checks presence and falls back to
+// Baberu for the current picture; the ensure-host gate uses it
+// to keep a delayed trigger from resurrecting a non-ja delete.
+let distilDeleteGeneration = 0;
 // Manual/required download wanted while a delete-doomed attempt
 // was still live (round-2 HIGH 3, Hayai; round-4 HIGH C, Baberu):
 // the want cannot start a second attempt (same chunk keys), and
@@ -4753,6 +4768,16 @@ async function maybeRestartPendingHayai(fileId) {
     const optNow = await includeOptionalModels().catch(() => ({}));
     if (optNow.includeInpaint === false) { dropQueuedRestart(fileId); return; }
   }
+  if (group === 'ocr-distil' && queueKind === 'required') {
+    // Round-8 HIGH C1: required-only Distil queue (ja+test
+    // want blocked behind a delete): source/test moved since
+    // the want means the delete sticks — do not resurrect.
+    // Manual/manual-retry restarts anyway.
+    if (!(await includeDistilModels().catch(() => false))) {
+      dropQueuedRestart(fileId);
+      return;
+    }
+  }
   if (group === 'ocr-hayai' && queueKind === 'required') {
     // Round-7 HIGH C3: required-only Hayai queue (Korean
     // selected / run under Korean): source moved to ja/en/zh
@@ -4801,6 +4826,7 @@ async function restoreHayaiManualRestart() {
     const rec = (saved && saved[HAYAI_MANUAL_RESTART_KEY]) || {};
     for (const [id, kind] of Object.entries(rec)) {
       if (String(id).startsWith('ocr-hayai-') || String(id).startsWith('ocr-baberu-') ||
+          String(id).startsWith('ocr-distil-') ||
           id === 'detector' || id === 'inpaint') {
         // C3: a delete cleared this group before restore landed —
         // the saved want predates that delete and must not
@@ -4850,6 +4876,7 @@ async function deleteModelGroupAndRestart(groupId) {
     if (groupId === 'ocr-baberu') baberuDeleteGeneration++;
     if (groupId === 'detector') detectorDeleteGeneration++;
     if (groupId === 'inpaint') inpaintDeleteGeneration++;
+    if (groupId === 'ocr-distil') distilDeleteGeneration++;
     if (groupId === 'ocr-hayai') {
       hayaiDeleteGeneration++;
       // Opt-out FIRST: a watchdog/run starting during the delete
@@ -4930,6 +4957,22 @@ async function deleteModelGroupAndRestart(groupId) {
         await downloadAllMissingModels('models-heal', ['ocr-baberu']).catch(() => {});
       }
     }
+  } else if (groupId === 'ocr-distil') {
+    // Round-8 HIGH C1: Distil is debug-optional — deleting it
+    // under non-ja (or test off) sticks, nothing re-downloads
+    // it. Under ja+test it is the selected test engine, so it
+    // re-downloads at once like Hayai under Korean, while the
+    // current run falls back to Baberu (ensureModels). A queued
+    // explicit manual want re-downloads under any source.
+    const manualQueued = queued.some(id =>
+      hayaiManualRestartKind.get(id) === 'manual' ||
+      hayaiManualRestartKind.get(id) === 'manual-retry');
+    if (manualQueued) {
+      await downloadAllMissingModels('manual', ['ocr-distil']).catch(() => {});
+    } else if (await includeDistilModels().catch(() => false)) {
+      diagPush('Distil OCR deleted while Japanese test selected — downloading it again.');
+      await downloadAllMissingModels('models-heal', ['ocr-distil']).catch(() => {});
+    }
   } else if (groupId === 'detector' || groupId === 'inpaint') {
     // Round-6 HIGH C1: detector is always required and inpaint
     // is required while skip-inpaint is off; neither has a
@@ -4980,8 +5023,13 @@ async function hayaiEffectiveUse(sourceLang) {
   const hs = await getModelDownloadState({ includeHayai: true, onlyGroups: ['ocr-hayai'] }).catch(() => null);
   return !!(hs && !hs.missing.length);
 }
-function setCacheOcrEngine(settings, useHayai) {
-  settings.cacheOcrEngine = useHayai ? 'hayai' : (settings.ocrDistilTest && settings.sourceLang === 'ja' ? 'distil' : 'baberu');
+function setCacheOcrEngine(settings, useHayai, useDistil) {
+  // Round-8 HIGH C1: useDistil is the EFFECTIVE engine (present
+  // at run start, not deleted since) — a Baberu fallback under
+  // ja+test must cache under ocr-baberu, not ocr-distil.
+  const distil = typeof useDistil === 'boolean' ? useDistil
+    : distilDownloadWanted(settings);
+  settings.cacheOcrEngine = useHayai ? 'hayai' : (distil ? 'distil' : 'baberu');
 }
 async function includeHayaiModels() {
   const s = await getSettings().catch(() => ({}));
@@ -4994,7 +5042,11 @@ async function includeOptionalModels() {
   const hayaiWanted = s.sourceLang === 'ko' || s.sourceLang === 'auto';
   return {
     sourceLang: s.sourceLang,
-    includeDistil: !!s.ocrDistilTest,
+    ocrDistilTest: !!s.ocrDistilTest,
+    // Download/watchdog gate: ja+test only (round-8 C1). The
+    // Settings listing uses ocrDistilTest above, so the row
+    // (and its Delete button) still shows under non-ja.
+    includeDistil: distilDownloadWanted(s),
     includeHayai: s.sourceLang === 'ko' || (hayaiWanted && !(await hayaiDeletedOptOut())),
     // Explicit Korean never loads Baberu; auto keeps it for the
     // kana fallback. Skip-inpaint never loads LaMa.
@@ -5019,7 +5071,13 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
   // 2.4.31 (R6): a run passes its run-start Distil snapshot in — the
   // flag must not flip mid-run. Callers outside a run (install,
   // watchdog, Settings) pass nothing and read it fresh, as before.
-  const useDistil = (typeof includeDistil === 'boolean') ? includeDistil : await includeDistilModels();
+  // Round-8 HIGH C1: an explicit Settings group Download naming
+  // Distil fetches it under any source (manual want); every
+  // automatic/unscoped start gates on ja+test.
+  const distilManual = source === 'manual' && Array.isArray(groupIds) &&
+    groupIds.includes('ocr-distil');
+  const useDistil = distilManual ||
+    ((typeof includeDistil === 'boolean') ? includeDistil : await includeDistilModels());
   // Hayai delete opt-out: a manual download (Settings Download /
   // Download-all naming the group, or no scope = all) and a manual
   // Korean/Auto source select clear it and download again. Every
@@ -5068,7 +5126,7 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
     if (modelDeleteInProgress.has(f.group)) {
       if (hayaiManualRestartWanted({ explicitWant: hayaiManual, wasDeleted: hayaiWasDeleted, group: f.group, blocked: true, manualRetry: manualGroupRetry })) {
         queueHayaiManualRestart(f.id, queueKind);
-      } else if (requiredRestartWanted({ group: f.group, source, includeBaberu: gate.includeBaberu, includeInpaint: gate.includeInpaint, blocked: true, deleteDoomed: true })) {
+      } else if (requiredRestartWanted({ group: f.group, source, includeBaberu: gate.includeBaberu, includeInpaint: gate.includeInpaint, includeDistil: useDistil, blocked: true, deleteDoomed: true })) {
         // Round-4 HIGH C / round-6 C1: a manual/source-selected/
         // heal required-model want during its delete queues
         // behind the delete instead of being silently skipped
@@ -5083,7 +5141,7 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
     // tombstone clearable on an explicit/required want.
     const tombstoneClearable = (reason) => requiredTombstoneClearable({
       group: f.group, reason, source, includeBaberu: gate.includeBaberu,
-      includeInpaint: gate.includeInpaint,
+      includeInpaint: gate.includeInpaint, includeDistil: useDistil,
       queued: hayaiManualRestartPending.has(f.id),
     });
     let tombstoneCleared = false;
@@ -5201,7 +5259,7 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
         // the tap never restarted anything.
         if (hayaiManualRestartWanted({ explicitWant: hayaiManual, wasDeleted: hayaiWasDeleted, group: f.group, blocked: true, manualRetry: manualGroupRetry })) {
           queueHayaiManualRestart(f.id, queueKind);
-        } else if (requiredRestartWanted({ group: f.group, source, includeBaberu: gate.includeBaberu, includeInpaint: gate.includeInpaint, blocked: true, deleteDoomed: modelAttemptDeleteDoomed(f.id) })) {
+        } else if (requiredRestartWanted({ group: f.group, source, includeBaberu: gate.includeBaberu, includeInpaint: gate.includeInpaint, includeDistil: useDistil, blocked: true, deleteDoomed: modelAttemptDeleteDoomed(f.id) })) {
           queueHayaiManualRestart(f.id, queueKind);
         }
         continue;
@@ -5245,7 +5303,7 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
       if (p) started.push(f.id);
       else if (hayaiManualRestartWanted({ explicitWant: hayaiManual, wasDeleted: hayaiWasDeleted, group: f.group, blocked: true, manualRetry: manualGroupRetry })) {
         queueHayaiManualRestart(f.id, queueKind); // live attempt with no mark: same queue
-      } else if (requiredRestartWanted({ group: f.group, source, includeBaberu: gate.includeBaberu, includeInpaint: gate.includeInpaint, blocked: true, deleteDoomed: modelAttemptDeleteDoomed(f.id) })) {
+      } else if (requiredRestartWanted({ group: f.group, source, includeBaberu: gate.includeBaberu, includeInpaint: gate.includeInpaint, includeDistil: useDistil, blocked: true, deleteDoomed: modelAttemptDeleteDoomed(f.id) })) {
         queueHayaiManualRestart(f.id, queueKind);
       }
     } catch {}
@@ -5267,6 +5325,12 @@ async function waitForModels(runId, includeDistil, includeHayai, onlyGroups, gat
   // the run at the post-check even though the wait had passed, or
   // attempted to load a missing Distil model after it was toggled off.
   // No snapshot passed (no other caller) reads it fresh once, here.
+  // Round-8 HIGH C1: useDistil here is WANTED (ja+test), not
+  // required — Distil is debug-optional with a Baberu fallback,
+  // exactly as the popup treats it. The download starts below,
+  // but the wait loop never waits/throws on it: missing, failed
+  // (give-up), stalled, or deleted Distil returns useDistil=false
+  // and the caller OCRs with Baberu. Presence at return decides.
   const useDistil = (typeof includeDistil === 'boolean') ? includeDistil : await includeDistilModels();
   let useHayai = (typeof includeHayai === 'boolean') ? includeHayai : await includeHayaiModels();
   const gate = gateOpts || {};
@@ -5362,7 +5426,7 @@ async function waitForModels(runId, includeDistil, includeHayai, onlyGroups, gat
       }
     }
     let state;
-    try { state = await getModelDownloadState({ includeDistil: useDistil, includeHayai: useHayai, includeBaberu: gate.includeBaberu, includeInpaint: gate.includeInpaint, onlyGroups }); } catch (e) {
+    try { state = await getModelDownloadState({ includeDistil: false, includeHayai: useHayai, includeBaberu: gate.includeBaberu, includeInpaint: gate.includeInpaint, onlyGroups }); } catch (e) {
       throw new Error('could not check downloaded models: ' + String((e && e.message) || e).slice(0, 100));
     }
     // 2.4.41 M3-F1(b): the done-file sweep runs BEFORE the early return
@@ -5382,7 +5446,16 @@ async function waitForModels(runId, includeDistil, includeHayai, onlyGroups, gat
     if (!state.missing.length) {
       for (const f of state.files) modelDownloadInflight.delete(f.id);
       persistModelDownloadInflight();
-      return { useHayai };
+      // Effective Distil = wanted AND present now (a scoped
+      // inpaint-only wait reports wanted unchanged; its caller
+      // never OCRs). Unreadable state reads as missing: Baberu.
+      let distilPresent = useDistil;
+      if (useDistil && (!Array.isArray(onlyGroups) || onlyGroups.includes('ocr-distil'))) {
+        const ds = await getModelDownloadState({ includeDistil: true, onlyGroups: ['ocr-distil'] }).catch(() => null);
+        distilPresent = !!(ds && !ds.missing.length) &&
+          !modelDeleteInProgress.has('ocr-distil');
+      }
+      return { useHayai, useDistil: distilPresent };
     }
     // Start anything not downloading yet (covers a failed ensureMlHost
     // at the top, and a download that died before writing a chunk).
@@ -7771,7 +7844,22 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
       }
     }
     let preUseHayai = await hayaiEffectiveUse(settings.sourceLang);
-    setCacheOcrEngine(settings, preUseHayai);
+    // Round-8 HIGH C1 (pre twin): effective Distil by presence
+    // before the cache lookup; missing/failed/deleted falls
+    // back to Baberu, download proceeds via the wait below.
+    const preDistilWanted = distilDownloadWanted(settings);
+    let preUseDistil = preDistilWanted;
+    if (preUseDistil) {
+      const ds0 = await getModelDownloadState({ includeDistil: true, onlyGroups: ['ocr-distil'] }).catch(() => null);
+      if (distilBaberuFallbackWanted({
+        useDistil: true, missing: !ds0 || !!ds0.missing.length,
+        deleteInProgress: modelDeleteInProgress.has('ocr-distil'),
+      })) {
+        preUseDistil = false;
+        diagPush('Pre-translate: Distil OCR not downloaded — Japanese falls back to Baberu.');
+      }
+    }
+    setCacheOcrEngine(settings, preUseHayai, preUseDistil);
     // Start the saved-debug record for THIS picture (evicts previous).
     // Key = Tier-1 cache key of the normalized capture, the same key
     // the switch-to-page cache hit will compute. Capture stage is
@@ -7828,11 +7916,14 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
     checkCancelled(runId);
     if (settings.sourceLang === 'auto' && !preUseHayai) diagPush('Pre-translate: Korean OCR deleted — auto falls back to Baberu.');
     if (!partialEntry || !settings.bypassInpaint) {
-      const waited = await waitForModels(runId, !!settings.ocrDistilTest && settings.sourceLang==='ja', preUseHayai, partialEntry ? ['inpaint'] : undefined,
+      const waited = await waitForModels(runId, preDistilWanted, preUseHayai, partialEntry ? ['inpaint'] : undefined,
         { sourceLang: settings.sourceLang, includeInpaint: !settings.bypassInpaint, includeBaberu: !(settings.sourceLang === 'ko' && preUseHayai) });
-      if (waited && typeof waited.useHayai === 'boolean' && waited.useHayai !== preUseHayai) {
-        preUseHayai = waited.useHayai; if (!partialEntry) setCacheOcrEngine(settings, preUseHayai);
-        if (!partialEntry) { try { tier1Key = await buildCacheKeyTier1(rgba, w, h, settings); } catch {} }
+      if (!partialEntry && waited && ((typeof waited.useHayai === 'boolean' && waited.useHayai !== preUseHayai) ||
+          (preUseDistil && waited.useDistil === false))) {
+        if (typeof waited.useHayai === 'boolean') preUseHayai = waited.useHayai;
+        if (preUseDistil && waited.useDistil === false) preUseDistil = false;
+        setCacheOcrEngine(settings, preUseHayai, preUseDistil);
+        try { tier1Key = await buildCacheKeyTier1(rgba, w, h, settings); } catch {}
       }
     }
     // Round-7 HIGH C4 (pre twin): detector/inpaint deleted
@@ -7844,11 +7935,13 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
       return !!(gs && gs.missing.length);
     };
     const preRewait = async (onlyGroups) => {
-      const waited = await waitForModels(runId, !!settings.ocrDistilTest && settings.sourceLang === 'ja', preUseHayai, onlyGroups,
+      const waited = await waitForModels(runId, preDistilWanted, preUseHayai, onlyGroups,
         { sourceLang: settings.sourceLang, includeInpaint: !settings.bypassInpaint, includeBaberu: !(settings.sourceLang === 'ko' && preUseHayai) });
-      if (!onlyGroups && waited && typeof waited.useHayai === 'boolean' && waited.useHayai !== preUseHayai) {
-        preUseHayai = waited.useHayai;
-        setCacheOcrEngine(settings, preUseHayai);
+      if (!onlyGroups && waited && ((typeof waited.useHayai === 'boolean' && waited.useHayai !== preUseHayai) ||
+          (preUseDistil && waited.useDistil === false))) {
+        if (typeof waited.useHayai === 'boolean') preUseHayai = waited.useHayai;
+        if (preUseDistil && waited.useDistil === false) preUseDistil = false;
+        setCacheOcrEngine(settings, preUseHayai, preUseDistil);
         try { tier1Key = await buildCacheKeyTier1(rgba, w, h, settings); } catch {}
       }
     };
@@ -7914,11 +8007,13 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
       // foreground run — auto Baberu / Korean re-download for the
       // current picture, never the generic missing-model error.
       const rewaitHayai = async () => {
-        const waited = await waitForModels(runId, !!settings.ocrDistilTest && settings.sourceLang === 'ja', preUseHayai, undefined,
+        const waited = await waitForModels(runId, preDistilWanted, preUseHayai, undefined,
           { sourceLang: settings.sourceLang, includeInpaint: !settings.bypassInpaint, includeBaberu: !(settings.sourceLang === 'ko' && preUseHayai) });
-        if (waited && typeof waited.useHayai === 'boolean' && waited.useHayai !== preUseHayai) {
-          preUseHayai = waited.useHayai;
-          setCacheOcrEngine(settings, preUseHayai);
+        if (waited && ((typeof waited.useHayai === 'boolean' && waited.useHayai !== preUseHayai) ||
+            (preUseDistil && waited.useDistil === false))) {
+          if (typeof waited.useHayai === 'boolean') preUseHayai = waited.useHayai;
+          if (preUseDistil && waited.useDistil === false) preUseDistil = false;
+          setCacheOcrEngine(settings, preUseHayai, preUseDistil);
           try { tier1Key = await buildCacheKeyTier1(rgba, w, h, settings); } catch {}
         }
       };
@@ -7938,9 +8033,22 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
           missing: !!(bs && bs.missing.length),
         });
       };
+      // Distil deleted during detect: flip to Baberu before OCR.
+      if (preUseDistil) {
+        const ds = await getModelDownloadState({ includeDistil: true, onlyGroups: ['ocr-distil'] }).catch(() => null);
+        if (distilBaberuFallbackWanted({
+          useDistil: true, missing: !!(ds && ds.missing.length),
+          deleteInProgress: modelDeleteInProgress.has('ocr-distil'),
+        })) {
+          preUseDistil = false;
+          setCacheOcrEngine(settings, preUseHayai, preUseDistil);
+          try { tier1Key = await buildCacheKeyTier1(rgba, w, h, settings); } catch {}
+          diagPush('Pre-translate: Distil OCR deleted — Japanese falls back to Baberu for this picture.');
+        }
+      }
       if (await hayaiMissing() || await baberuMissing()) await rewaitHayai();
       const callPreOcr = () => callMlChecked(runId, {
-        type: MSG.ML_OCR, runId, sourceLang: settings.sourceLang, useDistil: settings.ocrDistilTest, useHayai: preUseHayai,
+        type: MSG.ML_OCR, runId, sourceLang: settings.sourceLang, useDistil: preUseDistil, useHayai: preUseHayai,
         crops: crops.map(({ id, key, width, height }) => ({ id, key, width, height })),
       });
       let r;
@@ -7953,12 +8061,30 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
           missing: await hayaiMissing(),
         });
         const baberuRecovery = recovery === 'none' && await baberuMissing();
-        if (recovery === 'none' && !baberuRecovery) throw e;
-        diagPush(baberuRecovery
-          ? 'Pre-translate: Baberu OCR deleted during OCR — re-downloading for this picture.'
-          : 'Pre-translate: Korean OCR deleted during OCR — ' +
-            (recovery === 'baberu' ? 'auto falls back to Baberu for this picture.' : 're-downloading for this picture.'));
-        await rewaitHayai();
+        // Round-8 HIGH C1 (pre Distil twin): deleted during OCR
+        // load flips to Baberu, no re-wait (Baberu gated ready).
+        let distilRecovery = false;
+        if (preUseDistil) {
+          const ds = await getModelDownloadState({ includeDistil: true, onlyGroups: ['ocr-distil'] }).catch(() => null);
+          distilRecovery = distilBaberuFallbackWanted({
+            useDistil: true, missing: !!(ds && ds.missing.length),
+            deleteInProgress: modelDeleteInProgress.has('ocr-distil'),
+          });
+        }
+        if (recovery === 'none' && !baberuRecovery && !distilRecovery) throw e;
+        if (distilRecovery) {
+          preUseDistil = false;
+          setCacheOcrEngine(settings, preUseHayai, preUseDistil);
+          try { tier1Key = await buildCacheKeyTier1(rgba, w, h, settings); } catch {}
+          diagPush('Pre-translate: Distil OCR deleted during OCR — Japanese falls back to Baberu for this picture.');
+        }
+        if (recovery !== 'none' || baberuRecovery) {
+          diagPush(baberuRecovery
+            ? 'Pre-translate: Baberu OCR deleted during OCR — re-downloading for this picture.'
+            : 'Pre-translate: Korean OCR deleted during OCR — ' +
+              (recovery === 'baberu' ? 'auto falls back to Baberu for this picture.' : 're-downloading for this picture.'));
+          await rewaitHayai();
+        }
         r = await callPreOcr();
       }
       for (const res of r.results) {
@@ -8531,9 +8657,26 @@ async function runPipeline(tabId, opts = {}) {
     // use this one value, and the OCR engine choice
     // (settings.ocrDistilTest) is the same run-start snapshot, so
     // toggling the test mid-run cannot flip the gate.
-    const runUseDistil = !!settings.ocrDistilTest && settings.sourceLang === 'ja'; // offscreen uses Distil only for explicit ja
+    const runDistilWanted = distilDownloadWanted(settings); // ja+test only
+    // Round-8 HIGH C1: effective Distil is decided by presence
+    // at run start, BEFORE the cache lookup — missing/failed/
+    // deleted Distil falls back to Baberu for the whole run
+    // (cache key included) while its download proceeds in the
+    // background via ensureModels; the next run uses Distil
+    // once present. Never a required gate, like the popup.
+    let runUseDistil = runDistilWanted;
+    if (runUseDistil) {
+      const ds0 = await getModelDownloadState({ includeDistil: true, onlyGroups: ['ocr-distil'] }).catch(() => null);
+      if (distilBaberuFallbackWanted({
+        useDistil: true, missing: !ds0 || !!ds0.missing.length,
+        deleteInProgress: modelDeleteInProgress.has('ocr-distil'),
+      })) {
+        runUseDistil = false;
+        diagPush('Distil OCR not downloaded — Japanese falls back to Baberu for this run.');
+      }
+    }
     let runUseHayai = await hayaiEffectiveUse(settings.sourceLang);
-    setCacheOcrEngine(settings, runUseHayai);
+    setCacheOcrEngine(settings, runUseHayai, runUseDistil);
     if (settings.sourceLang === 'auto' && !runUseHayai) diagPush('Korean OCR deleted — auto falls back to Baberu.');
     // A run starting before the startup GPU-dead load landed would
     // retry a known-dead GPU (SW-A L1 remainder). The load is one
@@ -8584,6 +8727,7 @@ async function runPipeline(tabId, opts = {}) {
     let modelsBaberuDeleteGen = baberuDeleteGeneration;
     let modelsDetectorDeleteGen = detectorDeleteGeneration;
     let modelsInpaintDeleteGen = inpaintDeleteGeneration;
+    let modelsDistilDeleteGen = distilDeleteGeneration;
     let inpaintReady = false, inpaintError = null;
     // onlyInpaint: partial-cache resume (OCR cached) needs only the
     // inpainter — gating it on the OCR model blocked a cached picture
@@ -8600,16 +8744,54 @@ async function runPipeline(tabId, opts = {}) {
       // Missing Hayai drops back into the wait below: auto falls
       // back to Baberu there, explicit Korean re-downloads (or
       // fails clearly) — for the CURRENT picture, not the next.
-      if (!onlyInpaint && modelsReady && runUseHayai &&
+      // Round-8 HIGH C2: the re-check also runs behind a sticky
+      // modelsError — auto + Hayai wait failed, then the user
+      // deleted Hayai: the ready-only check never ran, the
+      // sticky presence re-check below kept throwing on the
+      // missing Hayai, and Baberu fallback never happened.
+      // Auto flips to Baberu here (cache engine included) and
+      // clears the sticky error into the wait below; explicit
+      // Korean clears it into the re-download wait.
+      if (!onlyInpaint && (modelsReady || modelsError) && runUseHayai &&
           (settings.sourceLang === 'auto' || settings.sourceLang === 'ko') &&
           (hayaiDeleteGeneration !== modelsHayaiDeleteGen ||
            await hayaiDeletedOptOut())) {
         const hs = await getModelDownloadState({ includeHayai: true, onlyGroups: ['ocr-hayai'] }).catch(() => null);
         if (hs && hs.missing.length) {
           modelsReady = false;
-          diagPush('Korean OCR deleted mid-run — re-checking models for the current picture.');
+          modelsError = null;
+          if (settings.sourceLang === 'auto') {
+            runUseHayai = false;
+            setCacheOcrEngine(settings, runUseHayai, runUseDistil);
+            cacheEngineFlipped = true;
+            diagPush('Korean OCR deleted — auto falls back to Baberu for the current picture.');
+          } else {
+            diagPush('Korean OCR deleted mid-run — re-checking models for the current picture.');
+          }
         } else if (hs) {
           modelsHayaiDeleteGen = hayaiDeleteGeneration; // delete + re-download already done
+          if (modelsError) { modelsError = null; modelsReady = false; }
+        }
+      }
+      // Round-8 HIGH C1 (Distil twin): deleted mid-run under
+      // ja+test — flip to Baberu for the current picture.
+      // Baberu was in the ja gate, so modelsReady stands; a
+      // sticky error from another model also stands (the
+      // sticky re-check below excludes Distil).
+      if (!onlyInpaint && runUseDistil &&
+          (distilDeleteGeneration !== modelsDistilDeleteGen ||
+           modelDeleteInProgress.has('ocr-distil'))) {
+        const ds = await getModelDownloadState({ includeDistil: true, onlyGroups: ['ocr-distil'] }).catch(() => null);
+        if (distilBaberuFallbackWanted({
+          useDistil: true, missing: !!(ds && ds.missing.length),
+          deleteInProgress: modelDeleteInProgress.has('ocr-distil'),
+        })) {
+          runUseDistil = false;
+          setCacheOcrEngine(settings, runUseHayai, runUseDistil);
+          cacheEngineFlipped = true;
+          diagPush('Distil OCR deleted — Japanese falls back to Baberu for the current picture.');
+        } else if (ds) {
+          modelsDistilDeleteGen = distilDeleteGeneration; // delete + re-download already done
         }
       }
       // Round-5 HIGH C1 (Baberu twin): Baberu deleted mid-run
@@ -8675,7 +8857,7 @@ async function runPipeline(tabId, opts = {}) {
       const stickyError = onlyInpaint ? inpaintError : modelsError;
       if (stickyError) {
         const ps = await getModelDownloadState({
-          includeDistil: runUseDistil, includeHayai: runUseHayai,
+          includeDistil: false, includeHayai: runUseHayai, // Distil optional: never blocks sticky recovery
           includeInpaint: !settings.bypassInpaint,
           includeBaberu: !(settings.sourceLang === 'ko' && runUseHayai),
           onlyGroups: onlyInpaint ? ['inpaint'] : undefined,
@@ -8691,21 +8873,31 @@ async function runPipeline(tabId, opts = {}) {
         // a run can never reach "model not in local cache" mid-pipeline.
         persistDiagStage(runId, 'models-wait');
         const gateOpts = { sourceLang: settings.sourceLang, includeInpaint: !settings.bypassInpaint, includeBaberu: !(settings.sourceLang === 'ko' && runUseHayai) };
-        const waited = await waitForModels(runId, runUseDistil, runUseHayai, onlyInpaint ? ['inpaint'] : undefined, gateOpts);
+        const waited = await waitForModels(runId, runDistilWanted, runUseHayai, onlyInpaint ? ['inpaint'] : undefined, gateOpts);
         // Auto fallback during the wait (Hayai deleted): the OCR
         // engine flag follows, so ML_OCR uses Baberu, not Hayai.
-        if (waited && typeof waited.useHayai === 'boolean' && waited.useHayai !== runUseHayai) { runUseHayai = waited.useHayai; if (!onlyInpaint) { setCacheOcrEngine(settings, runUseHayai); cacheEngineFlipped = true; } }
+        if (waited && typeof waited.useHayai === 'boolean' && waited.useHayai !== runUseHayai) { runUseHayai = waited.useHayai; if (!onlyInpaint) { setCacheOcrEngine(settings, runUseHayai, runUseDistil); cacheEngineFlipped = true; } }
+        // Distil down-flip only: present at run start but gone
+        // by wait end (deleted/failed) falls back to Baberu; a
+        // download finishing mid-run never flips a Baberu run
+        // up (its cache lookup already ran under Baberu).
+        if (!onlyInpaint && runUseDistil && waited && waited.useDistil === false) {
+          runUseDistil = false;
+          setCacheOcrEngine(settings, runUseHayai, runUseDistil);
+          cacheEngineFlipped = true;
+          diagPush('Distil OCR unavailable — Japanese falls back to Baberu for this run.');
+        }
         // 2.2.19: never start ML with a model still missing — if the wait
         // ever returns early, fail here with a clear error instead of
         // hitting "model not in local cache" at detect/OCR/inpaint.
         // 2.4.31 (R6): the re-check uses the same run-start snapshot as
         // the wait — a fresh read here could disagree with the wait and
         // fail a run that already passed.
-        const st = await getModelDownloadState({ includeDistil: runUseDistil, includeHayai: runUseHayai, includeInpaint: !settings.bypassInpaint, includeBaberu: !(settings.sourceLang === 'ko' && runUseHayai), onlyGroups: onlyInpaint ? ['inpaint'] : undefined }).catch(() => null);
+        const st = await getModelDownloadState({ includeDistil: false, includeHayai: runUseHayai, includeInpaint: !settings.bypassInpaint, includeBaberu: !(settings.sourceLang === 'ko' && runUseHayai), onlyGroups: onlyInpaint ? ['inpaint'] : undefined }).catch(() => null);
         if (st && st.missing.length) {
           throw new Error('models are not ready (' + st.missing.map(f => f.id).join(', ') + ' still missing) — the download did not finish; open Settings → Models and tap "Download all models".');
         }
-        if (onlyInpaint) { inpaintReady = true; modelsInpaintDeleteGen = inpaintDeleteGeneration; } else { modelsReady = true; inpaintReady = true; modelsHayaiDeleteGen = hayaiDeleteGeneration; modelsBaberuDeleteGen = baberuDeleteGeneration; modelsDetectorDeleteGen = detectorDeleteGeneration; modelsInpaintDeleteGen = inpaintDeleteGeneration; }
+        if (onlyInpaint) { inpaintReady = true; modelsInpaintDeleteGen = inpaintDeleteGeneration; } else { modelsReady = true; inpaintReady = true; modelsHayaiDeleteGen = hayaiDeleteGeneration; modelsBaberuDeleteGen = baberuDeleteGeneration; modelsDetectorDeleteGen = detectorDeleteGeneration; modelsInpaintDeleteGen = inpaintDeleteGeneration; modelsDistilDeleteGen = distilDeleteGeneration; }
       } catch (e) {
         // Cancellation is not a model failure: making it sticky
         // turned every later picture's error into 'cancelled' even
@@ -9682,7 +9874,7 @@ async function runPipeline(tabId, opts = {}) {
           await ensureModels();
           if (cacheEngineFlipped) { cacheEngineFlipped = false; try { tier1Key = await buildCacheKeyTier1(rgba, w, h, settings); } catch {} }
           const callOcr = () => withLivenessBeat(() => imgSetProgress('ocr', 0.38), () => callMlChecked(runId, {
-            type: MSG.ML_OCR, runId, sourceLang: settings.sourceLang, useDistil: settings.ocrDistilTest, useHayai: runUseHayai,
+            type: MSG.ML_OCR, runId, sourceLang: settings.sourceLang, useDistil: runUseDistil, useHayai: runUseHayai,
             crops: crops.map(({ id, key, width, height }) => ({ id, key, width, height })),
           }));
           let r;
@@ -9714,14 +9906,34 @@ async function runPipeline(tabId, opts = {}) {
                 includeBaberu: true, missing: !!(bs && bs.missing.length),
               });
             }
-            if (recovery === 'none' && !baberuRecovery) throw e;
-            diagPush(baberuRecovery
-              ? 'Baberu OCR deleted during OCR — re-downloading for this picture.'
-              : 'Korean OCR deleted during OCR — ' +
-                (recovery === 'baberu' ? 'auto falls back to Baberu for this picture.' : 're-downloading for this picture.'));
-            modelsReady = false;
-            modelsError = null;
-            await ensureModels();
+            // Round-8 HIGH C1 (Distil twin): deleted during OCR
+            // load under ja+test flips to Baberu and retries
+            // this picture — Baberu was gated ready, so no
+            // re-wait unless Baberu/Hayai recovery also fires.
+            let distilRecovery = false;
+            if (runUseDistil) {
+              const ds = await getModelDownloadState({ includeDistil: true, onlyGroups: ['ocr-distil'] }).catch(() => null);
+              distilRecovery = distilBaberuFallbackWanted({
+                useDistil: true, missing: !!(ds && ds.missing.length),
+                deleteInProgress: modelDeleteInProgress.has('ocr-distil'),
+              });
+            }
+            if (recovery === 'none' && !baberuRecovery && !distilRecovery) throw e;
+            if (distilRecovery) {
+              runUseDistil = false;
+              setCacheOcrEngine(settings, runUseHayai, runUseDistil);
+              cacheEngineFlipped = true;
+              diagPush('Distil OCR deleted during OCR — Japanese falls back to Baberu for this picture.');
+            }
+            if (recovery !== 'none' || baberuRecovery) {
+              diagPush(baberuRecovery
+                ? 'Baberu OCR deleted during OCR — re-downloading for this picture.'
+                : 'Korean OCR deleted during OCR — ' +
+                  (recovery === 'baberu' ? 'auto falls back to Baberu for this picture.' : 're-downloading for this picture.'));
+              modelsReady = false;
+              modelsError = null;
+              await ensureModels();
+            }
             if (cacheEngineFlipped) { cacheEngineFlipped = false; try { tier1Key = await buildCacheKeyTier1(rgba, w, h, settings); } catch {} }
             r = await callOcr();
           }
@@ -13487,7 +13699,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               await downloadAllMissingModels('models-heal', [healGroup]).catch(() => {});
             }
           }
-          const models = await getModelStatus({ includeDistil: opt.includeDistil, includeHayai: true });
+          // Listing gate is test-on (any source) so Settings can
+          // show/delete Distil under non-ja; requiredForRun=false
+          // below keeps it from gating Translate (round-8 C1).
+          const models = await getModelStatus({ includeDistil: opt.ocrDistilTest, includeHayai: true });
           const hayaiDeleted = await hayaiDeletedOptOut();
           for (const g of models) {
             g.deletedOptOut = g.id === 'ocr-hayai' && hayaiDeleted;

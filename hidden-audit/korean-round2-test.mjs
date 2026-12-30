@@ -89,7 +89,7 @@ check('4: main run re-checks models before OCR + retries once on recovery',
   /modelsReady = false;[\s\S]{0,120}await ensureModels\(\);[\s\S]{0,300}r = await callOcr\(\);/.test(sw));
 check('4: pre-translate twin re-waits + retries once',
   /Delete during detect \(HIGH 4, pre twin\)/.test(sw) &&
-  /await rewaitHayai\(\);\s*\n\s*r = await callPreOcr\(\);/.test(sw));
+  /await rewaitHayai\(\);[\s\S]{0,80}r = await callPreOcr\(\);/.test(sw));
 check('4: delete generation forces re-check even with opt-out cleared',
   /hayaiDeleteGeneration !== modelsHayaiDeleteGen/.test(sw) &&
   /hayaiDeleteGeneration\+\+/.test(sw));

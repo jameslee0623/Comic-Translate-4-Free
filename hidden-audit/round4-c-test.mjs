@@ -52,8 +52,8 @@ check('tombstone NOT clearable: heal while Baberu not required',
   baberuTombstoneClearable({ group: 'ocr-baberu', reason: TOMB, source: 'models-heal', includeBaberu: false }) === false);
 check('tombstone NOT clearable: genuine permanent error',
   baberuTombstoneClearable({ group: 'ocr-baberu', reason: 'model file not found on Hugging Face', source: 'manual', includeBaberu: true }) === false);
-check('tombstone NOT clearable: other group (round-6: inpaint manual now clears)',
-  baberuTombstoneClearable({ group: 'ocr-distil', reason: TOMB, source: 'manual', includeBaberu: true }) === false &&
+check('tombstone clearable: other group manual (round-6 inpaint, round-8 Distil)',
+  baberuTombstoneClearable({ group: 'ocr-distil', reason: TOMB, source: 'manual', includeBaberu: true }) === true &&
   baberuTombstoneClearable({ group: 'inpaint', reason: TOMB, source: 'manual', includeBaberu: true }) === true);
 
 check('restart wanted: manual blocked queues (even Korean)',
