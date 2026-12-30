@@ -291,8 +291,14 @@ export function addProUsageForImages(entries, onResult) {
   const w = proUsageChain.then(async () => {
   const today = dateStr();
   let combinedKeys = list.map(e => e.key);
+  // False until the stored pending debt was actually READ. A
+  // transient read failure must never overwrite that debt with
+  // only the keys this attempt happens to know (round5 B3): the
+  // unread keys would be destroyed and those pictures free.
+  let pendingReadOk = false;
   try {
     const stored = await chrome.storage.local.get([USAGE_KEY, PENDING_USAGE_KEY]);
+    pendingReadOk = true;
     const rec = stored[USAGE_KEY];
     const pend = stored[PENDING_USAGE_KEY];
     const pendingKeys = [
@@ -350,7 +356,11 @@ export function addProUsageForImages(entries, onResult) {
       ...combinedKeys,
     ])].slice(-200);
     pendingUsageMemory = { date: today, keys: new Set(keep) };
-    try { await chrome.storage.local.set({ [PENDING_USAGE_KEY]: { date: today, keys: keep } }); } catch {}
+    // Memory only when the read failed: stored pending (unread)
+    // stays untouched for the next attempt to merge distinct-once.
+    if (pendingReadOk) {
+      try { await chrome.storage.local.set({ [PENDING_USAGE_KEY]: { date: today, keys: keep } }); } catch {}
+    }
     report({ added: 0, reason: 'count write failed: ' + String((e && e.message) || e).slice(0, 120) });
     return -1; // distinguishable failure: caller keeps entries / not done
   }

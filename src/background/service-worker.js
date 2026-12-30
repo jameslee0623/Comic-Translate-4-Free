@@ -3707,11 +3707,22 @@ async function sendRender(tabId, runId, mode, imageDataUrl, w, h, blocks, timing
     if (drivePreviewOpen) {
       // Viewer is the picture on screen: it must confirm. A top-frame
       // thumbnail confirm alone reported done, screen unchanged.
-      renderRes = await attemptRender(viewerFrame, viewerFrame == null);
+      // A targeted viewer render that THROWS (frame gone, port
+      // closed, timeout) gets the same closed-preview grid fallback
+      // as a refusal: preview no longer live -> top copy is the
+      // screen; preview still open -> the throw stands (round5 A3).
+      let viewerError = null;
+      try {
+        renderRes = await attemptRender(viewerFrame, viewerFrame == null);
+      } catch (e) {
+        if (viewerFrame == null) throw e; // broadcast already included top
+        viewerError = e;
+        renderRes = null;
+      }
       if (!renderRes || renderRes.ok === false || renderRes.replaced === false) {
         if (typeof drivePreviewLive === 'function' && !(await drivePreviewLive(tabId, driveId).catch(() => ''))) {
           renderRes = await attemptRender(null); // preview closed mid-render: page copy is the screen now
-        }
+        } else if (viewerError) throw viewerError;
       } else {
         await attemptRender(null).catch(() => null); // grid thumbnail copy, best effort
       }
@@ -10156,6 +10167,14 @@ async function runPipeline(tabId, opts = {}) {
     // finished pictures; a swept run counts none (above).
     checkCancelled(runId);
     if (!doneImgs.length) {
+      // Work-done quota entries exist even with zero done pictures
+      // (translation finished + cached, render then failed). The
+      // no-text / over-cap partial returns below skipped the count,
+      // so that finished work was free and its cache-serve retry
+      // counted nothing either (round5 B2). Count once here; the
+      // terminal throw's catch retry sees spliced entries (or
+      // retries a failed write), never a double count.
+      await countFinishedQuota();
       // Over-cap tail still unmarked: settled head pictures are
       // marked now, so the next batch picks the tail. Progress is
       // newly settled pictures — a no-text/failed head advances

@@ -349,6 +349,19 @@ export function pageHostOrigins(host) {
 const KNOWN_RELATED_HOSTS = new Map([
   ['drive.google.com', ['drive.google.com', 'lh3.google.com', 'lh3.googleusercontent.com', 'drive.usercontent.google.com']],
 ]);
+// Known related WILDCARD picture network (round5 B4): hath.network
+// serves each picture from a random per-visit subdomain, so an exact
+// grant re-asks on every visit. Like Drive's known hosts it rides
+// the ONE site permission — as *.hath.network, named that way in
+// the ask. Every other unrelated CDN stays exact-host only.
+const KNOWN_RELATED_WILDCARD_BASES = new Map([
+  ['e-hentai.org', ['hath.network']],
+  ['exhentai.org', ['hath.network']],
+]);
+function isHathHost(host) {
+  const h = sanitizeHost(host);
+  return h === 'hath.network' || h.endsWith('.hath.network');
+}
 function exactHostOrigin(host) {
   const h = sanitizeHost(host);
   return h ? [`*://${bracketIPv6(h)}/*`] : [];
@@ -414,6 +427,9 @@ export function pictureHostGrantOrigins(host, siteHost = '') {
   // new random host later is asked for by itself (popup/pill), never
   // silently covered.
   if (pictureHostSharesSiteBase(h, siteHost)) return imageHostOrigins(h);
+  // Known related random-host network: one wildcard grant covers
+  // every future hath subdomain (see KNOWN_RELATED_WILDCARD_BASES).
+  if (isHathHost(h)) return imageHostOrigins(h);
   return exactHostOrigin(h);
 }
 export function siteGrantOrigins(siteHost, pictureHosts = []) {
@@ -430,6 +446,9 @@ export function siteGrantOrigins(siteHost, pictureHosts = []) {
     out.push(`*://${bracketIPv6(base)}/*`, `*://*.${bracketIPv6(base)}/*`);
   }
   for (const h of KNOWN_RELATED_HOSTS.get(site) || []) out.push(...exactHostOrigin(h));
+  // Known related wildcard bases ride the same one permission, so
+  // the first random hath host never needs a second ask.
+  for (const b of KNOWN_RELATED_WILDCARD_BASES.get(baseDomain(site)) || []) out.push(...imageHostOrigins(b));
   for (const raw of Array.isArray(pictureHosts) ? pictureHosts : []) {
     const h = sanitizeHost(raw);
     if (!h || h === site) continue;
@@ -474,6 +493,7 @@ export function displayHost(host, siteHost = '') {
   const h = normalizeHost(host);
   if (!h) return '';
   if (pictureHostSharesSiteBase(h, siteHost)) return '*.' + baseDomain(h);
+  if (isHathHost(h)) return '*.hath.network';
   return h;
 }
 
@@ -798,9 +818,14 @@ export function pickRunImages(eligible, { cap, manual, markerKind, markerSeq }) 
     if (kind === 'failed') return 3;
     return 4; // noText
   };
+  // Seq order in EVERY tier, tier 0 included (round5 B1): a
+  // done-marked-but-untranslated head (seq > 0) sorted by page
+  // position alone re-picked itself every batch and starved the
+  // unmarked tail (seq 0) past the cap forever. Oldest attempt
+  // first rotates the head behind the tail.
   const ordered = [...list].sort((a, b) =>
     (tier(a) - tier(b)) ||
-    ((tier(a) === 0 ? 0 : info.get(a).seq - info.get(b).seq)) ||
+    (info.get(a).seq - info.get(b).seq) ||
     (info.get(a).at - info.get(b).at));
   const main = ordered.filter(im => tier(im) <= 2);
   const settled = ordered.filter(im => tier(im) > 2);

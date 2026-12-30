@@ -5199,14 +5199,24 @@
       const isDriveViewerFrame = window.top !== window.self && /(^|\.)drive\.google\.com$/i.test(location.hostname) && /^\/viewer\//.test(location.pathname);
       const canRefuse = window.top === window.self || isDriveViewerFrame || !!msg.targetedFrame;
       if (msg.runId !== latestRunId) { if (canRefuse && !isDriveViewerFrame) sendResponse({ ok: false, error: 'stale run' }); return false; }
-      let driveViewerProven = false;
+      // Drive identity is recomputed at paint time, never cached from
+      // entry: the compose awaits are long enough for the user to flip
+      // the viewer to another picture, and the entry-time proof then
+      // painted this translation over that picture (round5 A1).
+      let driveWantId = '';
+      const driveFrameIdNow = () => {
+        try {
+          const vm = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(location.href)) || /[?&]id=([A-Za-z0-9_-]{10,})/.exec(location.href);
+          return vm ? vm[1] : '';
+        } catch { return ''; }
+      };
+      const driveViewerProvenNow = () => !!(isDriveViewerFrame && driveWantId && driveFrameIdNow() === driveWantId);
       if (isDriveViewerFrame) {
-        const vm = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(location.href)) || /[?&]id=([A-Za-z0-9_-]{10,})/.exec(location.href);
+        const vmId = driveFrameIdNow();
         const want = /#pic=([^&]+)/.exec(String(msg.pageUrl || ''));
-        let wantId = '';
-        try { const wm = want && /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(want[1])); wantId = wm ? wm[1] : ''; } catch {}
-        if (!wantId && msg.srcUrl) { const sm = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(String(msg.srcUrl)); wantId = sm ? sm[1] : ''; }
-        if ((wantId && vm && wantId !== vm[1]) || window.innerWidth <= 0 || window.innerHeight <= 0 || document.visibilityState !== 'visible') {
+        try { const wm = want && /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(want[1])); driveWantId = wm ? wm[1] : ''; } catch {}
+        if (!driveWantId && msg.srcUrl) { const sm = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(String(msg.srcUrl)); driveWantId = sm ? sm[1] : ''; }
+        if ((driveWantId && vmId && driveWantId !== vmId) || window.innerWidth <= 0 || window.innerHeight <= 0 || document.visibilityState !== 'visible') {
           // frameClosed is proof for the worker's top-frame
           // fallback: zero layout size = closed retained viewer.
           // A different picture / hidden tab is NOT closed.
@@ -5214,7 +5224,6 @@
           sendResponse({ ok: false, error: 'stale Drive viewer frame', ...(frameClosed ? { frameClosed: true } : {}) });
           return false;
         }
-        driveViewerProven = !!(wantId && vm && wantId === vm[1]);
       }
       noteKeepAliveProgress(msg.runId);
       // Same run, different page: the user SPA-navigated while this run
@@ -5327,7 +5336,12 @@
             // awaits above are long enough for an SPA navigation, and
             // the entry check cannot see it. On mismatch replacedEl
             // stays null and the miss path below reports it.
-            const pageChangedMidRender = renderPageChanged() || msg.runId !== latestRunId;
+            // Drive flip during compose: the viewer now shows a
+            // different file than this render wants — painting
+            // anywhere in this frame paints the wrong picture.
+            const driveFlippedMidRender = !!(isDriveViewerFrame && driveWantId &&
+              driveFrameIdNow() && driveFrameIdNow() !== driveWantId);
+            const pageChangedMidRender = renderPageChanged() || msg.runId !== latestRunId || driveFlippedMidRender;
             if (pageChangedMidRender) {
               try { console.warn('[ct] Render skipped: page changed during compose (' + runPageUrl + ' -> ' + location.href.split('#')[0] + ').'); } catch {}
             } else {
@@ -5343,7 +5357,7 @@
                   /^\/viewer\//.test(location.pathname)) {
                 const mainNow = findMainImage();
                 const mainSrcNow = mainNow ? (mainNow.src || '') : '';
-                if (mainNow && (driveViewerProven || (latestRunMainSrc && (sameSrcUrl(mainSrcNow, latestRunMainSrc) || identityMatch(mainSrcNow, latestRunMainSrc))) ||
+                if (mainNow && (driveViewerProvenNow() || (latestRunMainSrc && (sameSrcUrl(mainSrcNow, latestRunMainSrc) || identityMatch(mainSrcNow, latestRunMainSrc))) ||
                     (msg.srcUrl && identityMatch(mainSrcNow, msg.srcUrl)))) {
                   replacedEl = replaceMainImage(dataUrl);
                 }
