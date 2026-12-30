@@ -186,7 +186,9 @@ const modelSpecs = read('../src/shared/model-specs.js');
   const delay = () => new Promise(r => setTimeout(r, Math.random() * 5));
   globalThis.chrome = {
     storage: { local: {
-      get: async (k) => { await delay(); return { [k]: store[k] }; },
+      get: async (k) => { await delay();
+        if (Array.isArray(k)) return Object.fromEntries(k.map(x => [x, store[x]]));
+        return { [k]: store[k] }; },
       set: async (obj) => { await delay(); Object.assign(store, obj); },
       remove: async (k) => { await delay(); delete store[k]; },
     } },
@@ -213,6 +215,9 @@ const modelSpecs = read('../src/shared/model-specs.js');
   const ui = await import('../src/shared/site-access.js?ui=1');
 
   // Concurrent grants sharing a CDN, cross-context: no owner lost.
+  // Round13 B2: A/B are whitelist entries (site: owners); a
+  // grant for a non-whitelist host classifies manual/allow-all.
+  store.settings = { siteWhitelist: ['a.example', 'b.example'] };
   await Promise.all([
     owner.recordGrantOwners(['*://shared-cdn.example/*'], 'site:a.example'),
     ui.recordGrantOwners(['*://shared-cdn.example/*'], 'site:b.example'),
@@ -226,9 +231,11 @@ const modelSpecs = read('../src/shared/model-specs.js');
   // Revoke A keeps shared pattern (B remains), revoke B removes it.
   grantedPatterns.add('*://shared-cdn.example/*');
   grantedPatterns.add('*://a.example/*');
+  store.settings = { siteWhitelist: ['b.example'] };
   await ui.revokeRemovedOrigins(['a.example'], ['b.example'], {});
   check('B3 revoke A keeps shared CDN for B, removes A page grant',
     grantedPatterns.has('*://shared-cdn.example/*') && !grantedPatterns.has('*://a.example/*'));
+  store.settings = { siteWhitelist: [] };
   await ui.revokeRemovedOrigins(['b.example'], [], {});
   check('B3 revoke B removes shared CDN', !grantedPatterns.has('*://shared-cdn.example/*'));
 
@@ -288,7 +295,8 @@ const modelSpecs = read('../src/shared/model-specs.js');
     JSON.stringify(store.settings.siteWhitelist) === JSON.stringify(['pending.example']));
 
   check('B1 popup writes marker + reconciles on open',
-    popup.includes('writePendingSiteGrant(host, origins, requestedHosts)') &&
+    popup.includes("writePendingSiteGrant(host, unique, requestedHosts, markerKind)") &&
+    popup.includes("requestSiteAccessNow(host, 'popup-allow')") &&
     popup.includes('reconcilePendingSiteGrant(Date.now() - popupOpenedAt + 1)') &&
     popup.includes('clearPendingSiteGrant(host)'));
   check('B3 SW is owner, pill/manual provenance awaited',

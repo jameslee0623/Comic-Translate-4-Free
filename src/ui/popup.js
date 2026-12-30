@@ -775,7 +775,7 @@ async function hasOriginAccess(host, schemes) {
   }
   return true;
 }
-function requestSiteAccessNow(host, onRequest) {
+function requestSiteAccessNow(host, kind) {
   // Allow this site = this site + its related picture hosts only
   // (James, 2026-12-30). cachedImageHosts are the picture hosts
   // discovered on this page; siteGrantOrigins adds related
@@ -785,9 +785,18 @@ function requestSiteAccessNow(host, onRequest) {
   const requestedHosts = [...cachedImageHosts];
   const unique = siteGrantOrigins(host, requestedHosts);
   if (!unique.length) return Promise.resolve(false);
-  // Synchronous, before permissions.request: the Allow click
-  // persists its pending-grant marker here (round12 B1).
-  if (onRequest) { try { onRequest(unique, requestedHosts); } catch {} }
+  // Synchronous, before permissions.request: persist the
+  // pending-grant marker for EVERY entry point (round13 B3 —
+  // grant row / Translate prompts kill this popup too, and a
+  // grant that lands then lost its provenance as an orphan).
+  // Kind names the intent reconcile settles if this popup
+  // dies: 'popup-allow' (optimistic entry, decline rolls
+  // back) vs 'grant' (already allowed, decline changes
+  // nothing). The Allow handler clears its marker after its
+  // own rollback/keep; a 'grant' marker is cleared here once
+  // provenance is recorded (or the decline is known).
+  const markerKind = kind === 'popup-allow' ? 'popup-allow' : 'grant';
+  writePendingSiteGrant(host, unique, requestedHosts, markerKind);
   if (chrome.permissions && chrome.permissions.request) {
     return chrome.permissions.request({ origins: unique }).catch(() => false)
       .then(async granted => {
@@ -798,9 +807,13 @@ function requestSiteAccessNow(host, onRequest) {
           // (round12 B3), never a direct storage rewrite here.
           await clearMissingHostsForSite(host, requestedHosts).catch(() => {});
         }
+        if (markerKind === 'grant') {
+          await clearPendingSiteGrant(host).catch(() => {});
+        }
         return granted;
       });
   }
+  if (markerKind === 'grant') clearPendingSiteGrant(host).catch(() => {});
   return Promise.resolve(false);
 }
 
@@ -1006,7 +1019,7 @@ async function refreshSite(settings) {
       $('grantBtn').onclick = () => {
         // Request synchronously in the click: no awaits before
         // permissions.request() or Firefox drops the user gesture.
-        requestSiteAccessNow(host).then(() => {
+        requestSiteAccessNow(host, 'grant').then(() => {
           refreshSite(settings);
           // Re-register + inject the content script now, so the
           // right-click unlock works without a refresh.
@@ -1038,7 +1051,7 @@ async function refreshSite(settings) {
         // Synchronous in the click — no awaits before permissions.request().
         // requestSiteAccessNow grants the page host plus every picture host
         // in cachedImageHosts (including the failed run's full grantHosts).
-        requestSiteAccessNow(host).then(() => {
+        requestSiteAccessNow(host, 'grant').then(() => {
           refreshSite(settings);
           // Re-register + inject the content script now, so the
           // right-click unlock works without a refresh.
@@ -1085,8 +1098,7 @@ async function refreshSite(settings) {
       // the prompt kills this popup, the next open / background
       // start reconciles decline vs grant from the marker.
       try {
-        req = requestSiteAccessNow(host, (origins, requestedHosts) =>
-          writePendingSiteGrant(host, origins, requestedHosts));
+        req = requestSiteAccessNow(host, 'popup-allow');
       } catch { /* keep going */ }
     }
     Promise.resolve(req).catch(() => false).then(async granted => {
@@ -1119,6 +1131,9 @@ async function refreshSite(settings) {
       // above), so no later reconcile may second-guess it.
       if (granting && canRequest) await clearPendingSiteGrant(host).catch(() => {});
       // Disallowed: give the site's host permission back too (M10).
+      // A pending marker for a removed entry must not reconcile
+      // later and re-add a site the user just removed.
+      for (const e of removedEntries) await clearPendingSiteGrant(e).catch(() => {});
       if (removedEntries.length) await revokeRemovedSiteOrigins(removedEntries, next.siteWhitelist);
       refreshSite(next);
       try { chrome.runtime.sendMessage({ type: 'ct/sync-auto-start' }).catch(() => {}); } catch {}
@@ -1167,7 +1182,7 @@ $('translateBtn').onclick = async () => {
     // worker's gate and the grant row cover that path.
     if (currentHost && currentSiteAllowed) {
       await Promise.race([
-        requestSiteAccessNow(currentHost),
+        requestSiteAccessNow(currentHost, 'grant'),
         new Promise(res => setTimeout(res, 3000)),
       ]);
     }

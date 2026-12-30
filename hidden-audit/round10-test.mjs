@@ -55,7 +55,7 @@ const siteAccess = await import(new URL('../src/shared/site-access.js', import.m
   // paints nothing; verify step cannot resurrect thumbnail.
   const probeAt = content.indexOf('const probeViewerMain = () => {');
   const paintAt = content.indexOf('replacedEl = replaceImageByUid', probeAt);
-  const seg = probeAt >= 0 ? content.slice(probeAt, probeAt + 5200) : '';
+  const seg = probeAt >= 0 ? content.slice(probeAt, probeAt + 9000) : '';
   check('A1 viewer main proof before uid/src paint', probeAt >= 0 && paintAt > probeAt &&
     seg.includes('if (!driveMainMiss)'));
   check('A1 proof names largest incl incomplete',
