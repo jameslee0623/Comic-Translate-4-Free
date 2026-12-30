@@ -339,6 +339,47 @@ export function pageHostOrigins(host) {
 }
 
 /**
+ * Origins for allowing ONE site (James, 2026-12-30): the site, its
+ * related subdomains, known related picture hosts, and picture hosts
+ * discovered on the page. Never <all_urls>: allowing nhentai means
+ * nhentai + i1-i4.nhentai.net, not every site. A new related picture
+ * host found later is requested by itself (popup grant row / pill /
+ * manual gate), and recordGrantOwners remembers it under this site.
+ */
+const KNOWN_RELATED_HOSTS = new Map([
+  ['drive.google.com', ['drive.google.com', 'lh3.google.com', 'lh3.googleusercontent.com', 'drive.usercontent.google.com']],
+]);
+export function pictureHostGrantOrigins(host) {
+  const h = sanitizeHost(host);
+  if (!h) return [];
+  if (baseDomain(h) === 'google.com' || h.endsWith('.googleusercontent.com')) return exactHostOrigin(h);
+  return imageHostOrigins(h);
+}
+function exactHostOrigin(host) {
+  const h = sanitizeHost(host);
+  return h ? [`*://${bracketIPv6(h)}/*`] : [];
+}
+export function siteGrantOrigins(siteHost, pictureHosts = []) {
+  const site = sanitizeHost(siteHost);
+  if (!site) return [];
+  const out = [...pageHostOrigins(site)];
+  const base = baseDomain(site);
+  // Related subdomains of the same site (www.nhentai.net -> the
+  // nhentai.net wildcard covers i1-i4). Never widen to a platform
+  // base like google.com: Drive gets its exact known hosts below.
+  if (base && base !== site && base !== 'google.com' && whitelistEntryCanParentMatch(base)) {
+    out.push(`*://${bracketIPv6(base)}/*`, `*://*.${bracketIPv6(base)}/*`);
+  }
+  for (const h of KNOWN_RELATED_HOSTS.get(site) || []) out.push(...exactHostOrigin(h));
+  for (const raw of Array.isArray(pictureHosts) ? pictureHosts : []) {
+    const h = sanitizeHost(raw);
+    if (!h || h === site) continue;
+    out.push(...pictureHostGrantOrigins(h));
+  }
+  return [...new Set(out)];
+}
+
+/**
  * Origin patterns a has-access check accepts for a host: an exact-host
  * grant (any scheme form, incl. the scheme-specific grants Firefox records)
  * OR a base-domain grant. Existing exact-host grants keep working — no
