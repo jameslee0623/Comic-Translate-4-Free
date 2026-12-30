@@ -322,6 +322,8 @@ const page = (n) => 'https://nhentai.net/g/123/' + n + '/';
       isPrivateHost: siteAccess.isPrivateHost,
       isSameHost: siteAccess.isSameHost,
       isCrossHostPrivateHost: siteAccess.isCrossHostPrivateHost,
+      mergeSchemeHostEntries: siteAccess.mergeSchemeHostEntries,
+      parseSchemeHostEntry: siteAccess.parseSchemeHostEntry,
       originAccessPatterns: siteAccess.originAccessPatterns,
       withTimeout: (p) => p,
       MSG_TIMEOUT_MS: 1000,
@@ -360,7 +362,7 @@ const page = (n) => 'https://nhentai.net/g/123/' + n + '/';
     [{ src: 'http://192.168.1.5/a.jpg' }, { src: 'https://cdn.example.net/b.jpg' }],
     'https://example.com/page');
   check('B1 gate check: cross private not missing, public missing',
-    JSON.stringify(missing) === JSON.stringify(['cdn.example.net']));
+    JSON.stringify(missing) === JSON.stringify(['https://cdn.example.net'])); // scheme rides the entry (round9 B2)
 }
 
 console.log(failures ? failures + ' FAILURES' : 'ALL PASS');

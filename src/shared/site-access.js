@@ -261,8 +261,46 @@ export function sanitizeHost(host) {
   // 'evil.com:80@good.com' used to come back as 'evil.com'. '@' (and
   // backslash, a URL separator some parsers honour) reject outright.
   if (/[@\\]/.test(host)) return null;
-  const h = normalizeHost(host);
+  // Round9 B2: a recorded missing-host entry may carry its
+  // scheme ('http://cdn.example') — the host part is what every
+  // host consumer wants; the scheme rides separately
+  // (parseSchemeHostEntry) for the access check.
+  const h = normalizeHost(host.replace(/^https?:\/\//i, ''));
   return h && isValidHost(h) ? h : null;
+}
+// A missing/grant host entry: 'scheme://host' when the picture
+// scheme is known, bare host when it is not (legacy records).
+// Round9 B2: the scheme must survive recording — a bare host
+// read as any-scheme in the popup, so a wrong-scheme grant hid
+// the grant row for a host that was still missing.
+export function parseSchemeHostEntry(entry) {
+  const m = /^(https?):\/\/(.+)$/i.exec(String(entry || '').trim());
+  const h = sanitizeHost(m ? m[2] : entry);
+  if (!h) return null;
+  const scheme = m ? m[1].toLowerCase() : '';
+  return { host: h, scheme, entry: scheme ? scheme + '://' + h : h };
+}
+export function schemeHostEntry(entry) {
+  const parsed = parseSchemeHostEntry(entry);
+  return parsed ? parsed.entry : null;
+}
+// Merge entries by host: known schemes win over a bare entry for
+// the same host (bare = scheme unknown, never proof of access);
+// http+https for one host stay two entries.
+export function mergeSchemeHostEntries(entries) {
+  const byHost = new Map();
+  for (const raw of entries || []) {
+    const parsed = parseSchemeHostEntry(raw);
+    if (!parsed) continue;
+    if (!byHost.has(parsed.host)) byHost.set(parsed.host, new Set());
+    if (parsed.scheme) byHost.get(parsed.host).add(parsed.scheme);
+  }
+  const out = [];
+  for (const [host, schemes] of byHost) {
+    if (schemes.size) for (const sch of schemes) out.push(sch + '://' + host);
+    else out.push(host);
+  }
+  return out;
 }
 
 /**
@@ -499,7 +537,7 @@ export function originAccessPatterns(host, scheme = '') {
  * named exactly — never '*.other-cdn.example' for an exact grant.
  */
 export function displayHost(host, siteHost = '') {
-  const h = normalizeHost(host);
+  const h = normalizeHost(String(host || '').replace(/^https?:\/\//i, ''));
   if (!h) return '';
   if (pictureHostSharesSiteBase(h, siteHost)) return '*.' + baseDomain(h);
   if (isHathHost(h)) return '*.hath.network';
@@ -510,7 +548,8 @@ export function displayHost(host, siteHost = '') {
 // A host that failed for lack of permission is remembered under the
 // SITE whose pictures need it (grantOwnerSite identity), so the popup
 // on another site never merges — and never asks to grant — a previous
-// site's hosts. Stored shape: { [ownerSite]: { hosts: [...], at } }.
+// site's hosts. Stored shape: { [ownerSite]: { hosts: [...], at } }, hosts
+// are scheme://host entries when the scheme is known (round9 B2).
 // The legacy shape was a bare array with no owner; it is dropped, not
 // merged anywhere (its hosts are rediscovered by the collector / next
 // run on their own site). The current owner's list is never capped:
@@ -525,11 +564,10 @@ function missingHostsStore(stored) {
   for (const [owner, rec] of Object.entries(stored)) {
     const o = grantOwnerSite(owner);
     if (!o || !rec || typeof rec !== 'object') continue;
-    const hosts = [...new Set((Array.isArray(rec.hosts) ? rec.hosts : [])
-      .map(sanitizeHost).filter(Boolean))];
+    const hosts = mergeSchemeHostEntries(Array.isArray(rec.hosts) ? rec.hosts : []);
     if (hosts.length) {
       const cur = out[o] ? out[o].hosts : [];
-      out[o] = { hosts: [...new Set([...cur, ...hosts])],
+      out[o] = { hosts: mergeSchemeHostEntries([...cur, ...hosts]),
         at: Math.max(out[o] ? out[o].at : 0, Number(rec.at) || 0) };
     }
   }
@@ -539,11 +577,11 @@ export function addMissingHosts(stored, ownerHost, hosts, now = Date.now()) {
   const owner = grantOwnerSite(ownerHost);
   const store = missingHostsStore(stored);
   if (!owner) return store;
-  const add = [...new Set((Array.isArray(hosts) ? hosts : [hosts])
-    .map(sanitizeHost).filter(h => h && !isCrossHostPrivateHost(h, ownerHost)))];
+  const add = mergeSchemeHostEntries(Array.isArray(hosts) ? hosts : [hosts])
+    .filter(e => !isCrossHostPrivateHost(e, ownerHost));
   if (!add.length) return store;
   const cur = store[owner] ? store[owner].hosts : [];
-  store[owner] = { hosts: [...new Set([...cur, ...add])], at: now };
+  store[owner] = { hosts: mergeSchemeHostEntries([...cur, ...add]), at: now };
   const owners = Object.keys(store);
   if (owners.length > MISSING_HOST_OWNERS_MAX) {
     owners.sort((a, b) => (store[a].at || 0) - (store[b].at || 0));
@@ -567,9 +605,11 @@ export function clearMissingHosts(stored, ownerHost, hosts = null) {
   const store = missingHostsStore(stored);
   if (!owner || !store[owner]) return store;
   if (hosts == null) { delete store[owner]; return store; }
+  // Granted = every scheme entry for that host goes (the grant
+  // origins cover both schemes).
   const drop = new Set((Array.isArray(hosts) ? hosts : [hosts])
     .map(sanitizeHost).filter(Boolean));
-  store[owner].hosts = store[owner].hosts.filter(h => !drop.has(h));
+  store[owner].hosts = store[owner].hosts.filter(h => !drop.has(sanitizeHost(h)));
   if (!store[owner].hosts.length) delete store[owner];
   return store;
 }
@@ -867,6 +907,10 @@ export function pickRunImages(eligible, { cap, manual, markerKind, markerSeq }) 
     (manual || !work.length || tier(im) <= 1));
   return {
     picked,
+    // Work in this listing (tier <=1): zero + a known eligible
+    // tail past the inventory cap = page the next window instead
+    // of running a settled batch (round9 D1).
+    workCount: work.length,
     overCapList,
     unmarkedOverCap: overCapList.filter(im => tier(im) === 0).length,
     settledSkipped: settled.filter(im => !pickedSet.has(im)).length,

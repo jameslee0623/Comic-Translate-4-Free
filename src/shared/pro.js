@@ -474,6 +474,15 @@ async function countProUsageKeysLocked(list, report) {
 // or both features off: debt waits, it is not forgiven or charged.
 export function flushPendingProUsage(settings, onResult) {
   const report = (r) => { try { if (onResult) onResult(r); } catch {} };
+  // Round9 B3 (main parity): a UI context (Options/popup) must
+  // never flush-write quota — the usage chain is per-JS-context,
+  // so a UI flush raced the worker's count/flush and could lose
+  // or overwrite quota state. The worker flushes on its next
+  // gate/count; getProUsageCount already counts pending debt
+  // read-only, so the UI gate/display stays true.
+  const uiContext = typeof location !== 'undefined' &&
+    /\/src\/ui\//.test(location.pathname || '');
+  if (uiContext) return Promise.resolve(0);
   if (!settings || proIsActive(settings) || !anyProFeatureOn(settings)) return Promise.resolve(0);
   const w = proUsageChain.then(() => countProUsageKeysLocked([], report));
   proUsageChain = w.then(() => {}, () => {});

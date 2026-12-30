@@ -135,7 +135,7 @@ const SRC = 'https://lh3.googleusercontent.com/u/0/d/fileAAAAAA01';
     /poisonPictureSources\(el, dataUrl\)/.test(content));
   check('D guard observes source src/data-src',
     /attributeFilter: PICTURE_SOURCE_ATTRS/.test(content) &&
-    /PICTURE_SOURCE_ATTRS = \['src', 'data-src', 'srcset', 'data-srcset'\]/.test(content));
+    /PICTURE_SOURCE_ATTRS = \['src', 'data-src', 'data-lazy-src', 'srcset', 'data-srcset', 'data-lazy-srcset'\]/.test(content));
   const code = [
     extract(content, '  function srcsetBestUrl(', '\n  // Lazy-load fallback'),
     extract(content, '  const stickGuards', '\n  function replaceMainImage'),
