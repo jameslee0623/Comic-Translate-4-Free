@@ -2002,6 +2002,30 @@
     } catch { return false; }
   }
 
+  // Largest displayed <img> INCLUDING still-loading and failed
+  // ones (round10 A1). findMainImage only sees complete pictures,
+  // so in a Drive viewer whose preview was still loading, the
+  // loaded filmstrip thumbnail became "main", was proven by the
+  // viewer file id, painted and confirmed — run done, preview
+  // unchanged. Viewer-main proof must name the largest element
+  // on screen whatever its load state; a larger loading main is
+  // a wait/miss, never a thumbnail confirm. Same size floor as
+  // findMainImage; style-hidden copies are not on screen.
+  function largestDisplayedImageEl(minSize) {
+    const min = Math.min(4000, Math.max(100, Number(minSize) || 460));
+    let best = null, bestArea = 0;
+    for (const im of allImages()) {
+      if (!im.isConnected || imgStyleHidden(im)) continue;
+      let r;
+      try { r = im.getBoundingClientRect(); } catch { continue; }
+      if (!((r.width >= 120 && r.height >= 120) ||
+          (r.width > 0 && r.height > 0 && Math.max(r.width, r.height) >= min))) continue;
+      const area = r.width * r.height;
+      if (area > bestArea) { best = im; bestArea = area; }
+    }
+    return best;
+  }
+
   function findMainImage(minSize) {
     const min = Math.min(4000, Math.max(100, Number(minSize) || 460));
     const imgs = allImages().filter(im => {
@@ -2439,11 +2463,41 @@
     // broken — the scroll cannot help it, so it does not scroll.
     // Restore the scroll position as soon as the scroll-through is
     // done, even if the scroll loop itself throws.
+    // Round10 D1: a JS-observer lazy picture whose URL lives in
+    // page code shows a placeholder / empty src with NO data-*
+    // URL: complete, forceLoadTarget null, skipForceLoad
+    // 'placeholder' — needsScroll said no, the scroll-through
+    // never ran, the observer never fired, and the picture never
+    // loaded (partial stayed false too). An eligible placeholder
+    // / empty-src picture needs the scroll: displayed or declared
+    // at/above the 120px inventory floor, or size unknown
+    // (collapsed box, no attributes — cannot prove tiny, the
+    // same principle as skipForceLoad). Provably tiny, style-
+    // hidden, already-translated, and real-src pictures do not.
+    // Still placeholder after the scroll = needsScroll stays
+    // true = partial result (bounded refire), never silent done.
+    const placeholderNeedsScroll = (im) => {
+      if (im.dataset.ctOriginal && !translatedMarkerStale(im, im.dataset.ctOriginal)) return false;
+      const live = im.currentSrc || im.src || '';
+      if (live && !isPlaceholderUrl(live)) return false;
+      if (/^data:/i.test(live) && im.dataset.ctRendered === dataStamp(live)) return false;
+      if (skipForceLoad(im) === 'tiny-attrs') return false;
+      if (imgStyleHidden(im)) return false;
+      let boxW = 0, boxH = 0, attrW = 0, attrH = 0;
+      try { const r = im.getBoundingClientRect(); boxW = r.width || 0; boxH = r.height || 0; } catch {}
+      try {
+        attrW = parseInt(im.getAttribute('width') || '0', 10) || 0;
+        attrH = parseInt(im.getAttribute('height') || '0', 10) || 0;
+      } catch {}
+      if (Math.max(boxW, boxH, attrW, attrH) >= 120) return true;
+      return boxW === 0 && boxH === 0 && !attrW && !attrH;
+    };
     const needsScroll = () => {
       invalidateImageCache(); // fresh scan, same reason as countPending
       for (const im of allImages()) {
         if (!im.isConnected || triggered.has(im)) continue;
         if (!im.complete) return true;
+        if (placeholderNeedsScroll(im)) return true;
         // Complete placeholder/failed appended since the direct
         // phase: the scroll may swap it in; triggerDirect runs
         // again after the scroll either way (round7 D2).
@@ -2510,7 +2564,7 @@
         const containers = new Set();
         try {
           for (const im of allImages()) {
-            if (!im.isConnected || triggered.has(im) || (im.complete && !forceLoadTarget(im))) continue;
+            if (!im.isConnected || triggered.has(im) || (im.complete && !forceLoadTarget(im) && !placeholderNeedsScroll(im))) continue;
             let el = im.parentElement;
             while (el) {
               try {
@@ -5680,6 +5734,7 @@
             lastRenderIdentityDiag = '';
             let replacedEl = null;
             let driveMainMiss = false;
+            let driveMainRequired = false;
             // Re-check the page right before painting: the compose
             // awaits above are long enough for an SPA navigation, and
             // the entry check cannot see it. On mismatch replacedEl
@@ -5693,46 +5748,82 @@
             if (pageChangedMidRender) {
               try { console.warn('[ct] Render skipped: page changed during compose (' + runPageUrl + ' -> ' + location.href.split('#')[0] + ').'); } catch {}
             } else {
-              if (msg.uid) replacedEl = replaceImageByUid(msg.uid, dataUrl, msg.srcUrl);
-              if (!replacedEl && msg.srcUrl) replacedEl = replaceImageBySrc(msg.srcUrl, dataUrl);
-              if (!replacedEl && !msg.uid && !msg.srcUrl) replacedEl = replaceMainImage(dataUrl);
               // Drive viewer iframe: preview img src is a redirected
               // rd-d token URL, identity never matches menu file id.
               // This frame exists to show one picture; replace its
               // main picture (James, 2026-12-28).
               // Round9 A: a viewer render (viewerOnly/targeted) must
               // paint AND confirm that main picture. The src/uid
-              // replace above can land on the filmstrip thumbnail
-              // (its identity matches the file id; the token preview
-              // does not), and the old !replacedEl fallback then
-              // never ran — thumbnail painted, preview unchanged,
-              // run done. Paint the proven main picture too and
-              // make it the confirm target; no proven main = miss,
-              // never done on the thumbnail alone. Proof: viewer
+              // replace can land on the filmstrip thumbnail (its
+              // identity matches the file id; the token preview
+              // does not) — thumbnail painted, preview unchanged,
+              // run done. Round10 A1: the proven main element is
+              // the LARGEST displayed element including incomplete
+              // ones (largestDisplayedImageEl) — findMainImage
+              // skipped the still-loading preview and crowned the
+              // thumbnail. A larger loading main waits (bounded)
+              // for its identity to settle, then paints or misses;
+              // it never confirms on the thumbnail. Proof: viewer
               // file id, main identity = srcUrl/uid, or the main
               // picture captured at run start (token viewer; a flip
-              // since then changes it and proof fails).
-              const driveMainRequired = isDriveViewerFrame &&
+              // since then changes it and proof fails). Proof is
+              // settled BEFORE any paint, so a miss paints nothing.
+              const probeViewerMain = () => {
+                const mainElNow = largestDisplayedImageEl();
+                if (!mainElNow) return { mainElNow: null, mainSrcNow: '', mainProven: false };
+                const mainSrcNow = (mainElNow.dataset.ctOriginal &&
+                    wasTranslatedEl(mainElNow, realSrc(mainElNow), mainElNow.dataset.ctOriginal))
+                  ? mainElNow.dataset.ctOriginal : elementIdentitySrc(mainElNow);
+                const mainProven = !!(driveViewerProvenNow() ||
+                  (msg.uid && mainElNow.dataset.ctUid === msg.uid && uidIdentityMatches(mainElNow, msg.srcUrl)) ||
+                  (latestRunMainSrc && (sameSrcUrl(mainSrcNow, latestRunMainSrc) || identityMatch(mainSrcNow, latestRunMainSrc))) ||
+                  (msg.srcUrl && identityMatch(mainSrcNow, msg.srcUrl)));
+                return { mainElNow, mainSrcNow, mainProven };
+              };
+              driveMainRequired = isDriveViewerFrame &&
                 (!!msg.viewerOnly || !!msg.targetedFrame);
-              if (driveMainRequired || (!replacedEl && window.top !== window.self &&
-                  /(^|\.)drive\.google\.com$/i.test(location.hostname) &&
-                  /^\/viewer\//.test(location.pathname))) {
-                const mainNow = findMainImage();
-                const mainElNow = mainImgEl && mainImgEl.isConnected ? mainImgEl : null;
-                const mainSrcNow = mainNow ? (mainNow.src || '') : '';
-                const mainProven = !!(mainNow && mainElNow &&
-                  (driveViewerProvenNow() ||
-                   (msg.uid && mainElNow.dataset.ctUid === msg.uid) ||
-                   (latestRunMainSrc && (sameSrcUrl(mainSrcNow, latestRunMainSrc) || identityMatch(mainSrcNow, latestRunMainSrc))) ||
-                   (msg.srcUrl && identityMatch(mainSrcNow, msg.srcUrl))));
-                if (mainProven) {
-                  if ((mainElNow.currentSrc || mainElNow.src || '') !== dataUrl) {
-                    storeOriginal(mainElNow, msg.srcUrl || mainSrcNow);
-                    stickReplacedImage(mainElNow, dataUrl);
+              let viewerMain = null;
+              if (driveMainRequired) {
+                // Wait only while the largest element is still
+                // loading AND unproven: a proven largest element
+                // paints now (the data URL needs no original
+                // load), a complete unproven one misses now.
+                // 10s bound: inside the worker's 30s render
+                // timeout, long enough for a preview fetch that
+                // already had the whole pipeline to load.
+                const waitT0 = Date.now();
+                for (;;) {
+                  invalidateImageCache();
+                  viewerMain = probeViewerMain();
+                  if (!viewerMain.mainElNow || viewerMain.mainProven || viewerMain.mainElNow.complete) break;
+                  if (Date.now() - waitT0 >= 10000) break;
+                  await new Promise(r => setTimeout(r, 200));
+                  if (renderPageChanged() || msg.runId !== latestRunId ||
+                      (driveWantId && driveFrameIdNow() && driveFrameIdNow() !== driveWantId)) {
+                    viewerMain = { mainElNow: null, mainSrcNow: '', mainProven: false };
+                    break;
                   }
-                  replacedEl = mainElNow;
-                } else if (driveMainRequired) {
-                  driveMainMiss = true;
+                }
+                if (!viewerMain.mainProven) driveMainMiss = true;
+              }
+              if (!driveMainMiss) {
+                if (msg.uid) replacedEl = replaceImageByUid(msg.uid, dataUrl, msg.srcUrl);
+                if (!replacedEl && msg.srcUrl) replacedEl = replaceImageBySrc(msg.srcUrl, dataUrl);
+                if (!replacedEl && !msg.uid && !msg.srcUrl && !driveMainRequired) replacedEl = replaceMainImage(dataUrl);
+                if (driveMainRequired || (!replacedEl && window.top !== window.self &&
+                    /(^|\.)drive\.google\.com$/i.test(location.hostname) &&
+                    /^\/viewer\//.test(location.pathname))) {
+                  if (!viewerMain) { invalidateImageCache(); viewerMain = probeViewerMain(); }
+                  const { mainElNow, mainSrcNow, mainProven } = viewerMain;
+                  if (mainProven && mainElNow && mainElNow.isConnected) {
+                    if ((mainElNow.currentSrc || mainElNow.src || '') !== dataUrl) {
+                      storeOriginal(mainElNow, msg.srcUrl || mainSrcNow);
+                      stickReplacedImage(mainElNow, dataUrl);
+                    }
+                    replacedEl = mainElNow;
+                  } else if (driveMainRequired) {
+                    driveMainMiss = true;
+                  }
                 }
               }
             }
@@ -5748,8 +5839,13 @@
             // must not touch it.
             // Skipped entirely when the page changed mid-render: the
             // uid match below would otherwise paint the old page's
-            // translation onto the reused element.
-            if (mode === 'replace' && !pageChangedMidRender) {
+            // translation onto the reused element. Also skipped for
+            // a viewer render (round10 A1): the proven largest main
+            // element above is the confirm target — this step's
+            // findMainImage can crown the filmstrip thumbnail while
+            // the preview loads, paint it, and resurrect a main
+            // miss as a thumbnail confirm.
+            if (mode === 'replace' && !pageChangedMidRender && !driveMainRequired && !driveMainMiss) {
               try {
                 // Fresh scan before the verify step, same reason as above.
                 invalidateImageCache();
