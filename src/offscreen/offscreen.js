@@ -4,7 +4,7 @@
 // Verified: ort 1.30 threaded WASM runs here with numThreads=1 and no COOP/COEP
 // (chrome-extension: pages get SharedArrayBuffer without crossOriginIsolated).
 import { MSG, openDb, idbGet, idbPut } from '../shared/contracts.js';
-import { ALL_FILES, downloadFileToIdb, readChunked, verifyBufferHash, ocrEngineForLang, BABERU_VOCAB_ASSET, DISTIL_VOCAB_ASSET } from '../shared/model-specs.js';
+import { ALL_FILES, downloadFileToIdb, stampVerifiedSha256, readChunked, verifyBufferHash, ocrEngineForLang, BABERU_VOCAB_ASSET, DISTIL_VOCAB_ASSET } from '../shared/model-specs.js';
 import { Detector } from './ml/detector.js';
 import { BaberuOCR } from './ml/baberu.js';
 import { DistilOCR } from './ml/distil.js';
@@ -641,7 +641,7 @@ async function modelBuffer(id) {
       throw new Error(`cached model "${id}" failed integrity check (SHA-256 mismatch) — it is the wrong file. Delete it in the popup and download it again.`);
     }
     if (ok === true) {
-      try { await idbPut(db, { ...rec, verifiedSha256: spec.sha256 }); } catch { /* best effort: re-verified on the next load */ }
+      try { await stampVerifiedSha256(db, id, rec, spec.sha256); } catch { /* best effort: re-verified on the next load */ }
     }
     // ok null: no usable hash, or crypto.subtle missing — proceed with
     // the size check only, as before.

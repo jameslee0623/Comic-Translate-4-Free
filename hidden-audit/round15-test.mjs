@@ -465,7 +465,7 @@ const modelSpecs = read('../src/shared/model-specs.js');
   check('C4 delete generation per group',
     cApi.modelDeleteGenFor('detector') === 3);
   check('C3/C4 threading wiring',
-    sw.includes('callMl({ type: MSG.ML_DOWNLOAD, fileId, attemptId: attempt })') &&
+    sw.includes('callMl({ type: MSG.ML_DOWNLOAD, fileId, attemptId: attempt') &&
     sw.includes('modelDeleteGenFor(fileId) !== deleteGenAtTrigger') &&
     sw.includes('wantDeleteGens.get(f.id) !== modelDeleteGenFor(f.id)') &&
     (sw.includes('modelGroupDeleteGen.set(msg.id,') ||
@@ -546,7 +546,7 @@ const modelSpecs = read('../src/shared/model-specs.js');
     content.includes('ctResetEpisodeState()'));
   // D3 progress count
   const cAt = content.indexOf('    let loaded = 0, total = 0;');
-  const cSeg = content.slice(cAt, content.indexOf('    // Round11 D1: keep offsets', cAt));
+  const cSeg = content.slice(cAt, content.indexOf('    // Round16 D3/D4:', cAt));
   const pimg = (w, h, o = {}) => ({
     isConnected: true, complete: o.complete !== false,
     naturalWidth: o.complete === false ? 0 : w,
@@ -560,10 +560,13 @@ const modelSpecs = read('../src/shared/model-specs.js');
   const count = (imgs) => new Function(
     'allImages', 'ctMainFloor', 'translatedMarkerStale', 'imgStyleHidden',
     'isPlaceholderUrl', 'dataStamp', 'realSrc', 'imgAncestorDisplayNone',
+      'dedupeKey', 'ensureImgUid',
     cSeg + '; return { loaded, total };')(
     () => imgs, () => 460, () => false, (im) => im._hidden,
     (u) => /placeholder/.test(u), (s) => 'stamp:' + s,
-    (im) => im.src, (im) => im._ancestorHidden);
+    (im) => im.src, (im) => im._ancestorHidden,
+    (u) => String(u).split('?')[0],
+    (im) => im.dataset.ctUid || (im.dataset.ctUid = 'uid-' + Math.random()));
   const dup = count([
     pimg(900, 1200, { src: 'https://cdn.example/a.jpg' }),
     pimg(900, 1200, { src: 'https://cdn.example/a.jpg' }),

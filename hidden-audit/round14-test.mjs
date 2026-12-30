@@ -480,7 +480,7 @@ const siteAccess = read('../src/shared/site-access.js');
     content.includes('const href = ctPageKey();'));
   { // D1 eligible-only loaded/total count
     const cAt = content.indexOf('    let loaded = 0, total = 0;');
-    const cSeg = content.slice(cAt, content.indexOf('    // Round11 D1: keep offsets', cAt));
+    const cSeg = content.slice(cAt, content.indexOf('    // Round16 D3/D4:', cAt));
     const img = (w, h, o = {}) => ({
       isConnected: true, complete: o.complete !== false,
       naturalWidth: o.naturalWidth ?? (o.complete === false ? 0 : w),
@@ -493,10 +493,13 @@ const siteAccess = read('../src/shared/site-access.js');
     const count = (imgs) => new Function(
       'allImages', 'ctMainFloor', 'translatedMarkerStale', 'imgStyleHidden',
       'isPlaceholderUrl', 'dataStamp', 'realSrc', 'imgAncestorDisplayNone',
+      'dedupeKey', 'ensureImgUid',
       cSeg + '; return { loaded, total };')(
       () => imgs, () => 460, () => false, (im) => im._hidden,
       (u) => /placeholder/.test(u), () => 'stamp',
-      (im) => im.src, () => false);
+      (im) => im.src, () => false,
+      (u) => String(u).split('?')[0],
+      (im) => im.dataset.ctUid || (im.dataset.ctUid = 'uid-' + Math.random()));
     const churn = count([
       img(32, 32), img(200, 150), img(300, 250), // icon/thumb/ad below minimum
       img(900, 1200, { dataset: { ctOriginal: 'https://cdn.example/old.jpg' } }),

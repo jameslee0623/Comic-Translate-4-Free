@@ -127,7 +127,7 @@ check('D1 container scroll resumes from saved offset',
   content.includes('boxResume.y = y + boxVh') &&
   content.includes('boxResume.done = true'));
 check('D1 resume kept on truncation, cleared on completion',
-  content.includes('if (scrollTruncated || scrollAborted)') &&
+  content.includes('if (scrollTruncated || scrollAborted || tailLeft)') &&
   content.includes('forceLoadResume = { href: ctPageKey()') &&
   content.includes('else if (!hiddenPartial) forceLoadResume = null;'));
 
