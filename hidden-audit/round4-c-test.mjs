@@ -11,7 +11,7 @@
 // Run: node hidden-audit/round4-c-test.mjs
 import { readFileSync } from 'node:fs';
 import {
-  baberuTombstoneClearable, baberuRestartWanted,
+  baberuTombstoneClearable, baberuRestartWanted, requiredTombstoneClearable, requiredRestartWanted,
   requiredBaberuHealWanted, hayaiManualRestartWanted,
   hayaiDeleteAutoRestart, manualGroupDownloadRetry,
   queuedRestartSettleWanted,
@@ -52,8 +52,9 @@ check('tombstone NOT clearable: heal while Baberu not required',
   baberuTombstoneClearable({ group: 'ocr-baberu', reason: TOMB, source: 'models-heal', includeBaberu: false }) === false);
 check('tombstone NOT clearable: genuine permanent error',
   baberuTombstoneClearable({ group: 'ocr-baberu', reason: 'model file not found on Hugging Face', source: 'manual', includeBaberu: true }) === false);
-check('tombstone NOT clearable: other group',
-  baberuTombstoneClearable({ group: 'inpaint', reason: TOMB, source: 'manual', includeBaberu: true }) === false);
+check('tombstone NOT clearable: other group (round-6: inpaint manual now clears)',
+  baberuTombstoneClearable({ group: 'ocr-distil', reason: TOMB, source: 'manual', includeBaberu: true }) === false &&
+  baberuTombstoneClearable({ group: 'inpaint', reason: TOMB, source: 'manual', includeBaberu: true }) === true);
 
 check('restart wanted: manual blocked queues (even Korean)',
   baberuRestartWanted({ group: 'ocr-baberu', source: 'manual', includeBaberu: false, blocked: true, deleteDoomed: true }) === true);
@@ -162,7 +163,7 @@ function makeApi(S) {
     const callMl = async () => {};
   `;
   return new Function('chrome', 'S', 'hayaiManualRestartWanted',
-    'hayaiDeleteAutoRestart', 'baberuTombstoneClearable', 'baberuRestartWanted',
+    'hayaiDeleteAutoRestart', 'baberuTombstoneClearable', 'baberuRestartWanted', 'requiredTombstoneClearable', 'requiredRestartWanted',
     'manualGroupDownloadRetry', 'queuedRestartSettleWanted',
     preamble + code + `
     return { downloadAllMissingModels, maybeRestartPendingHayai,
@@ -172,7 +173,7 @@ function makeApi(S) {
       modelDownloadErrors, modelDownloadGaveUp, modelDownloadInflight,
       modelDeleteDoomedAttempts };`)(
     chrome, S, hayaiManualRestartWanted, hayaiDeleteAutoRestart,
-    baberuTombstoneClearable, baberuRestartWanted,
+    baberuTombstoneClearable, baberuRestartWanted, requiredTombstoneClearable, requiredRestartWanted,
     manualGroupDownloadRetry, queuedRestartSettleWanted);
 }
 const freshState = (over = {}) => ({
@@ -234,8 +235,8 @@ for (const [source, lang, gate] of [
   const api = makeApi(S);
   api.modelDeleteGuardAdd('ocr-baberu');
   const r = await api.downloadAllMissingModels('manual', ['ocr-baberu'], false, false);
-  check('manual during delete: queued manual, no race start',
-    !r.started.length && api.hayaiManualRestartKind.get(F) === 'manual');
+  check('manual during delete: queued manual-retry, no race start',
+    !r.started.length && api.hayaiManualRestartKind.get(F) === 'manual-retry');
   await api.maybeRestartPendingHayai(F);
   check('queued restart waits out the delete guard',
     !S.triggered.length && api.hayaiManualRestartPending.has(F));

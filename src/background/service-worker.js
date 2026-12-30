@@ -3,7 +3,7 @@
 // the offscreen document; pure-JS stages (blocks, mask) run here.
 import { MSG, STORE_URLS, FEEDBACK_URL } from '../shared/contracts.js';
 import { BUILD, COMMIT } from '../shared/version.js';
-import { MODEL_GROUPS, getModelStatus, getModelDownloadState, deleteModelGroup, computeModelFingerprint, verifyDownloadedModelFiles, hayaiWaitGiveUpAction, hayaiDeleteAutoRestart, hayaiManualRestartWanted, hayaiOcrDeleteRecovery, sourceSelectDownloadSource, requiredBaberuHealWanted, baberuTombstoneClearable, baberuRestartWanted, baberuOcrDeleteRecovery, manualGroupDownloadRetry, queuedRestartSettleWanted } from '../shared/model-specs.js';
+import { MODEL_GROUPS, getModelStatus, getModelDownloadState, deleteModelGroup, computeModelFingerprint, verifyDownloadedModelFiles, hayaiWaitGiveUpAction, hayaiDeleteAutoRestart, hayaiManualRestartWanted, hayaiOcrDeleteRecovery, sourceSelectDownloadSource, requiredModelHealWanted, requiredTombstoneClearable, requiredRestartWanted, baberuOcrDeleteRecovery, manualGroupDownloadRetry, queuedRestartSettleWanted, waitTombstoneRewaitWanted } from '../shared/model-specs.js';
 import { getSettings, updateSettingsField } from '../shared/settings.js';
 import { canAutoOrPre, addProUsageForImages, flushPendingProUsage, anyProFeatureOn, proIsActive, proCheckDue, validateProLicense, DODO_CHECKOUT_URL, dateStr, PRO_FREE_DAILY_LIMIT } from '../shared/pro.js';
 import { recordBenchRun } from '../shared/bench.js';
@@ -3851,6 +3851,16 @@ function modelRestartDecision(fileId, counts, gaveUp) {
   if (typeof hayaiManualRestartPending !== 'undefined' &&
       hayaiManualRestartPending.has(fileId)) return 'backoff';
   if (gaveUp.has(fileId)) return 'gaveup';
+  // Round-6 HIGH C2: a PERSISTED give-up restored after a SW
+  // restart has no error record (errors are in-memory only) —
+  // the wait loop's local gaveUp map never saw it and the file
+  // restarted past its give-up. The persisted map is the truth
+  // for every caller; copy it in so the throw message names it.
+  if (typeof modelDownloadGaveUp !== 'undefined' && gaveUp !== modelDownloadGaveUp &&
+      modelDownloadGaveUp.has(fileId)) {
+    gaveUp.set(fileId, modelDownloadGaveUp.get(fileId));
+    return 'gaveup';
+  }
   const err = modelDownloadErrors.get(fileId);
   if (err && err.error) {
     if (isPermanentModelDownloadError(err.error)) {
@@ -4331,6 +4341,12 @@ function triggerModelDownload(fileId) {
   }
   // 2.4.41 M3-F1b: stamp this attempt's identity on the mark (see above).
   const attempt = ++modelDownloadAttemptSeq;
+  // Round-6 HIGH C3: Baberu has no delete opt-out to re-read
+  // after ensureMlHost (the Hayai gate below) — capture the
+  // delete generation so a delete landing during the host
+  // start is visible at the host-call gate.
+  const baberuGenAtTrigger = String(fileId || '').startsWith('ocr-baberu-') &&
+    typeof baberuDeleteGeneration !== 'undefined' ? baberuDeleteGeneration : null;
   // A fresh attempt is not the delete-doomed one (C2 proof map).
   if (typeof modelDeleteDoomedAttempts !== 'undefined') modelDeleteDoomedAttempts.delete(fileId);
   modelDownloadInflight.set(fileId, { startedAt: Date.now(), attempt });
@@ -4340,6 +4356,20 @@ function triggerModelDownload(fileId) {
     async () => {
       if (String(fileId || '').startsWith('ocr-hayai-') && await hayaiDeletedOptOut()) {
         throw new Error('download cancelled: Korean OCR was deleted');
+      }
+      // Round-6 HIGH C3: Baberu deleted while ensureMlHost was
+      // starting, under explicit Korean (Baberu not required,
+      // delete aftermath does not re-download): starting now
+      // snapshots the post-delete tombstone and resurrects the
+      // deleted model. Abort on the tombstone instead; a queued
+      // manual want after the delete still restarts via the
+      // settle hook. Still-required Baberu proceeds — it IS
+      // the aftermath re-download.
+      if (baberuGenAtTrigger !== null &&
+          (baberuDeleteGeneration !== baberuGenAtTrigger ||
+           (typeof modelDeleteInProgress !== 'undefined' && modelDeleteInProgress.has('ocr-baberu'))) &&
+          (await includeOptionalModels().catch(() => ({}))).includeBaberu === false) {
+        throw new Error('download cancelled: ' + fileId + ' was deleted during download');
       }
       // Silence clock starts when the host call actually begins, not
       // at trigger: ensureMlHost can burn its full 60s start budget
@@ -4554,6 +4584,11 @@ let baberuDeleteGeneration = 0;
 // already cleared its opt-out again (Korean re-download), which a
 // plain opt-out read would miss.
 let hayaiDeleteGeneration = 0;
+// Round-6 HIGH C1: detector/inpaint twins — a run whose models
+// were ready before the delete re-checks presence for the
+// current picture instead of failing on deleted bytes.
+let detectorDeleteGeneration = 0;
+let inpaintDeleteGeneration = 0;
 // Manual/required download wanted while a delete-doomed attempt
 // was still live (round-2 HIGH 3, Hayai; round-4 HIGH C, Baberu):
 // the want cannot start a second attempt (same chunk keys), and
@@ -4601,12 +4636,16 @@ function persistHayaiManualRestart() {
 }
 function queueHayaiManualRestart(fileId, kind) {
   if (!fileId) return;
-  const wantKind = kind === 'manual' ? 'manual' : 'required';
+  // Provenance rank: required < manual < manual-retry (round-6
+  // HIGH C4: an explicit group/per-file retry tap keeps its
+  // permanent-clear through the delete aftermath and settle).
+  const rank = (k) => k === 'manual-retry' ? 2 : k === 'manual' ? 1 : 0;
+  const wantKind = rank(kind) === 2 ? 'manual-retry' : rank(kind) === 1 ? 'manual' : 'required';
   if (hayaiManualRestartPending.has(fileId)) {
-    // A manual want upgrades a required queue entry (it must
-    // restart even if the source moves to Korean meanwhile).
-    if (wantKind === 'manual' && hayaiManualRestartKind.get(fileId) !== 'manual') {
-      hayaiManualRestartKind.set(fileId, 'manual');
+    // A stronger want upgrades a weaker queue entry (a manual
+    // want must restart even if the source moves to Korean).
+    if (rank(wantKind) > rank(hayaiManualRestartKind.get(fileId))) {
+      hayaiManualRestartKind.set(fileId, wantKind);
       persistHayaiManualRestart();
     }
     return;
@@ -4655,12 +4694,19 @@ async function maybeRestartPendingHayai(fileId) {
     dropQueuedRestart(fileId);
     return;
   }
-  if (group === 'ocr-baberu' && hayaiManualRestartKind.get(fileId) !== 'manual') {
+  const queueKind = hayaiManualRestartKind.get(fileId);
+  if (group === 'ocr-baberu' && queueKind !== 'manual' && queueKind !== 'manual-retry') {
     // Required-only queue: explicit Korean since the want means
     // Baberu is no longer required — do not resurrect it. A manual
     // queue entry restarts regardless of source.
     const sNow = await getSettings().catch(() => ({}));
     if (sNow.sourceLang === 'ko') { dropQueuedRestart(fileId); return; }
+  }
+  if (group === 'inpaint' && queueKind === 'required') {
+    // Required-only inpaint queue: skip-inpaint turned on since
+    // the want means LaMa is no longer required.
+    const optNow = await includeOptionalModels().catch(() => ({}));
+    if (optNow.includeInpaint === false) { dropQueuedRestart(fileId); return; }
   }
   const hs = await getModelDownloadState({ includeHayai: true, includeDistil: true, onlyGroups: [group] }).catch(() => null);
   if (!hs) return; // unreadable now: keep the queue for the watchdog
@@ -4678,6 +4724,7 @@ async function maybeRestartPendingHayai(fileId) {
   if (!queuedRestartSettleWanted({
     errorReason: settleErr && settleErr.error,
     gaveUpReason: settleGave && settleGave.reason,
+    manualRetry: queueKind === 'manual-retry',
   })) {
     dropQueuedRestart(fileId);
     return;
@@ -4697,7 +4744,8 @@ async function restoreHayaiManualRestart() {
     const saved = await chrome.storage.local.get(HAYAI_MANUAL_RESTART_KEY);
     const rec = (saved && saved[HAYAI_MANUAL_RESTART_KEY]) || {};
     for (const [id, kind] of Object.entries(rec)) {
-      if (String(id).startsWith('ocr-hayai-') || String(id).startsWith('ocr-baberu-')) {
+      if (String(id).startsWith('ocr-hayai-') || String(id).startsWith('ocr-baberu-') ||
+          id === 'detector' || id === 'inpaint') {
         // C3: a delete cleared this group before restore landed —
         // the saved want predates that delete and must not
         // resurrect the model. An entry already pending was
@@ -4710,7 +4758,8 @@ async function restoreHayaiManualRestart() {
         if (!hayaiManualRestartPending.has(id)) {
           hayaiManualRestartPending.add(id);
           // Legacy entries stored true (Hayai manual tap).
-          hayaiManualRestartKind.set(id, kind === 'required' ? 'required' : 'manual');
+          hayaiManualRestartKind.set(id,
+            kind === 'required' ? 'required' : kind === 'manual-retry' ? 'manual-retry' : 'manual');
         }
       }
     }
@@ -4743,6 +4792,8 @@ async function deleteModelGroupAndRestart(groupId) {
   markDeleteDoomedAttempts(groupId);
   try {
     if (groupId === 'ocr-baberu') baberuDeleteGeneration++;
+    if (groupId === 'detector') detectorDeleteGeneration++;
+    if (groupId === 'inpaint') inpaintDeleteGeneration++;
     if (groupId === 'ocr-hayai') {
       hayaiDeleteGeneration++;
       // Opt-out FIRST: a watchdog/run starting during the delete
@@ -4776,7 +4827,14 @@ async function deleteModelGroupAndRestart(groupId) {
     // button — the old code left Translate disabled with nothing
     // downloading). A queued manual want re-downloads too.
     const settingsNow = await getSettings().catch(() => ({}));
-    if (hayaiDeleteAutoRestart(settingsNow.sourceLang) || queued.length) {
+    if (queued.some(id => hayaiManualRestartKind.get(id) === 'manual-retry')) {
+      // Round-6 HIGH C4: the queued want was an explicit group
+      // manual RETRY — the aftermath keeps that provenance
+      // (scoped manual clears even a permanent give-up the
+      // doomed attempt re-recorded after the delete's clear).
+      // 'korean-selected' lost the permanent-clear.
+      await downloadAllMissingModels('manual', ['ocr-hayai']).catch(() => {});
+    } else if (hayaiDeleteAutoRestart(settingsNow.sourceLang) || queued.length) {
       diagPush('Korean OCR deleted while Korean selected — downloading it again.');
       // Awaited only for the trigger bookkeeping (started /
       // queued behind a doomed live attempt), not the bytes.
@@ -4790,7 +4848,9 @@ async function deleteModelGroupAndRestart(groupId) {
     // to settle on the tombstone as a permanent error and
     // Translate stayed disabled for the give-up's 24h TTL. A
     // queued manual want re-downloads even under Korean.
-    const manualQueued = queued.some(id => hayaiManualRestartKind.get(id) === 'manual');
+    const manualQueued = queued.some(id =>
+      hayaiManualRestartKind.get(id) === 'manual' ||
+      hayaiManualRestartKind.get(id) === 'manual-retry');
     if (manualQueued) {
       await downloadAllMissingModels('manual', ['ocr-baberu']).catch(() => {});
     } else {
@@ -4798,6 +4858,25 @@ async function deleteModelGroupAndRestart(groupId) {
       if (opt.includeBaberu !== false) {
         diagPush('Baberu OCR deleted while required — downloading it again.');
         await downloadAllMissingModels('models-heal', ['ocr-baberu']).catch(() => {});
+      }
+    }
+  } else if (groupId === 'detector' || groupId === 'inpaint') {
+    // Round-6 HIGH C1: detector is always required and inpaint
+    // is required while skip-inpaint is off; neither has a
+    // delete opt-out. Deleting one stranded Translate disabled
+    // with nothing downloading (no aftermath, no heal). It
+    // re-downloads at once, like Baberu; a queued manual want
+    // re-downloads even under skip-inpaint.
+    const manualQueued = queued.some(id =>
+      hayaiManualRestartKind.get(id) === 'manual' ||
+      hayaiManualRestartKind.get(id) === 'manual-retry');
+    if (manualQueued) {
+      await downloadAllMissingModels('manual', [groupId]).catch(() => {});
+    } else {
+      const opt = await includeOptionalModels().catch(() => ({}));
+      if (groupId === 'detector' || opt.includeInpaint !== false) {
+        diagPush(groupId + ' model deleted while required — downloading it again.');
+        await downloadAllMissingModels('models-heal', [groupId]).catch(() => {});
       }
     }
   }
@@ -4905,6 +4984,11 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
   const skippedGaveUp = []; // { id, reason } — files the give-up still blocks
   let gaveUpChanged = false;
   for (const f of missing) {
+    // Round-5 HIGH C4 / round-6 C4: explicit group Download is
+    // a deliberate retry; computed before the delete branch so
+    // a tap during a delete queues with manual-retry provenance.
+    const manualGroupRetry = manualGroupDownloadRetry({ source, group: f.group, groupIds });
+    const queueKind = manualGroupRetry ? 'manual-retry' : source === 'manual' ? 'manual' : 'required';
     // Delete in flight for this group: starting now races the
     // delete and dies on its tombstone as a permanent error. Skip;
     // the delete's own aftermath (Korean re-download, GET_MODELS
@@ -4912,22 +4996,24 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
     // required. A manual/Korean Hayai want queues its restart, as
     // for a blocked live attempt below.
     if (modelDeleteInProgress.has(f.group)) {
-      if (hayaiManualRestartWanted({ explicitWant: hayaiManual, wasDeleted: hayaiWasDeleted, group: f.group, blocked: true })) {
-        queueHayaiManualRestart(f.id, 'manual');
-      } else if (baberuRestartWanted({ group: f.group, source, includeBaberu: gate.includeBaberu, blocked: true, deleteDoomed: true })) {
-        // Round-4 HIGH C: a manual/source-selected/heal Baberu
-        // want during its delete queues behind the delete instead
-        // of being silently skipped (the delete aftermath also
-        // re-downloads required Baberu; the queue covers a want
-        // that arrived after that aftermath already ran).
-        queueHayaiManualRestart(f.id, source === 'manual' ? 'manual' : 'required');
+      if (hayaiManualRestartWanted({ explicitWant: hayaiManual, wasDeleted: hayaiWasDeleted, group: f.group, blocked: true, manualRetry: manualGroupRetry })) {
+        queueHayaiManualRestart(f.id, queueKind);
+      } else if (requiredRestartWanted({ group: f.group, source, includeBaberu: gate.includeBaberu, includeInpaint: gate.includeInpaint, blocked: true, deleteDoomed: true })) {
+        // Round-4 HIGH C / round-6 C1: a manual/source-selected/
+        // heal required-model want during its delete queues
+        // behind the delete instead of being silently skipped
+        // (the delete aftermath also re-downloads what is still
+        // required; the queue covers a want that arrived after
+        // that aftermath already ran).
+        queueHayaiManualRestart(f.id, queueKind);
       }
       continue;
     }
-    // Round-4 HIGH C: Baberu delete-tombstone clearable on an
-    // explicit/required want (see baberuTombstoneClearable).
-    const tombstoneClearable = (reason) => baberuTombstoneClearable({
+    // Round-4 HIGH C / round-6 C1: required-model delete
+    // tombstone clearable on an explicit/required want.
+    const tombstoneClearable = (reason) => requiredTombstoneClearable({
       group: f.group, reason, source, includeBaberu: gate.includeBaberu,
+      includeInpaint: gate.includeInpaint,
       queued: hayaiManualRestartPending.has(f.id),
     });
     let tombstoneCleared = false;
@@ -4957,7 +5043,7 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
     // give-up/error below, like per-file DOWNLOAD_MODEL. The
     // group button was a no-op for exactly the failed files
     // showing "tap to retry", with no other UI retry.
-    const manualGroupRetry = manualGroupDownloadRetry({ source, group: f.group, groupIds });
+    // (manualGroupRetry computed at the top of the loop.)
     const retryApplies = source === 'manual' ||
       (source === 'distil-enabled' && f.group === 'ocr-distil') ||
       (source === 'korean-selected' && (f.group === 'ocr-hayai' || f.group === 'ocr-baberu')) ||
@@ -5043,10 +5129,10 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
         // after a delete queues the restart for its settle — under
         // ja/en/zh the watchdog excludes Hayai, so without the queue
         // the tap never restarted anything.
-        if (hayaiManualRestartWanted({ explicitWant: hayaiManual, wasDeleted: hayaiWasDeleted, group: f.group, blocked: true })) {
-          queueHayaiManualRestart(f.id, 'manual');
-        } else if (baberuRestartWanted({ group: f.group, source, includeBaberu: gate.includeBaberu, blocked: true, deleteDoomed: modelAttemptDeleteDoomed(f.id) })) {
-          queueHayaiManualRestart(f.id, source === 'manual' ? 'manual' : 'required');
+        if (hayaiManualRestartWanted({ explicitWant: hayaiManual, wasDeleted: hayaiWasDeleted, group: f.group, blocked: true, manualRetry: manualGroupRetry })) {
+          queueHayaiManualRestart(f.id, queueKind);
+        } else if (requiredRestartWanted({ group: f.group, source, includeBaberu: gate.includeBaberu, includeInpaint: gate.includeInpaint, blocked: true, deleteDoomed: modelAttemptDeleteDoomed(f.id) })) {
+          queueHayaiManualRestart(f.id, queueKind);
         }
         continue;
       }
@@ -5087,10 +5173,10 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
       if (f.group === 'ocr-hayai' && !hayaiManual && await hayaiDeletedOptOut()) continue;
       const p = triggerModelDownload(f.id);
       if (p) started.push(f.id);
-      else if (hayaiManualRestartWanted({ explicitWant: hayaiManual, wasDeleted: hayaiWasDeleted, group: f.group, blocked: true })) {
-        queueHayaiManualRestart(f.id, 'manual'); // live attempt with no mark: same queue
-      } else if (baberuRestartWanted({ group: f.group, source, includeBaberu: gate.includeBaberu, blocked: true, deleteDoomed: modelAttemptDeleteDoomed(f.id) })) {
-        queueHayaiManualRestart(f.id, source === 'manual' ? 'manual' : 'required');
+      else if (hayaiManualRestartWanted({ explicitWant: hayaiManual, wasDeleted: hayaiWasDeleted, group: f.group, blocked: true, manualRetry: manualGroupRetry })) {
+        queueHayaiManualRestart(f.id, queueKind); // live attempt with no mark: same queue
+      } else if (requiredRestartWanted({ group: f.group, source, includeBaberu: gate.includeBaberu, includeInpaint: gate.includeInpaint, blocked: true, deleteDoomed: modelAttemptDeleteDoomed(f.id) })) {
+        queueHayaiManualRestart(f.id, queueKind);
       }
     } catch {}
   }
@@ -5175,6 +5261,15 @@ async function waitForModels(runId, includeDistil, includeHayai, onlyGroups, gat
   const perFileProgress = new Map(); // fileId -> { loaded, at }
   const restartCounts = new Map(); // fileId -> restarts this wait (fresh per run)
   const gaveUp = new Map(); // fileId -> { reason, at } (permanent / capped this wait)
+  // Round-6 HIGH C5/C1: required model deleted during this
+  // wait — its tombstone error/give-up is a re-wait for the
+  // delete aftermath's re-download, never a throw.
+  const tombstoneRewait = (f) => waitTombstoneRewaitWanted({
+    group: f.group,
+    errorReason: (modelDownloadErrors.get(f.id) || {}).error,
+    gaveUpReason: (gaveUp.get(f.id) || modelDownloadGaveUp.get(f.id) || {}).reason,
+    includeBaberu: gate.includeBaberu, includeInpaint: gate.includeInpaint,
+  });
   for (;;) {
     if (isCancelled(runId)) throw Object.assign(new Error('cancelled'), { cancelled: true });
     // Hayai deleted during the wait: auto falls back instead of
@@ -5233,6 +5328,20 @@ async function waitForModels(runId, includeDistil, includeHayai, onlyGroups, gat
       // being waited on — never restart or give up on them again;
       // Baberu/other files below still process in the same poll.
       if (hayaiFellBack && f.group === 'ocr-hayai') continue;
+      if (tombstoneRewait(f)) {
+        gaveUp.delete(f.id);
+        const inflightNow = modelDownloadInflight.get(f.id);
+        // Delete still running, doomed attempt still settling,
+        // or the aftermath's fresh attempt already downloading:
+        // keep waiting (the 15-min cap below still bounds it).
+        if (modelDeleteInProgress.has(f.group) || modelDownloadAttemptLive(f.id) ||
+            (inflightNow && Date.now() - modelDownloadLastActive(inflightNow) <= MODEL_DOWNLOAD_STALL_MS)) continue;
+        // Aftermath already ran and nothing restarted it (its
+        // trigger was blocked by the doomed attempt): heal here
+        // — models-heal clears exactly the tombstone.
+        await downloadAllMissingModels('models-heal', [f.group], useDistil, useHayai, gate).catch(() => {});
+        continue;
+      }
       // 2.4.30 (A-D1): a started file whose download died (no in-flight
       // mark — the worker was killed, the trigger failed, or a hard error
       // already cleared it) restarts at once, no 3-min wait. The stall
@@ -5246,7 +5355,7 @@ async function waitForModels(runId, includeDistil, includeHayai, onlyGroups, gat
         // restarting would duplicate it. Wait for it to settle.
         if (modelDownloadAttemptLive(f.id)) continue;
         let counted = false;
-        if (modelDownloadErrors.has(f.id)) {
+        if (modelDownloadErrors.has(f.id) || gaveUp.has(f.id) || modelDownloadGaveUp.has(f.id)) { // round-6 C2: persisted give-up, no error record
           const decision = modelRestartDecision(f.id, restartCounts, gaveUp);
           if (decision === 'gaveup') { if (hayaiFailureFallback(state, f)) continue; throw new Error(modelWaitGiveUpMessage(f.id, gaveUp)); }
           if (decision === 'backoff') continue;
@@ -5265,7 +5374,7 @@ async function waitForModels(runId, includeDistil, includeHayai, onlyGroups, gat
         // attempt: a 404 used to re-trigger every second until the 15-min
         // cap. Gate it — permanent gives up at once, 429/5xx backs off.
         let counted = false;
-        if (modelDownloadErrors.has(f.id)) {
+        if (modelDownloadErrors.has(f.id) || gaveUp.has(f.id) || modelDownloadGaveUp.has(f.id)) { // round-6 C2: persisted give-up, no error record
           const decision = modelRestartDecision(f.id, restartCounts, gaveUp);
           if (decision === 'gaveup') { if (hayaiFailureFallback(state, f)) continue; throw new Error(modelWaitGiveUpMessage(f.id, gaveUp)); }
           if (decision === 'backoff') continue;
@@ -5318,6 +5427,7 @@ async function waitForModels(runId, includeDistil, includeHayai, onlyGroups, gat
       // a slow file that is still progressing is left alone.
       for (const f of stalled) {
         if (hayaiFellBack && f.group === 'ocr-hayai') continue; // same-poll second give-up: skip, wait Baberu
+        if (tombstoneRewait(f)) continue; // round-6 C5: delete tombstone re-waits, never throws
         // Bytes stopped but the attempt is still unsettled: it is
         // waiting out a 429/5xx inside the call (3-5 min, no progress
         // broadcast). Restarting now duplicates the download; the
@@ -5447,11 +5557,14 @@ async function modelWatchdogTick() {
       const inflight = modelDownloadInflight.get(f.id);
       if (!inflight) {
         if (modelDownloadAttemptLive(f.id)) continue; // alive, waiting out a rate limit inside the call
+        // Round-6 HIGH C2: a persisted give-up restored after a
+        // SW restart has no error record — checking it only
+        // inside the error branch restarted past the give-up.
+        if (modelDownloadGaveUp.has(f.id)) continue;
         // A file with a recorded hard failure is a re-trigger, not a
         // first attempt — gate it the same way as the stall branch.
         let counted = false;
         if (modelDownloadErrors.has(f.id)) {
-          if (modelDownloadGaveUp.has(f.id)) continue;
           const decision = modelRestartDecision(f.id, modelWatchdogRestarts, modelDownloadGaveUp);
           if (decision === 'gaveup') { diagPush('Model download gave up (' + f.id + '): ' + ((modelDownloadGaveUp.get(f.id) || {}).reason || 'too many restarts')); continue; }
           if (decision === 'backoff') continue;
@@ -8334,6 +8447,8 @@ async function runPipeline(tabId, opts = {}) {
     let modelsReady = false, modelsError = null, cacheEngineFlipped = false;
     let modelsHayaiDeleteGen = hayaiDeleteGeneration;
     let modelsBaberuDeleteGen = baberuDeleteGeneration;
+    let modelsDetectorDeleteGen = detectorDeleteGeneration;
+    let modelsInpaintDeleteGen = inpaintDeleteGeneration;
     let inpaintReady = false, inpaintError = null;
     // onlyInpaint: partial-cache resume (OCR cached) needs only the
     // inpainter — gating it on the OCR model blocked a cached picture
@@ -8385,6 +8500,35 @@ async function runPipeline(tabId, opts = {}) {
           if (modelsError) { modelsError = null; modelsReady = false; }
         }
       }
+      // Round-6 HIGH C1 (detector/inpaint twin): deleted
+      // mid-run while required (inpaint: skip-inpaint off) —
+      // the cached ready flag sent detect/inpaint to deleted
+      // bytes. A newer delete generation (or a delete in
+      // flight) re-checks presence: missing drops back into
+      // the wait below (delete aftermath re-downloads it);
+      // present again clears a sticky error from the window.
+      {
+        const recheckGroups = [];
+        if (!onlyInpaint && (detectorDeleteGeneration !== modelsDetectorDeleteGen ||
+            modelDeleteInProgress.has('detector'))) recheckGroups.push('detector');
+        if (!settings.bypassInpaint && (inpaintDeleteGeneration !== modelsInpaintDeleteGen ||
+            modelDeleteInProgress.has('inpaint'))) recheckGroups.push('inpaint');
+        if (recheckGroups.length && (modelsReady || modelsError || inpaintReady || inpaintError)) {
+          const rs = await getModelDownloadState({ onlyGroups: recheckGroups }).catch(() => null);
+          if (rs && rs.missing.length) {
+            modelsReady = false; modelsError = null;
+            inpaintReady = false; inpaintError = null;
+            diagPush('Required model deleted mid-run — re-checking models for the current picture.');
+          } else if (rs) {
+            modelsDetectorDeleteGen = detectorDeleteGeneration;
+            modelsInpaintDeleteGen = inpaintDeleteGeneration;
+            if (modelsError || inpaintError) {
+              modelsError = null; inpaintError = null;
+              modelsReady = false; inpaintReady = false;
+            }
+          }
+        }
+      }
       if (onlyInpaint ? (modelsReady || inpaintReady) : modelsReady) return;
       if (onlyInpaint ? inpaintError : modelsError) throw (onlyInpaint ? inpaintError : modelsError);
       try {
@@ -8407,7 +8551,7 @@ async function runPipeline(tabId, opts = {}) {
         if (st && st.missing.length) {
           throw new Error('models are not ready (' + st.missing.map(f => f.id).join(', ') + ' still missing) — the download did not finish; open Settings → Models and tap "Download all models".');
         }
-        if (onlyInpaint) inpaintReady = true; else { modelsReady = true; inpaintReady = true; modelsHayaiDeleteGen = hayaiDeleteGeneration; modelsBaberuDeleteGen = baberuDeleteGeneration; }
+        if (onlyInpaint) { inpaintReady = true; modelsInpaintDeleteGen = inpaintDeleteGeneration; } else { modelsReady = true; inpaintReady = true; modelsHayaiDeleteGen = hayaiDeleteGeneration; modelsBaberuDeleteGen = baberuDeleteGeneration; modelsDetectorDeleteGen = detectorDeleteGeneration; modelsInpaintDeleteGen = inpaintDeleteGeneration; }
       } catch (e) {
         // Cancellation is not a model failure: making it sticky
         // turned every later picture's error into 'cancelled' even
@@ -13082,11 +13226,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           // delete-tombstone error/give-up counts as stranded —
           // the delete doomed the old attempt, Baberu is required,
           // and the heal clears exactly that tombstone.
-          if (opt.includeBaberu !== false && !modelDeleteInProgress.has('ocr-baberu')) {
-            const bs = await getModelDownloadState({ onlyGroups: ['ocr-baberu'] }).catch(() => null);
-            if (bs && requiredBaberuHealWanted({
-              includeBaberu: opt.includeBaberu,
-              deleteInProgress: modelDeleteInProgress.has('ocr-baberu'),
+          // Round-6 HIGH C1: detector (always required) and
+          // inpaint (skip-inpaint off) strand the same way —
+          // heal every required group, not only Baberu.
+          for (const healGroup of ['detector', 'inpaint', 'ocr-baberu']) {
+            const healRequired = healGroup === 'detector' ? true
+              : healGroup === 'inpaint' ? opt.includeInpaint !== false
+              : opt.includeBaberu !== false;
+            if (!healRequired || modelDeleteInProgress.has(healGroup)) continue;
+            const bs = await getModelDownloadState({ onlyGroups: [healGroup] }).catch(() => null);
+            if (bs && requiredModelHealWanted({
+              required: healRequired,
+              deleteInProgress: modelDeleteInProgress.has(healGroup),
               files: bs.missing.map(f => {
                 const inflight = modelDownloadInflight.get(f.id);
                 const gave = modelDownloadGaveUp.get(f.id);
@@ -13103,7 +13254,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                 };
               }),
             })) {
-              await downloadAllMissingModels('models-heal', ['ocr-baberu']).catch(() => {});
+              await downloadAllMissingModels('models-heal', [healGroup]).catch(() => {});
             }
           }
           const models = await getModelStatus({ includeDistil: opt.includeDistil, includeHayai: true });
@@ -13151,13 +13302,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           if (!p && (deleteBlocked || hayaiManualRestartWanted({
             explicitWant: true, wasDeleted: hayaiWasDeleted,
             group: fileGroup, blocked: true,
-          }) || (fileGroup === 'ocr-baberu' &&
-            // Round-5 HIGH C2: only a delete-doomed Baberu attempt
-            // queues. Behind a normal live attempt the tap is
-            // already downloading; queueing auto-restarted its
-            // permanent failure with the give-up wiped.
-            modelAttemptDeleteDoomed(msg.fileId)))) {
-            queueHayaiManualRestart(msg.fileId, 'manual');
+          }) ||
+            // Round-5 HIGH C2 / round-6 C1: only a delete-doomed
+            // attempt queues (any required group). Behind a
+            // normal live attempt the tap is already downloading;
+            // queueing auto-restarted its permanent failure with
+            // the give-up wiped.
+            modelAttemptDeleteDoomed(msg.fileId))) {
+            // Per-file retry cleared the permanent give-up above:
+            // queue with manual-retry provenance (round-6 C4).
+            queueHayaiManualRestart(msg.fileId, 'manual-retry');
           }
           // 2.4.41 (round 5, re-audit R4-2): same fresh-attempt reset as
           // the manual branch — the watchdog count and progress stamp go

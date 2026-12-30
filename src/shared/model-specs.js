@@ -127,8 +127,12 @@ export function hayaiDeleteAutoRestart(sourceLang) {
 //    is still blocked (live, or a fresh in-flight mark): queue the
 //    restart for when the old attempt settles. A tap with no delete
 //    before it never queues — the running attempt is the download.
-export function hayaiManualRestartWanted({ explicitWant, wasDeleted, group, blocked } = {}) {
-  return !!(explicitWant && wasDeleted && group === 'ocr-hayai' && blocked);
+export function hayaiManualRestartWanted({ explicitWant, wasDeleted, group, blocked, manualRetry } = {}) {
+  // Round-6 HIGH C4: an explicit group Download retry during a
+  // QUEUED delete (opt-out not set yet, wasDeleted false) must
+  // queue too — otherwise the delete executes after the tap,
+  // sets the opt-out, and the retry is silently lost.
+  return !!(explicitWant && (wasDeleted || manualRetry) && group === 'ocr-hayai' && blocked);
 }
 // 4. Hayai deleted mid-run (during detect / OCR load): auto falls
 //    back to Baberu for the CURRENT picture, explicit Korean
@@ -176,11 +180,14 @@ export function sourceSelectDownloadSource(oldLang, newLang) {
 //    file is stranded exactly like the no-error case, so the heal
 //    fires for it too (downloadAllMissingModels clears the
 //    tombstone for the 'models-heal' source, see 7).
-export function requiredBaberuHealWanted({ includeBaberu, deleteInProgress, files } = {}) {
-  if (includeBaberu === false || deleteInProgress) return false;
+export function requiredModelHealWanted({ required, deleteInProgress, files } = {}) {
+  if (required === false || deleteInProgress) return false;
   return (Array.isArray(files) ? files : []).some(f =>
     f && (!f.gaveUp || f.tombstoneGaveUp) &&
     (!f.hasError || f.tombstoneError) && !f.downloading);
+}
+export function requiredBaberuHealWanted({ includeBaberu, deleteInProgress, files } = {}) {
+  return requiredModelHealWanted({ required: includeBaberu, deleteInProgress, files });
 }
 // 7. Round-4 HIGH C: Baberu deleted mid-download. The live attempt
 //    settles on the delete tombstone, the error classified
@@ -197,14 +204,25 @@ export function requiredBaberuHealWanted({ includeBaberu, deleteInProgress, file
 //    recover through the heal/queue, never by resurrecting a
 //    model on their own. Other groups keep permanent-until-manual
 //    (Hayai has its own opt-out rule in the worker).
-export function baberuTombstoneClearable({ group, reason, source, includeBaberu, queued } = {}) {
-  if (group !== 'ocr-baberu') return false;
+export function requiredTombstoneClearable({ group, reason, source, includeBaberu, includeInpaint, queued } = {}) {
+  // Round-6 HIGH C1: detector (always required) and inpaint
+  // (required while skip-inpaint is off) have no delete opt-out
+  // either — their delete tombstone is clearable on the same
+  // explicit/required wants as Baberu's. Manual always clears
+  // (explicit download, even inpaint under skip-inpaint).
+  const required = group === 'detector' ||
+    (group === 'inpaint' && includeInpaint !== false) ||
+    (group === 'ocr-baberu' && includeBaberu !== false);
+  if (!required && !(source === 'manual' && (group === 'inpaint' || group === 'ocr-baberu'))) return false;
   if (!String(reason || '').includes('deleted during download')) return false;
   if (queued) return true;
   if (source === 'manual') return true;
-  return includeBaberu !== false &&
+  return required &&
     (source === 'source-selected' || source === 'korean-selected' ||
      source === 'models-heal');
+}
+export function baberuTombstoneClearable(opts = {}) {
+  return requiredTombstoneClearable(opts);
 }
 // 8. A Baberu want blocked by a delete in flight or by the live
 //    (delete-doomed) attempt queues its restart for that attempt's
@@ -221,12 +239,21 @@ export function baberuTombstoneClearable({ group, reason, source, includeBaberu,
 //    (404) auto-restarted once with the give-up wiped. Proof is
 //    the delete itself (in flight/queued), a live attempt the
 //    delete stamped doomed, or a recorded delete tombstone.
-export function baberuRestartWanted({ group, source, includeBaberu, blocked, deleteDoomed } = {}) {
-  if (group !== 'ocr-baberu' || !blocked || !deleteDoomed) return false;
+export function requiredRestartWanted({ group, source, includeBaberu, includeInpaint, blocked, deleteDoomed } = {}) {
+  // Round-6 HIGH C1: detector/inpaint wants blocked behind a
+  // delete queue the same way Baberu's do.
+  if (!blocked || !deleteDoomed) return false;
+  if (group !== 'ocr-baberu' && group !== 'detector' && group !== 'inpaint') return false;
   if (source === 'manual') return true;
-  return includeBaberu !== false &&
+  const required = group === 'detector' ||
+    (group === 'inpaint' && includeInpaint !== false) ||
+    (group === 'ocr-baberu' && includeBaberu !== false);
+  return required &&
     (source === 'source-selected' || source === 'korean-selected' ||
      source === 'models-heal');
+}
+export function baberuRestartWanted(opts = {}) {
+  return requiredRestartWanted(opts);
 }
 // 9. Round-5 HIGH C1: Baberu deleted mid-run (the Hayai twin,
 //    4). While Baberu is required for the run (every source
@@ -257,11 +284,32 @@ export function manualGroupDownloadRetry({ source, group, groupIds } = {}) {
 //     the queue drops — clearing it auto-restarted a permanent
 //     failure and wiped its give-up. No recorded error/give-up
 //     (delete finished, attempt settled clean) restarts.
-export function queuedRestartSettleWanted({ errorReason, gaveUpReason } = {}) {
+export function queuedRestartSettleWanted({ errorReason, gaveUpReason, manualRetry } = {}) {
+  // Round-6 HIGH C4: a queued explicit group/per-file manual
+  // RETRY keeps its permanent-clear provenance — the doomed
+  // attempt settling on a genuine permanent failure does not
+  // cancel the user's deliberate retry. Required/manual wants
+  // keep the tombstone-only rule above.
+  if (manualRetry) return true;
   const tombstone = (r) => !r ||
     String(r).includes('deleted during download') ||
     String(r).includes('Korean OCR was deleted');
   return tombstone(errorReason) && tombstone(gaveUpReason);
+}
+// 12. Round-6 HIGH C5/C1: a required model (Baberu, detector,
+//     inpaint while skip-inpaint is off) deleted DURING a run's
+//     model wait settles on the delete tombstone, classified
+//     permanent — the wait threw the current picture instead of
+//     re-waiting for the delete aftermath's re-download. A
+//     tombstone error/give-up for a still-required group is a
+//     re-wait, never a throw. Genuine failures still throw.
+export function waitTombstoneRewaitWanted({ group, errorReason, gaveUpReason, includeBaberu, includeInpaint } = {}) {
+  const required = group === 'detector' ||
+    (group === 'inpaint' && includeInpaint !== false) ||
+    (group === 'ocr-baberu' && includeBaberu !== false);
+  if (!required) return false;
+  const tombstone = (r) => !!r && String(r).includes('deleted during download');
+  return tombstone(errorReason) || tombstone(gaveUpReason);
 }
 
 // Baberu character vocab, bundled (JSON array; id>=4 -> charset[id-4]).

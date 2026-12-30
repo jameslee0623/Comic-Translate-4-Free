@@ -62,7 +62,7 @@ check('3: other groups never queue',
 check('3: download-all queues blocked Hayai files',
   /hayaiManualRestartWanted\(\{ explicitWant: hayaiManual, wasDeleted: hayaiWasDeleted/.test(sw));
 check('3: per-file manual download queues too',
-  /queueHayaiManualRestart\(msg\.fileId, 'manual'\)/.test(sw));
+  /queueHayaiManualRestart\(msg\.fileId, 'manual-retry'\)/.test(sw));
 check('3: settle hook restarts queued file',
   (sw.match(/maybeRestartPendingHayai\(fileId\)\.catch/g) || []).length >= 3);
 check('3: fresh attempt start consumes queue (genuine failure not auto-restarted)',

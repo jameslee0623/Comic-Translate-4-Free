@@ -17,6 +17,7 @@ import {
   baberuRestartWanted, baberuOcrDeleteRecovery,
   manualGroupDownloadRetry, queuedRestartSettleWanted,
   baberuTombstoneClearable, hayaiManualRestartWanted,
+  requiredTombstoneClearable, requiredRestartWanted,
   hayaiDeleteAutoRestart,
 } from '../src/shared/model-specs.js';
 
@@ -129,7 +130,7 @@ function makeApi(S) {
     const callMl = async () => {};
   `;
   return new Function('chrome', 'S', 'sleep', 'hayaiManualRestartWanted',
-    'hayaiDeleteAutoRestart', 'baberuTombstoneClearable', 'baberuRestartWanted',
+    'hayaiDeleteAutoRestart', 'baberuTombstoneClearable', 'baberuRestartWanted', 'requiredTombstoneClearable', 'requiredRestartWanted',
     'manualGroupDownloadRetry', 'queuedRestartSettleWanted',
     preamble + code + `
     return { downloadAllMissingModels, maybeRestartPendingHayai,
@@ -139,7 +140,7 @@ function makeApi(S) {
       modelDeleteDoomedAttempts, modelAttemptDeleteDoomed,
       baberuGen: () => baberuDeleteGeneration };`)(
     chrome, S, sleep, hayaiManualRestartWanted, hayaiDeleteAutoRestart,
-    baberuTombstoneClearable, baberuRestartWanted,
+    baberuTombstoneClearable, baberuRestartWanted, requiredTombstoneClearable, requiredRestartWanted,
     manualGroupDownloadRetry, queuedRestartSettleWanted);
 }
 const freshState = (over = {}) => ({

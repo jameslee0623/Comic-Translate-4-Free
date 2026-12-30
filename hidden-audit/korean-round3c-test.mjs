@@ -67,7 +67,7 @@ check('2: one stranded file among downloading/failed ones still heals',
 check('2: nothing missing heals nothing',
   requiredBaberuHealWanted({ includeBaberu: true, deleteInProgress: false, files: [] }) === false);
 check('2: GET_MODELS heals via non-retry models-heal scoped to Baberu',
-  /requiredBaberuHealWanted\(\{[\s\S]{0,1100}downloadAllMissingModels\('models-heal', \['ocr-baberu'\]\)/.test(sw));
+  /requiredModelHealWanted\(\{[\s\S]{0,1100}downloadAllMissingModels\('models-heal', \[healGroup\]\)/.test(sw));
 check('2: models-heal is not a retry source (give-up survives the poll)',
   !/source === 'models-heal'/.test(sw));
 
@@ -77,7 +77,7 @@ check('3: DELETE_MODEL tracks any group in flight (refcounted, serialized)',
   /modelDeleteGuardAdd\(groupId\)/.test(sw) &&
   /modelDeleteGuardRelease\(groupId\)/.test(sw));
 check('3: download-all skips a deleting group, Hayai want still queues',
-  /modelDeleteInProgress\.has\(f\.group\)[\s\S]{0,400}queueHayaiManualRestart\(f\.id, 'manual'\)/.test(sw));
+  /modelDeleteInProgress\.has\(f\.group\)[\s\S]{0,400}queueHayaiManualRestart\(f\.id, queueKind\)/.test(sw));
 
 console.log(failures ? `\n${failures} FAILURE(S)` : '\nALL PASS');
 process.exit(failures ? 1 : 0);
