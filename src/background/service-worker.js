@@ -4260,6 +4260,16 @@ async function waitForModels(runId, includeDistil, includeHayai, onlyGroups, gat
   let useHayai = (typeof includeHayai === 'boolean') ? includeHayai : await includeHayaiModels();
   const gate = gateOpts || {};
   const sourceLang = gate.sourceLang || '';
+  // Auto + Hayai download failure: fall back to Baberu (already in
+  // the gate) instead of blocking every language. Explicit ko fails.
+  const hayaiFailureFallback = (state) => {
+    if (sourceLang !== 'auto' || !useHayai) return false;
+    const missing = (state && state.missing) || [];
+    if (!missing.length || !missing.every(f => f.group === 'ocr-hayai')) return false;
+    useHayai = false;
+    diagPush('Korean OCR download failed — auto falls back to Baberu.');
+    return true;
+  };
   // Check downloaded before use: explicit Korean needs Hayai, but
   // a user-deleted Hayai must not silently re-download on a run.
   // Auto falls back to Baberu instead (delete landing before or
@@ -4356,7 +4366,7 @@ async function waitForModels(runId, includeDistil, includeHayai, onlyGroups, gat
         let counted = false;
         if (modelDownloadErrors.has(f.id)) {
           const decision = modelRestartDecision(f.id, restartCounts, gaveUp);
-          if (decision === 'gaveup') throw new Error(modelWaitGiveUpMessage(f.id, gaveUp));
+          if (decision === 'gaveup') { if (hayaiFailureFallback(state)) continue; throw new Error(modelWaitGiveUpMessage(f.id, gaveUp)); }
           if (decision === 'backoff') continue;
           counted = decision === 'restart';
         }
@@ -4375,7 +4385,7 @@ async function waitForModels(runId, includeDistil, includeHayai, onlyGroups, gat
         let counted = false;
         if (modelDownloadErrors.has(f.id)) {
           const decision = modelRestartDecision(f.id, restartCounts, gaveUp);
-          if (decision === 'gaveup') throw new Error(modelWaitGiveUpMessage(f.id, gaveUp));
+          if (decision === 'gaveup') { if (hayaiFailureFallback(state)) continue; throw new Error(modelWaitGiveUpMessage(f.id, gaveUp)); }
           if (decision === 'backoff') continue;
           counted = decision === 'restart';
         }
@@ -4387,7 +4397,7 @@ async function waitForModels(runId, includeDistil, includeHayai, onlyGroups, gat
       // settled attempt's stale mark means the trigger died.
       if (!modelDownloadAttemptLive(f.id) && Date.now() - modelDownloadLastActive(inflight) > MODEL_DOWNLOAD_STALL_MS) {
         const decision = modelRestartDecision(f.id, restartCounts, gaveUp);
-        if (decision === 'gaveup') throw new Error(modelWaitGiveUpMessage(f.id, gaveUp));
+        if (decision === 'gaveup') { if (hayaiFailureFallback(state)) continue; throw new Error(modelWaitGiveUpMessage(f.id, gaveUp)); }
         if (decision === 'backoff') continue;
         diagPush('Model download never started, restarting: ' + f.id);
         modelDownloadInflight.delete(f.id);
@@ -4432,7 +4442,7 @@ async function waitForModels(runId, includeDistil, includeHayai, onlyGroups, gat
         // stamp stays, so a settled-then-silent file restarts at once.
         if (modelDownloadAttemptLive(f.id)) continue;
         const decision = modelRestartDecision(f.id, restartCounts, gaveUp);
-        if (decision === 'gaveup') throw new Error(modelWaitGiveUpMessage(f.id, gaveUp));
+        if (decision === 'gaveup') { if (hayaiFailureFallback(state)) continue; throw new Error(modelWaitGiveUpMessage(f.id, gaveUp)); }
         if (decision === 'backoff') continue; // keep perFileProgress: restart promptly once the back-off expires
         diagPush('Model download stalled, restarting: ' + f.id);
         modelDownloadInflight.delete(f.id);
@@ -4441,6 +4451,7 @@ async function waitForModels(runId, includeDistil, includeHayai, onlyGroups, gat
       }
     }
     if (Date.now() - t0 > MODEL_DOWNLOAD_WAIT_MS) {
+      if (hayaiFailureFallback(state)) continue;
       throw new Error('model download timed out after 15 minutes — check the connection, or open Settings → Models and tap "Download all models".');
     }
     // 1s poll: the only way to observe download completion. Live byte
@@ -10589,6 +10600,26 @@ async function promptForHostPermissions(allOrigins) {
   return promptGranted;
 }
 // records failures for the popup grant.
+async function surfaceMissingHosts(tabId, missingHosts, opts = {}) {
+  const hosts = [...new Set((missingHosts || []).filter(Boolean))];
+  if (!hosts.length) return;
+  for (const h of hosts) await recordMissingHost('https://' + h + '/');
+  const label = hosts.map(displayHost).join(', ');
+  diagPush('Host permission missing for ' + hosts.join(', ') + ' — popup grant row highlighted; tap Grant access once for all of them.');
+  if (opts.drivePre) return; // background pre: recorded for popup; switch/auto surfaces it
+  try {
+    await withTimeout(chrome.tabs.sendMessage(tabId, {
+      type: MSG.PILL_NOTICE,
+      text: `Pictures on ${label} need permission — tap Grant access in the popup (highlighted), then run translate again.`,
+      sticky: true,
+    }), MSG_TIMEOUT_MS, 'pill notice');
+  } catch { /* pill best-effort; popup below is the ask */ }
+  try {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    const open = (chrome.action && chrome.action.openPopup) || (chrome.browserAction && chrome.browserAction.openPopup);
+    if (open) await open.call(chrome.action || chrome.browserAction, tab && tab.windowId != null ? { windowId: tab.windowId } : undefined);
+  } catch { diagPush('Could not open the popup automatically — open it and tap the highlighted Grant access.'); }
+}
 async function checkImageHostPermissions(images) {
   const hosts = [];
   for (const im of images || []) {

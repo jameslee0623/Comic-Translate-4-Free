@@ -1776,6 +1776,8 @@ const handlers = {
             if (!isOom(e)) throw e;
             await resetGroup('detector');
             await resetGroup('ocr-baberu');
+            await resetGroup('ocr-hayai');
+            await resetGroup('ocr-distil');
             p._oomRetried = true;
             out = await inpainter.inpaintPatch(
               rgba, mask, p.width, p.height,
