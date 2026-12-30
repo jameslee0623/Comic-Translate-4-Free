@@ -341,9 +341,14 @@ export function addProUsageForImages(entries, onResult) {
 // debt and the gate counts it (getProUsageCount). The persisted copy
 // survives a worker restart and is retried distinct-once: keys already
 // in the main record never add again.
-async function writeProUsagePending(today, entries) {
+async function writeProUsagePending(today, entries, memoryOnly = false) {
   proUsagePendingDate = today;
   proUsagePendingMemory = new Map(entries);
+  // Memory only when the stored debt could not be READ (round5
+  // B3): overwriting/clearing it with only the keys this attempt
+  // knows would destroy the unread debt and make those pictures
+  // free. The stored copy stays for the next attempt to merge.
+  if (memoryOnly) return;
   try {
     if (proUsagePendingMemory.size) {
       await chrome.storage.local.set({ [USAGE_PENDING_KEY]: { date: today, keys: [...proUsagePendingMemory].slice(-200) } });
@@ -354,6 +359,7 @@ async function writeProUsagePending(today, entries) {
 }
 async function readProUsagePending(today) {
   const entries = new Map(proUsagePendingDate === today ? proUsagePendingMemory : []);
+  let readOk = false;
   try {
     const stored = await chrome.storage.local.get(USAGE_PENDING_KEY);
     const pend = stored[USAGE_PENDING_KEY];
@@ -367,8 +373,9 @@ async function readProUsagePending(today) {
         entries.set(key, Math.max(entries.get(key) || 0, pages));
       }
     }
-  } catch { /* memory copy is the fallback */ }
-  return entries;
+    readOk = true;
+  } catch { /* memory copy is the fallback; readOk stays false */ }
+  return { entries, readOk };
 }
 // One count attempt, chain held by the caller. New entries merge with
 // pending debt from an earlier failed write, so a retry that arrives
@@ -376,7 +383,7 @@ async function readProUsagePending(today) {
 // once instead of the picture becoming free forever.
 async function countProUsageKeysLocked(list, report) {
   const today = dateStr();
-  const pending = await readProUsagePending(today);
+  const { entries: pending, readOk: pendingReadOk } = await readProUsagePending(today);
   const all = new Map();
   for (const [key, pages] of pending) all.set(key, pages);
   for (const { key, pages } of list) all.set(key, Math.max(all.get(key) || 0, pages || 1));
@@ -385,7 +392,7 @@ async function countProUsageKeysLocked(list, report) {
     const stored = await chrome.storage.local.get(USAGE_KEY);
     rec = stored[USAGE_KEY];
   } catch (e) {
-    await writeProUsagePending(today, all);
+    await writeProUsagePending(today, all, !pendingReadOk);
     try { console.warn('[ct] pro usage write failed:', String((e && e.message) || e).slice(0, 120)); } catch {}
     report({ added: 0, reason: 'count write failed: ' + String((e && e.message) || e).slice(0, 120) });
     return -1;
@@ -403,7 +410,7 @@ async function countProUsageKeysLocked(list, report) {
   }
   const fresh = [...all.entries()].filter(([key]) => !keySet.has(key));
   if (!fresh.length) {
-    if (pending.size) await writeProUsagePending(today, []);
+    if (pending.size) await writeProUsagePending(today, [], !pendingReadOk);
     report({ added: 0, total: Math.min(count, PRO_FREE_DAILY_LIMIT),
       reason: list.length || pending.size ? 'already counted today (same picture)' : 'nothing countable (cache serve or empty)' });
     return 0;
@@ -423,12 +430,12 @@ async function countProUsageKeysLocked(list, report) {
     // pending debt and the next gate / count / cache serve retries
     // them. The old code returned -1 into run memory only; the retry
     // cache-served, counted nothing, and the picture was free forever.
-    await writeProUsagePending(today, fresh);
+    await writeProUsagePending(today, fresh, !pendingReadOk);
     try { console.warn('[ct] pro usage write failed:', String((e && e.message) || e).slice(0, 120)); } catch {}
     report({ added: 0, reason: 'count write failed: ' + String((e && e.message) || e).slice(0, 120) });
     return -1; // distinguishable failure: caller keeps entries / not done
   }
-  if (pending.size) await writeProUsagePending(today, []);
+  if (pending.size) await writeProUsagePending(today, [], !pendingReadOk);
   report({ added, total });
   return added;
 }

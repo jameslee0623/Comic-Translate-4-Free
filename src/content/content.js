@@ -5017,11 +5017,15 @@
            (viewerFrame && wantPicId && driveViewerPicId() === wantPicId) ||
            (viewerFrame && !msg.srcUrl && !msg.uid && latestRunMainSrc &&
             frameHasPicture(latestRunMainSrc, null, true)));
-      const driveViewerProven = viewerFrame && !!wantPicId && driveViewerPicId() === wantPicId;
+      // Drive identity is recomputed at paint time, never cached from
+      // entry: the compose awaits are long enough for the user to flip
+      // the viewer to another picture, and the entry-time proof then
+      // painted this translation over that picture (round5 A1).
+      const driveViewerProvenNow = () => !!(viewerFrame && wantPicId && driveViewerPicId() === wantPicId);
       // viewerOnly broadcast: only the Drive viewer showing this
       // file may paint/answer — a grid thumbnail confirm must not
       // report done while the preview stays unchanged.
-      if (msg.viewerOnly && !driveViewerProven) return false;
+      if (msg.viewerOnly && !driveViewerProvenNow()) return false;
       // Targeted render to a zero-size (closed retained) viewer:
       // explicit frameClosed proof for the worker's top fallback.
       // A different picture / hidden tab is NOT closed.
@@ -5144,7 +5148,12 @@
             // awaits above are long enough for an SPA navigation, and
             // the entry check cannot see it. On mismatch replacedEl
             // stays null and the miss path below reports it.
-            const pageChangedMidRender = renderPageChanged() || msg.runId !== latestRunId;
+            // Drive flip during compose: the viewer now shows a
+            // different file than this render wants — painting
+            // anywhere in this frame paints the wrong picture.
+            const driveFlippedMidRender = !!(viewerFrame && wantPicId &&
+              driveViewerPicId() && driveViewerPicId() !== wantPicId);
+            const pageChangedMidRender = renderPageChanged() || msg.runId !== latestRunId || driveFlippedMidRender;
             if (pageChangedMidRender) {
               try { console.warn('[ct] Render skipped: page changed during compose (' + runPageUrl + ' -> ' + location.href.split('#')[0] + ').'); } catch {}
             } else {
@@ -5160,7 +5169,7 @@
                   /^\/viewer\//.test(location.pathname)) {
                 const mainNow = findMainImage();
                 const mainSrcNow = mainNow ? (mainNow.src || '') : '';
-                if (mainNow && (driveViewerProven || (latestRunMainSrc && (sameSrcUrl(mainSrcNow, latestRunMainSrc) || identityMatch(mainSrcNow, latestRunMainSrc))) ||
+                if (mainNow && (driveViewerProvenNow() || (latestRunMainSrc && (sameSrcUrl(mainSrcNow, latestRunMainSrc) || identityMatch(mainSrcNow, latestRunMainSrc))) ||
                     (msg.srcUrl && identityMatch(mainSrcNow, msg.srcUrl)))) {
                   replacedEl = replaceMainImage(dataUrl, msg.srcUrl || latestRunMainSrc);
                 }

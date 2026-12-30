@@ -10045,6 +10045,14 @@ async function runPipeline(tabId, opts = {}) {
     // finished pictures; a swept run counts none (above).
     checkCancelled(runId);
     if (!doneImgs.length) {
+      // Work-done quota entries exist even with zero done pictures
+      // (translation finished + cached, render then failed). The
+      // no-text / over-cap partial returns below skipped the count,
+      // so that finished work was free and its cache-serve retry
+      // counted nothing either (round5 B2). Count once here; the
+      // terminal throw's catch retry sees spliced entries (or
+      // retries a failed write), never a double count.
+      await countFinishedQuota();
       // Over-cap tail still unmarked: settled head pictures are
       // marked now, so the next batch picks the tail. Progress is
       // newly settled pictures — a no-text/failed head advances
@@ -11302,13 +11310,21 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
   }
   if (pendingClaim && pendingClaim.url === claimUrl && Date.now() - (pendingClaim.at || 0) < 120000 && !liveObsoleteAuto()) {
     diagPush('Auto-translate skipped — same page within 2 minutes: ' + claimUrl.slice(0, 120) + srcTag0);
-    cancelStaleGeneralPreOnSwitch(); queueGeneralIfLiveFlip();
+    // Switch-back dedupe is still a switch: the Drive twin must
+    // cancel the joining run for the left queued picture too
+    // (source/done: joining only, pre stays) — general-only left
+    // it waiting to paint the picture just left (round5 A2).
+    cancelStaleGeneralPreOnSwitch(); await cancelStaleDrivePreOnSwitch(); queueGeneralIfLiveFlip();
     return { skipped: 'dedupe' };
   }
   const prevClaim = autoFired.get(tabId);
   if (prevClaim && prevClaim.url === claimUrl && Date.now() - prevClaim.at < 120000 && !liveObsoleteAuto()) {
     diagPush('Auto-translate skipped — same page within 2 minutes: ' + claimUrl.slice(0, 120) + srcTag0);
-    cancelStaleGeneralPreOnSwitch(); queueGeneralIfLiveFlip();
+    // Switch-back dedupe is still a switch: the Drive twin must
+    // cancel the joining run for the left queued picture too
+    // (source/done: joining only, pre stays) — general-only left
+    // it waiting to paint the picture just left (round5 A2).
+    cancelStaleGeneralPreOnSwitch(); await cancelStaleDrivePreOnSwitch(); queueGeneralIfLiveFlip();
     return { skipped: 'dedupe' };
   }
   claimStamp = Date.now();
@@ -11366,7 +11382,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
       if (!tab || !tab.active) { diagPush('Auto-translate skipped — tab not active: ' + url.slice(0, 120) + srcTag); cancelStaleGeneralPreOnSwitch(); await cancelStaleDrivePreOnSwitch(); if (typeof findLiveRunOnTab === 'function') await cancelObsoleteAuto(findLiveRunOnTab(tabId, url.slice(0, 120) + srcTag)); queueIfDriveBlocked(null); return { skipped: 'inactive' }; }
       const prev = autoFired.get(tabId);
       const now = Date.now();
-      if (prev && prev.url === url && now - prev.at < 120000 && !liveObsoleteAuto()) { diagPush('Auto-translate skipped — same page within 2 minutes: ' + url.slice(0, 120) + srcTag); cancelStaleGeneralPreOnSwitch(); queueGeneralIfLiveFlip(); return { skipped: 'dedupe' }; } // same load, don't double-fire
+      if (prev && prev.url === url && now - prev.at < 120000 && !liveObsoleteAuto()) { diagPush('Auto-translate skipped — same page within 2 minutes: ' + url.slice(0, 120) + srcTag); cancelStaleGeneralPreOnSwitch(); await cancelStaleDrivePreOnSwitch(); queueGeneralIfLiveFlip(); return { skipped: 'dedupe' }; } // same load, don't double-fire; Drive twin cancels joining on switch-back
       // Same page and a run for this tab is still working: a late 'complete'
       // (slow iframe, ad slot, …) is not a new page and must not kill the run
       // and restart it from scratch. This matters more now that tiled inpaint
