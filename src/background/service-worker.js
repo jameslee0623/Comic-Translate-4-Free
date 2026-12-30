@@ -1875,6 +1875,22 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
         const tab = await chrome.tabs.get(tabId).catch(() => null);
         const live = await drivePreviewLive(tabId, tab, lastId).catch(() => null);
         if (live === true) { wantPicId = lastId; drivePreviewRun = true; }
+      } else {
+        // Token preview: no file id anywhere, so the id-gated
+        // check above never ran and popup Translate inventoried
+        // the grid behind the open preview. Prove the preview
+        // OPEN by top-frame layout (a retained zero-size viewer
+        // iframe still answers drive-viewer-live, so that alone
+        // is not open proof — closed keeps the grid). The token
+        // viewer-serve path below then inventories the viewer
+        // and serves its picture.
+        let r = null;
+        try {
+          r = await withTimeout(chrome.tabs.sendMessage(tabId,
+            { type: 'ct/drive-current-picture' }, { frameId: 0 }),
+            MSG_TIMEOUT_MS, 'drive current');
+        } catch { r = null; }
+        if (r && r.ok === true && r.viewer && r.open) drivePreviewRun = true;
       }
     }
     let viewerFrame = (!opts.drivePre && wantPicId && typeof resolveDriveViewerFrame === 'function')
@@ -5803,6 +5819,35 @@ function sameDrivePic(a, b) {
   const ia = drivePicId(a), ib = drivePicId(b);
   if (ia && ib) return ia === ib;
   try { return new URL(a).pathname === new URL(b).pathname; } catch { return a === b; }
+}
+// A foreground run for the pre job's own picture is joining that
+// job (or about to join it): it waits on job.done, then does the
+// work itself. When the user leaves that picture — preview closed
+// (proven) or a proven switch away — cancelling only the pre woke
+// the joining run, which claim-fetched the closed picture, painted
+// the grid thumbnail and counted quota. Cancel the joining run
+// first, so its join wait aborts before the pre settles. Only the
+// job's picture on the job's source tab; a run for any other
+// picture/page is untouched.
+function cancelJoiningDriveRun(tabId, job) {
+  try {
+    if (!job || typeof runs === 'undefined') return;
+    const jobPicId = (typeof drivePicId === 'function') ? drivePicId(job.url || '') : '';
+    if (!jobPicId) return;
+    const isJoining = (r) => !!(r && r.tabId === tabId && !r.drivePre && !r.cancelled &&
+      ((r.picId && r.picId === jobPicId) ||
+       (typeof drivePicId === 'function' &&
+        (drivePicId(drivePicFromClaimUrl(r.pageUrl || '')) === jobPicId ||
+         drivePicId(r.srcUrl || '') === jobPicId))));
+    let found = false;
+    for (const r of runs.values()) if (isJoining(r)) { found = true; break; }
+    if (!found) return;
+    diagPush('Drive preview closed / switched away — cancelling the run joining the pre-translate of that picture.');
+    if (typeof cancelRunsWhere === 'function') cancelRunsWhere(isJoining, { quietPill: true }).catch(() => {});
+    else if (typeof abortRunResources === 'function') {
+      for (const [id, r] of runs) if (isJoining(r)) abortRunResources(id, r);
+    }
+  } catch {}
 }
 let driveSwitchPending = new Map(); // tabId -> {source, claimUrl, picId, at}
 let preSettingsGeneration = 0;
@@ -10272,6 +10317,10 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
       } else provenSwitch = !!claimUrl && !String(source || '').includes('drive-viewer');
       if (!provenSwitch) return;
       diagPush('Pre-translate Drive cancelled — switched away: ' + claimUrl.slice(0, 100));
+      // Proven close/switch: the run joining this pre must stop
+      // too — cancelling only the pre woke it to claim-fetch,
+      // paint and count the picture the user just left.
+      if (typeof cancelJoiningDriveRun === 'function') cancelJoiningDriveRun(tabId, job);
       cancelPretranslate();
     } catch {}
   };
