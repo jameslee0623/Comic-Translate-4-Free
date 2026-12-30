@@ -674,7 +674,8 @@ export function pictureHostAskEligible({ w = 0, h = 0, known = 0, minSize, hasRe
 // a picture moves it to the back of its tier, so the next batch
 // reaches the tail instead of re-picking the settled head.
 // Bounded: maxPages pages, maxEntriesPerPage entries per page
-// (oldest attempt evicted first).
+// (oldest attempt evicted first; a note evicting a settled
+// marker is not continuation progress — round10 D2).
 export function createProgressMarkers({ identityKey, maxPages = 20, maxEntriesPerPage = 5000 } = {}) {
   const pages = new Map(); // pageKey -> Map entryId -> {identity, uid, kind, seq}
   let seq = 0;
@@ -782,13 +783,26 @@ export function createProgressMarkers({ identityKey, maxPages = 20, maxEntriesPe
         return newlySettled;
       }
       page.set(nextId++, { identity: id, uid: (img && img.uid) || '', kind, seq: ++seq });
+      // Round10 D2: past the entry cap (>5000 showings) every new
+      // marker evicted the oldest settled one, which became
+      // unmarked work again — each continuation batch re-settled
+      // the evicted head, counted it as progress, and refired
+      // forever. A note that evicts a settled (noText/failed)
+      // marker makes NO net progress (settled count unchanged),
+      // so it returns false: the continuation stops instead of
+      // looping, and the tail stays reported over-cap/partial.
+      // Evicting a done/cacheMiss marker resurrects no settled
+      // work, so that note still counts.
+      let evictedSettled = false;
       while (page.size > maxEntriesPerPage) {
         let oldestId = null, oldestSeq = Infinity;
         for (const [eid, e] of page) if (e.seq < oldestSeq) { oldestSeq = e.seq; oldestId = eid; }
         if (oldestId == null) break;
+        const evicted = page.get(oldestId);
+        if (evicted && (evicted.kind === 'noText' || evicted.kind === 'failed')) evictedSettled = true;
         page.delete(oldestId);
       }
-      return kind !== 'done';
+      return kind !== 'done' && !evictedSettled;
     },
     // Drop one showing's marker (a manual single-picture success
     // clearing its stale failed marker). Exact occurrence when

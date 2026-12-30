@@ -33,8 +33,8 @@ const siteAccess = await import(new URL('../src/shared/site-access.js', import.m
 
 // ---------- A ----------
 {
-  const at = content.indexOf('const driveMainRequired = isDriveViewerFrame');
-  const seg = at >= 0 ? content.slice(at, at + 2200) : '';
+  const at = content.indexOf('const probeViewerMain = () => {');
+  const seg = at >= 0 ? content.slice(at, at + 5200) : '';
   check('A viewer render requires main picture (viewerOnly/targeted)',
     at >= 0 && seg.includes('!!msg.viewerOnly || !!msg.targetedFrame'));
   check('A proven main painted even when thumbnail already replaced',

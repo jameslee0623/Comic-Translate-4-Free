@@ -1589,11 +1589,18 @@ const handlers = {
         } else {
           // Non-Korean page: swap engines — ensureModel resets
           // Hayai before Baberu loads, so both are never resident.
-          // Any fallback failure (incl. OOM after one recovery
-          // retry) keeps the Hayai text instead of failing OCR.
+          // A fallback failure (incl. OOM after one recovery
+          // retry) keeps the Hayai text instead of failing OCR —
+          // EXCEPT a MISSING Baberu (round10 C): deleted during
+          // Hayai OCR, the garbled text was kept, returned ok,
+          // and cached. Surface the missing model instead: the
+          // worker's fg/pre OCR recovery re-waits for the delete
+          // aftermath re-download and retries this picture
+          // before anything is cached. OOM still keeps.
           let baberuReady = false;
           try { await ensureModel('ocr-baberu'); baberuReady = true; } catch (e) {
             if (e && e.cancelled) throw e;
+            if (/not in local cache/.test(String((e && e.message) || e || ''))) throw e;
             for (const { at } of hayaiBad) { results[at].bad = false; results[at].fallbackKept = true; }
           }
           if (baberuReady) {
