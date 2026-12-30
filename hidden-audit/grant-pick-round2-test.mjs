@@ -196,7 +196,7 @@ const sw = readFileSync(new URL('../src/background/service-worker.js', import.me
 check('content: bigSrcs/bigHosts gated by hostEligible, not isBig',
   content.includes('if (hostEligible) {') && content.includes('hostEligible = Math.max(r.width, r.height) >= min;'));
 check('popup: owner-required grant ownership helper used',
-  popup.includes('grantStatusOwnedBySite(lastStatus, currentHost, tab && tab.id)'));
+  popup.includes('grantStatusOwnedBySite(lastStatus, host, tab && tab.id)'));
 check('popup: late missing-host record refreshes grant list',
   popup.includes('if (changes[MISSING_HOSTS_KEY])'));
 check('sw gate: ask is union of batch + tail missing hosts',
@@ -208,7 +208,8 @@ check('sw late: cumulative surface on each new late host',
   sw.includes('pipe.lateMissingHosts.push(...fresh);') &&
   sw.includes('surfaceMissingHosts(tabId, [...pipe.lateMissingHosts]'));
 check('sw late: terminal error carries cumulative grant hosts',
-  sw.includes('err.grantHosts = [...pipeRef.lateMissingHosts];'));
+  sw.includes('...((pipeRef && pipeRef.lateMissingHosts) || []), ...fallbackGrantHosts') &&
+  sw.includes('err.grantHosts = terminalGrantHosts;'));
 check('sw pick: markers assign by occurrence and stamp entry id',
   sw.includes('assignProgressMarkers(tabId, tabUrl, eligible)') &&
   sw.includes('im._ctMarkerEntryId = assigned.entryId;'));

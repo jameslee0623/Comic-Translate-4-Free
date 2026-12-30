@@ -1,30 +1,39 @@
 // Verifies page-cache distinct-image counting (page-cache.js):
-// Tier-1 + Tier-2 of one image count as ONE image, and the same image
-// cached on two builds still counts as ONE image.
+// Tier-1 + Tier-2 of one image count as ONE image, and legacy
+// v1/v2 entries of the same image still count as ONE image.
+// Current key shapes (buildCacheKeyTier1/Tier2): Tier-1 =
+// v2t3~hash~WxH~src~thr~models~distil~bypass (no build stamp —
+// the old v2t1 shape carried one and is pruned as dead), Tier-2 =
+// Tier-1 + ~t2~target~backend~model~failover~identity.
 // Usage: node hidden-audit/cache-stats.mjs
 import assert from 'node:assert';
 import { baseImageKey } from '../src/shared/page-cache.js';
 
-const t1 = (build) => `v2t1~aabbcc~800x3200~ja~0.5~detector:d@1|ocr:o@2~${build}`;
-const t2 = (build, target, backend) => `${t1(build)}~t2~${target}~${backend}~`;
+const t1 = (hash = 'aabbcc', distil = 'false', bypass = 'false') =>
+  `v2t3~${hash}~800x3200~ja~0.5~detector:d@1|ocr:o@2~${distil}~${bypass}`;
+const t2 = (target, backend, hash) =>
+  `${t1(hash)}~t2~${target}~${backend}~~true~`;
 
 // One image, Tier-1 + Tier-2 -> one distinct key.
-assert.equal(baseImageKey(t1('1018u')), baseImageKey(t2('1018u', 'en', 'google')));
-// Same image on two builds -> still one distinct key.
-assert.equal(baseImageKey(t1('1018u')), baseImageKey(t1('1018t')));
-assert.equal(baseImageKey(t2('1018u', 'en', 'google')), baseImageKey(t2('1018t', 'en', 'google')));
+assert.equal(baseImageKey(t1()), baseImageKey(t2('en', 'google')));
 // Two different images -> two distinct keys.
-assert.notEqual(baseImageKey(t1('1018u')), baseImageKey(t1('1018u').replace('aabbcc', 'ddeeff')));
-// Different target language is still the same image (Tier-2 collapses).
-assert.equal(baseImageKey(t2('1018u', 'en', 'google')), baseImageKey(t2('1018u', 'ja', 'azure')));
-// Legacy v1 backfill + Tier-1 + Tier-2 of one image -> ONE image (1018y:
-// the v1 key shape differs, so it used to count as a second image).
-const v1 = (build) => `v1~aabbcc~800x3200~ja~en~google~0.5~detector:d@1|ocr:o@2~${build}`;
-assert.equal(baseImageKey(v1('1018u')), baseImageKey(t1('1018u')));
-assert.equal(baseImageKey(v1('1018u')), baseImageKey(t2('1018u', 'en', 'google')));
-// Same image, v1 on an old build + Tier-1 on a new build -> still one.
-assert.equal(baseImageKey(v1('1018t')), baseImageKey(t1('1018u')));
+assert.notEqual(baseImageKey(t1()), baseImageKey(t1('ddeeff')));
+// Different target language/backend is still the same image
+// (Tier-2 collapses onto its Tier-1 base).
+assert.equal(baseImageKey(t2('en', 'google')), baseImageKey(t2('ja', 'azure')));
+// Legacy v2 (v2~hash~WxH~src~target~backend~thr~models~distil~
+// bypass~lmModel~...) maps onto the Tier-1 base: one image.
+const v2 = (hash = 'aabbcc') =>
+  `v2~${hash}~800x3200~ja~en~google~0.5~detector:d@1|ocr:o@2~false~false~~true~`;
+assert.equal(baseImageKey(v2()), baseImageKey(t1()));
+assert.equal(baseImageKey(v2()), baseImageKey(t2('en', 'google')));
+assert.notEqual(baseImageKey(v2('ddeeff')), baseImageKey(t1()));
+// Legacy v1 (pre-toggle) maps onto the default-toggle Tier-1 base.
+const v1 = (hash = 'aabbcc') =>
+  `v1~${hash}~800x3200~ja~en~google~0.5~detector:d@1|ocr:o@2`;
+assert.equal(baseImageKey(v1()), baseImageKey(t1()));
+assert.equal(baseImageKey(v1()), baseImageKey(t2('en', 'google')));
 // A v1 entry for a different image still counts separately.
-assert.notEqual(baseImageKey(v1('1018u')), baseImageKey(t1('1018u').replace('aabbcc', 'ddeeff')));
+assert.notEqual(baseImageKey(v1('ddeeff')), baseImageKey(t1()));
 
 console.log('cache-stats: all checks passed');

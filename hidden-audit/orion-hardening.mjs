@@ -56,7 +56,10 @@ ok('skip-inpaint gate', sw.includes('includeInpaint: !settings.bypassInpaint'));
 ok('ensureContent single-flight', sw.includes('ensureContentInflight'));
 ok('ad popup gate reverted (pendingUrl miss + permanent block)', !sw.includes('adPopupTabs'));
 ok('no-pics proven via unresolved, no negative cache', sw.includes('e.noPicsProven') && sw.includes('err.noPicsProven = unresolved === 0') && !sw.includes('noPicsNegativeCache'));
-ok('cancel auto close/nav', (sw.match(/cancelRunsWhere\(r => r\.tabId === tabId && r\.auto/g) || []).length >= 2);
+// Tab close + navigation cancel every run on the tab, manual
+// included (a manual run left going blocks other tabs / renders
+// onto the new page) — the old auto-only predicate is stale.
+ok('cancel runs close/nav (manual included)', (sw.match(/cancelRunsWhere\(r => r\.tabId === tabId[,)]/g) || []).length >= 2);
 ok('orphan ML-death cap from checkpoint', sw.includes('const MAX_AUTO_RESUMES = mlDeath ? ocrResumeCap(ocrCpForCap) : 2'));
 ok('alarm skip live', sw.includes('Alarm recovery skipped — run is still live'));
 ok('keepalive sweep', sw.includes('Keepalive sweep: cleared dead run alarm'));

@@ -132,7 +132,17 @@ export function proUsageKey(raw) {
   const s = String(raw || '');
   if (!s) return '';
   let key = s;
-  if (s && !/^(data|blob):/i.test(s) && !/^https?:\/\//i.test(s)) {
+  // Already-normalized identity keys are fixed points. Stored and
+  // pending keys are re-normalized on every count/read, and parsing
+  // 'drive:<id>' / 'nhentai-cdn:/...' / 'hath:/...' / 'h:...' /
+  // 'incog:...' as a relative URL mangled it into a different key —
+  // the same finished picture then counted again. (hath-cdn: /
+  // incog2: are the branch spellings; legacy keys of either form
+  // must stay fixed too.) An overlong identity key still hashes
+  // below, over the whole string, so stored keys stay bounded.
+  const identityKey = /^(?:drive|nhentai-cdn|hath|hath-cdn|h|incog|incog2):/.test(s);
+  if (identityKey && s.length <= 512) return s;
+  if (!identityKey && !/^(data|blob):/i.test(s) && !/^https?:\/\//i.test(s)) {
     // Relative lazy URL: same stable-query identity as the
     // absolute form (path + stable query, no origin to name), so
     // ?token=page1 / ?token=page2 stay distinct and size variants
@@ -269,7 +279,9 @@ export function addProUsageForImages(entries, onResult) {
         // future caller passing cache hits cannot charge quota.
         if (e.cached) return null;
         let key = proUsageKey(e.key || e.url || e.src || '');
-        if (e.incognito && key) { let h=5381; for (let i=0;i<key.length;i++) h=((h<<5)+h+key.charCodeAt(i))|0; key='incog:'+(h>>>0).toString(36)+':'+key.length; }
+        // Already an incognito identity: wrapping it again would
+        // mint a new key for the same picture and recount it.
+        if (e.incognito && key && !/^incog2?:/.test(key)) { let h=5381; for (let i=0;i<key.length;i++) h=((h<<5)+h+key.charCodeAt(i))|0; key='incog:'+(h>>>0).toString(36)+':'+key.length; }
         if (!key) return null;
         return { key, pages: pagesForImage(e.w, e.h) };
       }

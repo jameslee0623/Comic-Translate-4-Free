@@ -1356,6 +1356,14 @@
     };
     const addImg = (im) => {
       if (!eligible(im)) return;
+      // Already translated (our data: render over a known original):
+      // no fetch will run for this picture, so its host must not join
+      // the grant ask — a translated-only host surfaced a grant row
+      // for work already done. A host with an untranslated picture
+      // still joins via that picture. A live http src is a new
+      // picture on a reused element, never skipped.
+      const liveSrc = im.currentSrc || im.src || '';
+      if (/^data:/i.test(liveSrc) && attr(im, 'data-ct-original')) return;
       addUrl(im.currentSrc);
       for (const n of ['src', 'data-src', 'data-original', 'data-lazy-src',
         'data-lazy', 'data-url', 'data-ct-original']) addUrl(attr(im, n));
@@ -2445,7 +2453,14 @@
           // Real host only: a placeholder/sprite src with no real
           // lazy URL is never the fetch target the grant must cover
           // (the run gate asks for its host if it runs after all).
-          if (src && !/^data:/i.test(src) && !isPlaceholderUrl(src)) {
+          // Already-translated pictures are excluded too: no fetch
+          // will run for them, so a translated-only tail host must
+          // not enter inventoryMissing — it surfaced a grant ask
+          // for work already done and blocked the page-done record.
+          // A host with an untranslated picture still joins via
+          // that picture.
+          if (src && !/^data:/i.test(src) && !isPlaceholderUrl(src) &&
+              !wasTranslatedEl(im, src, im.dataset.ctOriginal)) {
             if (lastBigSrcs.length < 200) lastBigSrcs.push(src); else bigSrcsCapped = true;
             // Host proof must cover pictures past the URL cap:
             // hosts dedupe naturally, so carry every host.
@@ -3619,7 +3634,12 @@
       // button re-enables instead of staying disabled with no recovery.
       try {
         chrome.runtime.sendMessage({ type: 'ct/grant-image-host', host: grant.host,
-          hosts: (Array.isArray(grant.hosts) && grant.hosts.length) ? grant.hosts : [grant.host] }, r => {
+          hosts: (Array.isArray(grant.hosts) && grant.hosts.length) ? grant.hosts : [grant.host],
+          // Manual single-picture scope: the worker re-runs that
+          // picture after the grant, not the whole page.
+          ...(grant.srcUrl ? { srcUrl: grant.srcUrl } : {}),
+          ...(grant.uid ? { uid: grant.uid } : {}),
+          ...(grant.frameId != null ? { frameId: grant.frameId } : {}) }, r => {
           if (r && r.ok) {
             // Granted — the worker re-runs the pipeline; hide the error.
             p.style.display = 'none';
@@ -4923,7 +4943,9 @@
       }
       if (st === 'error') showPillError(msg.error || stageLabel('error'),
         msg.grantHost ? { host: msg.grantHost, label: msg.grantLabel,
-          hosts: (Array.isArray(msg.grantHosts) && msg.grantHosts.length) ? msg.grantHosts : [msg.grantHost] } : null);
+          hosts: (Array.isArray(msg.grantHosts) && msg.grantHosts.length) ? msg.grantHosts : [msg.grantHost],
+          srcUrl: msg.grantSrcUrl || '', uid: msg.grantUid || '',
+          frameId: msg.grantFrameId != null ? msg.grantFrameId : null } : null);
       else if (st === 'done') { showPill('Comic Translate 4 Free — ' + esc(stageLabel('done')) + ' ✓' + (msg.cached ? ' (from cache)' : msg.backendLabel ? ' (' + esc(msg.backendLabel) + ')' : '')); maybeDing(); }
       else if (st === 'cancelled') showPill('Comic Translate 4 Free — ' + esc(stageLabel('cancelled')));
       else if (st === 'idle') { try { clearTimeout(pillTimer); if (pill) pill.style.display = 'none'; lastPillHtml = ''; lastPillSticky = false; } catch {} }
