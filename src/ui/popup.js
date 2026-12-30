@@ -1,5 +1,5 @@
 // Popup: trigger runs, show progress, backend + language quick-switch, whitelist.
-import { siteGrantOrigins, originAccessPatterns, displayHost, hostOf, isSiteAllowed, sanitizeHost, originsToRevoke, recordGrantOwners, readGrantOwners, forgetGrantOwners, grantOwnerSite, MISSING_HOSTS_KEY, missingHostsForSite, clearMissingHosts } from '../shared/site-access.js';
+import { siteGrantOrigins, originAccessPatterns, displayHost, hostOf, isSiteAllowed, sanitizeHost, originsToRevoke, recordGrantOwners, readGrantOwners, forgetGrantOwners, grantStatusOwnedBySite, MISSING_HOSTS_KEY, missingHostsForSite, clearMissingHosts } from '../shared/site-access.js';
 import { NATIVE_LANGS as LANGS, TARGET_LANGS, getSettings, updateSettings as writeSettings } from '../shared/settings.js';
 import { PRO_FREE_DAILY_LIMIT, DODO_CHECKOUT_URL, getProUsageCount, proIsActive } from '../shared/pro.js';
 import { PROMO_CALENDAR, getActivePromo } from '../shared/promo.js';
@@ -697,11 +697,11 @@ async function refreshSite(settings) {
   // The last failed run (the permission gate) named EVERY host that needs a
   // grant, not just the first. Merge the full list in so the one grant click
   // covers every picture on the page — ask once, not once per host. Only
-  // when that run belongs to this tab/site: another site's grant hosts
-  // must not leak into this site's ask.
-  const lastStatusOwnsGrant = !!(lastStatus && currentHost &&
-    ((tab && lastStatus.tabId != null && lastStatus.tabId === tab.id) ||
-     (lastStatus.grantOwner && grantOwnerSite(lastStatus.grantOwner) === grantOwnerSite(currentHost))));
+  // when that run belongs to this site: another site's grant hosts
+  // must not leak into this site's ask. A recorded owner must match
+  // (grantStatusOwnedBySite): the same tab navigated elsewhere keeps
+  // its tabId, so tabId alone is never proof once an owner exists.
+  const lastStatusOwnsGrant = grantStatusOwnedBySite(lastStatus, currentHost, tab && tab.id);
   if (lastStatusOwnsGrant && Array.isArray(lastStatus.grantHosts)) {
     for (const h of lastStatus.grantHosts) {
       const lh = sanitizeHost(h);
@@ -1018,7 +1018,15 @@ $('targetLang').onchange = e => saveControl('targetLang', e.target);
 // permission — and that write converges after one extra pass — so re-running
 // it is harmless.
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local' && changes.settings) refreshSettings().catch(() => {});
+  if (area !== 'local') return;
+  if (changes.settings) refreshSettings().catch(() => {});
+  // A late pipelined picture on a new host records its missing host
+  // while this popup is already open (the first late host opened
+  // it): re-read the grant list so the one Grant click covers the
+  // late host too, not only the hosts known at popup-open time.
+  if (changes[MISSING_HOSTS_KEY]) {
+    getSettings().then(s => refreshSite(s || {})).catch(() => {});
+  }
 });
 
 $('options').onclick = e => {

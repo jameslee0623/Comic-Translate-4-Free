@@ -23,7 +23,7 @@ import {
   pageCacheGet, pageCachePut,
   pageCacheStats, clearPageCache,
 } from '../shared/page-cache.js';
-import { baseDomain, displayHost, hostOf, isSiteAllowed, isPublicSuffix, siteGrantOrigins, pictureHostGrantOrigins, originAccessPatterns, recordGrantOwners, MISSING_HOSTS_KEY, addMissingHosts, clearMissingHosts, overCapContinuationWanted, displayedPictureEligible, pickRunImages } from '../shared/site-access.js';
+import { baseDomain, displayHost, hostOf, isSiteAllowed, isPublicSuffix, siteGrantOrigins, pictureHostGrantOrigins, originAccessPatterns, recordGrantOwners, MISSING_HOSTS_KEY, addMissingHosts, clearMissingHosts, overCapContinuationWanted, displayedPictureEligible, pickRunImages, createProgressMarkers } from '../shared/site-access.js';
 import { urlShape, applyPattern, patternNumber, observeRules, observeLinkRules, observePicLinkRules, activeRuleFor, activeLinkTexts, activePicLinkRule, noteLearnResult } from '../shared/next-page-learn.js';
 
 // Skip-inpaint is a Debug setting now (settings.bypassInpaint), not a
@@ -1729,10 +1729,19 @@ const MAX_IMAGES_PER_PAGE = 50;
 // batches reach the tail; a manual run retries failed pictures
 // after the tail, and a settings change (backend/language/OCR/
 // minimum) or a worker restart clears the markers, so a failed
-// picture is retried on a later visit. Key: tab + page identity ->
-// picture identity -> 'noText' | 'failed'. Bounded like the other
-// session records: 20 pages, 100 batches of pictures per page.
-const pageProgressMarkers = new Map();
+// picture is retried on a later visit. Markers are by OCCURRENCE
+// (createProgressMarkers in site-access.js): exact uid+identity
+// first, leftover entries as a per-identity count pool, attempt
+// order for >cap rotation — one settled showing of a repeated /
+// identity-collapsed picture never settles every showing, and a
+// re-attempted head moves behind the tail. 'done' entries record
+// a translated finish's attempt order only. Bounded like the
+// other session records: 20 pages, 100 batches per page.
+const progressMarkers = createProgressMarkers({
+  identityKey: (img) => progressMarkerPicKey(img),
+  maxPages: 20,
+  maxEntriesPerPage: 100 * MAX_IMAGES_PER_PAGE,
+});
 function progressMarkerPageKey(tabId, tabUrl) {
   const page = (typeof navIdentityOf === 'function') ? navIdentityOf(tabUrl || '') : String(tabUrl || '');
   return tabId + '|' + page;
@@ -1744,38 +1753,27 @@ function progressMarkerPicKey(img) {
   if (/^data:/i.test(src)) return img && img.uid ? 'uid:' + img.uid : '';
   return src ? picIdentityKey(src) : '';
 }
-function progressMarkerKind(tabId, tabUrl, img) {
-  const page = pageProgressMarkers.get(progressMarkerPageKey(tabId, tabUrl));
-  const key = progressMarkerPicKey(img);
-  return (page && key && page.get(key)) || null;
+// Assign markers to one inventory's eligible occurrences (read-
+// only). The caller stamps each picked picture's entry id so its
+// outcome updates that same entry (count never grows per showing).
+function assignProgressMarkers(tabId, tabUrl, images) {
+  if (tabId == null || !tabUrl) return new Map();
+  return progressMarkers.assign(progressMarkerPageKey(tabId, tabUrl), images);
 }
-// Returns true when this picture newly settled (no marker before) —
-// that is the continuation progress signal.
+// Returns true when this picture newly settled as no-text/failed —
+// that is the continuation progress signal. Re-settling an already
+// settled showing returns false (rotation, not progress).
 function notePageProgress(tabId, tabUrl, img, kind) {
-  const key = progressMarkerPicKey(img);
-  if (!key || tabId == null || !tabUrl) return false;
-  const pageKey = progressMarkerPageKey(tabId, tabUrl);
-  let page = pageProgressMarkers.get(pageKey);
-  if (!page) {
-    page = new Map();
-    pageProgressMarkers.set(pageKey, page);
-    while (pageProgressMarkers.size > 20) pageProgressMarkers.delete(pageProgressMarkers.keys().next().value);
-  }
-  const isNew = !page.has(key);
-  page.set(key, kind);
-  while (page.size > 100 * MAX_IMAGES_PER_PAGE) page.delete(page.keys().next().value);
-  return isNew;
+  if (!progressMarkerPicKey(img) || tabId == null || !tabUrl) return false;
+  return progressMarkers.note(progressMarkerPageKey(tabId, tabUrl), img, kind);
 }
 function clearPageProgress(tabId, tabUrl, img) {
-  const page = pageProgressMarkers.get(progressMarkerPageKey(tabId, tabUrl));
-  const key = progressMarkerPicKey(img);
-  if (page && key) page.delete(key);
+  if (tabId == null || !tabUrl) return;
+  progressMarkers.clear(progressMarkerPageKey(tabId, tabUrl), img);
 }
 function pageHasFailedMarker(tabId, tabUrl) {
-  const page = pageProgressMarkers.get(progressMarkerPageKey(tabId, tabUrl));
-  if (!page) return false;
-  for (const kind of page.values()) if (kind === 'failed') return true;
-  return false;
+  if (tabId == null || !tabUrl) return false;
+  return progressMarkers.hasFailed(progressMarkerPageKey(tabId, tabUrl));
 }
 
 // Inventory: every picture on the page worth translating, top to bottom.
@@ -2050,19 +2048,30 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
   // pushed out of the log buffer.
   const skippedDetail = [];
   for (const im of dedupedList) {
-    if (!displayedPictureEligible(im.w || 0, im.h || 0, minSize)) skippedDetail.push({ w: im.w || 0, h: im.h || 0, src: im.src || '', reason: `below min size ${minSize}px` });
+    if (!displayedPictureEligible(im.w || 0, im.h || 0, minSize)) skippedDetail.push({ w: im.w || 0, h: im.h || 0, src: im.src || '', uid: im.uid || '', reason: `below min size ${minSize}px` });
   }
   if (dedupedList.length - eligible.length) skipped.push(`${dedupedList.length - eligible.length} below the minimum image size of ${minSize}px (change it in Settings)`);
   // Unmarked untranslated first, settled (no-text/failed marker)
   // pictures never block the tail — see pickRunImages. A manual
-  // page run retries failed pictures after the unmarked tail.
+  // page run retries failed pictures after the unmarked tail, and
+  // oldest attempt first within a tier, so a >cap settled/
+  // translated head moves behind the tail on the next batch.
+  // Markers assign by occurrence (exact uid, else count pool).
+  const markerAssign = assignProgressMarkers(tabId, tabUrl, eligible);
   const pick = pickRunImages(eligible, {
     cap: MAX_IMAGES_PER_PAGE,
     manual: !opts.auto,
-    markerKind: (im) => progressMarkerKind(tabId, tabUrl, im),
+    markerKind: (im) => (markerAssign.get(im) || {}).kind || null,
+    markerSeq: (im) => (markerAssign.get(im) || {}).seq || 0,
   });
   const picked = pick.picked;
-  for (const im of pick.overCapList) skippedDetail.push({ w: im.w || 0, h: im.h || 0, src: im.src || '', translated: !!im.translated, reason: `over ${MAX_IMAGES_PER_PAGE}-image per-run cap` });
+  for (const im of picked) {
+    const assigned = markerAssign.get(im);
+    if (assigned) im._ctMarkerEntryId = assigned.entryId;
+  }
+  // overCapList is untranslated only: translated past the cap
+  // counts done (pick.translatedImages), never skipped/over-cap.
+  for (const im of pick.overCapList) skippedDetail.push({ w: im.w || 0, h: im.h || 0, src: im.src || '', uid: im.uid || '', translated: !!im.translated, reason: `over ${MAX_IMAGES_PER_PAGE}-image per-run cap` });
   if (pick.overCapList.length) skipped.push(`${pick.overCapList.length} over the ${MAX_IMAGES_PER_PAGE}-image per-run cap`);
   if (!picked.length) {
     const err = new Error(`no usable pictures on this page (${skipped.join('; ')}).`);
@@ -2073,7 +2082,7 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
   }
   // Pictures the inventory never considered (icons, spacers, hidden or
   // still-loading <img>) — reported so untranslated ones are accounted for.
-  return { images: picked, skipped, skippedDetail, ignored: Math.max(0, total - list.length), inventoryHosts, inventoryMissing, inventoryTotal: total, unresolved, blockedBig, settledSkipped: pick.settledSkipped, settledFailedSkipped: pick.settledFailedSkipped };
+  return { images: picked, skipped, skippedDetail, ignored: Math.max(0, total - list.length), inventoryHosts, inventoryMissing, inventoryTotal: total, unresolved, blockedBig, settledSkipped: pick.settledSkipped, settledFailedSkipped: pick.settledFailedSkipped, translatedImages: pick.translatedImages, translatedCount: pick.translatedImages.length };
 }
 
 // One picture's pixels, loaded just before its stages run and released after.
@@ -5263,10 +5272,10 @@ function maybeClearPretranslateBackoff(newValue, oldValue) { if (newValue && old
   // them: a backend/language/minimum change (above) or an OCR
   // engine/threshold change can find text where none was found, and
   // can fix a failure — clear them so those pictures run again.
-  if (typeof pageProgressMarkers !== 'undefined' &&
+  if (typeof progressMarkers !== 'undefined' &&
       [...PRETRANSLATE_BACKOFF_RESET_KEYS, 'ocrDistilTest', 'detectionThreshold']
         .some(k => nv[k] !== ov[k])) {
-    pageProgressMarkers.clear();
+    progressMarkers.clearAll();
   }
 }
 
@@ -7606,7 +7615,7 @@ async function runPipeline(tabId, opts = {}) {
     let pipe = null;
     let refillPipelineQueue = null;
     if (isPipelined) {
-      pipe = { seen: new Set(), pickedCount: 0, skippedDetail: [], skippedSeen: new Set(), alreadyDone: 0, ignored: 0, lastProgress: 0, gatedCount: 0, pillSent: false, unresolved: null, blockedBig: null, inventoryMissing: null, settledFailedSkipped: 0 };
+      pipe = { seen: new Set(), pickedCount: 0, skippedDetail: [], skippedSeen: new Set(), alreadyDone: 0, ignored: 0, lastProgress: 0, gatedCount: 0, lateMissingHosts: [], unresolved: null, blockedBig: null, inventoryMissing: null, settledFailedSkipped: 0 };
       pipeRef = pipe;
     }
     if (opts.auto && !manualSrc) {
@@ -7671,9 +7680,21 @@ async function runPipeline(tabId, opts = {}) {
     };
     const takeNewPipelineImages = (r, target) => {
       if (!pipe || !r) return;
+      // Skip detail dedupes by OCCURRENCE (uid when known): the
+      // same picture shown twice past the cap is two missed
+      // showings, and src-only dedupe collapsed them into one
+      // over-cap count. Same occurrence across polls keeps its
+      // uid, so it still dedupes.
+      const detailKey = (d) => (d.uid ? 'uid:' + d.uid + '|' : '') + (d.src || '') + '|' + (d.reason || '');
+      const removeDetailFor = (im, overCapOnly) => {
+        const si = pipe.skippedDetail.findIndex(d =>
+          (!overCapOnly || String(d.reason || '').startsWith('over ')) &&
+          ((d.uid && im.uid && d.uid === im.uid) || (!d.uid && !im.uid && d.src && d.src === im.src)));
+        if (si >= 0) { pipe.skippedSeen.delete(detailKey(pipe.skippedDetail[si])); pipe.skippedDetail.splice(si, 1); }
+      };
       if (Array.isArray(r.skippedDetail)) {
         for (const d of r.skippedDetail) {
-          const key = (d.src || '') + '|' + (d.reason || '');
+          const key = detailKey(d);
           if (!pipe.skippedSeen.has(key)) { pipe.skippedSeen.add(key); pipe.skippedDetail.push(d); }
         }
       }
@@ -7688,20 +7709,30 @@ async function runPipeline(tabId, opts = {}) {
         // inventory never saw: proof is stale, fail closed.
         pipe.inventoryMissing = null;
       }
+      // Translated occurrences count done — ALL of them, including
+      // past the cap (they are not over-cap work). Deduped by
+      // occurrence across polls, and against the picked list
+      // below (a picked translated picture is the same showing).
+      for (const im of r.translatedImages || []) {
+        const key = (im.uid ? 'uid:' + im.uid + '|' : '') + 'src:' + (im.src || '');
+        if (pipe.seen.has(key)) continue;
+        pipe.seen.add(key);
+        pipe.alreadyDone++;
+        removeDetailFor(im, true);
+      }
       for (const im of r.images || []) {
         const key = (im.uid ? 'uid:' + im.uid + '|' : '') + 'src:' + (im.src || '');
         if (pipe.seen.has(key)) continue;
         pipe.seen.add(key);
         if (im.translated) { pipe.alreadyDone++; continue; }
         if (pipe.pickedCount >= MAX_IMAGES_PER_PAGE) {
-          const d = { w: im.w || 0, h: im.h || 0, src: im.src || '', reason: `over ${MAX_IMAGES_PER_PAGE}-image per-run cap` };
-          const k2 = (d.src || '') + '|' + d.reason;
+          const d = { w: im.w || 0, h: im.h || 0, src: im.src || '', uid: im.uid || '', reason: `over ${MAX_IMAGES_PER_PAGE}-image per-run cap` };
+          const k2 = detailKey(d);
           if (!pipe.skippedSeen.has(k2)) { pipe.skippedSeen.add(k2); pipe.skippedDetail.push(d); }
           continue;
         }
         pipe.pickedCount++;
-        const si = pipe.skippedDetail.findIndex(d => d.src && d.src === im.src);
-        if (si >= 0) { pipe.skippedSeen.delete(pipe.skippedDetail[si].src + '|' + pipe.skippedDetail[si].reason); pipe.skippedDetail.splice(si, 1); }
+        removeDetailFor(im, false);
         target.push(im);
       }
     };
@@ -7744,7 +7775,7 @@ async function runPipeline(tabId, opts = {}) {
       result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], noText: true, ...(forceLoadPartial ? { partial: true } : {}) };
       return result;
     }
-    let { images, skipped, skippedDetail, ignored, inventoryHosts, inventoryMissing, inventoryTotal, unresolved: inventoryUnresolved, blockedBig: inventoryBlockedBig, settledFailedSkipped: invSettledFailed } = inv;
+    let { images, skipped, skippedDetail, ignored, inventoryHosts, inventoryMissing, inventoryTotal, unresolved: invUnresolved, blockedBig: invBlockedBig, settledFailedSkipped: invSettledFailed, translatedImages: invTranslatedImages, translatedCount: invTranslatedCount } = inv;
     if (isPipelined) {
       // First batch through the queue state: already-translated pictures
       // are dropped here (counted in pipe.alreadyDone) instead of by the
@@ -7753,7 +7784,7 @@ async function runPipeline(tabId, opts = {}) {
       // is known. skippedDetail here IS pipe.skippedDetail (same array),
       // so later polls keep accumulating into it.
       const firstBatch = [];
-      takeNewPipelineImages({ images, skippedDetail, ignored, unresolved: inventoryUnresolved, blockedBig: inventoryBlockedBig, inventoryMissing, inventoryHosts, settledFailedSkipped: invSettledFailed }, firstBatch);
+      takeNewPipelineImages({ images, skippedDetail, ignored, unresolved: invUnresolved, blockedBig: invBlockedBig, inventoryMissing, inventoryHosts, settledFailedSkipped: invSettledFailed, translatedImages: invTranslatedImages }, firstBatch);
       images = firstBatch;
       skipped = [];
       skippedDetail = pipe.skippedDetail;
@@ -7849,12 +7880,15 @@ async function runPipeline(tabId, opts = {}) {
           // gate and the queue loop with them.
         }
       } else {
-      alreadyDone = images.filter(im => im.translated).length;
+      // Translated counts done by occurrence, past the cap too:
+      // the picked list only holds the first cap of them.
+      alreadyDone = (typeof invTranslatedCount === 'number')
+        ? invTranslatedCount : images.filter(im => im.translated).length;
       // 2.1.57: always count, even when 0 — a resumed run that finds
       // nothing already done is the clue that the inventory disagrees
       // with the recovery check (e.g. the page reloaded between the two).
       // The count goes in the run header below, not its own line.
-      if (alreadyDone) {
+      if (images.some(im => im.translated)) {
         images = images.filter(im => !im.translated);
       }
       if (!images.length) {
@@ -7891,6 +7925,17 @@ async function runPipeline(tabId, opts = {}) {
     // listed here — the run-end footer names them.
     runTotal = pipe ? pipe.pickedCount + pipe.alreadyDone : images.length + alreadyDone;
     runAlreadyDone = alreadyDone;
+    // Manual page run: translated pictures past the cap count done
+    // in the header/footer totals (not over-cap, not missed). The
+    // picked translated pictures re-translate fresh, so only the
+    // tail beyond the picked batch is already-done here.
+    if (!pipe && !opts.auto && !opts.resume && !manualSrc &&
+        typeof invTranslatedCount === 'number') {
+      const translatedTail = Math.max(0,
+        invTranslatedCount - images.filter(im => im.translated).length);
+      runTotal += translatedTail;
+      runAlreadyDone += translatedTail;
+    }
     // Permission gate: ask for ALL possible permissions ONCE, BEFORE the run
     // starts — the page host and every picture host (exact + wildcard), in a
     // single permissions.request. Do not rely on the contains check to decide
@@ -7960,10 +8005,26 @@ async function runPipeline(tabId, opts = {}) {
         } catch { /* grace expired — prompt never fired; contains check below decides */ }
       }
     }
-    const missingHosts = opts.cacheOnlyAuto ? [] : await checkImageHostPermissions(images); // cache-only serve never prompts/blocks on a grant
-    if (missingHosts.length) {
+    const gateMissing = opts.cacheOnlyAuto ? [] : await checkImageHostPermissions(images); // cache-only serve never prompts/blocks on a grant
+    // Known tail hosts (inventoryMissing: eligible pictures past
+    // the cap / not in this batch) belong in the SAME ask. The
+    // gate error used to name only this batch's hosts, so the user
+    // granted those, re-ran, and only then was asked for the tail
+    // host — one ask per host. Recheck the tail after the manual
+    // prompt above: inventoryMissing was measured before it, and a
+    // tail host the prompt just granted must not be asked again
+    // (or block the done record as still missing).
+    let tailMissing = [];
+    if (Array.isArray(inventoryMissing) && inventoryMissing.length) {
+      tailMissing = opts.cacheOnlyAuto ? [...inventoryMissing]
+        : await checkImageHostPermissions(inventoryMissing.map(h => ({ src: 'https://' + h + '/' })));
+      inventoryMissing = tailMissing;
+    }
+    if (pipe) pipe.lateMissingHosts = [...tailMissing];
+    const missingHosts = [...new Set([...gateMissing, ...tailMissing])];
+    if (gateMissing.length) {
       const label = missingHosts.map(h => displayHost(h, pageHost)).join(', ');
-      await surfaceMissingHosts(tabId, missingHosts, opts);
+      await surfaceMissingHosts(tabId, missingHosts, { ...opts, pageUrl: tabUrl });
       const gateErr = new Error(
         `Pictures on ${label} need permission — open the extension popup and tap "Grant access", then run translate again. (${missingHosts.length} host${missingHosts.length > 1 ? 's' : ''} missing permission)`,
       );
@@ -7983,7 +8044,7 @@ async function runPipeline(tabId, opts = {}) {
       // (e.g. still loading) does not block this run — it is not being
       // translated — but it is logged, so the reason it never appears is
       // visible. (The old "inventory-diag big-pic hosts" line did this.)
-      if (inventoryMissing && inventoryMissing.length) { diagPush('Host permission missing for ' + inventoryMissing.join(', ') + ' (pictures not in this run).'); await surfaceMissingHosts(tabId, inventoryMissing, opts); }
+      if (tailMissing.length) { diagPush('Host permission missing for ' + tailMissing.join(', ') + ' (pictures not in this run).'); await surfaceMissingHosts(tabId, tailMissing, { ...opts, pageUrl: tabUrl }); }
       // Pipelined: more pictures may still load, so the header count
       // is "so far", not the final total (SW-C M5).
       diagPush(`Run (v${BUILD} ${COMMIT}): ${runTotal} picture${runTotal === 1 ? '' : 's'}${pipe ? ' so far' : ''} on ${headerHosts}, ${runAlreadyDone} already translated, all hosts allowed`);
@@ -8961,6 +9022,19 @@ async function runPipeline(tabId, opts = {}) {
       if (manualSrc || opts.drivePre || opts.cacheOnlyAuto) return;
       if (notePageProgress(tabId, tabUrl, img, kind)) settledNew++;
     };
+    // A translated finish records its attempt order ('done'
+    // marker): a >cap translated head re-translated this batch
+    // moves behind the translated tail, so the next manual batch
+    // reaches the tail instead of re-picking the head. It also
+    // replaces any stale failed/no-text marker for that showing,
+    // so a now-translated picture never blocks the done record.
+    // A manual single-picture success only clears its stale
+    // marker (no page ordering to advance); Drive pre never marks.
+    const markDone = (img) => {
+      if (opts.drivePre) return;
+      if (manualSrc) { clearPageProgress(tabId, tabUrl, img); return; }
+      notePageProgress(tabId, tabUrl, img, 'done');
+    };
     for (const [imgIdx, img] of images.entries()) {
       // 2.4.22 (SW-B-3): a previous picture's branch failure must not
       // poison this picture — a stale branchError turned a later user
@@ -9000,10 +9074,19 @@ async function runPipeline(tabId, opts = {}) {
         if (pipe && imgIdx >= pipe.gatedCount) {
           const lateMissing = opts.cacheOnlyAuto ? [] : await checkImageHostPermissions([img]);
           if (lateMissing.length) {
-            if (!pipe.pillSent) { pipe.pillSent = true; await surfaceMissingHosts(tabId, lateMissing, opts); }
+            // Surface EVERY late host, cumulatively: only the
+            // first used to pill/open the popup, later hosts were
+            // merely recorded, so the already-open popup's grant
+            // click missed them. A new host re-surfaces the full
+            // list (pill + popup, whose missing-host storage
+            // listener refreshes the grant row); a repeat host was
+            // already in that ask.
+            const fresh = lateMissing.filter(h => !pipe.lateMissingHosts.includes(h));
+            pipe.lateMissingHosts.push(...fresh);
+            if (fresh.length) await surfaceMissingHosts(tabId, [...pipe.lateMissingHosts], { ...opts, pageUrl: tabUrl });
             else await recordMissingHosts(hostOf(tabUrl) || '', lateMissing);
             const lateErr = new Error(`Pictures on ${lateMissing.map(h => displayHost(h, hostOf(tabUrl) || '')).join(', ')} need permission — open the extension popup and tap the highlighted "Grant access", then run translate again.`);
-            lateErr.grantHost = lateMissing[0]; lateErr.grantHosts = lateMissing;
+            lateErr.grantHost = pipe.lateMissingHosts[0]; lateErr.grantHosts = [...pipe.lateMissingHosts];
             throw lateErr;
           }
         }
@@ -9013,7 +9096,7 @@ async function runPipeline(tabId, opts = {}) {
         // not a failure either — it just has no text.
         if (r && r.ok === false) { failedImgs.push('image ' + (imgIdx + 1) + ': ' + (r.error || 'translation failed')); markSettled(img, 'failed'); }
         else if (!r || !r.noText) {
-          clearPageProgress(tabId, tabUrl, img);
+          markDone(img);
           doneImgs.push(imgIdx + 1);
           if (img.src) {
             doneSrcs.push(img.src);
@@ -9075,7 +9158,7 @@ async function runPipeline(tabId, opts = {}) {
             const r2 = await runOneImage(img, imgSetProgress, imgEmitDebug, imgTimings, imgPxKeys, imgT0, pre, imgIdx + 1);
             // No text: same as above — not translated, not counted.
             if (!r2 || !r2.noText) {
-              clearPageProgress(tabId, tabUrl, img);
+              markDone(img);
               doneImgs.push(imgIdx + 1);
               if (img.src) {
                 doneSrcs.push(img.src);
@@ -9205,6 +9288,12 @@ async function runPipeline(tabId, opts = {}) {
       }
       const err = new Error('no picture could be translated (' + failedImgs.join('; ').slice(0, 400) + ')');
       if (fallbackUrl) err.fallbackUrl = fallbackUrl;
+      // Late missing hosts ride the terminal error too, so the
+      // popup grant row names every one of them in one ask.
+      if (pipeRef && pipeRef.lateMissingHosts && pipeRef.lateMissingHosts.length) {
+        err.grantHost = pipeRef.lateMissingHosts[0];
+        err.grantHosts = [...pipeRef.lateMissingHosts];
+      }
       throw err;
     }
     timings.total = Math.round(performance.now() - pipelineT0);

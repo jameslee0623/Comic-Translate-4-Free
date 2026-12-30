@@ -2297,6 +2297,32 @@
         } catch { /* attributes unreadable — treat as 0 */ }
         const isBig = Math.max(im.naturalWidth || 0, im.naturalHeight || 0) >= 500 || Math.max(attrW, attrH) >= 500;
         const r = im.getBoundingClientRect();
+        // Host-ask eligibility (pictureHostAskEligible twin in
+        // site-access.js; collector twins above): bigSrcs/bigHosts
+        // feed the one grant ask, so they follow displayed size +
+        // the user's minimum, NOT natural>=500. A big file shown
+        // small / under a raised minimum is ineligible (over-ask);
+        // an eligible slice with natural size under 500 (470x80 at
+        // minimum 460) is eligible (its tail host was under-asked).
+        // Unknown dimension: known-big, or page-width with a real
+        // URL still loading, can become eligible.
+        let hostEligible = false;
+        if (im.isConnected) {
+          if (r.width > 0 && r.height > 0) {
+            hostEligible = Math.max(r.width, r.height) >= min;
+          } else if (Math.max(im.naturalWidth || 0, im.naturalHeight || 0, attrW, attrH) >= min) {
+            hostEligible = true;
+          } else if (Math.max(r.width, r.height) >= min) {
+            const live = im.currentSrc || im.src || '';
+            let lazyReal = '';
+            try {
+              lazyReal = im.getAttribute('data-src') || im.getAttribute('data-original') ||
+                im.getAttribute('data-lazy-src') || im.getAttribute('data-lazy') ||
+                im.getAttribute('data-url') || im.getAttribute('data-srcset') || '';
+            } catch { /* attributes unreadable */ }
+            hostEligible = !!((live && !isPlaceholderUrl(live)) || lazyReal);
+          }
+        }
         // No blanket visibility:hidden exclusion (re-audit 2026-12-14
         // M4): lazy-reveal galleries hold loaded pictures at
         // visibility:hidden until intersection, and excluding them
@@ -2335,6 +2361,8 @@
         if (isBig) {
           nBig++;
           if (inList) nBigIn++;
+        }
+        if (hostEligible) {
           // 2.2.12: use realSrc, not currentSrc — for an already-translated
           // picture currentSrc is the rendered data URL (multi-MB), and
           // pushing it into bigSrcs can break tabs.sendMessage. realSrc
