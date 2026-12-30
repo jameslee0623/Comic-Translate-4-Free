@@ -4265,7 +4265,24 @@
       invalidateImageCache();
       if (window.top !== window.self) return false;
       // Next file in grid order = right-arrow next preview.
-      const thumbId = (im) => { const m = /drive-usercontent\/([A-Za-z0-9_-]{10,})/.exec(realSrc(im) || ''); return m ? m[1] : ''; };
+      // A thumbnail already painted translated reports its original
+      // as the full lh3 .../d/<id> URL (ctOriginal), not a
+      // drive-usercontent thumbnail URL. Parsing only the latter
+      // dropped that thumb from the grid list: the current picture
+      // was not found (idx=-1, no pre) or the successor skipped to
+      // the file after next. /d/<id> counts only on a Google host,
+      // same discipline as drivePicId in the worker.
+      const thumbId = (im) => {
+        const s = realSrc(im) || '';
+        const m = /drive-usercontent\/([A-Za-z0-9_-]{10,})/.exec(s);
+        if (m) return m[1];
+        try {
+          const u = new URL(s);
+          if (!/(?:^|\.)google(?:usercontent)?\.com$/i.test(u.hostname)) return '';
+          const d = /\/d\/([A-Za-z0-9_-]{10,})/.exec(u.pathname);
+          return d ? d[1] : '';
+        } catch { return ''; }
+      };
       const seenThumbIds = new Set();
       const thumbs = allImages().filter(im => {
         const id = thumbId(im);
@@ -4636,6 +4653,10 @@
            (viewerFrame && !msg.srcUrl && !msg.uid && latestRunMainSrc &&
             frameHasPicture(latestRunMainSrc, null, true)));
       const driveViewerProven = viewerFrame && !!wantPicId && driveViewerPicId() === wantPicId;
+      // viewerOnly broadcast: only the Drive viewer showing this
+      // file may paint/answer — a grid thumbnail confirm must not
+      // report done while the preview stays unchanged.
+      if (msg.viewerOnly && !driveViewerProven) return false;
       if (!frameProven) return false;
       const canRefuse = true;
       if (msg.runId !== latestRunId) { if (canRefuse) sendResponse({ ok: false, error: 'stale run' }); return false; }

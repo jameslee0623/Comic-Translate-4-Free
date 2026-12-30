@@ -1818,8 +1818,23 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
         if (live === true) { wantPicId = lastId; drivePreviewRun = true; }
       }
     }
-    const viewerFrame = (!opts.drivePre && wantPicId && typeof resolveDriveViewerFrame === 'function')
+    let viewerFrame = (!opts.drivePre && wantPicId && typeof resolveDriveViewerFrame === 'function')
       ? await resolveDriveViewerFrame(tabId, wantPicId).catch(() => null) : null;
+    if (viewerFrame == null && drivePreviewRun && !wantPicId &&
+        typeof drivePreviewLive === 'function' &&
+        typeof driveViewerFrameEntry === 'function') {
+      // Token/no-file-id claim: resolveDriveViewerFrame needs an
+      // id, so the viewer was never inventoried and the run threw
+      // "not ready" over a usable preview picture. Prove the
+      // viewer live (any picture — the claim came from it; the
+      // broadcast also re-registers its frame), then inventory it.
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      const live = await drivePreviewLive(tabId, tab, '').catch(() => null);
+      if (live === true) {
+        const entry = driveViewerFrameEntry(tabId);
+        viewerFrame = entry && entry.frameId != null ? entry.frameId : null;
+      }
+    }
     let r = null;
     if (viewerFrame != null) {
       r = await withTimeout(chrome.tabs.sendMessage(tabId,
@@ -1856,12 +1871,25 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
       const usable = wantPicId && list.some(im => im && im.src &&
         drivePicId(im.src) === wantPicId && Math.max(im.w || 0, im.h || 0) >= minSize);
       if (!usable) {
-        if (!wantPicId) throw new Error('Drive preview picture is not ready yet — reopen the preview or try again');
+        if (!wantPicId) {
+          // Token/no-file-id claim: serve the usable viewer
+          // inventory picture (largest only, never the filmstrip)
+          // instead of throwing over a picture that is right
+          // there. The list here is viewer inventory only: a
+          // preview run never falls back to the grid.
+          const viewerPics = list.filter(im => im && im.src &&
+            Math.max(im.w || 0, im.h || 0) >= minSize);
+          if (!viewerPics.length) throw new Error('Drive preview picture is not ready yet — reopen the preview or try again');
+          viewerPics.sort((a, b) => ((b.w || 0) * (b.h || 0)) - ((a.w || 0) * (a.h || 0)));
+          list = [viewerPics[0]];
+          if (!opts.quiet) diagPush('Drive preview: token claim with no file id — using the usable viewer picture from inventory.');
+        } else {
         const src = 'https://lh3.googleusercontent.com/u/0/d/' + wantPicId;
         list = [{ src, w: minSize, h: minSize, nw: 0, nh: 0, frameId: viewerFrame, drivePreviewClaim: true }];
         inventoryFrame = viewerFrame;
         r = { ok: true, images: list, total: 1, unresolved: 0, blockedBig: 0, diag: '', bigSrcs: [src], bigHosts: ['lh3.googleusercontent.com'] };
         if (!opts.quiet) diagPush('Drive preview: viewer inventory had no usable main picture — using the preview picture by its Drive file id.');
+        }
       } else {
         // Viewer listed other pictures too (filmstrip): the preview
         // picture is the run, never the strip.
@@ -3067,8 +3095,32 @@ async function sendRender(tabId, runId, mode, imageDataUrl, w, h, blocks, timing
   // viewer frame is never the render target (manual grid send used
   // to render only there, miss, and fail while the grid thumb the
   // user tapped stayed unchanged).
-  const viewerFrame = (!extra.noViewer && wantPicId && typeof resolveDriveViewerFrame === 'function')
+  let viewerFrame = (!extra.noViewer && wantPicId && typeof resolveDriveViewerFrame === 'function')
     ? await resolveDriveViewerFrame(tabId, wantPicId).catch(() => null) : null;
+  // Viewer-confirm (main parity): when the preview is proven open
+  // on THIS picture, the viewer itself must confirm the render.
+  // Falling back to the grid thumbnail reported done while the
+  // preview on screen stayed unchanged. A resolved viewer frame
+  // is that proof; when the frame is unrecorded (worker restart),
+  // ask the top frame whether a viewer is open, then prove the
+  // picture with the live check (which also re-registers the
+  // frame). Closed preview / other picture: grid flow unchanged.
+  let previewOpen = viewerFrame != null;
+  if (!previewOpen && !extra.noViewer && wantPicId &&
+      typeof drivePreviewLive === 'function') {
+    const top = await withTimeout(chrome.tabs.sendMessage(tabId,
+      { type: 'ct/drive-current-picture' }, { frameId: 0 }),
+      700, 'drive current').catch(() => null);
+    if (top && top.viewer && top.open) {
+      const live = await drivePreviewLive(tabId, null, wantPicId).catch(() => null);
+      if (live === true) {
+        previewOpen = true;
+        if (typeof resolveDriveViewerFrame === 'function') {
+          viewerFrame = await resolveDriveViewerFrame(tabId, wantPicId).catch(() => null);
+        }
+      }
+    }
+  }
   checkCancelled(runId);
   const payload = {
     type: MSG.RENDER, runId, mode,
@@ -3078,10 +3130,10 @@ async function sendRender(tabId, runId, mode, imageDataUrl, w, h, blocks, timing
     ...(extra.uid ? { uid: extra.uid } : {}),
     ...(pageUrl ? { pageUrl } : {}),
   };
-  const attempt = async (frameId, identityOnly) => {
+  const attempt = async (frameId, identityOnly, viewerOnly) => {
     checkCancelled(runId);
     return withTimeout(chrome.tabs.sendMessage(tabId,
-      { ...payload, identityOnly: !!identityOnly },
+      { ...payload, identityOnly: !!identityOnly, viewerOnly: !!viewerOnly },
       frameId != null ? { frameId } : undefined), DATA_TIMEOUT_MS, 'render');
   };
   const probeIdentityFrame = async () => {
@@ -3099,12 +3151,13 @@ async function sendRender(tabId, runId, mode, imageDataUrl, w, h, blocks, timing
   const tried = new Set();
   let renderRes = null;
   let lastError = null;
-  const tryAttempt = async (frameId, identityOnly) => {
-    const key = frameId == null ? 'broadcast' : 'frame:' + frameId;
+  const tryAttempt = async (frameId, identityOnly, viewerOnly) => {
+    const key = (frameId == null ? 'broadcast' : 'frame:' + frameId) +
+      (viewerOnly ? ':viewer' : identityOnly ? ':identity' : '');
     if (tried.has(key)) return false;
     tried.add(key);
     try {
-      const r = await attempt(frameId, identityOnly);
+      const r = await attempt(frameId, identityOnly, viewerOnly);
       if (r && r.ok !== false && r.replaced !== false) { renderRes = r; return true; }
       if (r && r.diag) diagPush(String(r.diag).slice(0, 800));
       lastError = new Error('render failed: ' + String((r && r.error) || 'could not find the page image to replace'));
@@ -3117,9 +3170,32 @@ async function sendRender(tabId, runId, mode, imageDataUrl, w, h, blocks, timing
     }
   };
   let landed = false;
-  if (primaryFrame != null) landed = await tryAttempt(primaryFrame, false);
+  let landedOnViewer = false;
+  if (previewOpen) {
+    const viewerAttemptFrame = viewerFrame != null ? viewerFrame
+      : ((extra.frameId != null && extra.frameId !== 0) ? extra.frameId : null);
+    landed = viewerAttemptFrame != null
+      ? await tryAttempt(viewerAttemptFrame, false)
+      : await tryAttempt(null, true, true); // broadcast, viewer frame only may answer
+    landedOnViewer = landed;
+    if (!landed) {
+      // Grid fallback only when the preview is no longer proven
+      // open on this picture (closed/flipped mid-render): then
+      // the page copy is the screen. Still open = true failure,
+      // never a thumbnail-confirmed done.
+      const stillOpen = (typeof drivePreviewLive === 'function')
+        ? await drivePreviewLive(tabId, null, wantPicId).catch(() => null) : null;
+      if (stillOpen === true) {
+        diagPush('Could not send the finished picture to the Drive preview: ' +
+          String((lastError && lastError.message) || lastError || 'no response from preview').slice(0, 160));
+        throw lastError || new Error('render failed: Drive preview did not confirm');
+      }
+      landed = await tryAttempt(0, false);
+      if (!landed && await probeIdentityFrame()) landed = await tryAttempt(null, true);
+    }
+  } else if (primaryFrame != null) landed = await tryAttempt(primaryFrame, false);
   else if (await probeIdentityFrame()) landed = await tryAttempt(null, true);
-  if (!landed) {
+  if (!landed && !previewOpen) {
     // Fallbacks in identity order: live viewer, top grid, then a
     // probed identity broadcast (iframe copy).
     if (viewerFrame != null) landed = await tryAttempt(viewerFrame, false);
@@ -3139,6 +3215,8 @@ async function sendRender(tabId, runId, mode, imageDataUrl, w, h, blocks, timing
     await attempt(viewerFrame, false).catch(() => null);
   } else if (wantPicId && viewerFrame != null && primaryFrame === viewerFrame) {
     await attempt(0, false).catch(() => null);
+  } else if (landedOnViewer) {
+    await attempt(0, false).catch(() => null); // grid thumbnail copy, best effort
   }
   if (renderRes && renderRes.diag) diagPush(String(renderRes.diag).slice(0, 800));
   return renderRes;
@@ -5949,43 +6027,39 @@ async function joinOrCancelPretranslate(runId, tabUrl, isAuto = true, tabId = nu
   }
   if (decision === 'join') {
     try { setProgress(runId, 'capture', 0.01); } catch { /* pill is best-effort */ }
-    // 2.4.30 (Defect 6): the join waits for the background job, but the
-    // job can stall (a hung ML call, a model download stuck) — without a
-    // bound the foreground run hangs with it and the pill sits at
-    // capture 1% forever. Race the wait against 60s; on timeout stop
-    // waiting and do the work ourselves. 60s is generous: the job already
-    // had a head start while the user read the previous page, and a full
-    // page translation on a phone takes ~30-60s. The job is NOT cancelled
-    // — it keeps running in the background, and its cache write still
-    // helps a later run.
-    // Cancel during the join stops the wait at once (SW-B M5): the
-    // old wait ignored Cancel for up to the full 60s.
+    // Flip to the picture/page the pre job is already translating
+    // (James, 2026-12-30): the pre is only cancelled on a switch to
+    // a NON-queued, non-cached target — never here. The old 60s join
+    // timeout cancelled the running pre and restarted the same work
+    // in the foreground. Wait for the job to settle instead: its
+    // cache write serves this run, with no concurrent duplicate and
+    // no retry loop. The job's own ML/network waits are bounded, and
+    // Cancel / flip-away abort this wait at once (flip-away cancels
+    // the pre through the switch path, as before). The liveness
+    // beat keeps this run from looking wedged during a long pre, so
+    // a later trigger cannot start a duplicate on top of the join.
     const joinSignal = runs.get(runId)?.abortController?.signal;
     let onJoinAbort = null;
+    const waitForJob = () => Promise.race([
+      job.done,
+      new Promise((_, rej) => {
+        if (!joinSignal) return;
+        const abortErr = () => Object.assign(new Error('cancelled'), { cancelled: true, joinAbort: true });
+        if (joinSignal.aborted) { rej(abortErr()); return; }
+        onJoinAbort = () => rej(abortErr());
+        joinSignal.addEventListener('abort', onJoinAbort, { once: true });
+      }),
+    ]);
     try {
-      await Promise.race([
-        withTimeout(job.done, 60000, 'pre-translate join'),
-        new Promise((_, rej) => {
-          if (!joinSignal) return;
-          if (joinSignal.aborted) { rej(Object.assign(new Error('cancelled'), { cancelled: true })); return; }
-          onJoinAbort = () => rej(Object.assign(new Error('cancelled'), { cancelled: true }));
-          joinSignal.addEventListener('abort', onJoinAbort, { once: true });
-        }),
-      ]);
-    } catch (e) {
-      if (e && e.cancelled) throw e;
-      if (/timed out/.test(String((e && e.message) || ''))) {
-        // Cache-only serve (free limit) cannot take over the picture:
-        // cancelling the queued pre destroys already-counted work it
-        // was joining for. Keep the job; it pops from cache when done.
-        if (joinOpts.cacheOnlyAuto) {
-          diagPush('Pre-translate join timed out after 60s — cache-only serve keeps the queued pre.');
-        } else {
-          diagPush('Pre-translate join timed out after 60s — cancelling pre, foreground owns picture.');
-          cancelPretranslate();
-        }
+      if (typeof withLivenessBeat === 'function' && typeof touchRun === 'function') {
+        await withLivenessBeat(() => touchRun(runId), waitForJob);
+      } else {
+        await waitForJob();
       }
-      // a failed job just means this run does the work
+    } catch (e) {
+      if (e && e.joinAbort) throw e;
+      // The job itself ended in failure/cancel: it is no longer
+      // running, so this run doing the work is not a duplicate.
     } finally {
       if (joinSignal && onJoinAbort) { try { joinSignal.removeEventListener('abort', onJoinAbort); } catch {} }
     }
