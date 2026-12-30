@@ -1,5 +1,5 @@
 // Popup: trigger runs, show progress, backend + language quick-switch, whitelist.
-import { imageHostOrigins, pageHostOrigins, originAccessPatterns, displayHost, hostOf, isSiteAllowed, sanitizeHost, originsToRevoke, recordGrantOwners, readGrantOwners, forgetGrantOwners } from '../shared/site-access.js';
+import { siteGrantOrigins, originAccessPatterns, displayHost, hostOf, isSiteAllowed, sanitizeHost, originsToRevoke, recordGrantOwners, readGrantOwners, forgetGrantOwners } from '../shared/site-access.js';
 import { NATIVE_LANGS as LANGS, TARGET_LANGS, getSettings, updateSettings as writeSettings } from '../shared/settings.js';
 import { PRO_FREE_DAILY_LIMIT, DODO_CHECKOUT_URL, getProUsageCount, proIsActive } from '../shared/pro.js';
 import { PROMO_CALENDAR, getActivePromo } from '../shared/promo.js';
@@ -284,7 +284,7 @@ async function refreshSettings() {
   // re-running refreshSettings() terminates after one extra pass.
   try {
     const has = await chrome.permissions.contains({ origins: ['<all_urls>'] });
-    if (settings && settings.allowAllSites && !has) { // grant alone never turns allow-all on: per-site allow also grants <all_urls> for picture hosts (James, 2026-12-28)
+    if (settings && settings.allowAllSites && !has) { // grant alone never turns allow-all on
       // 2.4.36 H3: route through the popup's own settings write chain
       // (updateSettings, imported as writeSettings — same path options.js
       // uses) instead of a raw whole-object set. The chain re-reads
@@ -450,37 +450,18 @@ async function hasOriginAccess(host) {
   }
   return false;
 }
-function requestSiteAccessNow(host, allUrlsOnly) {
-  // pageHostOrigins: exact host always; the subdomain wildcard only
-  // for a real site — never a public suffix/TLD ('com', 'co.uk'),
-  // localhost, or an IP literal (audit M9).
-  const origins = [...pageHostOrigins(host)];
-  // Every picture host gets the base-domain treatment: hosts with random
-  // per-visit subdomains (e.g. *.hath.network) would otherwise need a fresh
-  // grant on every visit. Each cached host is validated first
-  // (audit M11): one malformed entry (path, '*', userinfo) used to
-  // build an invalid pattern that could reject the WHOLE request,
-  // valid page-host grant included. Invalid hosts are dropped.
-  for (const ih of cachedImageHosts) {
-    const clean = sanitizeHost(ih);
-    if (clean && clean !== host) origins.push(...imageHostOrigins(clean));
-  }
-  // Allow this site means its pictures too, wherever hosted (James,
-  // 2026-12-28): picture hosts are unknowable at allow time (Drive
-  // menu URL lh3.google.com vs page thumbnails), so the one grant is
-  // <all_urls> — once, forever, no second grant. The allow list still
-  // decides where the extension runs; allowAllSites stays a separate
-  // user choice and is never inferred from this grant.
-  if (allUrlsOnly) origins.splice(0, origins.length, '<all_urls>');
-  const unique = [...new Set(origins)];
+function requestSiteAccessNow(host) {
+  // Allow this site = this site + its related picture hosts only
+  // (James, 2026-12-30). cachedImageHosts are the picture hosts
+  // discovered on this page; siteGrantOrigins adds related
+  // subdomains and known hosts (nhentai i1-i4, Drive lh3). Never
+  // <all_urls> for a per-site allow. A new related host found later
+  // prompts for that host only via the grant row / pill / gate.
+  const unique = siteGrantOrigins(host, cachedImageHosts);
   if (!unique.length) return Promise.resolve(false);
   if (chrome.permissions && chrome.permissions.request) {
     return chrome.permissions.request({ origins: unique }).catch(() => false)
       .then(async granted => {
-        // Provenance (reaudit UI-1): page + picture-host patterns
-        // belong to this site, so disallowing it later revokes
-        // exactly these — and a shared CDN pattern recorded for
-        // another remaining site is kept.
         if (granted) await recordGrantOwners(unique, 'site:' + host);
         return granted;
       });
@@ -714,7 +695,7 @@ async function refreshSite(settings) {
     // activation and the prompt silently never fires.
     let req = null;
     if (granting) {
-      try { req = requestSiteAccessNow(currentHost, true); } catch { /* keep going */ }
+      try { req = requestSiteAccessNow(currentHost); } catch { /* keep going */ }
     }
     Promise.resolve(req).catch(() => false).then(async granted => {
       // Re-read: the optimistic write above (or a Settings-page edit) may
@@ -725,7 +706,7 @@ async function refreshSite(settings) {
       const removedEntries = [];
       if (granting) {
         wl2.add(currentHost);
-        if (!granted) $('error').textContent = 'All-sites access declined — site allowed. Tap Grant access for this site only.';
+        if (!granted) $('error').textContent = 'Access declined — tap Grant access to allow this site and its picture hosts.';
       } else for (const e of [...wl2]) {
         const w = String(e).toLowerCase();
         if (currentHost === w || currentHost.endsWith('.' + w)) { wl2.delete(e); removedEntries.push(e); }

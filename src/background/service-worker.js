@@ -23,7 +23,7 @@ import {
   pageCacheGet, pageCachePut,
   pageCacheStats, clearPageCache,
 } from '../shared/page-cache.js';
-import { baseDomain, displayHost, hostOf, isSiteAllowed, isPublicSuffix, imageHostOrigins, originAccessPatterns, recordGrantOwners } from '../shared/site-access.js';
+import { baseDomain, displayHost, hostOf, isSiteAllowed, isPublicSuffix, siteGrantOrigins, pictureHostGrantOrigins, originAccessPatterns, recordGrantOwners } from '../shared/site-access.js';
 import { urlShape, applyPattern, patternNumber, observeRules, observeLinkRules, observePicLinkRules, activeRuleFor, activeLinkTexts, activePicLinkRule, noteLearnResult } from '../shared/next-page-learn.js';
 
 // Skip-inpaint is a Debug setting now (settings.bypassInpaint), not a
@@ -7597,17 +7597,17 @@ async function runPipeline(tabId, opts = {}) {
     // so the popup still offers the grant button.
     const pageHost = hostOf(tabUrl) || '';
     const allOrigins = new Set();
-    // Grant-once: the manual prompt asks <all_urls> in the same
-    // request, so a later picture on a new host never prompts a
-    // second time (James, 2026-12-28). Once held, the request
-    // resolves with no prompt. The allow list still gates runs.
-    if (pageHost) for (const o of imageHostOrigins(pageHost)) allOrigins.add(o);
+    // Related hosts only (James, 2026-12-30): page + picture hosts
+    // in this run. A new related host later prompts for that host
+    // only. Never <all_urls> for a per-site allow.
+    const picHosts = [];
     for (const im of images || []) {
       try {
         const h = new URL(im.src).hostname.toLowerCase();
-        if (h) for (const o of imageHostOrigins(h)) allOrigins.add(o);
+        if (h) picHosts.push(h);
       } catch { /* unparsable src — skipped by the contains check below */ }
     }
+    for (const o of siteGrantOrigins(pageHost, picHosts)) allOrigins.add(o);
     // Only prompt from a user gesture (manual Translate). On an auto run
     // permissions.request always fails ("may only be called from a user
     // input handler"), so calling it there is a wasted round-trip and a
@@ -7665,9 +7665,8 @@ async function runPipeline(tabId, opts = {}) {
           sticky: true,
         }), MSG_TIMEOUT_MS, 'pill notice');
       } catch { /* pill is best-effort */ }
-      // Bring the popup to the user (James, 2026-12-28): allow-once
-      // cannot cover a picture host nobody knew at allow time (Drive
-      // menu URL lh3.google.com vs page thumbnails), and
+      // Bring the popup to the user: a picture host nobody knew at
+      // allow time needs its own related-host grant, and
       // permissions.request from the worker has no user gesture, so
       // the second grant must at least present itself instead of
       // hiding behind a pill notice. Best-effort: some browsers
@@ -11211,10 +11210,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // survives one sync hop across sendMessage, so nothing may be awaited first
   // (same constraint as the popup's grant button; see requestSiteAccessNow).
   if (msg && msg.type === MSG.GRANT_IMAGE_HOST && msg.host) {
-    // Grant-once: the pill grant is the one grant — <all_urls> rides
-    // along so the next picture host never prompts again (James,
-    // 2026-12-28). Already-held <all_urls> resolves with no prompt.
-    const grantOrigins = [...imageHostOrigins(msg.host)];
+    // Related host only (James, 2026-12-30): this picture host's
+    // base domain, never <all_urls>. Recorded under the page site
+    // below, so removing that site revokes it.
+    const grantOrigins = [...new Set(pictureHostGrantOrigins(msg.host))];
     let req;
     try {
       req = chrome.permissions.request({ origins: grantOrigins });

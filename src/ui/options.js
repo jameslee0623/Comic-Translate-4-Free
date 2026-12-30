@@ -2,7 +2,7 @@
 import { BUILD } from '../shared/version.js';
 import { storeUrlForFirefox } from '../shared/contracts.js';
 import { DEFAULT_SETTINGS, NATIVE_LANGS as LANGS, TARGET_LANGS, getSettings, updateSettings, normalizeSettings, browserTargetLang } from '../shared/settings.js';
-import { parseManualHostInput, pageHostOrigins, originsToRevoke, recordGrantOwners, readGrantOwners, forgetGrantOwners } from '../shared/site-access.js';
+import { parseManualHostInput, siteGrantOrigins, originsToRevoke, recordGrantOwners, readGrantOwners, forgetGrantOwners } from '../shared/site-access.js';
 import { PRO_FREE_DAILY_LIMIT, DODO_CHECKOUT_URL, DODO_PORTAL_URL, getProUsageCount, proIsActive, proCheckDue, canAutoOrPre, activateProLicense, validateProLicense, deactivateProLicense } from '../shared/pro.js';
 import { readBenchLog, clearBenchLog, formatBenchTable } from '../shared/bench.js';
 const $ = id => document.getElementById(id);
@@ -250,15 +250,11 @@ $('wlAddBtn').onclick = () => {
   // burn Firefox's transient activation, so the prompt silently never fires
   // and the site ends up "added" but unusable. Same constraint as the popup
   // grant button.
-  // Grant-once (James, 2026-12-28): allowing a site must cover its
-  // pictures wherever hosted, with no second grant later — picture
-  // hosts are unknowable at allow time, so the one request carries
-  // <all_urls> too, exactly like the popup grant. The allow list
-  // still decides where the extension runs; allowAllSites is never
-  // inferred from this grant, and <all_urls> is never revoked by
-  // site removal (originsToRevoke). pageHostOrigins never wildcards
-  // a suffix/TLD/localhost/IP, and brackets IPv6 literals.
-  const origins = ['<all_urls>'];
+  // Allow this site = this site + related picture hosts only
+  // (James, 2026-12-30), never <all_urls>. No page inventory here,
+  // so known related hosts are included (Drive lh3); a picture host
+  // discovered later prompts for that host only.
+  const origins = siteGrantOrigins(h);
   wlAddBusy = true;
   let req;
   try { req = chrome.permissions.request({ origins }); }
@@ -270,7 +266,8 @@ $('wlAddBtn').onclick = () => {
     // typed text stays so the user can retry (audit M28).
     if (!granted) {
       const el = $('error');
-      if (el) el.textContent = 'All-sites access declined — site allowed. Grant access for this site only from the popup.';
+      if (el) el.textContent = 'Access declined — site not added. Allow it again to grant this site and its picture hosts.';
+      return;
     }
     // Record provenance so removing this site later can revoke
     // exactly its own patterns (reaudit UI-1).
@@ -298,7 +295,7 @@ $('allowAllSites').onchange = e => {
   try {
     p = on
       ? chrome.permissions.request({ origins: ['<all_urls>'] })
-      : Promise.resolve(true); // grant-once: never revoke <all_urls>
+      : chrome.permissions.remove({ origins: ['<all_urls>'] }).catch(() => false); // any-site off gives all-sites access back
   } catch {
     p = Promise.resolve(false);
   }
@@ -399,7 +396,7 @@ async function load() {
   // switch must show OFF instead of a stale ON.
   try {
     const has = await chrome.permissions.contains({ origins: ['<all_urls>'] });
-    if (s.allowAllSites && !has) { // per-site grant holds <all_urls> too; never infer allow-all from it
+    if (s.allowAllSites && !has) { // never infer allow-all from a grant alone
       const fresh = await getSettings();
       const next = { ...(fresh || {}), allowAllSites: has };
       // A failed reconcile write is surfaced, not swallowed by the
