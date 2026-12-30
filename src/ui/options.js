@@ -261,7 +261,7 @@ $('wlAddBtn').onclick = () => {
   // separate user choice and is never inferred from this grant.
   // pageHostOrigins never wildcards a suffix/TLD/localhost/IP, and
   // brackets IPv6 literals so the pattern is valid.
-  const origins = [...new Set([...pageHostOrigins(h), '<all_urls>'])];
+  const origins = ['<all_urls>'];
   wlAddBusy = true;
   let req;
   try { req = chrome.permissions.request({ origins }); }
@@ -273,8 +273,7 @@ $('wlAddBtn').onclick = () => {
     // typed text stays so the user can retry (audit M28).
     if (!granted) {
       const el = $('error');
-      if (el) el.textContent = ctMsg('whitelist_grant_denied') || 'Permission denied — site was not added.';
-      return;
+      if (el) el.textContent = 'All-sites access declined — site allowed. Grant access for this site only from the popup.';
     }
     // Record provenance so removing this site later can revoke
     // exactly its own patterns (reaudit UI-1).

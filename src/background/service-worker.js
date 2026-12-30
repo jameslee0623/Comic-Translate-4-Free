@@ -2251,8 +2251,9 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
     if (Math.max(im.w || 0, im.h || 0) < minSize) skippedDetail.push({ w: im.w || 0, h: im.h || 0, src: im.src || '', reason: `below min size ${minSize}px` });
   }
   if (dedupedList.length - eligible.length) skipped.push(`${dedupedList.length - eligible.length} below the minimum image size of ${minSize}px (change it in Settings)`);
-  const picked = eligible.slice(0, MAX_IMAGES_PER_PAGE);
-  for (const im of eligible.slice(MAX_IMAGES_PER_PAGE)) skippedDetail.push({ w: im.w || 0, h: im.h || 0, src: im.src || '', reason: `over ${MAX_IMAGES_PER_PAGE}-image per-run cap` });
+  const eligibleOrdered = [...eligible].sort((a, b) => (a.translated ? 1 : 0) - (b.translated ? 1 : 0));
+  const picked = eligibleOrdered.slice(0, MAX_IMAGES_PER_PAGE);
+  for (const im of eligibleOrdered.slice(MAX_IMAGES_PER_PAGE)) skippedDetail.push({ w: im.w || 0, h: im.h || 0, src: im.src || '', translated: !!im.translated, reason: `over ${MAX_IMAGES_PER_PAGE}-image per-run cap` });
   if (eligible.length - picked.length) skipped.push(`${eligible.length - picked.length} over the ${MAX_IMAGES_PER_PAGE}-image per-run cap`);
   if (!picked.length) {
     const err = new Error(`no usable pictures on this page (${skipped.join('; ')}).`);
@@ -2447,7 +2448,8 @@ async function loadPipelineImagePixels(tabId, info, settings, tabUrl, opts = {})
     const worst = attempts.reduce((a, b) => ((b.ms || 0) > (a.ms || 0) ? b : a), { tier: 'page-canvas', ms: 0 });
     return `overall ${Math.round(LOAD_IMAGE_OVERALL_CAP_MS / 1000)}s capture budget exhausted (consumed mostly by ${worst.tier}, ${worst.ms}ms)`;
   };
-  if (!info.translated) {
+  const driveFetchFirst = !!(typeof drivePicId === 'function' && drivePicId(info.src || '') && info.liveSrc && info.liveSrc !== info.src);
+  if (!info.translated && !driveFetchFirst) {
     const a0 = performance.now();
     if (opts.runId) persistDiagStage(opts.runId, 'capture-page-canvas');
     try {
@@ -2505,7 +2507,7 @@ async function loadPipelineImagePixels(tabId, info, settings, tabUrl, opts = {})
     }
     attempts.push({ tier: 'page-canvas', ms: Math.round(performance.now() - a0), ok: false, error: failures[failures.length - 1] });
   } else {
-    failures.push('page canvas skipped (already showing the translated render)');
+    failures.push(driveFetchFirst ? 'page canvas skipped (Drive thumbnail copy, fetching full picture)' : 'page canvas skipped (already showing the translated render)');
   }
   if (opts.canvasOnly) throw Object.assign(new Error('cache-only: page canvas unavailable'), { cacheOnlyMiss: true });
   const b0 = performance.now();
@@ -2589,6 +2591,18 @@ async function loadPipelineImagePixels(tabId, info, settings, tabUrl, opts = {})
     failures.push('download: ' + String((e && e.message) || e).slice(0, 120));
   }
   attempts.push({ tier: 'worker-fetch', ms: Math.round(performance.now() - c0), ok: false, error: failures[failures.length - 1] });
+  }
+  if (driveFetchFirst && !info.translated && !opts.canvasOnly) {
+    // Full Drive fetch failed: thumbnail canvas is better than hard error.
+    try {
+      const p = await raceCancel(chrome.tabs.sendMessage(tabId,
+        info.uid ? { type: 'ct/get-image-pixels-by-uid', uid: info.uid, srcUrl: info.src, viewerOnly: info.frameId != null } : { type: 'ct/get-image-pixels', srcUrl: info.src, viewerOnly: info.frameId != null },
+        { frameId: info.frameId != null ? info.frameId : 0 }));
+      if (p && p.ok && typeof p.dataUrl === 'string') {
+        const { rgba, w, h } = await dataUrlToRGBA(p.dataUrl);
+        if (!isBlankCapture(rgba)) return { rgba, w, h, mode: 'replace', tier: 'page-canvas', attempts };
+      }
+    } catch (e) { if (e && e.cancelled) throw e; }
   }
   let imgHost = '';
   try { imgHost = new URL(info.src).hostname; } catch { /* keep it empty */ }
@@ -3349,35 +3363,34 @@ async function sendRender(tabId, runId, mode, imageDataUrl, w, h, blocks, timing
     // then falls back to its RUN_STARTED record.
     const pageUrl = extra.pageUrl || runs.get(runId)?.pageUrl || '';
     let viewerFrame = null;
-    if (!extra.noViewer) {
-      if (extra.frameId != null) viewerFrame = extra.frameId;
-      else if ((/drive\.google\.com/i.test(pageUrl) || (typeof drivePicId === 'function' && drivePicId(extra.srcUrl || ''))) &&
-               typeof driveViewerFrameFor === 'function') {
-        viewerFrame = driveViewerFrameFor(tabId,
-          (typeof drivePicFromClaimUrl === 'function' && drivePicFromClaimUrl(pageUrl)) || extra.srcUrl || '');
-      }
-    }
-    const attemptRender = (frameId) => withTimeout(chrome.tabs.sendMessage(tabId, {
-      type: MSG.RENDER, runId, mode, viewerOnly: frameId != null,
+    const driveId = (typeof drivePicId === 'function' && (drivePicId(extra.srcUrl || '') || drivePicId((typeof drivePicFromClaimUrl === 'function' && drivePicFromClaimUrl(pageUrl)) || ''))) || '';
+    let drivePreviewOpen = false;
+    if (!extra.noViewer && driveId) {
+      viewerFrame = (typeof driveViewerFrameFor === 'function') ? driveViewerFrameFor(tabId, driveId) : null;
+      if (typeof drivePreviewLive === 'function') drivePreviewOpen = !!(await drivePreviewLive(tabId, driveId).catch(() => ''));
+      if (!drivePreviewOpen) viewerFrame = null;
+    } else if (!extra.noViewer && extra.frameId != null) viewerFrame = extra.frameId;
+    const attemptRender = (frameId, broadcastViewer) => withTimeout(chrome.tabs.sendMessage(tabId, {
+      type: MSG.RENDER, runId, mode, viewerOnly: frameId != null || !!broadcastViewer,
       imageDataUrl, width: w, height: h,
       blocks, timings, debug,
       ...(extra.srcUrl ? { srcUrl: extra.srcUrl } : {}),
       ...(extra.uid ? { uid: extra.uid } : {}),
       ...(pageUrl ? { pageUrl } : {}),
-    }, { frameId: frameId != null ? frameId : 0 }), DATA_TIMEOUT_MS, 'render');
-    try {
+    }, broadcastViewer ? undefined : { frameId: frameId != null ? frameId : 0 }), DATA_TIMEOUT_MS, 'render');
+    if (drivePreviewOpen) {
+      // Viewer is the picture on screen: it must confirm. A top-frame
+      // thumbnail confirm alone reported done, screen unchanged.
+      renderRes = await attemptRender(viewerFrame, viewerFrame == null);
+      if (!renderRes || renderRes.ok === false || renderRes.replaced === false) {
+        if (typeof drivePreviewLive === 'function' && !(await drivePreviewLive(tabId, driveId).catch(() => ''))) {
+          renderRes = await attemptRender(null); // preview closed mid-render: page copy is the screen now
+        }
+      } else {
+        await attemptRender(null).catch(() => null); // grid thumbnail copy, best effort
+      }
+    } else {
       renderRes = await attemptRender(viewerFrame);
-    } catch (e) {
-      if (viewerFrame == null) throw e;
-      if (typeof forgetDriveViewer === 'function') forgetDriveViewer(tabId, viewerFrame);
-      diagPush('Drive viewer frame stale — render retry to page copy.');
-      renderRes = await attemptRender(null);
-    }
-    if (viewerFrame != null && (!renderRes || ((renderRes.ok === false || renderRes.replaced === false) &&
-        /stale Drive viewer|stale run|page changed/i.test(String(renderRes.error || ''))))) {
-      if (typeof forgetDriveViewer === 'function') forgetDriveViewer(tabId, viewerFrame);
-      diagPush('Drive viewer frame stale — render retry to page copy.');
-      renderRes = await attemptRender(null);
     }
   } catch (e) {
     diagPush('Could not send the finished picture to the page: ' + String((e && e.message) || e).slice(0, 120));
@@ -5505,19 +5518,20 @@ function picIdentityKey(url) {
       path = path.replace(/=[^/]*$/, '');
       origin = origin.replace('lh3.google.com', 'lh3.googleusercontent.com');
     }
-    const vol = new Set(['w','h','width','height','size','quality','q','token','expires','signature','sig','auth','policy','key-pair-id','auditcontext','utm_source','utm_medium','utm_campaign','awsaccesskeyid','googleaccessid','hdnea','hdntl','hdnts','__gda__','__token__','imwidth','imheight','imdensity','imformat','impolicy','ixlib','keystamp']);
+    const vol = new Set(['w','h','width','height','size','quality','token','expires','signature','sig','policy','key-pair-id','auditcontext','utm_source','utm_medium','utm_campaign','awsaccesskeyid','googleaccessid','hdnea','hdntl','hdnts','__gda__','__token__','imwidth','imheight','imdensity','imformat','impolicy','ixlib','keystamp']);
     // Azure SAS and imgix params are stripped only in their proven
     // context — bare st/se/sp/s/fit can be meaningful elsewhere.
     // Akamai token names (hdnea/hdntl/__gda__/imwidth) are
     // distinctive anywhere. Same sets as branch/pro/content.
     const azureQ = new Set(['sv','ss','srt','sp','se','st','spr','sr','si','sip','ses','sdd','skoid','sktid','skt','ske','sks','skv']);
-    const imgixQ = new Set(['fit','crop','auto','fm','format','dpr','ar','rect','sat','bri','con','exp','gam','sharp','blur','px','palette','colors','cs','chromasub','dl','dpi','fill','fill-color','invert','mask','nr','nrs','orient','rot','flip','bg','blend','blend-mode','blend-alpha','txt','txt-size','txt-color','s','usm','usmrad','vib','high','shad','trim','trimcolor','trimtol','page','lossless','min-w','min-h','max-w','max-h','fp-x','fp-y','fp-z']);
+    const imgixQ = new Set(['fit','crop','auto','fm','format','dpr','ar','q','sat','bri','con','exp','gam','sharp','blur','px','palette','colors','cs','chromasub','dl','dpi','fill','fill-color','invert','mask','nr','nrs','orient','rot','flip','bg','blend','blend-mode','blend-alpha','txt','txt-size','txt-color','s','usm','usmrad','vib','high','shad','trim','trimcolor','trimtol','lossless','min-w','min-h','max-w','max-h','fp-x','fp-y','fp-z']);
     const isSas = /(^|\.)(blob\.core\.windows\.net|azureedge\.net|azurefd\.net)$/.test(host) ||
       (u.searchParams.has('sig') && u.searchParams.has('sv'));
     const isImgix = host.endsWith('.imgix.net') || u.searchParams.has('ixlib');
+    const signed = isSas || isImgix || [...u.searchParams.keys()].some(k => { const lk = k.toLowerCase(); return ['expires','signature','policy','key-pair-id','hdnea','hdntl','hdnts','__token__','__gda__'].includes(lk) || lk.startsWith('x-amz-') || lk.startsWith('x-goog-'); });
     const q = [...u.searchParams].filter(([k]) => {
       const lk = k.toLowerCase();
-      if (vol.has(lk) || lk.startsWith('utm_') || lk.startsWith('x-amz-') || lk.startsWith('x-goog-')) return false;
+      if ((lk === 'auth' && signed) || vol.has(lk) || lk.startsWith('utm_') || lk.startsWith('x-amz-') || lk.startsWith('x-goog-')) return false;
       if (isSas && azureQ.has(lk)) return false;
       if (isImgix && imgixQ.has(lk)) return false;
       return true;
@@ -7804,6 +7818,7 @@ async function runPipeline(tabId, opts = {}) {
           new Promise((_, rej) => setTimeout(() => rej(new Error('force-load timeout')), 20000)),
         ]);
       } catch (e) {
+        forceLoadPartial = true;
         diagPush('Force-load skipped: ' + String((e && e.message) || e).slice(0, 80));
         forceLoadSettled = true;
         forceLoadPromise = Promise.reject(e);
@@ -7811,11 +7826,13 @@ async function runPipeline(tabId, opts = {}) {
       }
       forceLoadPromise.then(
         r => {
-          if (r && r.partial) { forceLoadPartial = true; diagPush('Force-load partial (tab hidden, no scroll-through) — a visible trigger may find more pictures.'); }
+          if (!r || r.ok === false) forceLoadPartial = true;
+          if (r && r.partial) { forceLoadPartial = true; diagPush('Force-load partial (incomplete load) — a visible trigger may find more pictures.'); }
           diagPush('Force-load: ' + (r && r.ok ? (r.loaded + '/' + r.total + ' pictures loaded in ' + r.ms + 'ms' + (r.scrolled ? ' (' + r.steps + ' scroll steps)' : '') + ((r.filterSkipped || 0) ? ', ' + r.filterSkipped + ' skipped' : '')) : 'failed: ' + String((r && r.error) || 'no reply').slice(0, 80)));
           forceLoadSettled = true;
         },
         e => {
+          forceLoadPartial = true;
           diagPush('Force-load skipped: ' + String((e && e.message) || e).slice(0, 80));
           forceLoadSettled = true;
         },
@@ -7864,6 +7881,7 @@ async function runPipeline(tabId, opts = {}) {
         const key = (im.uid ? 'uid:' + im.uid + '|' : '') + 'src:' + (im.src || '');
         if (pipe.seen.has(key)) continue;
         pipe.seen.add(key);
+        if (im.translated) { pipe.alreadyDone++; continue; }
         if (pipe.pickedCount >= MAX_IMAGES_PER_PAGE) {
           const d = { w: im.w || 0, h: im.h || 0, src: im.src || '', reason: `over ${MAX_IMAGES_PER_PAGE}-image per-run cap` };
           const k2 = (d.src || '') + '|' + d.reason;
@@ -7871,7 +7889,6 @@ async function runPipeline(tabId, opts = {}) {
           continue;
         }
         pipe.pickedCount++;
-        if (im.translated) { pipe.alreadyDone++; continue; }
         const si = pipe.skippedDetail.findIndex(d => d.src && d.src === im.src);
         if (si >= 0) { pipe.skippedSeen.delete(pipe.skippedDetail[si].src + '|' + pipe.skippedDetail[si].reason); pipe.skippedDetail.splice(si, 1); }
         target.push(im);
@@ -7997,7 +8014,7 @@ async function runPipeline(tabId, opts = {}) {
           if (!images.length && forceLoadSettled) {
             // Everything is already translated — nothing left to do.
             // (Refill above already ran the final poll, so this is final.)
-            diagPush(`All ${pipe.pickedCount} picture${pipe.pickedCount === 1 ? '' : 's'} already translated — nothing to do.`);
+            diagPush(`All ${pipe.alreadyDone} picture${pipe.alreadyDone === 1 ? '' : 's'} already translated — nothing to do.`);
             // Known-done for switch/discovery: this early return
             // never recorded it, so after a worker restart / done-set
             // eviction a flip back here cancelled a running pre
@@ -8012,7 +8029,7 @@ async function runPipeline(tabId, opts = {}) {
             // A Drive picture record needs no page proof.
             const pipeDonePicId = drivePicId(drivePicFromClaimUrl(runPageUrl || ''));
             if (!opts.drivePre && !forceLoadPartial && pipe.alreadyDone > 0 &&
-                !pipe.skippedDetail.some(d => String(d.reason || '').startsWith('over ')) &&
+                !pipe.skippedDetail.some(d => !d.translated && String(d.reason || '').startsWith('over ')) &&
                 (pipeDonePicId || (pipe.unresolved === 0 && pipe.blockedBig === 0 &&
                   pipe.inventoryMissing && !pipe.inventoryMissing.length))) {
               notePretranslateDone(pipeDonePicId ? 'https://lh3.googleusercontent.com/u/0/d/' + pipeDonePicId : tabUrl);
@@ -8056,7 +8073,7 @@ async function runPipeline(tabId, opts = {}) {
         // unresolved/blocked-big/missing-host proof too.
         const donePicId = drivePicId(manualSrc || '') || drivePicId(drivePicFromClaimUrl(runPageUrl || ''));
         if (!opts.drivePre && !forceLoadPartial && alreadyDone > 0 &&
-            !(Array.isArray(skippedDetail) && skippedDetail.some(d => String(d.reason || '').startsWith('over '))) &&
+            !(Array.isArray(skippedDetail) && skippedDetail.some(d => !d.translated && String(d.reason || '').startsWith('over '))) &&
             (donePicId || (!manualSrc && invUnresolved === 0 && invBlockedBig === 0 &&
               inventoryMissing && !inventoryMissing.length))) {
           notePretranslateDone(donePicId ? 'https://lh3.googleusercontent.com/u/0/d/' + donePicId : tabUrl);
@@ -8082,7 +8099,7 @@ async function runPipeline(tabId, opts = {}) {
     // counts from the queue state; otherwise the filtered list plus the
     // already-done count. Skipped (below-min / over-cap) pictures are not
     // listed here — the run-end footer names them.
-    runTotal = pipe ? pipe.pickedCount : images.length + alreadyDone;
+    runTotal = pipe ? pipe.pickedCount + pipe.alreadyDone : images.length + alreadyDone;
     runAlreadyDone = alreadyDone;
     // Permission gate: ask for ALL possible permissions ONCE, BEFORE the run
     // starts — the page host and every picture host (exact + wildcard), in a
@@ -8099,7 +8116,6 @@ async function runPipeline(tabId, opts = {}) {
     // request, so a later picture on a new host never prompts a
     // second time. Once held, the request resolves with no prompt.
     // The allow list still gates runs.
-    if (!opts.auto) allOrigins.add('<all_urls>');
     if (pageHost) for (const o of imageHostOrigins(pageHost)) allOrigins.add(o);
     for (const im of images || []) {
       try {
@@ -9531,7 +9547,7 @@ async function runPipeline(tabId, opts = {}) {
     // then one line per missed picture. Written last so it survives.
     // Footer totals refresh from the pipeline queue (SW-C M5): the
     // header-time snapshot undercounts pictures picked later.
-    if (pipeRef) { runTotal = pipeRef.pickedCount; runAlreadyDone = pipeRef.alreadyDone; }
+    if (pipeRef) { runTotal = pipeRef.pickedCount + pipeRef.alreadyDone; runAlreadyDone = pipeRef.alreadyDone; }
     try {
       const missed = [...(skippedDetail || []), ...missedDetail];
       // Done counts the pictures translated in this run plus the ones that
@@ -9560,11 +9576,14 @@ async function runPipeline(tabId, opts = {}) {
     // to this page/picture cache-pops and must not cancel a running
     // pre. Only a clean finish (no missed pictures) proves it.
     const donePicId = drivePicId(manualSrc || '') || drivePicId(drivePicFromClaimUrl(runPageUrl || ''));
-    const overCapSkipped = (pipeRef && Array.isArray(pipeRef.skippedDetail))
-      ? pipeRef.skippedDetail.some(d => String(d.reason || '').startsWith('over ')) : false;
+    const overCapSkipped = ((pipeRef && Array.isArray(pipeRef.skippedDetail)) ? pipeRef.skippedDetail : (Array.isArray(skippedDetail) ? skippedDetail : []))
+      .some(d => !d.translated && String(d.reason || '').startsWith('over '));
+    const doneProof = donePicId || (!manualSrc &&
+      (pipeRef ? (pipeRef.unresolved === 0 && pipeRef.blockedBig === 0 && pipeRef.inventoryMissing && !pipeRef.inventoryMissing.length)
+               : (invUnresolved === 0 && invBlockedBig === 0 && inventoryMissing && !inventoryMissing.length)));
     if (!opts.drivePre && !opts.cacheOnlyAuto && !forceLoadPartial &&
         !failedImgs.length && !missedDetail.length && !noTextImgs && !overCapSkipped &&
-        (donePicId || !manualSrc)) {
+        doneProof) {
       // A manual single non-Drive picture, a cache-only serve with
       // misses, and a hidden-tab partial finish do NOT prove the
       // whole page done — recording it poisoned discovery/switch
@@ -9652,7 +9671,7 @@ async function runPipeline(tabId, opts = {}) {
     // doneImgs live in function scope (see above) so this catch can read
     // them; a try-scoped let/const is invisible here.
     {
-      if (pipeRef) { runTotal = pipeRef.pickedCount; runAlreadyDone = pipeRef.alreadyDone; }
+      if (pipeRef) { runTotal = pipeRef.pickedCount + pipeRef.alreadyDone; runAlreadyDone = pipeRef.alreadyDone; }
       const doneCount = doneImgs.length + runAlreadyDone;
       if (msg === 'cancelled') {
         diagPush(`Run cancelled. ${doneCount} of ${runTotal} picture${runTotal === 1 ? '' : 's'} done.`);
@@ -11482,8 +11501,8 @@ if (chrome.contextMenus && chrome.contextMenus.onClicked) {
       let lp = null;
       try { lp = lastLongPressSrc.get(tab.id) || null; } catch {}
       if (lp && lp.srcUrl && Date.now() - lp.at < 60000) {
-        if (lp.srcUrl === info.srcUrl) {
-          srcUrl = lp.srcUrl;
+        if (lp.srcUrl === info.srcUrl || (typeof drivePicId === 'function' && drivePicId(lp.srcUrl) && drivePicId(lp.srcUrl) === drivePicId(info.srcUrl))) {
+          srcUrl = info.srcUrl; // browser URL is full-size; long-press copy can be Drive thumbnail
           lpUid = lp.uid;
         } else {
           let found = null;
@@ -11491,9 +11510,9 @@ if (chrome.contextMenus && chrome.contextMenus.onClicked) {
             found = (await withTimeout(chrome.tabs.sendMessage(tab.id, { type: 'ct/find-image-by-src', srcUrl: info.srcUrl }, { frameId: 0 }), MSG_TIMEOUT_MS, 'find-image-by-src'))?.image || null;
           } catch { found = null; }
           if (found && ((lp.uid && found.uid === lp.uid) || found.src === lp.srcUrl)) {
-            // Same picture: the menu URL was its placeholder. Use the
-            // real URL and the visible element's uid.
-            srcUrl = lp.srcUrl;
+            // Same picture: menu URL placeholder, or Drive full-size
+            // vs long-press thumbnail. Keep fuller menu URL for Drive.
+            srcUrl = (typeof drivePicId === 'function' && drivePicId(lp.srcUrl) && drivePicId(lp.srcUrl) === drivePicId(info.srcUrl)) ? info.srcUrl : lp.srcUrl;
             lpUid = found.uid || lp.uid;
           } else if (found && found.src) {
             diagPush('Menu send: fresh long-press was a different picture — using the menu picture, not the long-pressed one');
@@ -11859,7 +11878,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     // once, forever, no second grant for the next CDN host. The
     // allow list still decides where the extension runs;
     // allowAllSites is never inferred from this grant.
-    const grantOrigins = [...new Set([...imageHostOrigins(msg.host), '<all_urls>'])];
+    const grantOrigins = [...new Set(imageHostOrigins(msg.host))];
     let req;
     try {
       req = chrome.permissions.request({ origins: grantOrigins });
