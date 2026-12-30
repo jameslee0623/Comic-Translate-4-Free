@@ -6221,33 +6221,104 @@ function driveViewerFrameEntry(tabId) {
 async function drivePreviewLive(tabId, tab, picId) {
   const tabIdInUrl = drivePicId(tab && tab.url);
   if (picId && tabIdInUrl) return tabIdInUrl === picId;
-  const entry = driveViewerFrameEntry(tabId);
-  if (entry && entry.frameId != null) {
-    const r = await withTimeout(
-      chrome.tabs.sendMessage(tabId, { type: 'ct/drive-viewer-live' }, { frameId: entry.frameId }),
-      2000, 'drive viewer live').catch(() => null);
-    if (r && r.ok) {
-      if (typeof driveViewerFrames !== 'undefined') driveViewerFrames.set(tabId, { frameId: entry.frameId, picId: r.picId || entry.picId || '' });
-      if (!picId) return true;
-      // Viewer alive but picture unproven is NOT proof for this pic.
-      if (!r.picId) return null;
-      return r.picId === picId;
+  const lastId = (typeof lastDriveFileId !== 'undefined') ? (lastDriveFileId.get(tabId) || '') : '';
+  const askViewer = async (frameId) => {
+    try {
+      return await withTimeout(
+        chrome.tabs.sendMessage(tabId, { type: 'ct/drive-viewer-live' },
+          frameId != null ? { frameId } : undefined),
+        2000, 'drive viewer live');
+    } catch { return null; }
+  };
+  const askTop = async () => {
+    try {
+      return await withTimeout(
+        chrome.tabs.sendMessage(tabId, { type: 'ct/drive-current-picture' }, { frameId: 0 }),
+        MSG_TIMEOUT_MS, 'drive current');
+    } catch { return null; }
+  };
+  // One probe of the preview as it is now. Returns true (proven live
+  // on picId, or proven open when picId is unknown), false (proven
+  // closed / proven different picture), or null (ambiguous: nobody
+  // answered, or a token viewer whose open state is unproven).
+  const probe = async () => {
+    const entry = driveViewerFrameEntry(tabId);
+    let r = null;
+    if (entry && entry.frameId != null) {
+      r = await askViewer(entry.frameId);
+      if (r && r.ok) {
+        if (typeof driveViewerFrames !== 'undefined') driveViewerFrames.set(tabId, { frameId: entry.frameId, picId: r.picId || entry.picId || '' });
+      } else {
+        // Stale frame: drop it and discover the current viewer below.
+        if (typeof driveViewerFrames !== 'undefined' && driveViewerFrameEntry(tabId) === entry) driveViewerFrames.delete(tabId);
+        r = null;
+      }
     }
-    // Stale frame: drop it and discover the current viewer below.
-    if (typeof driveViewerFrames !== 'undefined' && driveViewerFrameEntry(tabId) === entry) driveViewerFrames.delete(tabId);
+    if (!r) {
+      // No frame recorded (worker restart / stale frame dropped):
+      // broadcast — only the viewer iframe answers, and it re-registers
+      // its frame (sender.frameId) via ct/drive-viewer-here.
+      r = await askViewer(null);
+      if (!r || !r.ok) r = null;
+    }
+    if (!r) {
+      // Viewer silent: the top frame can still prove the preview
+      // closed (no viewer iframe / zero-size) or open-token. Silence
+      // from both is ambiguous, never proof.
+      const top = await askTop();
+      if (top && top.ok === true) {
+        if (!top.viewer || !top.open) return false;
+        if (picId && top.id && top.id !== picId) return false;
+        if (!picId) return true;
+        if (top.id === picId) return true;
+        // Open token preview, no conflicting id: identity is the
+        // claim that just ran auto (see below). A registered claim
+        // for a different picture vetoes token acceptance.
+        const entryId = (entry && entry.picId) || '';
+        return !((lastId && lastId !== picId) || (entryId && entryId !== picId));
+      }
+      return null;
+    }
+    if (!picId) {
+      // Any-picture proof still needs OPEN, not merely a retained
+      // viewer document answering from a closed preview.
+      if (r.open === true) return true;
+      const top = await askTop();
+      if (top && top.ok === true) return !!(top.viewer && top.open);
+      return r.open === false ? false : null;
+    }
+    if (r.picId) return r.picId === picId;
+    // Token viewer: alive, but its URL names no picture. Auto proved
+    // the file id from its claim and fetched by that id (viewer
+    // inventory had no usable main picture); requiring the viewer to
+    // echo the id made pre skip every flip until a Settings-tab
+    // switch re-registered the claim. Accept the same preview state
+    // when it is proven OPEN and no known id conflicts: top-frame
+    // layout is the open proof (a retained zero-size viewer still
+    // answers viewer-live), viewer layout size is the fallback when
+    // the top script is silent. Proven closed/different still fails.
+    if (lastId && lastId !== picId) return false;
+    const nowEntry = driveViewerFrameEntry(tabId);
+    const claimId = (nowEntry && nowEntry.picId) || (entry && entry.picId) || lastId || '';
+    if (claimId && claimId !== picId) return false;
+    const top = await askTop();
+    if (top && top.ok === true) {
+      if (!top.viewer || !top.open) return false;
+      if (top.id && top.id !== picId) return false;
+      return true;
+    }
+    if (r.open === true && claimId === picId) return true;
+    return r.open === false ? false : null;
+  };
+  let live = await probe();
+  if (live === null && typeof askLiveUrl === 'function') {
+    // Stale/absent content registration (the Settings-tab switch
+    // used to be what injected it): inject once, then re-probe the
+    // same preview instead of skipping pre-translate.
+    await askLiveUrl(tabId, true).catch(() => null);
+    live = await probe();
   }
-  // No frame recorded (worker restart / stale frame dropped):
-  // broadcast — only the viewer iframe answers, and it re-registers
-  // its frame (sender.frameId) via ct/drive-viewer-here.
-  const r = await withTimeout(
-    chrome.tabs.sendMessage(tabId, { type: 'ct/drive-viewer-live' }),
-    2000, 'drive viewer live').catch(() => null);
-  if (r && r.ok) {
-    if (!picId) return true;
-    if (!r.picId) return null;
-    return r.picId === picId;
-  }
-  return null;
+  return live;
 }
 // Resolve the viewer frame to target for wantPicId, or null. Live
 // proof required: unconfirmed/stale/other-picture frames are never
@@ -11882,7 +11953,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     try {
       const tab = sender && sender.tab;
       if (tab && tab.id != null && sender.frameId != null) {
-        driveViewerFrames.set(tab.id, { frameId: sender.frameId, picId: msg.picId ? String(msg.picId) : '' });
+        const prev = driveViewerFrames.get(tab.id);
+        const prevPicId = (prev && typeof prev === 'object' && prev.frameId === sender.frameId) ? (prev.picId || '') : '';
+        driveViewerFrames.set(tab.id, { frameId: sender.frameId, picId: msg.picId ? String(msg.picId) : (prevPicId || '') });
         if (msg.picId) lastDriveFileId.set(tab.id, String(msg.picId));
       }
     } catch {}
@@ -11923,9 +11996,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         // (load-visible / url-change), so the log shows which event
         // fired on Vivaldi. Absent for older content scripts.
         const reason = (msg && typeof msg.reason === 'string' && msg.reason) || '';
-        if (reason === 'drive-viewer' && sender.frameId != null) driveViewerFrames.set(tab.id, { frameId: sender.frameId, picId: drivePicId(drivePicFromClaimUrl(liveUrl)) || '' });
+        if (reason === 'drive-viewer' && sender.frameId != null) {
+          const claimPicId = drivePicId(drivePicFromClaimUrl(liveUrl)) || '';
+          driveViewerFrames.set(tab.id, { frameId: sender.frameId, picId: claimPicId });
+          // The claim carries the file id even when the viewer URL
+          // is a token URL with no id in its path: record it, or
+          // pre-translate's live proof has no claim state to match
+          // the open token preview against.
+          if (claimPicId) lastDriveFileId.set(tab.id, claimPicId); else lastDriveFileId.delete(tab.id);
+        }
         else if (!/drive\.google\.com/.test(liveUrl || '')) { driveViewerFrames.delete(tab.id); lastDriveFileId.delete(tab.id); }
-        { const fid = drivePicId(liveUrl || ''); if (fid) lastDriveFileId.set(tab.id, fid); }
+        else { const fid = drivePicId(liveUrl || ''); if (fid) lastDriveFileId.set(tab.id, fid); }
         // 2.4.28: log the receipt, so the log proves whether the message
         // arrived (Case A: lost message) or never sent (Case B: no event
         // fired). The storage marker (ct-last-autostart-trigger) shows

@@ -4418,9 +4418,10 @@
         const frame = document.querySelector('iframe[src*="/viewer/"]');
         if (frame) {
           const r = frame.getBoundingClientRect();
-          sendResponse({ ok: true, viewer: true, open: r.width > 0 && r.height > 0 });
+          const m = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(frame.src || '')) || /[?&]id=([A-Za-z0-9_-]{10,})/.exec(frame.src || '');
+          sendResponse({ ok: true, id: m ? m[1] : '', viewer: true, open: r.width > 0 && r.height > 0 });
         } else {
-          sendResponse({ ok: true, viewer: false, open: false });
+          sendResponse({ ok: true, id: '', viewer: false, open: false });
         }
       }
       return false;
@@ -4436,7 +4437,11 @@
       const idm = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(location.href)) || /[?&]id=([A-Za-z0-9_-]{10,})/.exec(location.href);
       const picId = idm ? idm[1] : '';
       try { chrome.runtime.sendMessage({ type: 'ct/drive-viewer-here', picId }, () => { void chrome.runtime.lastError; }); } catch {}
-      sendResponse({ ok: true, picId, url: location.href });
+      // open = layout size: a closed preview's retained viewer
+      // document still answers, but zero-size. A token viewer URL
+      // names no picture (picId ''), so open is the proof the
+      // worker combines with the auto claim's file id.
+      sendResponse({ ok: true, picId, open: window.innerWidth > 0 && window.innerHeight > 0, url: location.href });
       return false;
     }
     if (msg.type === 'ct/drive-next-picture') {
