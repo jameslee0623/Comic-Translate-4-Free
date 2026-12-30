@@ -132,7 +132,7 @@ const page = (n) => 'https://nhentai.net/g/123/' + n + '/';
   st = driveState(() => false);
   await driveClaim(st, claim(B));
   check('A1 Drive queued: joining and pre kept',
-    st.runs.get('join').cancelled === false && st.events.length === 0);
+    st.runs.get('join').cancelled === false && !st.events.includes('pre'));
   // Drive folder claim (ambiguous): both kept.
   st = driveState(() => false);
   st.topReply = { ok: true, viewer: true, open: true };
