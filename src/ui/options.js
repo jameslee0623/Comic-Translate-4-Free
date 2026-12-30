@@ -2,7 +2,7 @@
 import { BUILD } from '../shared/version.js';
 import { storeUrlForFirefox } from '../shared/contracts.js';
 import { DEFAULT_SETTINGS, NATIVE_LANGS as LANGS, TARGET_LANGS, getSettings, updateSettings, normalizeSettings, browserTargetLang } from '../shared/settings.js';
-import { parseManualHostInput, siteGrantOrigins, recordGrantOwners, revokeRemovedOrigins } from '../shared/site-access.js';
+import { parseManualHostInput, siteGrantOrigins, recordGrantOwners, revokeRemovedOrigins, writePendingSiteGrant, clearPendingSiteGrant, reconcilePendingSiteGrant, readPendingSiteGrant, PENDING_SITE_GRANT_KEY } from '../shared/site-access.js';
 import { PRO_FREE_DAILY_LIMIT, DODO_CHECKOUT_URL, DODO_PORTAL_URL, getProUsageCount, proIsActive, proCheckDue, canAutoOrPre, activateProLicense, validateProLicense, deactivateProLicense } from '../shared/pro.js';
 import { readBenchLog, clearBenchLog, formatBenchTable } from '../shared/bench.js';
 const $ = id => document.getElementById(id);
@@ -18,6 +18,20 @@ function fillLangs(sel, list, val) {
 }
 
 let allowedSites = [];
+// Round13 B3/B4: pending-grant marker state for this page.
+// optionsOpenedAt ages the startup reconcile like the popup
+// (only markers from before this page opened settle here);
+// pendingGrantMarker is cached so the Add click can decide
+// synchronously (typed add overwrites a popup-allow marker)
+// without burning the permission-request user gesture.
+const optionsOpenedAt = Date.now();
+let pendingGrantMarker = null;
+try {
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'local' || !changes[PENDING_SITE_GRANT_KEY]) return;
+    pendingGrantMarker = changes[PENDING_SITE_GRANT_KEY].newValue || null;
+  });
+} catch {}
 
 // Full settings as last loaded — collect() spreads this first so auto-managed
 // fields with no UI (e.g. lmStudioModelId) survive every save.
@@ -185,6 +199,9 @@ function renderSiteList() {
       // its host permission anyway left an allowed site with no
       // grant. Only revoke after the removal actually persisted.
       if (!saved) return;
+      // A pending marker for the removed entry must not
+      // reconcile later and re-add a site just removed.
+      await clearPendingSiteGrant(h).catch(() => {});
       // Give the site's host permission back (audit M10): revoke the
       // granted patterns provably owned by this entry (recorded
       // provenance — page + picture-CDN grants), keeping any a
@@ -236,7 +253,16 @@ $('wlAddBtn').onclick = () => {
     if (el) el.textContent = ctMsg('whitelist_invalid_host') || 'That is not a site hostname — type the full site, e.g. example.com';
     return;
   }
-  if (allowedSites.includes(h)) {
+  // Round13 B4: the entry may be only the popup's optimistic
+  // add (its prompt was declined, marker still pending) — the
+  // user typing it here is typed intent that must never be
+  // pruned by that marker. Fall through to the grant request;
+  // the options-add marker written below overwrites the
+  // popup-allow one. A plain already-added site still refuses.
+  const typedOverPopupMarker = !!(pendingGrantMarker &&
+    pendingGrantMarker.host === h &&
+    (!pendingGrantMarker.kind || pendingGrantMarker.kind === 'popup-allow'));
+  if (allowedSites.includes(h) && !typedOverPopupMarker) {
     const el = $('error');
     if (el) el.textContent = ctMsg('whitelist_already_added') || 'That site is already allowed.';
     return;
@@ -252,6 +278,13 @@ $('wlAddBtn').onclick = () => {
   // discovered later prompts for that host only.
   const origins = siteGrantOrigins(h);
   wlAddBusy = true;
+  // Round13 B3: persist the add intent BEFORE the prompt,
+  // synchronously in the click — if this tab closes after
+  // granting, reconcile (popup/background/options start)
+  // adds the site + provenance; a decline adds nothing and
+  // prunes nothing typed.
+  writePendingSiteGrant(h, origins, [], 'options-add');
+  pendingGrantMarker = { host: h, kind: 'options-add' };
   let req;
   try { req = chrome.permissions.request({ origins }); }
   catch { req = Promise.resolve(false); }
@@ -261,17 +294,26 @@ $('wlAddBtn').onclick = () => {
     // it shows as "allowed" but translation can never start there. The
     // typed text stays so the user can retry (audit M28).
     if (!granted) {
+      // Decline settles the marker here; no entry was added
+      // by this click, and a typed-over optimistic entry is
+      // the user's typed intent — it stays (round13 B4).
+      await clearPendingSiteGrant(h).catch(() => {});
       const el = $('error');
       if (el) el.textContent = 'Access declined — site not added. Allow it again to grant this site and its picture hosts.';
       return;
     }
     // Record provenance so removing this site later can revoke
-    // exactly its own patterns (reaudit UI-1).
+    // exactly its own patterns (reaudit UI-1). The pending
+    // marker keeps this owner site: (not manual:) until the
+    // whitelist save below lands (round13 B2).
     await recordGrantOwners(origins, 'site:' + h);
     if (!allowedSites.includes(h)) allowedSites.push(h);
     $('wlAdd').value = '';
     renderSiteList();
-    saveNow();
+    const saved = await saveNow();
+    // Marker cleared only after the add persisted; a failed
+    // save leaves it for reconcile to add from the grant.
+    if (saved) await clearPendingSiteGrant(h).catch(() => {});
     syncAutoStart();
   });
 };
@@ -389,6 +431,17 @@ async function load() {
   // worker, with the object shape.
   $('clearDiagLog').onclick = async () => { try { await chrome.runtime.sendMessage({ type: 'ct/clear-diag-log' }); } catch { try { await chrome.storage.local.set({ diagTrace: [], 'ct-active-runs': {} }); } catch {} } $('clearDiagLog').textContent = 'Cleared'; setTimeout(() => { $('clearDiagLog').textContent = 'Clear log'; }, 1500); try { refreshDiagLog(); } catch {} };
   $('clearCache').onclick = onClearCacheClick;
+  // Round13 B3/B4: settle a pending grant from before this
+  // page opened (popup Allow decline rollback, grant-row /
+  // options-add grant provenance + site add) BEFORE reading
+  // settings, so the site list shows the settled state and a
+  // typed add here can never be pruned by a stale marker.
+  // Age guard = this page's age, like the popup: a marker
+  // this page just wrote (prompt still open) is left alone.
+  try {
+    await reconcilePendingSiteGrant(Date.now() - optionsOpenedAt + 1);
+  } catch { /* background unreachable — next start retries */ }
+  pendingGrantMarker = await readPendingSiteGrant().catch(() => null);
   const s = await getSettings();
   lastSettings = s;
   applyToForm(s);

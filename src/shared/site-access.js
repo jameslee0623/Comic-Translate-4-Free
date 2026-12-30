@@ -1092,8 +1092,13 @@ export function isSiteAllowed(host, list) {
 // broke remaining sites' CDNs, the LM Studio backend, and (unproven
 // browser behaviour) possibly whole remove() batches containing a
 // required pattern. So every grant request now records its owner:
-// 'site:<host>' for a page host and its picture hosts, 'lmstudio'
-// for the LM Studio grant. originsToRevoke only revokes a pattern
+// 'site:<host>' for a whitelisted page host and its picture
+// hosts, 'allow-all:<host>' / 'manual:<host>' for a grant made
+// for a host that is not a whitelist entry (allow-all browsing,
+// pill/manual picture), 'lmstudio' for the LM Studio grant
+// (round13 B2: those owners are live even though no whitelist
+// entry names them, so revoke must never prune/revoke them as
+// stale). originsToRevoke only revokes a pattern
 // whose recorded owners are all removed sites (plus the narrow
 // legacy shapes below that are provable without a record).
 export const GRANT_OWNERS_KEY = 'ct-grant-owners';
@@ -1120,17 +1125,55 @@ function queueGrantStore(fn) {
 }
 const strList = (v) => (Array.isArray(v) ? v.filter(x => typeof x === 'string' && x) : []);
 
-async function recordGrantOwnersLocal(patterns, owner) {
+// Settings view for grant-owner liveness (round13 B2): the
+// whitelist and allow-all flag decide whether a site: owner
+// names a live whitelist entry or a live non-whitelist grant.
+async function grantLiveness() {
+  try {
+    const got = await chrome.storage.local.get(['settings', PENDING_SITE_GRANT_KEY]);
+    const st = (got && got.settings) || {};
+    const marker = got && got[PENDING_SITE_GRANT_KEY];
+    return {
+      whitelistSites: new Set(strList(st.siteWhitelist)
+        .map(e => grantOwnerSite(e)).filter(Boolean)),
+      allowAll: !!st.allowAllSites,
+      pendingSite: (marker && marker.host) ? grantOwnerSite(marker.host) : '',
+    };
+  } catch {
+    return { whitelistSites: new Set(), allowAll: false, pendingSite: '' };
+  }
+}
+
+async function recordGrantOwnersLocal(patterns, owner, forceKind) {
   try {
     if (!Array.isArray(patterns) || !patterns.length || !owner) return;
     // Normalise a site owner to its base site (www.nhentai.net ->
     // nhentai.net): the whitelist entry is often the base, and an
     // exact-host owner record poisoned revoke — removing nhentai.net
     // kept every pattern a www-page grant had recorded.
-    if (typeof owner === 'string' && owner.startsWith('site:')) {
-      const site = grantOwnerSite(owner.slice(5));
+    const ownerM = typeof owner === 'string' &&
+      /^(site|manual|allow-all):(.+)$/.exec(owner);
+    if (ownerM) {
+      const site = grantOwnerSite(ownerM[2]);
       if (!site) return;
-      owner = 'site:' + site;
+      let kind = ownerM[1];
+      // Round13 B2: a grant recorded for a host with NO
+      // whitelist entry (allow-all browsing, pill/manual
+      // picture) is not a site: owner — recording it as one
+      // let a later revoke prune it as "stale" (neither
+      // remaining nor removed) and revoke its shared CDN out
+      // from under the live host. Classify at record time,
+      // inside the queue: whitelisted or pending-save (options
+      // add marker) stays site:, allow-all stays allow-all:,
+      // anything else is a manual grant. Reconcile forces
+      // site: for the marker host it is adding/keeping.
+      if (kind === 'site' && !forceKind) {
+        const live = await grantLiveness();
+        if (!live.whitelistSites.has(site) && live.pendingSite !== site) {
+          kind = live.allowAll ? 'allow-all' : 'manual';
+        }
+      }
+      owner = kind + ':' + site;
     }
     const stored = await chrome.storage.local.get(GRANT_OWNERS_KEY);
     const map = (stored && stored[GRANT_OWNERS_KEY]
@@ -1199,17 +1242,40 @@ async function revokeRemovedOriginsLocal(removed, remaining, manifestOrigins, pr
   // earlier revoke kept its owner record on a shared pattern,
   // and that stale record then blocked revoking the pattern
   // when the last remaining owner was removed — an orphan
-  // grant forever. Owners neither remaining nor being removed
-  // now are already gone; 'lmstudio' always stays.
+  // grant forever. Round13 B2: prune ONLY proven-stale owners.
+  // The round12 rule (neither remaining nor removed = stale)
+  // deleted live owners with no whitelist entry: an allow-all
+  // or pill/manual host X sharing a CDN with whitelist site A
+  // lost its owner when A was removed (remaining []), the CDN
+  // was revoked, and X broke; an options add whose provenance
+  // landed before its whitelist save was pruned the same way.
+  // Live and never pruned: 'lmstudio', 'manual:*' (a manual
+  // grant has no whitelist entry to remove), 'allow-all:*'
+  // while allow-all is on or the host is whitelisted/pending,
+  // and 'site:*' while the host is remaining, being removed,
+  // whitelisted, pending-save, or allow-all is on (legacy
+  // site: records for allow-all/manual hosts). A site: owner
+  // with none of those proofs is the round12 stale record.
+  const live = await grantLiveness();
   const liveSites = new Set([...strList(remaining), ...strList(removed)]
     .map(e => grantOwnerSite(e)).filter(Boolean));
+  for (const site of live.whitelistSites) liveSites.add(site);
+  if (live.pendingSite) liveSites.add(live.pendingSite);
+  const ownerLive = (o) => {
+    if (o === 'lmstudio') return true;
+    const m = typeof o === 'string' && /^(site|manual|allow-all):(.+)$/.exec(o);
+    if (!m) return false;
+    const site = grantOwnerSite(m[2]);
+    if (!site) return false;
+    if (m[1] === 'manual') return true;
+    if (liveSites.has(site)) return true;
+    return live.allowAll;
+  };
   const owners = await readGrantOwners();
   let pruned = false;
   for (const pat of Object.keys(owners)) {
     const list = Array.isArray(owners[pat]) ? owners[pat] : [];
-    const kept = list.filter(o => o === 'lmstudio' ||
-      (typeof o === 'string' && o.startsWith('site:') &&
-        liveSites.has(grantOwnerSite(o.slice(5)))));
+    const kept = list.filter(ownerLive);
     if (kept.length !== list.length) {
       pruned = true;
       if (kept.length) owners[pat] = kept; else delete owners[pat];
@@ -1230,7 +1296,7 @@ async function revokeRemovedOriginsLocal(removed, remaining, manifestOrigins, pr
   return origins;
 }
 
-// --- Pending site grant (round12 B1) ---------------------------
+// --- Pending site grant (round12 B1, round13 B3/B4) ----------
 // The popup Allow click writes the whitelist optimistically
 // before the permission prompt, because the prompt can close
 // the popup and kill its context before the answer arrives.
@@ -1244,17 +1310,50 @@ async function revokeRemovedOriginsLocal(removed, remaining, manifestOrigins, pr
 // marker host's optimistic entry. Ordinary Settings-typed
 // whitelist entries (no marker) are never pruned for lacking
 // a grant yet.
+//
+// Round13 B3: EVERY grant entry point writes a marker, not
+// only popup Allow — the grant row / Translate prompt could
+// kill the popup with the grant landed and provenance lost
+// (orphan grant), and an options add whose tab closed after
+// granting never added the site at all. The marker kind
+// names the intent reconcile must settle:
+//  - 'popup-allow': optimistic whitelist entry exists;
+//    granted -> keep + provenance, declined -> roll the
+//    optimistic entry back.
+//  - 'grant': site already allowed (grant row / Translate);
+//    granted -> provenance + clear missing, declined ->
+//    nothing (no whitelist change, no orphan record).
+//  - 'options-add': typed in Settings, entry NOT added yet;
+//    granted -> add the site + provenance, declined ->
+//    nothing (never prune a typed entry, round13 B4: a
+//    Settings-typed add overwrites any earlier popup-allow
+//    marker for the host, so its entry is typed intent, not
+//    the popup's optimistic one).
+// Reconcile runs on popup open, background start, and
+// options start. A legacy marker with no kind is popup-allow.
 export const PENDING_SITE_GRANT_KEY = 'ct-pending-site-grant';
 
-export function writePendingSiteGrant(host, origins, requestedHosts) {
+export function writePendingSiteGrant(host, origins, requestedHosts, kind) {
   // Synchronous initiation in the click turn, like the
   // optimistic whitelist write; fire-and-forget.
   try {
     chrome.storage.local.set({ [PENDING_SITE_GRANT_KEY]: {
       host: String(host || ''), origins: strList(origins),
       requestedHosts: strList(requestedHosts), at: Date.now(),
+      kind: ['popup-allow', 'grant', 'options-add'].includes(kind)
+        ? kind : 'popup-allow',
     } }).catch(() => {});
   } catch { /* reconcile then simply has nothing to do */ }
+}
+
+// Read the pending marker (options add click: a typed add for
+// a host with a popup-allow marker must overwrite it, B4).
+export async function readPendingSiteGrant() {
+  try {
+    const got = await chrome.storage.local.get(PENDING_SITE_GRANT_KEY);
+    const marker = got && got[PENDING_SITE_GRANT_KEY];
+    return (marker && typeof marker === 'object' && marker.host) ? marker : null;
+  } catch { return null; }
 }
 
 // One requested origin satisfied? Lenient on scheme: Firefox
@@ -1293,15 +1392,33 @@ async function reconcilePendingSiteGrantLocal(minAgeMs) {
   for (const pat of origins) {
     if (!(await originPatternGranted(pat))) { granted = false; break; }
   }
+  const kind = ['popup-allow', 'grant', 'options-add'].includes(marker.kind)
+    ? marker.kind : 'popup-allow';
   if (granted) {
-    // The popup died before recording provenance / clearing
-    // missing hosts; do it here, inside the queue.
-    await recordGrantOwnersLocal(origins, 'site:' + marker.host);
+    // The requesting context died before recording provenance /
+    // clearing missing hosts; do it here, inside the queue. An
+    // options-add intent also adds the site itself (its tab
+    // closed after granting, before the save) — computed from
+    // the fresh list inside the settings lock, never clobbering
+    // a concurrent edit. Popup-allow keeps its optimistic
+    // entry (re-added if a rollback raced the grant landing).
+    if (kind !== 'grant') {
+      const hostLc = String(marker.host).toLowerCase();
+      await updateSettingsTransform((fresh) => {
+        const wl = Array.isArray(fresh.siteWhitelist) ? fresh.siteWhitelist : [];
+        if (wl.some(e => String(e).toLowerCase() === hostLc)) return null;
+        return { siteWhitelist: [...wl, marker.host] };
+      }).catch(() => {});
+    }
+    await recordGrantOwnersLocal(origins, 'site:' + marker.host, true);
     await clearMissingHostsLocal(marker.host, strList(marker.requestedHosts));
-  } else {
+  } else if (kind === 'popup-allow') {
     // Declined (or the grant never landed): roll back ONLY the
     // optimistic entry for the marker host, computed from the
-    // fresh list inside the settings lock.
+    // fresh list inside the settings lock. Grant-row and
+    // options-add declines change no whitelist entry: the
+    // first site was already allowed, the second was typed
+    // intent that was never added (round13 B3/B4).
     const hostLc = String(marker.host).toLowerCase();
     await updateSettingsTransform((fresh) => {
       const wl = Array.isArray(fresh.siteWhitelist) ? fresh.siteWhitelist : [];
@@ -1310,7 +1427,10 @@ async function reconcilePendingSiteGrantLocal(minAgeMs) {
     }).catch(() => {});
   }
   try { await chrome.storage.local.remove(PENDING_SITE_GRANT_KEY); } catch {}
-  return { action: granted ? 'granted' : 'rolled-back', host: marker.host };
+  return {
+    action: granted ? 'granted' : (kind === 'popup-allow' ? 'rolled-back' : 'declined'),
+    host: marker.host, kind,
+  };
 }
 
 async function clearPendingSiteGrantLocal(host) {
@@ -1357,16 +1477,38 @@ async function grantStoreOp(op, payload) {
   }
 }
 
+// Round13 B1: who may drive grant-store mutations. The
+// round12 check rejected every sender with sender.tab — but
+// the options page lives IN a tab, so every options revoke /
+// add / LM Studio record was refused by the owner and fell
+// back to the options-local queue, and the cross-context race
+// round12 closed stayed open from that side. Distinguish the
+// sender's own URL: an extension page of THIS extension
+// (chrome-extension://<own id>/… or moz-extension://<own
+// id>/…, options/popup/welcome) is trusted with or without a
+// tab; a content script's sender.url is the web page it runs
+// in and is rejected; a tab sender with no URL fails closed.
+// A tab-less sender (popup, background) keeps the old trust.
+export function grantStoreSenderAllowed(sender) {
+  if (!sender || !sender.tab) return true;
+  const url = String(sender.url || '');
+  let ownId = '';
+  try { ownId = (chrome.runtime && chrome.runtime.id) || ''; } catch {}
+  if (!ownId) return false;
+  return url.startsWith('chrome-extension://' + ownId + '/') ||
+    url.startsWith('moz-extension://' + ownId + '/');
+}
+
 // Background only: become the one serialization owner. The
-// message is extension-page only — a content script (sender
-// .tab set) can never drive grant-store mutations.
+// message is extension-page only — a content script can
+// never drive grant-store mutations (grantStoreSenderAllowed).
 export function initGrantStoreOwner() {
   if (grantStoreOwner) return;
   grantStoreOwner = true;
   try {
     chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (!msg || msg.type !== 'ct/grant-store') return false;
-      if (sender && sender.tab) return false;
+      if (!grantStoreSenderAllowed(sender)) return false;
       queueGrantStore(() => runGrantStoreOp(msg.op, msg)).then(
         (result) => { try { sendResponse({ ok: true, result }); } catch {} },
         (e) => { try { sendResponse({ ok: false, error: String((e && e.message) || e).slice(0, 160) }); } catch {} });

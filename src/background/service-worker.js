@@ -2129,10 +2129,55 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
           // preview run never falls back to the grid.
           const viewerPics = list.filter(im => im && im.src &&
             Math.max(im.w || 0, im.h || 0) >= minSize);
-          if (!viewerPics.length) throw new Error('Drive preview picture is not ready yet — reopen the preview or try again');
-          viewerPics.sort((a, b) => ((b.w || 0) * (b.h || 0)) - ((a.w || 0) * (a.h || 0)));
-          list = [viewerPics[0]];
-          if (!opts.quiet) diagPush('Drive preview: token claim with no file id — using the usable viewer picture from inventory.');
+          // Round13 A1: a failed/hung token preview is excluded
+          // from the inventory (incomplete / naturalWidth 0), so
+          // only thumbnails listed and this branch threw "not
+          // ready" forever — the claim had escaped content but
+          // the run could not use it, unlike the file-id branch
+          // below. Serve the claim's own src synthetic, guarded:
+          // the claim only ever names the largest main element
+          // (content claim gate: main-sized, failed or hung past
+          // the wait — a thumbnail claim is impossible there),
+          // the viewer inventory must still prove that same
+          // main-sized element is the CURRENT preview
+          // (viewerMainSrc identity + size, so a flipped/stale
+          // claim and a below-floor auto minimum both refuse),
+          // and the src must be a fetchable Google https URL.
+          // Size/quota/manual-auto gates downstream are the
+          // same as the file-id synthetic list.
+          const claimFetchable = (() => {
+            try {
+              const u = new URL(claimPic || '');
+              return u.protocol === 'https:' &&
+                /(?:^|\.)google(?:usercontent)?\.com$/i.test(u.hostname);
+            } catch { return false; }
+          })();
+          const claimCurrent = !!(claimPic && r && r.viewerMainSrc &&
+            Math.max(r.viewerMainW || 0, r.viewerMainH || 0) >= minSize &&
+            typeof sameDrivePic === 'function' &&
+            sameDrivePic(claimPic, r.viewerMainSrc));
+          if (claimPic && !claimCurrent) {
+            // Stale/flipped claim, or the preview main is no
+            // longer laid out main-sized: never run the claim
+            // src, and never substitute whatever picture the
+            // viewer flipped to under this claim's run.
+            throw new Error('Drive preview picture is not ready yet — reopen the preview or try again');
+          }
+          if (!viewerPics.length) {
+            if (!(claimFetchable && claimCurrent)) {
+              throw new Error('Drive preview picture is not ready yet — reopen the preview or try again');
+            }
+            list = [{ src: claimPic, w: r.viewerMainW, h: r.viewerMainH, nw: 0, nh: 0, frameId: viewerFrame, drivePreviewClaim: true }];
+            inventoryFrame = viewerFrame;
+            let claimHost = '';
+            try { claimHost = new URL(claimPic).hostname.toLowerCase(); } catch {}
+            r = { ok: true, images: list, total: 1, unresolved: 0, blockedBig: 0, diag: '', bigSrcs: [claimPic], bigHosts: claimHost ? [claimHost] : [] };
+            if (!opts.quiet) diagPush('Drive preview: token claim preview failed/hung — using the claim picture the viewer still shows.');
+          } else {
+            viewerPics.sort((a, b) => ((b.w || 0) * (b.h || 0)) - ((a.w || 0) * (a.h || 0)));
+            list = [viewerPics[0]];
+            if (!opts.quiet) diagPush('Drive preview: token claim with no file id — using the usable viewer picture from inventory.');
+          }
         } else {
         const src = 'https://lh3.googleusercontent.com/u/0/d/' + wantPicId;
         list = [{ src, w: minSize, h: minSize, nw: 0, nh: 0, frameId: viewerFrame, drivePreviewClaim: true }];

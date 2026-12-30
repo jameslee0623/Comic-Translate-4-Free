@@ -30,13 +30,21 @@
   // while the tab is visible and a partial is still pending.
   let ctPartialRefire = null;
   let ctPartialRefireCount = 0; // bounded per partial episode
-  // Round12 D1: last partial force-load progress mark. The
-  // refire cap is progress-aware: a partial that advanced the
-  // resume offset or loaded/found new pictures resets the cap
-  // (a long JS-observer page needs more than 3 refires to reach
-  // its tail — each force-load is step/budget capped), while a
+  // Round12 D1: partial force-load progress mark. The refire
+  // cap is progress-aware: a partial that advanced the resume
+  // offset or loaded/found new pictures resets the cap (a long
+  // JS-observer page needs more than 3 refires to reach its
+  // tail — each force-load is step/budget capped), while a
   // partial making NO progress (never-loading placeholder)
   // keeps counting toward the cap, so the loop guard stands.
+  // Round13 D1: the mark is a per-episode HIGH-WATER mark, not
+  // the previous partial. A completed scroll clears the resume
+  // offset to 0 while a placeholder keeps the result partial;
+  // the next refire re-covers the same ground and its offset
+  // "advanced" past the regressed mark, resetting the cap
+  // forever (full auto+scroll loop on a never-loading long
+  // page). Only exceeding the best-ever loaded/total/offset
+  // for this href is progress; re-covering old ground is not.
   let ctPartialProgressMark = null;
   function notePartialProgress(r) {
     ctPartialForceLoadPending = !!(r && r.partial);
@@ -59,12 +67,21 @@
         : 0,
     };
     const prev = ctPartialProgressMark;
-    if (!prev || prev.href !== mark.href ||
-        mark.loaded > prev.loaded || mark.total > prev.total ||
+    if (!prev || prev.href !== mark.href) {
+      ctPartialRefireCount = 0;
+      ctPartialProgressMark = mark;
+      return;
+    }
+    if (mark.loaded > prev.loaded || mark.total > prev.total ||
         mark.offset > prev.offset) {
       ctPartialRefireCount = 0;
     }
-    ctPartialProgressMark = mark;
+    ctPartialProgressMark = {
+      href: mark.href,
+      loaded: Math.max(prev.loaded, mark.loaded),
+      total: Math.max(prev.total, mark.total),
+      offset: Math.max(prev.offset, mark.offset),
+    };
   }
   let ctLastRunOutcomeAt = 0;
   let ctLatestRunActive = false;
@@ -2160,7 +2177,7 @@
   // identity + dominance over the filmstrip proves it; a
   // thumbnail among similar thumbnails is not dominant.
   function largestVisibleImageEl() {
-    let best = null, bestArea = 0, secondArea = 0;
+    let best = null, bestArea = 0, secondArea = 0, bestW = 0, bestH = 0;
     const vw = (typeof window !== 'undefined' && window.innerWidth) || 0;
     const vh = (typeof window !== 'undefined' && window.innerHeight) || 0;
     for (const im of allImages()) {
@@ -2171,10 +2188,36 @@
       if (vw && vh && (r.bottom <= 0 || r.right <= 0 || r.top >= vh || r.left >= vw)) continue;
       if (copyHidden(im)) continue;
       const area = r.width * r.height;
-      if (area > bestArea) { secondArea = bestArea; bestArea = area; best = im; }
+      if (area > bestArea) {
+        secondArea = bestArea; bestArea = area; best = im;
+        bestW = r.width; bestH = r.height;
+      }
       else if (area > secondArea) secondArea = area;
     }
-    return { el: best, area: bestArea, secondArea };
+    return { el: best, area: bestArea, secondArea, w: bestW, h: bestH };
+  }
+
+  // Round13 A2: below the main-sized floor, dominance alone is
+  // vacuous for a sole thumbnail (runner-up 0 or tiny icons:
+  // area >= 2*second always) — a filmstrip thumbnail painted
+  // and confirmed while the preview (canvas/blob/not laid out)
+  // never changed. A small manual preview is still a preview:
+  // hundreds of px on its long side (400x300 desktop, ~340px
+  // wide on a phone), where a filmstrip thumbnail is ~120-200px.
+  // Below-floor proof therefore also needs preview scale: long
+  // side >= 300, area >= 60000 (300x200), and a real share of
+  // the viewport unless the long side alone is >= 400 (a small
+  // preview zoomed out on a huge screen). A sole 200x150
+  // thumbnail fails every leg; the intended 400x300 passes.
+  function belowFloorMainLike(cand) {
+    if (!cand || !cand.el) return false;
+    const w = cand.w || 0, h = cand.h || 0, area = cand.area || (w * h);
+    const maxDim = Math.max(w, h);
+    if (maxDim < 300 || area < 60000) return false;
+    const vw = (typeof window !== 'undefined' && window.innerWidth) || 0;
+    const vh = (typeof window !== 'undefined' && window.innerHeight) || 0;
+    if (!vw || !vh || maxDim >= 400) return true;
+    return w >= 0.2 * vw || h >= 0.2 * vh;
   }
 
   function findMainImage(minSize) {
@@ -5264,7 +5307,26 @@
       // the grid (or the wanted preview picture).
       if (isDriveViewerFrame() && msg.wantPicId && driveViewerPicId() !== msg.wantPicId) return false;
       // Multi-pic inventory: every qualifying picture, top to bottom.
-      try { const images = collectPageImages(msg.minImageSize); sendResponse({ ok: true, images, total: allImages().length, unresolved: lastInventoryUnresolved, blockedBig: lastInventoryBlockedBig, tailEligible: lastInventoryTailEligible, windowOffset: lastInventoryWindowOffset, windowHead: lastInventoryWindowHead, diag: lastInventoryDiag, bigSrcs: lastBigSrcs, bigHosts: lastBigHosts, bigHostSchemes: lastBigHostSchemes }); }
+      try { const images = collectPageImages(msg.minImageSize);
+        // Round13 A1: name the viewer frame's largest displayed
+        // element (including a failed/hung preview the inventory
+        // excludes) so the worker can prove a token claim still
+        // names the CURRENT preview before fetching it synthetic
+        // — a flipped/stale claim's src must not run. Only a
+        // main-sized element is named (largestDisplayedImageEl
+        // floor), never a filmstrip thumbnail.
+        let viewerMainSrc = '', viewerMainW = 0, viewerMainH = 0;
+        if (window.top !== window.self) {
+          try {
+            const main0 = largestDisplayedImageEl(msg.minImageSize);
+            if (main0) {
+              const r0 = main0.getBoundingClientRect();
+              viewerMainSrc = elementIdentitySrc(main0) || '';
+              viewerMainW = Math.round(r0.width); viewerMainH = Math.round(r0.height);
+            }
+          } catch {}
+        }
+        sendResponse({ ok: true, images, total: allImages().length, unresolved: lastInventoryUnresolved, blockedBig: lastInventoryBlockedBig, tailEligible: lastInventoryTailEligible, windowOffset: lastInventoryWindowOffset, windowHead: lastInventoryWindowHead, diag: lastInventoryDiag, bigSrcs: lastBigSrcs, bigHosts: lastBigHosts, bigHostSchemes: lastBigHostSchemes, viewerMainSrc, viewerMainW, viewerMainH }); }
       catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
       return false;
     }
@@ -5466,13 +5528,24 @@
         : pageIdentity(location.href);
       // Round12 A1/A2: capture the largest displayed element's
       // src first (a loading/failed preview findMainImage skips,
-      // crowning the thumbnail as the token-viewer proof), and
-      // only fall back to findMainImage when nothing main-sized
-      // is laid out (small manual preview).
+      // crowning the thumbnail as the token-viewer proof).
+      // Round13 A2: the below-floor fallback must not crown a
+      // sole filmstrip thumbnail as run-start main proof (the
+      // preview main canvas/blob/not laid out, findMainImage
+      // named the thumbnail, and render then "proved" it exact
+      // + vacuously dominant). Capture a below-floor element
+      // only when it is preview-scale and dominant at run start
+      // (small manual preview); otherwise no capture, and the
+      // render proof must stand on the render's own identity.
       try {
         const big0 = largestDisplayedImageEl();
         if (big0) latestRunMainSrc = elementIdentitySrc(big0) || '';
-        else { const m0 = findMainImage(); latestRunMainSrc = m0 ? (m0.src || '') : ''; }
+        else {
+          const cand0 = largestVisibleImageEl();
+          latestRunMainSrc = (cand0.el && belowFloorMainLike(cand0) &&
+            cand0.area >= 2 * cand0.secondArea)
+            ? (elementIdentitySrc(cand0.el) || '') : '';
+        }
       } catch { latestRunMainSrc = ''; }
       openTabKeepAlive(msg.runId); // FIX3: tab-held keep-alive for this run.
       // Clear stale original-image markers from a previous run (SPA
@@ -5794,7 +5867,13 @@
                   const cand = largestVisibleImageEl();
                   if (cand.el) {
                     mainElNow = cand.el; belowFloor = true;
-                    dominant = cand.area >= 2 * cand.secondArea;
+                    // Round13 A2: dominance over a zero/tiny
+                    // runner-up proves nothing for a sole
+                    // thumbnail — preview scale is required too
+                    // (belowFloorMainLike), so a sole thumbnail
+                    // misses while a small manual main proves.
+                    dominant = cand.area >= 2 * cand.secondArea &&
+                      belowFloorMainLike(cand);
                   }
                 }
                 if (!mainElNow) return { mainElNow: null, mainSrcNow: '', mainProven: false };
@@ -5802,8 +5881,16 @@
                 const mainSrcNow = (origNow &&
                     wasTranslatedEl(mainElNow, realSrc(mainElNow), origNow))
                   ? origNow : elementIdentitySrc(mainElNow);
+                // Round13 A2: below the floor, a uid whose
+                // identity matches only by Drive file id is NOT
+                // exact — the filmstrip thumbnail satisfies it
+                // (same file id as the by-id synthetic render).
+                // Uid proof below the floor needs the exact src
+                // the render named (the inventoried small main).
                 const exactProven = !!(
-                  (msg.uid && mainElNow.dataset.ctUid === msg.uid && uidIdentityMatches(mainElNow, msg.srcUrl)) ||
+                  (msg.uid && mainElNow.dataset.ctUid === msg.uid &&
+                    (belowFloor ? (msg.srcUrl && mainSrcNow === msg.srcUrl)
+                      : uidIdentityMatches(mainElNow, msg.srcUrl))) ||
                   (msg.srcUrl && mainSrcNow === msg.srcUrl) ||
                   (latestRunMainSrc && mainSrcNow === latestRunMainSrc));
                 const mainProven = belowFloor
