@@ -120,10 +120,10 @@ if (branch) {
 
 // D1
 check('D1 window scroll resumes from saved offset',
-  content.includes('resumeWindowY + steps * vh') &&
+  content.includes('let curY = resumeWindowY;') &&
   content.includes('resumeWindowY = y + vh'));
 check('D1 container scroll resumes from saved offset',
-  content.includes('boxResumeY + boxSteps * boxVh') &&
+  content.includes('let boxCurY = boxResumeY;') &&
   content.includes('boxResume.y = y + boxVh') &&
   content.includes('boxResume.done = true'));
 check('D1 resume kept on truncation, cleared on completion',

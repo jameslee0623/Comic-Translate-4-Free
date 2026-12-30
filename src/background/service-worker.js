@@ -3,7 +3,7 @@
 // the offscreen document; pure-JS stages (blocks, mask) run here.
 import { MSG, STORE_URLS, FEEDBACK_URL } from '../shared/contracts.js';
 import { BUILD, COMMIT } from '../shared/version.js';
-import { MODEL_GROUPS, getModelStatus, getModelDownloadState, deleteModelGroup, computeModelFingerprint, verifyDownloadedModelFiles, hayaiWaitGiveUpAction, hayaiDeleteAutoRestart, hayaiManualRestartWanted, hayaiOcrDeleteRecovery, sourceSelectDownloadSource, requiredModelHealWanted, requiredTombstoneClearable, requiredRestartWanted, baberuOcrDeleteRecovery, manualGroupDownloadRetry, queuedRestartSettleWanted, waitTombstoneRewaitWanted, hayaiQueuedRestartWanted, deletedDuringEnsureAbort, distilDownloadWanted, distilBaberuFallbackWanted } from '../shared/model-specs.js';
+import { MODEL_GROUPS, getModelStatus, getModelDownloadState, deleteModelGroup, computeModelFingerprint, verifyDownloadedModelFiles, hayaiWaitGiveUpAction, hayaiDeleteAutoRestart, hayaiManualRestartWanted, hayaiOcrDeleteRecovery, sourceSelectDownloadSource, requiredModelHealWanted, requiredTombstoneClearable, requiredRestartWanted, baberuOcrDeleteRecovery, manualGroupDownloadRetry, queuedRestartSettleWanted, waitTombstoneRewaitWanted, hayaiQueuedRestartWanted, deletedDuringEnsureAbort, distilDownloadWanted, distilBaberuFallbackWanted, modelFileDeleteTombstoneAt } from '../shared/model-specs.js';
 import { getSettings, updateSettingsField } from '../shared/settings.js';
 import { canAutoOrPre, addProUsageForImages, recordPendingProUsage, flushPendingProUsage, anyProFeatureOn, proIsActive, proCheckDue, validateProLicense, DODO_CHECKOUT_URL, dateStr, PRO_FREE_DAILY_LIMIT } from '../shared/pro.js';
 import { recordBenchRun } from '../shared/bench.js';
@@ -2041,16 +2041,36 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
     // it is 28 thumbnails below the minimum (James, 2026-12-30:
     // "no usable pictures, 28 below minimum" while preview open).
     // Proven live only — a closed preview keeps the grid inventory.
+    // Round17 A: a manual no-claim proof must not bind the
+    // stale lastDriveFileId. Flipping to a small token
+    // preview left that id naming the PREVIOUS picture;
+    // the token-open proof accepted it and the inventory
+    // (wantPicId-gated in content) never named the proven
+    // small main, so the run served the previous file
+    // synthetic or fell to the grid. The candidate id is
+    // only a canvas/blob fallback now: discover/inventory
+    // below bind the proven current main (small included)
+    // and clear the stale id when that main differs.
+    const manualDriveProof = !drivePreviewRun && !opts.drivePre &&
+      /drive\.google\.com/i.test(opts.pageUrl || tabUrl || '') &&
+      !claimPic && !opts.auto;
+    let manualCandidateId = '';
+    let manualPreviewOpen = false;
     if (!drivePreviewRun && !opts.drivePre &&
         /drive\.google\.com/i.test(opts.pageUrl || tabUrl || '') &&
         typeof drivePreviewLive === 'function') {
       const lastId = ((typeof lastDriveFileId !== 'undefined') ? (lastDriveFileId.get(tabId) || '') : '') ||
         ((typeof driveViewerFrameEntry === 'function' && driveViewerFrameEntry(tabId)) ? (driveViewerFrameEntry(tabId).picId || '') : '');
+      if (manualDriveProof) manualCandidateId = lastId;
       if (lastId) {
         const tab = await chrome.tabs.get(tabId).catch(() => null);
         const live = await drivePreviewLive(tabId, tab, lastId).catch(() => null);
-        if (live === true) { wantPicId = lastId; drivePreviewRun = true; }
-      } else {
+        if (live === true) {
+          if (manualDriveProof) manualPreviewOpen = true;
+          else { wantPicId = lastId; drivePreviewRun = true; }
+        }
+      }
+      if (!lastId || (manualDriveProof && !manualPreviewOpen)) {
         // Token preview: no file id anywhere, so the id-gated
         // check above never ran and popup Translate inventoried
         // the grid behind the open preview. Prove the preview
@@ -2065,12 +2085,19 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
             { type: 'ct/drive-current-picture' }, { frameId: 0 }),
             MSG_TIMEOUT_MS, 'drive current');
         } catch { r = null; }
-        if (r && r.ok === true && r.viewer && r.open) drivePreviewRun = true;
+        if (r && r.ok === true && r.viewer && r.open) {
+          if (manualDriveProof) manualPreviewOpen = true;
+          else drivePreviewRun = true;
+        }
       }
     }
-    let viewerFrame = (!opts.drivePre && wantPicId && typeof resolveDriveViewerFrame === 'function')
-      ? await resolveDriveViewerFrame(tabId, wantPicId).catch(() => null) : null;
-    if (viewerFrame == null && drivePreviewRun && !wantPicId &&
+    let viewerFrame = manualDriveProof
+      ? ((typeof driveViewerFrameEntry === 'function' &&
+          driveViewerFrameEntry(tabId))
+          ? driveViewerFrameEntry(tabId).frameId : null)
+      : (!opts.drivePre && wantPicId && typeof resolveDriveViewerFrame === 'function')
+        ? await resolveDriveViewerFrame(tabId, wantPicId).catch(() => null) : null;
+    if (viewerFrame == null && (drivePreviewRun || manualDriveProof) && !wantPicId &&
         typeof drivePreviewLive === 'function' &&
         typeof driveViewerFrameEntry === 'function') {
       // Token/no-file-id claim: resolveDriveViewerFrame needs an
@@ -2081,6 +2108,7 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
       const tab = await chrome.tabs.get(tabId).catch(() => null);
       const live = await drivePreviewLive(tabId, tab, '').catch(() => null);
       if (live === true) {
+        if (manualDriveProof) manualPreviewOpen = true;
         const entry = driveViewerFrameEntry(tabId);
         viewerFrame = entry && entry.frameId != null ? entry.frameId : null;
       }
@@ -2106,6 +2134,78 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
       viewerMainSizeOk = !!(r &&
         (Math.max(r.viewerMainW || 0, r.viewerMainH || 0) >= minSize ||
          (!opts.auto && r.viewerMainSmall)));
+      // Round17 A: stale registered frame — discovery
+      // (any-picture broadcast) proves the current viewer
+      // and re-registers it; re-inventory that frame
+      // before binding, never the candidate.
+      if (manualDriveProof && (!r || r.ok !== true) &&
+          typeof drivePreviewLive === 'function' &&
+          typeof driveViewerFrameEntry === 'function') {
+        const tab = await chrome.tabs.get(tabId).catch(() => null);
+        const live = await drivePreviewLive(tabId, tab, '')
+          .catch(() => null);
+        if (live === true) {
+          manualPreviewOpen = true;
+          const entry = driveViewerFrameEntry(tabId);
+          const found = entry && entry.frameId != null
+            ? entry.frameId : null;
+          if (found != null && found !== viewerFrame) {
+            viewerFrame = found;
+            r = await withTimeout(chrome.tabs.sendMessage(tabId,
+              { type: 'ct/list-images', wantPicId, minImageSize: minSize },
+              { frameId: viewerFrame }), DATA_TIMEOUT_MS, 'list-images')
+              .catch(() => null);
+            viewerMainSizeOk = !!(r &&
+              (Math.max(r.viewerMainW || 0, r.viewerMainH || 0) >= minSize ||
+               (!opts.auto && r.viewerMainSmall)));
+          }
+        }
+      }
+      // Round17 A: bind the proven current main for a
+      // manual run (see manualDriveProof above). Open
+      // proof is required — a retained closed viewer's
+      // inventory alone must not bind. A differing main
+      // clears the stale candidate from both records; a
+      // token main binds by src below (wantPicId '').
+      if (manualDriveProof && manualPreviewOpen && r &&
+          r.ok === true && r.viewerMainSrc && viewerMainSizeOk) {
+        const mainId = (typeof drivePicId === 'function'
+          ? drivePicId(r.viewerMainSrc) : '') || '';
+        const differs = !!(manualCandidateId &&
+          mainId !== manualCandidateId &&
+          !(typeof sameDrivePic === 'function' && sameDrivePic(
+            r.viewerMainSrc,
+            'https://lh3.googleusercontent.com/u/0/d/' + manualCandidateId)));
+        if (differs) {
+          try {
+            if (typeof lastDriveFileId !== 'undefined') {
+              if (mainId) lastDriveFileId.set(tabId, mainId);
+              else lastDriveFileId.delete(tabId);
+            }
+            if (typeof driveViewerFrames !== 'undefined' &&
+                viewerFrame != null) {
+              driveViewerFrames.set(tabId,
+                { frameId: viewerFrame, picId: mainId, at: Date.now() });
+            }
+          } catch {}
+        } else if (mainId) {
+          try {
+            if (typeof lastDriveFileId !== 'undefined') {
+              lastDriveFileId.set(tabId, mainId);
+            }
+          } catch {}
+        }
+        wantPicId = mainId;
+        drivePreviewRun = true;
+      } else if (manualDriveProof && manualPreviewOpen) {
+        // Canvas/blob main: candidate is the only identity;
+        // proven-open with neither stays preview (not-ready).
+        drivePreviewRun = true;
+        if (manualCandidateId) wantPicId = manualCandidateId;
+      }
+      // Round17 A: no open proof = closed preview; its
+      // retained inventory must not replace the grid.
+      if (manualDriveProof && !drivePreviewRun) r = null;
       const viewerEmptyProof = !!(r && r.ok === true &&
         Array.isArray(r.images) && !r.images.length && r.viewerMainSrc &&
         viewerMainSizeOk);
@@ -3892,6 +3992,16 @@ function modelGroupOf(fileId) {
 function modelDeleteGenFor(fileId) {
   return modelGroupDeleteGen.get(modelGroupOf(fileId)) || 0;
 }
+// Round17 C3: want generations captured at the want's
+// ORIGIN (install listener entry, wait entry, GET_MODELS
+// entry), threaded into downloadAllMissingModels. Entry
+// capture inside download-all read a delete landing
+// during the caller's earlier awaits (install verify,
+// wait settings/opt-out reads) as the want itself.
+function captureModelWantGens() {
+  return new Map(MODEL_GROUPS.map(g =>
+    [g.id, modelGroupDeleteGen.get(g.id) || 0]));
+}
 const modelDownloadGaveUp = new Map(); // fileId -> { reason, at } (watchdog gave up this lifetime)
 const modelWatchdogRestarts = new Map(); // fileId -> consecutive restarts without progress
 const MODEL_MAX_RESTARTS = 3; // restarts per file per run, then give up
@@ -4489,7 +4599,14 @@ function triggerModelDownload(fileId, wantDeleteGen) {
     const restoreP = modelDownloadInflightRestore;
     const deferred = restoreP.then(() => {
       if (modelDownloadInflightRestore === restoreP) modelDownloadInflightRestore = null;
-      return triggerModelDownload(fileId, wantDeleteGen);
+      const inner = triggerModelDownload(fileId, wantDeleteGen);
+      // Round17 C4: carry the inner attempt's identity on
+      // the deferred promise. Without it the DOWNLOAD_MODEL
+      // done announce carried attemptId undefined — and a
+      // null inner (delete/inflight/stopped) resolved the
+      // deferred as a false done.
+      if (inner && inner.attemptId) deferred.attemptId = inner.attemptId;
+      return inner;
     });
     deferred.catch(() => {});
     return deferred;
@@ -4593,7 +4710,19 @@ function triggerModelDownload(fileId, wantDeleteGen) {
       if (modelDeleteGenFor(fileId) !== deleteGenAtTrigger) {
         throw new Error('download cancelled: ' + fileId + ' was deleted during download');
       }
-      return callMl({ type: MSG.ML_DOWNLOAD, fileId, attemptId: attempt });
+      // Round17 C1 (main parity): pass the trigger-time
+      // tombstone to the host. A queued host download
+      // (low-memory serialization / compute queue) that
+      // dequeues after a delete must abort in
+      // downloadFileToIdb, not resurrect the model with a
+      // fresh attempt stamp.
+      const wantTombstoneAt = (typeof modelFileDeleteTombstoneAt === 'function')
+        ? await modelFileDeleteTombstoneAt(fileId).catch(() => null) : null;
+      if (modelDeleteGenFor(fileId) !== deleteGenAtTrigger) {
+        throw new Error('download cancelled: ' + fileId + ' was deleted during download');
+      }
+      return callMl({ type: MSG.ML_DOWNLOAD, fileId, attemptId: attempt,
+        wantTombstoneAt, deleteGen: deleteGenAtTrigger });
     },
     (e) => {
       // 2.4.41 M3-F1b: only clear the mark when it is still this
@@ -5251,12 +5380,12 @@ async function includeOptionalModels() {
 // the log proves it ran. A live download is never duplicated: a file
 // with a fresh mark is skipped. A file the watchdog gave up on, or one
 // with a permanent failure (404), is skipped too.
-async function downloadAllMissingModels(source, groupIds, includeDistil, includeHayai, gateOpts) {
+async function downloadAllMissingModels(source, groupIds, includeDistil, includeHayai, gateOpts, wantGenOrigin) {
   // Round16 C4: capture delete generations at ENTRY, before
   // any await — capturing after the settings/opt-out awaits
   // let a delete landing during them read as the want.
-  const wantGenAtDownloadAll = new Map(MODEL_GROUPS.map(g =>
-    [g.id, modelGroupDeleteGen.get(g.id) || 0]));
+  const wantGenAtDownloadAll = (wantGenOrigin instanceof Map)
+    ? wantGenOrigin : captureModelWantGens();
   let state;
   // 2.4.31 (R6): a run passes its run-start Distil snapshot in — the
   // flag must not flip mid-run. Callers outside a run (install,
@@ -5283,7 +5412,14 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
   // automatic source (install/update/run/watchdog) respects it,
   // even when a caller passes includeHayai=true from a run snapshot.
   const settingsNow = await getSettings().catch(() => ({}));
-  const hayaiManual = source === 'korean-selected' || settingsNow.sourceLang === 'ko' ||
+  // Round17 C2: a stale 'korean-selected' want (queued
+  // before the user switched source / deleted Hayai) must
+  // not clear the delete opt-out on the source name
+  // alone — fresh settings must still name ko/auto.
+  let koreanSelectedFresh = source === 'korean-selected' &&
+    (settingsNow.sourceLang === 'ko' ||
+     settingsNow.sourceLang === 'auto');
+  let hayaiManual = koreanSelectedFresh || settingsNow.sourceLang === 'ko' ||
     (source === 'manual' && (!Array.isArray(groupIds) || !groupIds.length || groupIds.includes('ocr-hayai')));
   // Read BEFORE clearing: a delete standing at tap time means any
   // Hayai attempt still blocked below is delete-doomed, so the tap
@@ -5293,6 +5429,18 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
   // clear its opt-out for a want that predates it.
   const hayaiGenChanged = (wantGenAtDownloadAll.get('ocr-hayai') || 0) !==
     (modelGroupDeleteGen.get('ocr-hayai') || 0);
+  if (hayaiManual && !hayaiGenChanged && source !== 'manual') {
+    // Round17 C2: re-read fresh right before clearing —
+    // a switch away during the opt-out read above makes
+    // this want stale even though it started fresh.
+    const fresh = await getSettings().catch(() => ({}));
+    if (!(fresh.sourceLang === 'ko' ||
+        (source === 'korean-selected' &&
+         fresh.sourceLang === 'auto'))) {
+      hayaiManual = false;
+      koreanSelectedFresh = false;
+    }
+  }
   if (hayaiManual && !hayaiGenChanged) await setHayaiDeletedOptOut(false);
   const hayaiDeleted = (hayaiManual && !hayaiGenChanged)
     ? false : await hayaiDeletedOptOut();
@@ -5383,7 +5531,7 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
     // (manualGroupRetry computed at the top of the loop.)
     const retryApplies = source === 'manual' ||
       (source === 'distil-enabled' && f.group === 'ocr-distil') ||
-      (source === 'korean-selected' && (f.group === 'ocr-hayai' || f.group === 'ocr-baberu')) ||
+      (koreanSelectedFresh && (f.group === 'ocr-hayai' || f.group === 'ocr-baberu')) ||
       (source === 'source-selected' && f.group === 'ocr-baberu');
     // 2.4.30 (A-D8): a file the watchdog gave up on is skipped — but an
     // explicit user action (the Settings "Download all" button, source
@@ -5530,8 +5678,7 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
 // Throws if the wait is cancelled, stalls, or hits the overall cap.
 async function waitForModels(runId, includeDistil, includeHayai, onlyGroups, gateOpts) {
   // Round16 C4: want generations at wait entry (see main).
-  const wantGenAtWait = new Map(MODEL_GROUPS.map(g =>
-    [g.id, modelGroupDeleteGen.get(g.id) || 0]));
+  const wantGenAtWait = captureModelWantGens();
   // 2.4.31 (R6): the Distil flag is snapshotted ONCE for the whole run
   // — the caller (runPipeline) passes its run-start snapshot in, so the
   // download-all below, this wait loop, and the post-wait re-check all
@@ -5600,7 +5747,7 @@ async function waitForModels(runId, includeDistil, includeHayai, onlyGroups, gat
       }
     }
   }
-  await downloadAllMissingModels('run', onlyGroups, useDistil, useHayai, gate);
+  await downloadAllMissingModels('run', onlyGroups, useDistil, useHayai, gate, wantGenAtWait);
   const t0 = Date.now();
   // 2.2.12: stall is tracked PER FILE, not on the aggregate byte sum.
   // The old aggregate check false-fired on a healthy slow file (its own
@@ -11611,6 +11758,9 @@ setUninstallFeedbackPage();
 
 chrome.runtime.onInstalled.addListener(details => {
   if (!details || (details.reason !== 'install' && details.reason !== 'update')) return;
+  // Round17 C3: want origin is the listener entry, before
+  // the fingerprint/verify awaits below.
+  const wantGenAtInstall = captureModelWantGens();
   setUninstallFeedbackPage();
   // First-run welcome page (James, 2026-12-22): fresh install ONLY —
   // never on update, never on a service-worker restart (this listener
@@ -11646,7 +11796,7 @@ chrome.runtime.onInstalled.addListener(details => {
     }
     // Fire-and-forget: a run that starts before they finish waits for
     // them (see waitForModels), so a slow or failed start here is not fatal.
-    try { await downloadAllMissingModels('install'); } catch {}
+    try { await downloadAllMissingModels('install', undefined, undefined, undefined, undefined, wantGenAtInstall); } catch {}
   }).catch(() => {});
 });
 
@@ -13944,6 +14094,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           break;
         }
         case MSG.GET_MODELS: {
+          // Round17 C3: want origin at case entry, before
+          // the optional/opt-out/state awaits below.
+          const wantGenAtGetModels = captureModelWantGens();
           // 2.4.30: include the last hard download error per file, so the
           // popup can name the missing/failed model at click time instead
           // of the generic "downloading" line.
@@ -13967,7 +14120,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               await hayaiDeletedOptOut()) {
             const hs = await getModelDownloadState({ includeHayai: true, onlyGroups: ['ocr-hayai'] }).catch(() => null);
             if (hs && hs.missing.length) {
-              await downloadAllMissingModels('korean-selected', ['ocr-hayai']).catch(() => {});
+              await downloadAllMissingModels('korean-selected', ['ocr-hayai'], undefined, undefined, undefined, wantGenAtGetModels).catch(() => {});
             }
           }
           // Round-3 HIGH C twin: required Baberu stranded missing
@@ -14100,10 +14253,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             modelWatchdogProgress.delete(msg.fileId);
           }
           if (p) p.then(
-            () => chrome.runtime.sendMessage({
-              type: MSG.MODEL_PROGRESS, fileId: msg.fileId, done: true,
-              attemptId: p.attemptId,
-            }).catch(() => {}),
+            (started) => {
+              // Round17 C4: a deferred trigger resolving
+              // null (delete/inflight/stopped after the
+              // restore) is not a done download.
+              if (started === null) return;
+              return chrome.runtime.sendMessage({
+                type: MSG.MODEL_PROGRESS, fileId: msg.fileId, done: true,
+                attemptId: p.attemptId,
+              }).catch(() => {});
+            },
             e => chrome.runtime.sendMessage({
               type: MSG.MODEL_PROGRESS, fileId: msg.fileId,
               attemptId: p.attemptId,

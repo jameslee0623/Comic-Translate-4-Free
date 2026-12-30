@@ -1,5 +1,5 @@
 // Popup: trigger runs, show progress, backend + language quick-switch, whitelist.
-import { siteGrantOrigins, originAccessPatterns, displayHost, hostOf, isSiteAllowed, sanitizeHost, recordGrantOwners, clearMissingHostsForSite, revokeRemovedOrigins, writePendingSiteGrant, clearPendingSiteGrant, stopPendingSiteGrantHeartbeat, reconcilePendingSiteGrant, readPendingSiteGrants, pendingIntentSupersedesPopup, removeSiteGrant, siteRemovedAfterIntent, grantStatusOwnedBySite, MISSING_HOSTS_KEY, missingHostsForSite, isCrossHostPrivateHost } from '../shared/site-access.js';
+import { siteGrantOrigins, originAccessPatterns, displayHost, hostOf, isSiteAllowed, sanitizeHost, recordGrantOwners, clearMissingHostsForSite, revokeRemovedOrigins, writePendingSiteGrant, clearPendingSiteGrant, stopPendingSiteGrantHeartbeat, reconcilePendingSiteGrant, readPendingSiteGrants, pendingIntentSupersedesPopup, removeSiteGrant, siteRemovedAfterIntent, revokeGrantedAfterRemove, grantStatusOwnedBySite, MISSING_HOSTS_KEY, missingHostsForSite, isCrossHostPrivateHost } from '../shared/site-access.js';
 import { NATIVE_LANGS as LANGS, TARGET_LANGS, getSettings, updateSettings as writeSettings } from '../shared/settings.js';
 import { PRO_FREE_DAILY_LIMIT, DODO_CHECKOUT_URL, getProUsageCount, proIsActive } from '../shared/pro.js';
 import { PROMO_CALENDAR, getActivePromo } from '../shared/promo.js';
@@ -808,11 +808,27 @@ function requestSiteAccessNow(host, kind) {
         // Round15 B3: removed while the prompt was open —
         // record nothing for a site the user just removed.
         if (granted && await siteRemovedAfterIntent(host, markerAt)) {
+          // Round17 B: the Allow landed after the remove —
+          // revoke what it newly granted, not just record
+          // nothing (orphan permission).
+          await revokeGrantedAfterRemove(
+            host, unique, markerAt, markerToken).catch(() => {});
           await clearPendingSiteGrant(host, markerToken).catch(() => {});
           return false;
         }
         if (granted) {
-          await recordGrantOwners(unique, 'site:' + host);
+          const recorded = await recordGrantOwners(
+            unique, 'site:' + host, { host, intentAt: markerAt });
+          if (recorded === false) {
+            // Removed while the record queued (round17 B).
+            await revokeGrantedAfterRemove(
+              host, unique, markerAt, markerToken).catch(() => {});
+            if (markerKind === 'grant') {
+              await clearPendingSiteGrant(host, markerToken)
+                .catch(() => {});
+            }
+            return false;
+          }
           // Granted hosts are no longer missing for this site.
           // Serialized through the background grant store
           // (round12 B3), never a direct storage rewrite here.
@@ -824,6 +840,8 @@ function requestSiteAccessNow(host, kind) {
         return granted;
       });
     req.markerToken = markerToken;
+    req.origins = unique;
+    req.markerAt = markerAt;
     return req;
   }
   stopPendingSiteGrantHeartbeat(markerToken);
@@ -1174,9 +1192,27 @@ async function refreshSite(settings) {
       // newer same-host intent must survive. A granted
       // Allow leaves an intent proof so an older popup
       // marker's decline cannot prune the granted entry.
+      if (granting && granted && removedAfterIntent) {
+        // Round17 B: Allow after remove — revoke newly
+        // granted origins (idempotent with the resolver's
+        // own revoke in requestSiteAccessNow).
+        await revokeGrantedAfterRemove(host,
+          (req && req.origins) || [],
+          (req && req.markerAt) || intentAt,
+          markerToken).catch(() => {});
+      }
       if (granting && !removedAfterIntent &&
           await siteRemovedAfterIntent(host, intentAt).catch(() => false)) {
         await removeSiteGrant([host]).catch(() => {});
+        if (granted) {
+          await revokeGrantedAfterRemove(host,
+            (req && req.origins) || [],
+            (req && req.markerAt) || intentAt,
+            markerToken).catch(() => {});
+          await revokeRemovedSiteOrigins([host],
+            [...wl2].filter(e =>
+              String(e).toLowerCase() !== host.toLowerCase()));
+        }
       }
       if (granting && canRequest && markerToken) {
         await clearPendingSiteGrant(host, granted && !removedAfterIntent

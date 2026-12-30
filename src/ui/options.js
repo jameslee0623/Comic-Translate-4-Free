@@ -2,7 +2,7 @@
 import { BUILD } from '../shared/version.js';
 import { storeUrlForFirefox } from '../shared/contracts.js';
 import { DEFAULT_SETTINGS, NATIVE_LANGS as LANGS, TARGET_LANGS, getSettings, updateSettings, normalizeSettings, browserTargetLang } from '../shared/settings.js';
-import { parseManualHostInput, siteGrantOrigins, recordGrantOwners, revokeRemovedOrigins, writePendingSiteGrant, clearPendingSiteGrant, stopPendingSiteGrantHeartbeat, reconcilePendingSiteGrant, readPendingSiteGrants, removeSiteGrant, siteRemovedAfterIntent, normalizePendingMarkers, PENDING_SITE_GRANT_KEY } from '../shared/site-access.js';
+import { parseManualHostInput, siteGrantOrigins, recordGrantOwners, revokeRemovedOrigins, writePendingSiteGrant, clearPendingSiteGrant, stopPendingSiteGrantHeartbeat, reconcilePendingSiteGrant, readPendingSiteGrants, removeSiteGrant, siteRemovedAfterIntent, revokeGrantedAfterRemove, normalizePendingMarkers, PENDING_SITE_GRANT_KEY } from '../shared/site-access.js';
 import { PRO_FREE_DAILY_LIMIT, DODO_CHECKOUT_URL, DODO_PORTAL_URL, getProUsageCount, proIsActive, proCheckDue, canAutoOrPre, activateProLicense, validateProLicense, deactivateProLicense } from '../shared/pro.js';
 import { readBenchLog, clearBenchLog, formatBenchTable } from '../shared/bench.js';
 const $ = id => document.getElementById(id);
@@ -303,6 +303,12 @@ $('wlAddBtn').onclick = () => {
     // Round15 B3: removed while the prompt was open —
     // the resolver must not re-add the site.
     if (await siteRemovedAfterIntent(h, intentAt).catch(() => false)) {
+      // Round17 B: Allow after remove — revoke what it
+      // newly granted (orphan permission otherwise).
+      if (granted) {
+        await revokeGrantedAfterRemove(
+          h, origins, intentAt, markerToken).catch(() => {});
+      }
       await clearPendingSiteGrant(h, markerToken).catch(() => {});
       return;
     }
@@ -322,7 +328,15 @@ $('wlAddBtn').onclick = () => {
     // exactly its own patterns (reaudit UI-1). The pending
     // marker keeps this owner site: (not manual:) until the
     // whitelist save below lands (round13 B2).
-    await recordGrantOwners(origins, 'site:' + h);
+    const recorded = await recordGrantOwners(
+      origins, 'site:' + h, { host: h, intentAt });
+    if (recorded === false) {
+      // Removed while the record queued (round17 B).
+      await revokeGrantedAfterRemove(
+        h, origins, intentAt, markerToken).catch(() => {});
+      await clearPendingSiteGrant(h, markerToken).catch(() => {});
+      return;
+    }
     if (!allowedSites.includes(h)) allowedSites.push(h);
     $('wlAdd').value = '';
     renderSiteList();
@@ -335,6 +349,16 @@ $('wlAddBtn').onclick = () => {
       allowedSites = allowedSites.filter(x => x !== h);
       renderSiteList();
       await removeSiteGrant([h]).catch(() => {});
+      // Round17 B: revoke newly granted + pre-held owned.
+      await revokeGrantedAfterRemove(
+        h, origins, intentAt, markerToken).catch(() => {});
+      try {
+        await revokeRemovedOrigins([h], allowedSites, {
+          manifestOrigins: (chrome.runtime.getManifest() || {})
+            .host_permissions || [],
+          protectedPatterns: lmStudioGrantPatterns(),
+        });
+      } catch { /* removal itself already persisted */ }
       await clearPendingSiteGrant(h, markerToken).catch(() => {});
       return;
     }
@@ -1040,6 +1064,7 @@ $('grantLmStudioHost').onclick = async () => {
 //  failure {fileId, error}). Without this listener a failed download left the
 // button stuck on "Downloading…" forever with no error shown.
 const dlInFlight = new Set(); // fileIds currently downloading
+const dlAttemptByFile = {};   // fileId -> latest attemptId seen (round17 C4)
 const dlErrors = {};          // fileId -> last download error text (raw — the diagnostic log keeps the raw text)
 // Plain-language model errors for display. The download code (model-specs.js)
 // throws technical texts ("download failed (404)…", "rate-limited, retry
@@ -1065,6 +1090,33 @@ function dlDoneCheck() {
 }
 chrome.runtime.onMessage.addListener(msg => {
   if (!msg || msg.type !== 'ct/model-progress' || !msg.fileId) return;
+  // Round17 C4: a done/error with no attemptId, or one
+  // from a superseded attempt, must not settle the live
+  // download's row (deferred-trigger false done). Progress
+  // names the live attempt; a terminal naming that same
+  // attempt (or the first attempt seen) settles it.
+  if (msg.done || msg.error || msg.stopped) {
+    if (!msg.attemptId) return;
+    const known = dlAttemptByFile[msg.fileId];
+    if (known && known !== msg.attemptId) return;
+    delete dlAttemptByFile[msg.fileId];
+  } else if (msg.attemptId) {
+    // A zombie attempt's late progress must not overwrite
+    // the live attempt: same-lifetime ids end in a seq.
+    const known = dlAttemptByFile[msg.fileId];
+    const seq = (id) => {
+      const m = /-(\d+)$/.exec(String(id || ''));
+      return m ? Number(m[1]) : null;
+    };
+    const knownSeq = seq(known), msgSeq = seq(msg.attemptId);
+    const sameLifetime = known && msg.attemptId &&
+      String(known).replace(/-\d+$/, '') ===
+        String(msg.attemptId).replace(/-\d+$/, '');
+    if (!known || !sameLifetime || knownSeq === null ||
+        msgSeq === null || msgSeq >= knownSeq) {
+      dlAttemptByFile[msg.fileId] = msg.attemptId;
+    }
+  }
   const el = fileToGroup[msg.fileId] && $('model-status-' + fileToGroup[msg.fileId]);
   if (msg.error) {
     dlErrors[msg.fileId] = msg.error;

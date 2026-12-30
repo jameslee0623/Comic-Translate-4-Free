@@ -776,7 +776,16 @@
         // worker dedupe makes them safe), bounded by a hard cap
         // so it can never tick forever.
         if (checks > POLL_MAX && !ctPartialForceLoadPending) { clearInterval(iv); return; }
-        if (checks > POLL_MAX * 30) { clearInterval(iv); return; }
+        // Round17 D3: no hard cap while a partial is
+        // pending, unacked, and visible — the 60min cap
+        // stranded the tail when a long run outlived it
+        // and no terminal/visibility event followed.
+        // Hidden still caps; visibility return restarts.
+        if (checks > POLL_MAX * 30 &&
+            !(ctPartialForceLoadPending && !autoStartAcked &&
+              document.visibilityState === 'visible')) {
+          clearInterval(iv); return;
+        }
         // Soft skip pending: the storage listener + slow timer own
         // the re-trigger. Poll re-asks at 30s spacing would only
         // log the same skip line; the poll still spends its bounded
@@ -799,7 +808,10 @@
     // re-fire: no retry loop). If the fire lands before the
     // worker's dedupe delete, the dedupe skip re-arms the poll.
     ctPartialRefire = () => {
-      if (!ctPartialForceLoadPending || ctContextDead || !autoStartAcked) return;
+      // Round17 D3: terminal refire also when unacked
+      // (dedupe/live-own skip re-armed the latch and the
+      // poll may have capped out) — restart poll + fire.
+      if (!ctPartialForceLoadPending || ctContextDead) return;
       if (document.visibilityState !== 'visible') return;
       if (ctPartialRefireCount >= 3) return;
       ctPartialRefireCount++;
@@ -2829,11 +2841,33 @@
     // hidden, already-translated, and real-src pictures do not.
     // Still placeholder after the scroll = needsScroll stays
     // true = partial result (bounded refire), never silent done.
+    // Round17 D2: a large unstamped data: picture is the
+    // real picture (site canvas toDataURL), not a
+    // placeholder awaiting a scroll swap. Natural size
+    // covering the displayed box proves full resolution
+    // is already here; a blur-up LQIP (natural << box)
+    // and a 1x1 spacer still need the scroll. Our stamped
+    // render is excluded by the caller checks.
+    const largeDataReal = (im) => {
+      const live = im.currentSrc || im.src || '';
+      if (!/^data:/i.test(live) || !im.complete) return false;
+      if (im.dataset.ctRendered === dataStamp(live)) return false;
+      const nw = im.naturalWidth || 0, nh = im.naturalHeight || 0;
+      if (!(nw > 0 && nh > 0)) return false;
+      let boxW = 0, boxH = 0;
+      try {
+        const r = im.getBoundingClientRect();
+        boxW = r.width || 0; boxH = r.height || 0;
+      } catch {}
+      if (boxW > 0 && boxH > 0) return nw * nh >= boxW * boxH;
+      return Math.max(nw, nh) >= ctMainFloor();
+    };
     const placeholderNeedsScroll = (im) => {
       if (im.dataset.ctOriginal && !translatedMarkerStale(im, im.dataset.ctOriginal)) return false;
       const live = im.currentSrc || im.src || '';
       if (live && !isPlaceholderUrl(live)) return false;
       if (/^data:/i.test(live) && im.dataset.ctRendered === dataStamp(live)) return false;
+      if (/^data:/i.test(live) && largeDataReal(im)) return false;
       if (skipForceLoad(im) === 'tiny-attrs') return false;
       if (imgStyleHidden(im)) return false;
       return couldBecomeListedWork(im);
@@ -2898,6 +2932,13 @@
       const restoreY = window.scrollY || 0, restoreX = window.scrollX || 0;
       try {
         let lastH = 0, bottomStable = 0;
+        // Round17 D1: scroll POSITION is its own counter.
+        // Bottom-stable waits incremented the step count
+        // the position was derived from, so height growth
+        // during the waits jumped the next position
+        // several viewports past the new tail — those
+        // pictures never entered the viewport.
+        let curY = resumeWindowY;
         for (;;) {
           if (resumeWindowDone) break;
           if (lastSetY !== null && Math.abs((window.scrollY || 0) - lastSetY) > 2) {
@@ -2911,7 +2952,7 @@
           invalidateImageCache();
           const h = pageHeight();
           const maxY = Math.max(0, h - vh);
-          const y = Math.min(maxY, resumeWindowY + steps * vh);
+          const y = Math.min(maxY, curY);
           window.scrollTo({ top: y, left: 0, behavior: 'instant' });
           lastSetY = y;
           steps++;
@@ -2922,11 +2963,15 @@
           // step waits; growth resets the count and the
           // scroll continues into the new tail.
           if (y >= maxY) {
+            curY = y;
             if (h2 > lastH) { bottomStable = 0; lastH = h2; }
             else if (++bottomStable >= BOTTOM_STABLE_CHECKS) {
               resumeWindowDone = true; windowDoneHeight = h2; break;
             }
-          } else { bottomStable = 0; lastH = Math.max(lastH, h2); }
+          } else {
+            bottomStable = 0; lastH = Math.max(lastH, h2);
+            curY = y + vh;
+          }
           if (steps >= MAX_STEPS || Date.now() - t0 >= BUDGET_MS) {
             scrollTruncated = true; resumeWindowY = y + vh; break;
           }
@@ -2982,6 +3027,7 @@
           containersScrolled++;
           try {
             let boxSteps = 0, lastBoxH = 0, boxBottomStable = 0;
+            let boxCurY = boxResumeY; // round17 D1 position
             for (;;) {
               if (boxLastSet !== null && Math.abs((box.scrollTop || 0) - boxLastSet) > 2) {
                 // User wins, but the container scan is incomplete:
@@ -2994,7 +3040,7 @@
                 break;
               }
               const maxY = Math.max(0, (box.scrollHeight || 0) - boxVh);
-              const y = Math.min(maxY, boxResumeY + boxSteps * boxVh);
+              const y = Math.min(maxY, boxCurY);
               box.scrollTop = y;
               boxLastSet = y;
               boxSteps++;
@@ -3003,12 +3049,16 @@
               const h2 = box.scrollHeight || 0;
               // Round16 D4: same stable-bottom proof as window.
               if (y >= maxY) {
+                boxCurY = y;
                 if (h2 > lastBoxH) { boxBottomStable = 0; lastBoxH = h2; }
                 else if (++boxBottomStable >= BOTTOM_STABLE_CHECKS) {
                   boxResume.done = true; boxResume.y = y;
                   boxResume.doneHeight = h2; break;
                 }
-              } else { boxBottomStable = 0; lastBoxH = Math.max(lastBoxH, h2); }
+              } else {
+                boxBottomStable = 0; lastBoxH = Math.max(lastBoxH, h2);
+                boxCurY = y + boxVh;
+              }
               if (steps >= MAX_STEPS || Date.now() - t0 >= BUDGET_MS) {
                 scrollTruncated = true; boxResume.y = y + boxVh; break;
               }
@@ -3103,7 +3153,8 @@
           ? 'src:' + dedupeKey(identity)
           : 'el:' + ensureImgUid(im);
         const isLoaded = translated || !!(im.complete && im.naturalWidth &&
-          live && !isPlaceholderUrl(live) && !stamped);
+          live && !isPlaceholderUrl(live) && !stamped) ||
+          (/^data:/i.test(live) && largeDataReal(im));
         seen.set(key, !!(seen.get(key) || isLoaded));
       }
       total = seen.size;

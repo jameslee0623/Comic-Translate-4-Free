@@ -42,12 +42,16 @@ const siteAccess = read('../src/shared/site-access.js');
   const badSeg = 'let viewerMainSizeOk = false;\n' + sw.slice(badAt,
     sw.indexOf('    if (!r && !drivePreviewRun)', badAt)).replace(/\}\s*$/, '');
   const at = sw.indexOf('    if (drivePreviewRun) {');
+  // Round17: manual bind block is covered by round17-test;
+  // strip it from this claim/manual synthetic extraction.
+  const round17ManualStrip = (segIn) => segIn.replace(
+    /[ ]*\/\/ Round17 A: (inventory failed|stale registered frame)[\s\S]*?(?=[ ]*const viewerEmptyProof)/, '');
   const seg = sw.slice(at, sw.indexOf('    total = r?.total', at));
   const run = ({ claimPic = '', expectedDriveId = '', r = null, minSize = 460 }) => {
     const fn = new Function(
       'drivePreviewRun', 'wantPicId', 'list', 'r', 'claimPic',
       'minSize', 'opts', 'diagPush', 'viewerFrame', 'inventoryFrame',
-      idSeg + '\n' + badSeg +
+      idSeg + '\n' + round17ManualStrip(badSeg) +
       '\nlist = r ? r.images : [];\n' + seg +
       '; return { list, r, inventoryFrame };');
     try {

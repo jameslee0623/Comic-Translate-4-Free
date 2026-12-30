@@ -1142,7 +1142,7 @@ const handlers = {
   // (This note lives here, above the handler, so the download handler
   // still marks staleGroups within 3000 chars of its marker — see the
   // tier1-offscreen-reset source check, 2.2.12 preserved.)
-  async [MSG.ML_DOWNLOAD]({ fileId, attemptId }) {
+  async [MSG.ML_DOWNLOAD]({ fileId, attemptId, wantTombstoneAt }) {
     const spec = ALL_FILES.find(f => f.id === fileId);
     if (!spec) throw new Error('unknown model file ' + fileId);
     // Broadcast completion one-way: the SW's request/response channel does
@@ -1177,7 +1177,7 @@ const handlers = {
           type: MSG.MODEL_PROGRESS, id: spec.group, fileId: spec.id,
           attemptId, loaded, total: totalBytes,
         }).catch(() => {});
-      });
+      }, undefined, { wantTombstoneAt });
       // 2.2.12: mark the group stale instead of resetting it here. The
       // old unconditional resetGroup disposed a live run's session when
       // a download completed mid-run, killing its inference. The next
