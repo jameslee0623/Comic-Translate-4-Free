@@ -366,6 +366,20 @@ export function grantOwnerSite(host) {
   if (base && base !== h && base !== 'google.com' && whitelistEntryCanParentMatch(base)) return base;
   return h;
 }
+// Does a failed run's grant status belong to the site the popup is
+// showing? When the run recorded its owner site, the owner MUST
+// match: the same tab navigated to another site keeps its tabId,
+// and a tabId-only match leaked the previous site's grant hosts
+// into the new site's ask. The tabId match is only the fallback
+// for a status with no owner recorded (older run).
+export function grantStatusOwnedBySite(lastStatus, currentHost, tabId) {
+  if (!lastStatus || !currentHost) return false;
+  if (lastStatus.grantOwner) {
+    const owner = grantOwnerSite(lastStatus.grantOwner);
+    return !!owner && owner === grantOwnerSite(currentHost);
+  }
+  return tabId != null && lastStatus.tabId != null && lastStatus.tabId === tabId;
+}
 // True when a picture host is related to the page site by sharing its
 // registrable base domain (i1.nhentai.net for www.nhentai.net) — the
 // only case a picture-host grant may wildcard. Google hosts never
@@ -539,41 +553,238 @@ export function displayedPictureEligible(w, h, minSize) {
 export function inventoryListedSize(w, h, minSize) {
   return (w >= 120 && h >= 120) || displayedPictureEligible(w, h, minSize);
 }
+// Host-ask eligibility: may this picture's host join the one grant
+// ask? Same rule as the popup/content host collectors (twins
+// there, keep in sync). A final displayed box decides by
+// displayedPictureEligible alone: a big file shown as a thumbnail
+// (or shown under a raised minimum) is not eligible, however big
+// its natural size is — asking for its host is an over-ask. An
+// eligible slice under the old 500px natural-size line (displayed
+// 470x80 at minimum 460, natural 470) IS eligible — the old
+// natural>=500 inventory test missed its host (under-ask, tail
+// host never in the ask). A dimension still unknown (not laid
+// out / height auto before load): a known-big picture (natural or
+// width/height attribute at/above the minimum), or a page-width
+// picture with a real URL still loading, can become eligible, so
+// its host belongs in the one ask now.
+export function pictureHostAskEligible({ w = 0, h = 0, known = 0, minSize, hasRealUrl = false } = {}) {
+  const min = Math.min(4000, Math.max(100, Number(minSize) || 460));
+  if (w > 0 && h > 0) return Math.max(w, h) >= min;
+  if (known >= min) return true;
+  return Math.max(w, h) >= min && !!hasRealUrl;
+}
+// Session/page progress markers, by OCCURRENCE. A marker settles
+// one showing of a picture for ordering on one page this session:
+// 'noText' / 'failed' (finished that way), or 'done' (finished
+// translated — only its attempt order matters, for the >cap
+// rotation in pickRunImages). Identity alone collapses showings:
+// the same picture shown 60 times, or distinct variants whose
+// URLs collapse to one identity, shared one marker, so one
+// settled showing settled them all and the tail re-picked the
+// head forever. Entries therefore carry the element uid when
+// known: assign() matches an entry to its exact uid+identity
+// occurrence first, and only the leftover entries form a
+// per-identity count pool for the leftover occurrences (element
+// recreated / page reloaded, uid changed: 50 settled showings
+// still settle exactly 50 occurrences, the tail stays unmarked).
+// note() updates the entry assign() gave the picture (stamped
+// _ctMarkerEntryId by the caller) instead of adding a second
+// entry for the same showing, so the count never grows past the
+// number of showings. seq is a global attempt order: re-attempting
+// a picture moves it to the back of its tier, so the next batch
+// reaches the tail instead of re-picking the settled head.
+// Bounded: maxPages pages, maxEntriesPerPage entries per page
+// (oldest attempt evicted first).
+export function createProgressMarkers({ identityKey, maxPages = 20, maxEntriesPerPage = 5000 } = {}) {
+  const pages = new Map(); // pageKey -> Map entryId -> {identity, uid, kind, seq}
+  let seq = 0;
+  let nextId = 1;
+  const identityOf = (img) => {
+    try { return (identityKey && identityKey(img)) || ''; } catch { return ''; }
+  };
+  const pageOf = (pageKey, create) => {
+    let page = pages.get(pageKey);
+    if (!page && create) {
+      page = new Map();
+      pages.set(pageKey, page);
+      while (pages.size > maxPages) pages.delete(pages.keys().next().value);
+    }
+    return page || null;
+  };
+  return {
+    // Map image -> {kind, seq, entryId} for the images that carry
+    // a marker. Read-only: safe on every inventory poll.
+    assign(pageKey, images) {
+      const out = new Map();
+      const page = pageOf(pageKey, false);
+      if (!page || !page.size) return out;
+      const entries = [...page.entries()]
+        .map(([entryId, e]) => ({ entryId, ...e }))
+        .sort((a, b) => a.seq - b.seq);
+      const used = new Set();
+      const list = [...(images || [])];
+      // Exact occurrence first: same uid AND same identity (a
+      // recycled uid showing a different picture must not inherit
+      // the old picture's marker).
+      const exact = new Map();
+      for (const e of entries) {
+        if (!e.uid) continue;
+        const k = e.uid + '|' + e.identity;
+        if (!exact.has(k)) exact.set(k, []);
+        exact.get(k).push(e);
+      }
+      for (const im of list) {
+        if (!im || !im.uid) continue;
+        const id = identityOf(im);
+        if (!id) continue;
+        const q = exact.get(im.uid + '|' + id);
+        const hit = q && q.find(e => !used.has(e.entryId));
+        if (hit) { used.add(hit.entryId); out.set(im, { kind: hit.kind, seq: hit.seq, entryId: hit.entryId }); }
+      }
+      // Count pool: leftover entries settle leftover occurrences
+      // of the same identity, oldest attempt first, one entry per
+      // occurrence — never more showings than actually settled.
+      const pool = new Map();
+      for (const e of entries) {
+        if (used.has(e.entryId)) continue;
+        if (!pool.has(e.identity)) pool.set(e.identity, []);
+        pool.get(e.identity).push(e);
+      }
+      for (const im of list) {
+        if (!im || out.has(im)) continue;
+        const id = identityOf(im);
+        const q = id && pool.get(id);
+        if (q && q.length) {
+          const hit = q.shift();
+          out.set(im, { kind: hit.kind, seq: hit.seq, entryId: hit.entryId });
+        }
+      }
+      return out;
+    },
+    // Record one showing's outcome. Returns true only when the
+    // picture NEWLY settled as no-text/failed (the over-cap
+    // continuation progress signal): re-settling an already
+    // settled showing is rotation, not progress toward an
+    // unmarked tail, and counting it would refire forever.
+    note(pageKey, img, kind) {
+      const id = identityOf(img);
+      if (!id || !pageKey) return false;
+      const page = pageOf(pageKey, true);
+      // Keep the active page from being the eviction victim.
+      pages.delete(pageKey); pages.set(pageKey, page);
+      let entry = null;
+      const stamped = img && img._ctMarkerEntryId;
+      if (stamped != null && page.has(stamped) && page.get(stamped).identity === id) {
+        entry = page.get(stamped);
+      } else if (img && img.uid) {
+        for (const e of page.values()) {
+          if (e.uid === img.uid && e.identity === id) { entry = e; break; }
+        }
+      }
+      if (entry) {
+        const newlySettled = entry.kind === 'done' && kind !== 'done';
+        entry.kind = kind;
+        entry.seq = ++seq;
+        if (img && img.uid) entry.uid = img.uid;
+        return newlySettled;
+      }
+      page.set(nextId++, { identity: id, uid: (img && img.uid) || '', kind, seq: ++seq });
+      while (page.size > maxEntriesPerPage) {
+        let oldestId = null, oldestSeq = Infinity;
+        for (const [eid, e] of page) if (e.seq < oldestSeq) { oldestSeq = e.seq; oldestId = eid; }
+        if (oldestId == null) break;
+        page.delete(oldestId);
+      }
+      return kind !== 'done';
+    },
+    // Drop one showing's marker (a manual single-picture success
+    // clearing its stale failed marker). Exact occurrence when
+    // known; otherwise one entry of that identity — the settled
+    // count drops by the one showing that just finished.
+    clear(pageKey, img) {
+      const page = pageOf(pageKey, false);
+      if (!page) return;
+      const id = identityOf(img);
+      const stamped = img && img._ctMarkerEntryId;
+      if (stamped != null && page.has(stamped) && page.get(stamped).identity === id) {
+        page.delete(stamped);
+        return;
+      }
+      if (img && img.uid) {
+        for (const [eid, e] of page) {
+          if (e.uid === img.uid && e.identity === id) { page.delete(eid); return; }
+        }
+      }
+      let oldestId = null, oldestSeq = Infinity;
+      for (const [eid, e] of page) {
+        if (e.identity === id && e.kind !== 'done' && e.seq < oldestSeq) { oldestSeq = e.seq; oldestId = eid; }
+      }
+      if (oldestId != null) page.delete(oldestId);
+    },
+    hasFailed(pageKey) {
+      const page = pageOf(pageKey, false);
+      if (!page) return false;
+      for (const e of page.values()) if (e.kind === 'failed') return true;
+      return false;
+    },
+    clearAll() { pages.clear(); },
+  };
+}
 // Pick one run's batch from the eligible pictures. markerKind(im)
-// is the session/page progress marker: 'noText' (finished, no text)
-// or 'failed' (finished with an error this visit), else null.
-// Settled pictures never block the tail: unmarked untranslated
-// pictures pick first, so a head of >= cap no-text/failed pictures
-// is skipped over and the tail runs in the next batch. A manual run
-// retries failed pictures after the unmarked tail (user action is
-// the retry; failed is never permanently done). No-text pictures
-// re-pick only when nothing else is left (a fresh manual/auto visit
-// with only settled pictures re-checks them, as before markers).
-// overCapList = pictures past the cap worth a skipped-detail line;
-// unmarkedOverCap = unmarked untranslated past the cap (the tail a
-// continuation must still reach). Settled pictures past the cap are
-// neither: counting them would refire continuations forever.
-export function pickRunImages(eligible, { cap, manual, markerKind }) {
+// is the session/page progress marker: 'noText', 'failed', 'done'
+// (attempt order only), else null; markerSeq(im) is its attempt
+// order (0 = never attempted this session). Both are read ONCE
+// per picture, in eligible order, so an occurrence assigner
+// behind them cannot be consumed twice.
+// Tiers: unmarked untranslated first (a settled head never blocks
+// the tail), then manual failed retry, then translated (auto:
+// already done; manual: fresh re-translate), then settled
+// failed/no-text only when nothing else is left. Within a tier
+// the OLDEST attempt picks first: a >cap head of failed (manual)
+// or translated pictures re-attempted last batch moves behind
+// the tail, so the next batch reaches the tail instead of
+// re-picking the same head forever — and rotation terminates
+// because settled/translated pictures past the cap are not
+// over-cap work (below).
+// overCapList = untranslated pictures past the cap worth a
+// skipped-detail line and a continuation: unmarked tail and
+// manual failed tail. Translated past the cap counts DONE, not
+// over-cap: counting it blocked the done record and fired
+// continuations over pictures that need nothing. Settled
+// pictures past the cap are likewise neither.
+// translatedImages = every translated occurrence (picked or
+// past the cap), so the caller counts done by occurrence.
+export function pickRunImages(eligible, { cap, manual, markerKind, markerSeq }) {
+  const list = [...(eligible || [])];
+  const info = new Map(list.map((im, at) => [im, {
+    kind: markerKind ? markerKind(im) : null,
+    seq: markerSeq ? (Number(markerSeq(im)) || 0) : 0,
+    at,
+  }]));
   const tier = (im) => {
-    const kind = markerKind ? markerKind(im) : null;
-    if (!kind && !im.translated) return 0;
+    const kind = info.get(im).kind;
+    if (im.translated) return 2;
+    if (!kind || kind === 'done') return 0;
     if (kind === 'failed' && manual) return 1;
-    if (!kind && im.translated) return 2;
     if (kind === 'failed') return 3;
     return 4; // noText
   };
-  const ordered = [...eligible].sort((a, b) => tier(a) - tier(b));
+  const ordered = [...list].sort((a, b) =>
+    (tier(a) - tier(b)) ||
+    ((tier(a) === 0 ? 0 : info.get(a).seq - info.get(b).seq)) ||
+    (info.get(a).at - info.get(b).at));
   const main = ordered.filter(im => tier(im) <= 2);
   const settled = ordered.filter(im => tier(im) > 2);
   const picked = (main.length ? main : settled).slice(0, cap);
   const pickedSet = new Set(picked);
-  const overCapList = main.filter(im => !pickedSet.has(im));
+  const overCapList = main.filter(im => !pickedSet.has(im) && !im.translated);
   return {
     picked,
     overCapList,
     unmarkedOverCap: overCapList.filter(im => tier(im) === 0).length,
     settledSkipped: settled.filter(im => !pickedSet.has(im)).length,
-    settledFailedSkipped: settled.filter(im => !pickedSet.has(im) && markerKind && markerKind(im) === 'failed').length,
+    settledFailedSkipped: settled.filter(im => !pickedSet.has(im) && info.get(im).kind === 'failed').length,
+    translatedImages: list.filter(im => im.translated),
   };
 }
 // Over-cap continuation guard: a >50-picture auto run may refire for
