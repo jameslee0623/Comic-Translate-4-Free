@@ -2850,7 +2850,13 @@
     // render is excluded by the caller checks.
     const largeDataReal = (im) => {
       const live = im.currentSrc || im.src || '';
-      if (!/^data:/i.test(live) || !im.complete) return false;
+      // Round18 D1: a small data payload is a placeholder
+      // however large it is stretched — a tiny spacer /
+      // blur-up stretched over the box counted as real
+      // and never force-loaded. Real data pictures are
+      // never this small.
+      if (!/^data:/i.test(live) || live.length <= 4096 ||
+          !im.complete) return false;
       if (im.dataset.ctRendered === dataStamp(live)) return false;
       const nw = im.naturalWidth || 0, nh = im.naturalHeight || 0;
       if (!(nw > 0 && nh > 0)) return false;
@@ -5657,7 +5663,7 @@
             }
           } catch {}
         }
-        sendResponse({ ok: true, images, total: allImages().length, unresolved: lastInventoryUnresolved, blockedBig: lastInventoryBlockedBig, tailEligible: lastInventoryTailEligible, windowOffset: lastInventoryWindowOffset, windowHead: lastInventoryWindowHead, diag: lastInventoryDiag, bigSrcs: lastBigSrcs, bigHosts: lastBigHosts, bigHostSchemes: lastBigHostSchemes, viewerMainSrc, viewerMainW, viewerMainH, viewerMainSmall, viewerMainUid }); }
+        sendResponse({ ok: true, images, total: allImages().length, unresolved: lastInventoryUnresolved, blockedBig: lastInventoryBlockedBig, tailEligible: lastInventoryTailEligible, windowOffset: lastInventoryWindowOffset, windowHead: lastInventoryWindowHead, diag: lastInventoryDiag, bigSrcs: lastBigSrcs, bigHosts: lastBigHosts, bigHostSchemes: lastBigHostSchemes, viewerMainSrc, viewerMainW, viewerMainH, viewerMainSmall, viewerMainUid, viewerVisible: window.top === window.self || (window.innerWidth > 0 && window.innerHeight > 0 && document.visibilityState === 'visible') }); }
       catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
       return false;
     }

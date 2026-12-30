@@ -39,8 +39,13 @@ const siteAccess = read('../src/shared/site-access.js');
   const sameAt = sw.indexOf('function sameDrivePic', idAt);
   const idSeg = sw.slice(idAt, sw.indexOf('\nfunction ', sameAt));
   const badAt = sw.indexOf('      viewerMainSizeOk = ');
+  // Round18 A2 block sits before the top-frame fallback;
+  // end the segment there.
+  const badEnd = sw.indexOf('    // Round18 A2', badAt) > 0
+    ? sw.indexOf('    // Round18 A2', badAt)
+    : sw.indexOf('    if (!r && !drivePreviewRun)', badAt);
   const badSeg = 'let viewerMainSizeOk = false;\n' + sw.slice(badAt,
-    sw.indexOf('    if (!r && !drivePreviewRun)', badAt)).replace(/\}\s*$/, '');
+    badEnd).replace(/\}\s*$/, '');
   const at = sw.indexOf('    if (drivePreviewRun) {');
   // Round17: manual bind block is covered by round17-test;
   // strip it from this claim/manual synthetic extraction.
