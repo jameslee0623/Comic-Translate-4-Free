@@ -1240,10 +1240,36 @@
     // host. Keep in sync between popup.js and content.js.
     const min = Math.min(4000, Math.max(100, Number(minSize) || 460));
     const hosts = new Set();
+    // Placeholder-name test, same token rules as content
+    // isPlaceholderUrl (sprite/empty/pixel included — the old
+    // substring regex missed them, and addImg asked for the
+    // placeholder/sprite host that is never fetched when a real
+    // lazy URL exists). Ask for the real host only: placeholder
+    // URLs contribute no host; if the placeholder-named file is
+    // the picture after all, the run gate asks for its host then.
+    const isPlaceholderHostUrl = (raw) => {
+      const s = String(raw || '');
+      if (/^(data|blob):/i.test(s)) return true;
+      const segs = s.split(/[?#]/)[0].split('/').filter(Boolean);
+      const file = (segs[segs.length - 1] || '').toLowerCase();
+      const tokens = file.replace(/\.[a-z0-9]+$/, '').split(/[-_.]+/).filter(Boolean);
+      if (tokens.includes('1x1')) return true;
+      for (const seg of segs.slice(0, -1)) {
+        if (/^(placeholder|blank|spacer)$/i.test(seg)) return true;
+      }
+      if (!tokens.length) return false;
+      const GENERIC = /^(image|img|photo|pic|picture|thumb|thumbnail|small|medium|large|full|original|gif|png|jpe?g|webp|svg|\d+|\d+x\d+)$/;
+      if (['placeholder', 'blank', 'spacer', 'transparent', 'empty', 'sprite'].includes(tokens[0])) {
+        return tokens.slice(1).every((t) => GENERIC.test(t));
+      }
+      if (tokens[0] === 'pixel') return tokens.slice(1).every((t) => /^(\d+|\d+x\d+)$/.test(t));
+      return false;
+    };
     const addUrl = (raw) => {
       try {
         const s = String(raw || '').trim();
         if (!s || /^(data|blob|javascript|about):/i.test(s)) return;
+        if (isPlaceholderHostUrl(s)) return; // real host only
         const u = new URL(s, location.href);
         if (/^https?:$/.test(u.protocol) && u.hostname) hosts.add(u.hostname.toLowerCase());
       } catch {}
@@ -1287,11 +1313,11 @@
       // displayedPictureEligible in site-access.js.
       if (w > 0 && h > 0 && Math.max(w, h) >= min) return true;
       const live = im.currentSrc || im.src || '';
-      const lazyReal = attr(im, 'data-src') || attr(im, 'data-original') ||
-        attr(im, 'data-lazy-src') || attr(im, 'data-lazy') ||
-        attr(im, 'data-url') || attr(im, 'data-srcset');
-      const placeholder = !live || /^(data|blob):/i.test(live) ||
-        /(placeholder|blank|spacer|transparent|1x1)/i.test(String(live).split(/[?#]/)[0]);
+      const lazyReal = ['data-src', 'data-original', 'data-lazy-src', 'data-lazy', 'data-url']
+        .map((n) => attr(im, n)).find((v) => v && !isPlaceholderHostUrl(v)) ||
+        ((attr(im, 'data-srcset') || '').split(/[\s,]+/)
+          .find((v) => v && !/^(data|blob):/i.test(v) && !isPlaceholderHostUrl(v) && /[/.]/.test(v)) || '');
+      const placeholder = !live || isPlaceholderHostUrl(live);
       if (w > 0 && h > 0) {
         // Final displayed box below the gate (avatar, thumbnail): not
         // eligible, however big the file is. (A slice above the limit
@@ -1479,6 +1505,15 @@
   }
   function realSrc(im) {
     const cur = im.currentSrc || im.src || '';
+    // Lazy attribute values can be relative; the live src property
+    // is always absolute. Returning the relative form gave the
+    // worker a different identity than the content identity (which
+    // resolves against the page) and than the same picture after
+    // lazy swap-in — settled markers re-picked, hosts missed.
+    const abs = (v) => {
+      if (!v || /^(data|blob):/i.test(v)) return v;
+      try { return new URL(v, location.href).href; } catch { return v; }
+    };
     // Site canvas picture reusing a translated element: a large data:
     // live src that is not our stamped render IS the new picture.
     // Falling through to the poisoned lazy attrs / ctOriginal marker
@@ -1486,11 +1521,20 @@
     // translated and never ran until reload.
     if (/^data:/i.test(cur) && cur.length > 4096 && im.dataset.ctRendered !== dataStamp(cur)) return cur;
     if (cur && !isPlaceholderUrl(cur)) return cur;
-    const dsVals = [im.dataset.src, im.dataset.original, im.dataset.lazySrc];
-    let lazy = dsVals.find(v => v && !/^data:/i.test(v));
+    // Every lazy attribute the collector/force-load read —
+    // data-lazy / data-url included (missing them resolved to the
+    // shared sprite placeholder for every picture).
+    const dsVals = [im.dataset.src, im.dataset.original, im.dataset.lazySrc,
+      im.dataset.lazy, im.dataset.url];
+    // A placeholder-valued lazy attribute never beats a real one
+    // in another attribute (data-src=sprite, data-url=page): the
+    // shared placeholder is not this picture. It remains the
+    // fallback below when nothing real exists.
+    let lazy = dsVals.find(v => v && !/^data:/i.test(v) && !isPlaceholderUrl(v));
     if (lazy === undefined) {
-      lazy = [im.getAttribute('data-src'), im.getAttribute('data-original')]
-        .find(v => v && !/^data:/i.test(v));
+      lazy = ['data-src', 'data-original', 'data-lazy-src', 'data-lazy', 'data-url']
+        .map((n) => { try { return im.getAttribute(n); } catch { return null; } })
+        .find(v => v && !/^data:/i.test(v) && !isPlaceholderUrl(v));
     }
     if (lazy === undefined) {
       // data-srcset-only lazy images: the real URL lives only in
@@ -1508,11 +1552,13 @@
       if (fromSrcset) lazy = fromSrcset;
     }
     if (lazy === undefined) {
-      const marker = validOriginal(im); if (marker) return marker;
+      const marker = validOriginal(im); if (marker) return abs(marker);
       lazy = dsVals.find(v => v) ||
-        im.getAttribute('data-src') || im.getAttribute('data-original') || '';
+        ['data-src', 'data-original', 'data-lazy-src', 'data-lazy', 'data-url']
+          .map((n) => { try { return im.getAttribute(n); } catch { return null; } })
+          .find(v => v) || '';
     }
-    return lazy || cur;
+    return abs(lazy) || cur;
   }
 
   // Which picture does this element show RIGHT NOW, as a URL identity?
@@ -1561,20 +1607,26 @@
   // string comparison.
   // Same normalization as SW picIdentityKey / pro proUsageKey:
   // hath host+keystamp, Akamai hdnea/hdntl/hdnts, Azure SAS and
-  // imgix params rotate per signing. Content identity missing them
-  // refused renders / left the visible copy unpainted while SW/pro
-  // treated the copies as one picture (quota counted).
-  const VOLATILE_Q=new Set(['w','h','width','height','size','quality','token','expires','signature','sig','policy','key-pair-id','auditcontext','awsaccesskeyid','googleaccessid','hdnea','hdntl','hdnts','__gda__','__token__','imwidth','imheight','imdensity','imformat','impolicy','ixlib','keystamp']);
+  // imgix signature params rotate per signing. Content identity
+  // missing them refused renders / left the visible copy unpainted
+  // while SW/pro treated the copies as one picture (quota counted).
+  // 'token' is not volatile by itself (?token=page1/page2 are
+  // distinct pictures); stripped only in a signed context, like
+  // 'auth'. Same sets as SW picIdentityKey / pro proUsageKey.
+  const VOLATILE_Q=new Set(['w','h','width','height','size','quality','expires','signature','sig','policy','key-pair-id','auditcontext','utm_source','utm_medium','utm_campaign','awsaccesskeyid','googleaccessid','hdnea','hdntl','hdnts','__gda__','__token__','imwidth','imheight','imdensity','imformat','impolicy','ixlib','keystamp']);
   const AZURE_SAS_Q=new Set(['sv','ss','srt','sp','se','st','spr','sr','si','sip','ses','sdd','skoid','sktid','skt','ske','sks','skv']);
-  const IMGIX_Q=new Set(['fit','crop','auto','fm','format','dpr','ar','q','sat','bri','con','exp','gam','sharp','blur','px','palette','colors','cs','chromasub','dl','dpi','fill','fill-color','invert','mask','nr','nrs','orient','rot','flip','bg','blend','blend-mode','blend-alpha','txt','txt-size','txt-color','s','usm','usmrad','vib','high','shad','trim','trimcolor','trimtol','lossless','min-w','min-h','max-w','max-h','fp-x','fp-y','fp-z']);
+  // Imgix delivery params only; content-defining crop/fp-*/blend/
+  // txt/mask/rot/flip/orient/trim stay in identity (distinct
+  // showings must not share one settled identity).
+  const IMGIX_Q=new Set(['fit','auto','fm','format','dpr','ar','q','sat','bri','con','exp','gam','sharp','blur','px','palette','colors','cs','chromasub','dl','dpi','fill','fill-color','invert','nr','nrs','bg','s','usm','usmrad','vib','high','shad','lossless','min-w','min-h','max-w','max-h']);
   function stableQuery(u){
     const host=u.hostname.toLowerCase();
     const azure=/(^|\.)(blob\.core\.windows\.net|azureedge\.net|azurefd\.net)$/.test(host)||
       (u.searchParams.has('sig')&&u.searchParams.has('sv'));
     const imgix=host.endsWith('.imgix.net')||u.searchParams.has('ixlib');
-    const signed=azure||imgix||[...u.searchParams.keys()].some(k=>{const lk=k.toLowerCase();return ['expires','signature','policy','key-pair-id','hdnea','hdntl','hdnts','__token__','__gda__'].includes(lk)||lk.startsWith('x-amz-')||lk.startsWith('x-goog-');});
+    const signed=azure||imgix||[...u.searchParams.keys()].some(k=>{const lk=k.toLowerCase();return ['expires','signature','sig','policy','key-pair-id','hdnea','hdntl','hdnts','__token__','__gda__','awsaccesskeyid','googleaccessid'].includes(lk)||lk.startsWith('x-amz-')||lk.startsWith('x-goog-');});
     const p=[...u.searchParams].filter(([k])=>{const lk=k.toLowerCase();
-      return !(lk==='auth'&&signed)&&!VOLATILE_Q.has(lk)&&!lk.startsWith('utm_')&&
+      return !((lk==='auth'||lk==='token')&&signed)&&!VOLATILE_Q.has(lk)&&!lk.startsWith('utm_')&&
         !lk.startsWith('x-amz-')&&!lk.startsWith('x-goog-')&&
         !(azure&&AZURE_SAS_Q.has(lk))&&!(imgix&&IMGIX_Q.has(lk));}).sort();
     return p.length?'?'+new URLSearchParams(p).toString():'';}
@@ -1987,7 +2039,10 @@
       if (hasW && hasH && Math.max(attrW, attrH) < 120) return 'tiny-attrs';
       const real = realSrc(im);
       const hasDataSrc = !!(im.dataset.src || im.dataset.original || im.dataset.lazySrc ||
+        im.dataset.lazy || im.dataset.url ||
         im.getAttribute('data-src') || im.getAttribute('data-original') ||
+        im.getAttribute('data-lazy-src') || im.getAttribute('data-lazy') ||
+        im.getAttribute('data-url') ||
         im.dataset.srcset || im.getAttribute('data-srcset'));
       if (isPlaceholderUrl(real) && !hasDataSrc) return 'placeholder';
       return null;
@@ -2316,9 +2371,11 @@
             const live = im.currentSrc || im.src || '';
             let lazyReal = '';
             try {
-              lazyReal = im.getAttribute('data-src') || im.getAttribute('data-original') ||
-                im.getAttribute('data-lazy-src') || im.getAttribute('data-lazy') ||
-                im.getAttribute('data-url') || im.getAttribute('data-srcset') || '';
+              lazyReal = ['data-src', 'data-original', 'data-lazy-src', 'data-lazy', 'data-url']
+                .map((n) => im.getAttribute(n))
+                .find((v) => v && !isPlaceholderUrl(v)) ||
+                ((im.getAttribute('data-srcset') || '').split(/[\s,]+/)
+                  .find((v) => v && !/^(data|blob):/i.test(v) && !isPlaceholderUrl(v) && /[/.]/.test(v)) || '');
             } catch { /* attributes unreadable */ }
             hostEligible = !!((live && !isPlaceholderUrl(live)) || lazyReal);
           }
@@ -2376,7 +2433,10 @@
           // permission; 200 = 4 runs' worth of identities, far
           // past any real chapter, and the cap is named in the
           // diag when it bites.
-          if (src && !/^data:/i.test(src)) {
+          // Real host only: a placeholder/sprite src with no real
+          // lazy URL is never the fetch target the grant must cover
+          // (the run gate asks for its host if it runs after all).
+          if (src && !/^data:/i.test(src) && !isPlaceholderUrl(src)) {
             if (lastBigSrcs.length < 200) lastBigSrcs.push(src); else bigSrcsCapped = true;
             // Host proof must cover pictures past the URL cap:
             // hosts dedupe naturally, so carry every host.
@@ -2910,7 +2970,7 @@
     // data-lazy-src is a lazy source realSrc itself reads — a lazy
     // lib keyed on it restored the original on its next evaluation
     // because it was not neutralized with the others.
-    for (const attr of ['data-lazy-src', 'data-lazy-srcset']) {
+    for (const attr of ['data-lazy-src', 'data-lazy-srcset', 'data-lazy', 'data-url']) {
       if (im.hasAttribute(attr)) im.setAttribute(attr, dataUrl);
     }
     im.setAttribute('loading', 'eager');
@@ -3036,7 +3096,7 @@
         if (reapplies >= MAX_REAPPLIES) { obs.disconnect(); return; }
         reapplies++;
         im.removeAttribute('srcset');
-        for (const attr of ['data-src','data-srcset','data-original','data-lazy-src','data-lazy-srcset']) if (im.hasAttribute(attr)) im.setAttribute(attr, dataUrl);
+        for (const attr of ['data-src','data-srcset','data-original','data-lazy-src','data-lazy-srcset','data-lazy','data-url']) if (im.hasAttribute(attr)) im.setAttribute(attr, dataUrl);
         { const pic2 = im.parentElement; if (pic2 && pic2.tagName === 'PICTURE') for (const src2 of pic2.querySelectorAll('source')) { if (src2.hasAttribute('srcset')) src2.setAttribute('srcset', dataUrl); if (src2.hasAttribute('data-srcset')) src2.setAttribute('data-srcset', dataUrl); } }
         im.src = dataUrl;
       });

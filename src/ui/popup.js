@@ -452,10 +452,36 @@ function collectPageHostsInFrame(minSize) {
   // host. Keep in sync between popup.js and content.js.
   const min = Math.min(4000, Math.max(100, Number(minSize) || 460));
   const hosts = new Set();
+  // Placeholder-name test, same token rules as content
+  // isPlaceholderUrl (sprite/empty/pixel included — the old
+  // substring regex missed them, and addImg asked for the
+  // placeholder/sprite host that is never fetched when a real
+  // lazy URL exists). Ask for the real host only: placeholder
+  // URLs contribute no host; if the placeholder-named file is
+  // the picture after all, the run gate asks for its host then.
+  const isPlaceholderHostUrl = (raw) => {
+    const s = String(raw || '');
+    if (/^(data|blob):/i.test(s)) return true;
+    const segs = s.split(/[?#]/)[0].split('/').filter(Boolean);
+    const file = (segs[segs.length - 1] || '').toLowerCase();
+    const tokens = file.replace(/\.[a-z0-9]+$/, '').split(/[-_.]+/).filter(Boolean);
+    if (tokens.includes('1x1')) return true;
+    for (const seg of segs.slice(0, -1)) {
+      if (/^(placeholder|blank|spacer)$/i.test(seg)) return true;
+    }
+    if (!tokens.length) return false;
+    const GENERIC = /^(image|img|photo|pic|picture|thumb|thumbnail|small|medium|large|full|original|gif|png|jpe?g|webp|svg|\d+|\d+x\d+)$/;
+    if (['placeholder', 'blank', 'spacer', 'transparent', 'empty', 'sprite'].includes(tokens[0])) {
+      return tokens.slice(1).every((t) => GENERIC.test(t));
+    }
+    if (tokens[0] === 'pixel') return tokens.slice(1).every((t) => /^(\d+|\d+x\d+)$/.test(t));
+    return false;
+  };
   const addUrl = (raw) => {
     try {
       const s = String(raw || '').trim();
       if (!s || /^(data|blob|javascript|about):/i.test(s)) return;
+      if (isPlaceholderHostUrl(s)) return; // real host only
       const u = new URL(s, location.href);
       if (/^https?:$/.test(u.protocol) && u.hostname) hosts.add(u.hostname.toLowerCase());
     } catch {}
@@ -499,11 +525,11 @@ function collectPageHostsInFrame(minSize) {
     // displayedPictureEligible in site-access.js.
     if (w > 0 && h > 0 && Math.max(w, h) >= min) return true;
     const live = im.currentSrc || im.src || '';
-    const lazyReal = attr(im, 'data-src') || attr(im, 'data-original') ||
-      attr(im, 'data-lazy-src') || attr(im, 'data-lazy') ||
-      attr(im, 'data-url') || attr(im, 'data-srcset');
-    const placeholder = !live || /^(data|blob):/i.test(live) ||
-      /(placeholder|blank|spacer|transparent|1x1)/i.test(String(live).split(/[?#]/)[0]);
+    const lazyReal = ['data-src', 'data-original', 'data-lazy-src', 'data-lazy', 'data-url']
+      .map((n) => attr(im, n)).find((v) => v && !isPlaceholderHostUrl(v)) ||
+      ((attr(im, 'data-srcset') || '').split(/[\s,]+/)
+        .find((v) => v && !/^(data|blob):/i.test(v) && !isPlaceholderHostUrl(v) && /[/.]/.test(v)) || '');
+    const placeholder = !live || isPlaceholderHostUrl(live);
     if (w > 0 && h > 0) {
       // Final displayed box below the gate (avatar, thumbnail): not
       // eligible, however big the file is. (A slice above the limit

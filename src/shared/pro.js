@@ -102,9 +102,14 @@ export function dateStr(d = new Date()) {
 // distinguishing images only by query counts them once, in the user's
 // favour), and anything still long (data:/blob:/huge path) counts by
 // a short content hash. Stored keys are therefore always bounded.
-const VOLATILE_Q = new Set(['w','h','width','height','size','quality','token','expires','signature','sig','policy','key-pair-id','auditcontext','awsaccesskeyid','googleaccessid','hdnea','hdntl','hdnts','__gda__','__token__','imwidth','imheight','imdensity','imformat','impolicy','ixlib','keystamp']);
+// 'token' is not volatile by itself (?token=page1/page2 distinct);
+// stripped only in a signed context, like 'auth'. Same sets as
+// SW picIdentityKey / content imageIdentity.
+const VOLATILE_Q = new Set(['w','h','width','height','size','quality','expires','signature','sig','policy','key-pair-id','auditcontext','utm_source','utm_medium','utm_campaign','awsaccesskeyid','googleaccessid','hdnea','hdntl','hdnts','__gda__','__token__','imwidth','imheight','imdensity','imformat','impolicy','ixlib','keystamp']);
 const AZURE_SAS_Q = new Set(['sv','ss','srt','sp','se','st','spr','sr','si','sip','ses','sdd','skoid','sktid','skt','ske','sks','skv']);
-const IMGIX_Q = new Set(['fit','crop','auto','fm','format','dpr','ar','q','sat','bri','con','exp','gam','sharp','blur','px','palette','colors','cs','chromasub','dl','dpi','fill','fill-color','invert','mask','nr','nrs','orient','rot','flip','bg','blend','blend-mode','blend-alpha','txt','txt-size','txt-color','s','usm','usmrad','vib','high','shad','trim','trimcolor','trimtol','lossless','min-w','min-h','max-w','max-h','fp-x','fp-y','fp-z']);
+// Imgix delivery params only; content-defining crop/fp-*/blend/
+// txt/mask/rot/flip/orient/trim stay in identity.
+const IMGIX_Q = new Set(['fit','auto','fm','format','dpr','ar','q','sat','bri','con','exp','gam','sharp','blur','px','palette','colors','cs','chromasub','dl','dpi','fill','fill-color','invert','nr','nrs','bg','s','usm','usmrad','vib','high','shad','lossless','min-w','min-h','max-w','max-h']);
 function stableQuery(u) {
   const host = u.hostname.toLowerCase();
   // Azure SAS / Akamai / imgix volatile params: SAS names are short
@@ -114,18 +119,22 @@ function stableQuery(u) {
   const azure = /(^|\.)(blob\.core\.windows\.net|azureedge\.net|azurefd\.net)$/.test(host) ||
     (u.searchParams.has('sig') && u.searchParams.has('sv'));
   const imgix = host.endsWith('.imgix.net') || u.searchParams.has('ixlib');
-  const signed = azure || imgix || [...u.searchParams.keys()].some(k => { const lk = k.toLowerCase(); return ['expires','signature','policy','key-pair-id','hdnea','hdntl','hdnts','__token__','__gda__'].includes(lk) || lk.startsWith('x-amz-') || lk.startsWith('x-goog-'); });
+  const signed = azure || imgix || [...u.searchParams.keys()].some(k => { const lk = k.toLowerCase(); return ['expires','signature','sig','policy','key-pair-id','hdnea','hdntl','hdnts','__token__','__gda__','awsaccesskeyid','googleaccessid'].includes(lk) || lk.startsWith('x-amz-') || lk.startsWith('x-goog-'); });
   const p = [...u.searchParams].filter(([k]) => {
     const lk = k.toLowerCase();
-    return !(lk === 'auth' && signed) && !VOLATILE_Q.has(lk) && !lk.startsWith('utm_') &&
+    return !((lk === 'auth' || lk === 'token') && signed) && !VOLATILE_Q.has(lk) && !lk.startsWith('utm_') &&
       !lk.startsWith('x-amz-') && !lk.startsWith('x-goog-') &&
       !(azure && AZURE_SAS_Q.has(lk)) && !(imgix && IMGIX_Q.has(lk));
   }).sort();
   return p.length ? '?' + new URLSearchParams(p).toString() : '';
 }
 function picIdentityKey(url) {
+  const raw = String(url || '');
+  if (!raw) return '';
   try {
-    const u = new URL(String(url || ''));
+    let u = null;
+    let relative = false;
+    try { u = new URL(raw); } catch { u = new URL(raw, 'https://relative.invalid'); relative = true; }
     const host = u.hostname.toLowerCase();
     const google = /(^|\.)google(?:usercontent)?\.com$/i.test(host);
     const fid = google && /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(u.pathname);
@@ -147,13 +156,23 @@ function picIdentityKey(url) {
       path = path.replace(/=[^/]*$/, '');
       origin = origin.replace('lh3.google.com', 'lh3.googleusercontent.com');
     }
-    return origin + path + stableQuery(u);
-  } catch { return String(url || '').split('#')[0].split('?')[0]; }
+    return relative ? path + stableQuery(u) : origin + path + stableQuery(u);
+  } catch { return raw.split('#')[0]; }
 }
 export function proUsageKey(raw) {
   const s = String(raw || '');
   if (!s) return '';
   let key = s;
+  if (s && !/^(data|blob):/i.test(s) && !/^https?:\/\//i.test(s)) {
+    // Relative lazy URL: same stable-query identity as the
+    // absolute form (path + stable query, no origin to name), so
+    // ?token=page1 / ?token=page2 stay distinct and size variants
+    // still merge — parity with SW/content identity.
+    try {
+      const u = new URL(s, 'https://relative.invalid');
+      key = u.pathname + stableQuery(u);
+    } catch { /* unparsable: fall through to the length bound */ }
+  }
   if (/^https?:\/\//i.test(s)) {
     // One identity function for quota + render (picIdentityKey above):
     // hath keystamp / google size suffix / SAS / imgix variants must

@@ -110,7 +110,8 @@ check('sw: list-images passes minImageSize', sw.includes("type: 'ct/list-images'
 check('sw: cache-only never marks settled', sw.includes('if (manualSrc || opts.drivePre || opts.cacheOnlyAuto) return;'));
 check('sw: no-text progress is settledNew', sw.includes('progress: settledNew'));
 check('sw: done record not blocked by no-text', !sw.includes('!missedDetail.length && !noTextImgs'));
-check('sw: failed marker blocks done record', sw.includes('!pageHasFailedMarker(tabId, tabUrl)'));
+check('sw: failed marker blocks done record (scoped to current picture/inventory)',
+  sw.includes('!pageHasFailedMarker(tabId, tabUrl, failedMarkerScope('));
 
 console.log(failures ? failures + ' FAILURES' : 'ALL PASS');
 process.exit(failures ? 1 : 0);

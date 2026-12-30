@@ -611,56 +611,57 @@ export function createProgressMarkers({ identityKey, maxPages = 20, maxEntriesPe
     }
     return page || null;
   };
+  // Map image -> {kind, seq, entryId} for the images that carry
+  // a marker. Read-only: safe on every inventory poll.
+  const assignMarkers = (pageKey, images) => {
+    const out = new Map();
+    const page = pageOf(pageKey, false);
+    if (!page || !page.size) return out;
+    const entries = [...page.entries()]
+      .map(([entryId, e]) => ({ entryId, ...e }))
+      .sort((a, b) => a.seq - b.seq);
+    const used = new Set();
+    const list = [...(images || [])];
+    // Exact occurrence first: same uid AND same identity (a
+    // recycled uid showing a different picture must not inherit
+    // the old picture's marker).
+    const exact = new Map();
+    for (const e of entries) {
+      if (!e.uid) continue;
+      const k = e.uid + '|' + e.identity;
+      if (!exact.has(k)) exact.set(k, []);
+      exact.get(k).push(e);
+    }
+    for (const im of list) {
+      if (!im || !im.uid) continue;
+      const id = identityOf(im);
+      if (!id) continue;
+      const q = exact.get(im.uid + '|' + id);
+      const hit = q && q.find(e => !used.has(e.entryId));
+      if (hit) { used.add(hit.entryId); out.set(im, { kind: hit.kind, seq: hit.seq, entryId: hit.entryId }); }
+    }
+    // Count pool: leftover entries settle leftover occurrences
+    // of the same identity, oldest attempt first, one entry per
+    // occurrence — never more showings than actually settled.
+    const pool = new Map();
+    for (const e of entries) {
+      if (used.has(e.entryId)) continue;
+      if (!pool.has(e.identity)) pool.set(e.identity, []);
+      pool.get(e.identity).push(e);
+    }
+    for (const im of list) {
+      if (!im || out.has(im)) continue;
+      const id = identityOf(im);
+      const q = id && pool.get(id);
+      if (q && q.length) {
+        const hit = q.shift();
+        out.set(im, { kind: hit.kind, seq: hit.seq, entryId: hit.entryId });
+      }
+    }
+    return out;
+  };
   return {
-    // Map image -> {kind, seq, entryId} for the images that carry
-    // a marker. Read-only: safe on every inventory poll.
-    assign(pageKey, images) {
-      const out = new Map();
-      const page = pageOf(pageKey, false);
-      if (!page || !page.size) return out;
-      const entries = [...page.entries()]
-        .map(([entryId, e]) => ({ entryId, ...e }))
-        .sort((a, b) => a.seq - b.seq);
-      const used = new Set();
-      const list = [...(images || [])];
-      // Exact occurrence first: same uid AND same identity (a
-      // recycled uid showing a different picture must not inherit
-      // the old picture's marker).
-      const exact = new Map();
-      for (const e of entries) {
-        if (!e.uid) continue;
-        const k = e.uid + '|' + e.identity;
-        if (!exact.has(k)) exact.set(k, []);
-        exact.get(k).push(e);
-      }
-      for (const im of list) {
-        if (!im || !im.uid) continue;
-        const id = identityOf(im);
-        if (!id) continue;
-        const q = exact.get(im.uid + '|' + id);
-        const hit = q && q.find(e => !used.has(e.entryId));
-        if (hit) { used.add(hit.entryId); out.set(im, { kind: hit.kind, seq: hit.seq, entryId: hit.entryId }); }
-      }
-      // Count pool: leftover entries settle leftover occurrences
-      // of the same identity, oldest attempt first, one entry per
-      // occurrence — never more showings than actually settled.
-      const pool = new Map();
-      for (const e of entries) {
-        if (used.has(e.entryId)) continue;
-        if (!pool.has(e.identity)) pool.set(e.identity, []);
-        pool.get(e.identity).push(e);
-      }
-      for (const im of list) {
-        if (!im || out.has(im)) continue;
-        const id = identityOf(im);
-        const q = id && pool.get(id);
-        if (q && q.length) {
-          const hit = q.shift();
-          out.set(im, { kind: hit.kind, seq: hit.seq, entryId: hit.entryId });
-        }
-      }
-      return out;
-    },
+    assign: assignMarkers,
     // Record one showing's outcome. Returns true only when the
     // picture NEWLY settled as no-text/failed (the over-cap
     // continuation progress signal): re-settling an already
@@ -721,10 +722,25 @@ export function createProgressMarkers({ identityKey, maxPages = 20, maxEntriesPe
       }
       if (oldestId != null) page.delete(oldestId);
     },
-    hasFailed(pageKey) {
+    // Scoped failed check: with `images` (the current inventory's
+    // eligible occurrences, or the single current picture) only a
+    // failed marker assigned to one of those untranslated
+    // occurrences counts — a different Drive picture's marker on
+    // the same tab bucket, or a failed picture since removed from
+    // the page, must not block this picture/page's done record.
+    // Without images the whole bucket counts (fail-closed).
+    hasFailed(pageKey, images) {
       const page = pageOf(pageKey, false);
       if (!page) return false;
-      for (const e of page.values()) if (e.kind === 'failed') return true;
+      if (!Array.isArray(images)) {
+        for (const e of page.values()) if (e.kind === 'failed') return true;
+        return false;
+      }
+      const untranslated = images.filter((im) => im && !im.translated);
+      if (!untranslated.length) return false;
+      for (const a of assignMarkers(pageKey, untranslated).values()) {
+        if (a.kind === 'failed') return true;
+      }
       return false;
     },
     clearAll() { pages.clear(); },
