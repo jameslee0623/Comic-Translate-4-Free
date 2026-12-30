@@ -3,7 +3,7 @@
 // the offscreen document; pure-JS stages (blocks, mask) run here.
 import { MSG, STORE_URLS, FEEDBACK_URL } from '../shared/contracts.js';
 import { BUILD, COMMIT } from '../shared/version.js';
-import { MODEL_GROUPS, getModelStatus, getModelDownloadState, deleteModelGroup, computeModelFingerprint, verifyDownloadedModelFiles, hayaiWaitGiveUpAction, hayaiDeleteAutoRestart, hayaiManualRestartWanted, hayaiOcrDeleteRecovery } from '../shared/model-specs.js';
+import { MODEL_GROUPS, getModelStatus, getModelDownloadState, deleteModelGroup, computeModelFingerprint, verifyDownloadedModelFiles, hayaiWaitGiveUpAction, hayaiDeleteAutoRestart, hayaiManualRestartWanted, hayaiOcrDeleteRecovery, sourceSelectDownloadSource, requiredBaberuHealWanted } from '../shared/model-specs.js';
 import { getSettings, updateSettingsField } from '../shared/settings.js';
 import { canAutoOrPre, addProUsageForImages, flushPendingProUsage, anyProFeatureOn, proIsActive, proCheckDue, validateProLicense, DODO_CHECKOUT_URL, dateStr, PRO_FREE_DAILY_LIMIT } from '../shared/pro.js';
 import { recordBenchRun } from '../shared/bench.js';
@@ -4392,6 +4392,12 @@ async function setHayaiDeletedOptOut(deleted) {
 // landing in that window must not clear it and start a download the
 // delete then races. The delete handler itself re-downloads after.
 let hayaiDeleteInProgress = false;
+// Groups whose DELETE_MODEL is in flight (any group, round-3 HIGH
+// C): download-all skips their files instead of racing the delete
+// (a start mid-delete dies on the delete tombstone as a permanent
+// error), and the GET_MODELS Baberu self-heal waits for the delete
+// to finish — the next poll then starts the required re-download.
+const modelDeleteInProgress = new Set();
 // Bumped on every Hayai delete: a run whose models were ready
 // before the delete re-checks Hayai presence even when the delete
 // already cleared its opt-out again (Korean re-download), which a
@@ -4575,6 +4581,18 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
   const skippedGaveUp = []; // { id, reason } — files the give-up still blocks
   let gaveUpChanged = false;
   for (const f of missing) {
+    // Delete in flight for this group: starting now races the
+    // delete and dies on its tombstone as a permanent error. Skip;
+    // the delete's own aftermath (Korean re-download, GET_MODELS
+    // Baberu heal, wait loop, watchdog) starts what is still
+    // required. A manual/Korean Hayai want queues its restart, as
+    // for a blocked live attempt below.
+    if (modelDeleteInProgress.has(f.group)) {
+      if (hayaiManualRestartWanted({ explicitWant: hayaiManual, wasDeleted: hayaiWasDeleted, group: f.group, blocked: true })) {
+        queueHayaiManualRestart(f.id);
+      }
+      continue;
+    }
     // 2.4.41 (round 6, re-audit R5-1): whether the retry treatment
     // (the give-up clear below, the count/stamp reset at the trigger)
     // applies to this file. 'manual' (Settings "Download all") retries
@@ -4587,9 +4605,17 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
     // always sets f.group, so an unknown group must not silently gain
     // reset semantics. 'run' and 'install' are not retries and still
     // skip gave-up files.
+    // Round-3 HIGH C: selecting a Baberu source (ja/en/zh via
+    // 'source-selected', auto via 'korean-selected' — under ko
+    // Baberu is gated out, so it never reaches this loop) is the
+    // same deliberate want for Baberu that Korean select is for
+    // Hayai: a non-permanent Baberu give-up clears and retries
+    // instead of stranding Translate disabled. 'models-heal'
+    // (GET_MODELS poll) is deliberately NOT a retry source.
     const retryApplies = source === 'manual' ||
       (source === 'distil-enabled' && f.group === 'ocr-distil') ||
-      (source === 'korean-selected' && f.group === 'ocr-hayai');
+      (source === 'korean-selected' && (f.group === 'ocr-hayai' || f.group === 'ocr-baberu')) ||
+      (source === 'source-selected' && f.group === 'ocr-baberu');
     // 2.4.30 (A-D8): a file the watchdog gave up on is skipped — but an
     // explicit user action (the Settings "Download all" button, source
     // 'manual', or toggling the Distil test back on, source
@@ -11978,11 +12004,16 @@ chrome.storage.onChanged.addListener((changes, area) => {
       if (nv.ocrDistilTest && !ov.ocrDistilTest) {
         downloadAllMissingModels('distil-enabled').catch(() => {});
       }
-      // Manual Korean/Auto source select (re)downloads Hayai and
-      // clears a previous delete opt-out (downloadAllMissingModels).
-      if (nv.sourceLang === 'ko' || (nv.sourceLang === 'auto' && ov.sourceLang !== nv.sourceLang)) {
-        downloadAllMissingModels('korean-selected').catch(() => {});
-      }
+      // Any source change starts download-all for the NEW gate
+      // (round-3 HIGH C): ko -> ja/en/zh makes Baberu required
+      // again, and under Korean it may never have downloaded (or
+      // was deleted) with the watchdog alarm cleared — without
+      // this, popup Translate stayed disabled with nothing
+      // downloading. Manual Korean/Auto select (re)downloads Hayai
+      // and clears a previous delete opt-out; ja/en/zh select
+      // ('source-selected') must not clear that opt-out.
+      const sourceDl = sourceSelectDownloadSource(ov.sourceLang, nv.sourceLang);
+      if (sourceDl) downloadAllMissingModels(sourceDl).catch(() => {});
       // Backend/language fix clears the pre-translate soft-failure
       // backoff so the next trigger retries the next page at once.
       if (nv.extensionEnabled === false && ov.extensionEnabled !== false) { cancelRunsWhere(() => true).then((n) => { if (n) diagPush('Extension off — cancelled ' + n + ' running job(s).'); }).catch(() => {}); }
@@ -12537,6 +12568,33 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               await downloadAllMissingModels('korean-selected', ['ocr-hayai']).catch(() => {});
             }
           }
+          // Round-3 HIGH C twin: required Baberu stranded missing
+          // (ko -> ja/en/zh with Baberu never downloaded/deleted,
+          // watchdog alarm cleared under Korean) is the same stuck
+          // state — Translate disabled, nothing downloading. Heal
+          // it here too, for a source change no storage listener
+          // saw. Only a stranded file (no error/give-up, not
+          // downloading) starts, so the 3s poll cannot hammer a
+          // failing download or defeat a give-up; 'models-heal'
+          // is not a retry source in downloadAllMissingModels.
+          if (opt.includeBaberu !== false && !modelDeleteInProgress.has('ocr-baberu')) {
+            const bs = await getModelDownloadState({ onlyGroups: ['ocr-baberu'] }).catch(() => null);
+            if (bs && requiredBaberuHealWanted({
+              includeBaberu: opt.includeBaberu,
+              deleteInProgress: modelDeleteInProgress.has('ocr-baberu'),
+              files: bs.missing.map(f => {
+                const inflight = modelDownloadInflight.get(f.id);
+                return {
+                  gaveUp: modelDownloadGaveUp.has(f.id),
+                  hasError: modelDownloadErrors.has(f.id),
+                  downloading: modelDownloadAttemptLive(f.id) ||
+                    !!(inflight && Date.now() - modelDownloadLastActive(inflight) <= MODEL_DOWNLOAD_STALL_MS),
+                };
+              }),
+            })) {
+              await downloadAllMissingModels('models-heal', ['ocr-baberu']).catch(() => {});
+            }
+          }
           const models = await getModelStatus({ includeDistil: opt.includeDistil, includeHayai: true });
           const hayaiDeleted = await hayaiDeletedOptOut();
           for (const g of models) {
@@ -12628,16 +12686,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           // disabled with nothing downloading). Opt-out FIRST: a
           // watchdog/run starting during the delete must not see
           // missing+not-deleted and resurrect the download after it.
-          if (msg.id === 'ocr-hayai') {
-            hayaiDeleteInProgress = true;
-            hayaiDeleteGeneration++;
-            await setHayaiDeletedOptOut(true);
-            clearHayaiManualRestartForGroup(msg.id); // this delete wins over an earlier tap
-          }
+          if (msg.id) modelDeleteInProgress.add(msg.id);
           try {
-            await deleteModelGroup(msg.id);
+            if (msg.id === 'ocr-hayai') {
+              hayaiDeleteInProgress = true;
+              hayaiDeleteGeneration++;
+              await setHayaiDeletedOptOut(true);
+              clearHayaiManualRestartForGroup(msg.id); // this delete wins over an earlier tap
+            }
+            try {
+              await deleteModelGroup(msg.id);
+            } finally {
+              if (msg.id === 'ocr-hayai') hayaiDeleteInProgress = false;
+            }
           } finally {
-            if (msg.id === 'ocr-hayai') hayaiDeleteInProgress = false;
+            if (msg.id) modelDeleteInProgress.delete(msg.id);
           }
           clearModelDownloadStateForGroup(msg.id);
           // Drop any loaded session built from the deleted bytes.

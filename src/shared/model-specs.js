@@ -142,6 +142,38 @@ export function hayaiOcrDeleteRecovery({ sourceLang, useHayai, missing } = {}) {
   if (sourceLang === 'ko') return 'redownload';
   return 'none';
 }
+// 5. Round-3 HIGH C: explicit Korean excludes Baberu from the model
+//    gate, so Baberu can be missing (never downloaded, or deleted to
+//    free space) while the watchdog alarm sits cleared — nothing was
+//    missing under Korean. Switching ko -> ja/en/zh then made Baberu
+//    required with nothing downloading it: popup Translate disabled
+//    forever. ANY source change starts download-all for the new
+//    gate. ko/auto keep the 'korean-selected' source (manual select
+//    clears the Hayai delete opt-out); ja/en/zh use
+//    'source-selected', which must NOT clear that opt-out — picking
+//    Japanese is not a request to resurrect deleted Korean OCR.
+//    Korean unchanged still heals (a settings save while ko +
+//    Hayai deleted); other unchanged saves start nothing.
+export function sourceSelectDownloadSource(oldLang, newLang) {
+  if (newLang === 'ko') return 'korean-selected';
+  if (oldLang === newLang) return null;
+  if (newLang === 'auto') return 'korean-selected';
+  return 'source-selected';
+}
+// 6. GET_MODELS self-heal for required Baberu (the backstop when
+//    the source changed while no storage listener ran): heal only a
+//    file that is stranded — missing, not downloading, no recorded
+//    error, no give-up. A recorded error / give-up is owned by the
+//    watchdog backoff + restart cap (and the manual Download
+//    button); re-triggering it on the popup's 3s poll would hammer
+//    a failing download and defeat the give-up. Never heal while
+//    Baberu is not required (explicit Korean) or while its delete
+//    is in progress (the heal would race the delete).
+export function requiredBaberuHealWanted({ includeBaberu, deleteInProgress, files } = {}) {
+  if (includeBaberu === false || deleteInProgress) return false;
+  return (Array.isArray(files) ? files : []).some(f =>
+    f && !f.gaveUp && !f.hasError && !f.downloading);
+}
 
 // Baberu character vocab, bundled (JSON array; id>=4 -> charset[id-4]).
 // From genshiai-daichi/baberu-ocr tokenizer/vocab.json.
