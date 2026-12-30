@@ -592,7 +592,7 @@ function collectPageHostsInFrame(minSize) {
     const live = im.currentSrc || im.src || '';
     const lazyReal = ['data-src', 'data-original', 'data-lazy-src', 'data-lazy', 'data-url']
       .map((n) => attr(im, n)).find((v) => v && !isPlaceholderHostUrl(v)) ||
-      ((attr(im, 'data-srcset') || '').split(/[\s,]+/)
+      (((attr(im, 'data-srcset') || '') + ' ' + (attr(im, 'data-lazy-srcset') || '')).split(/[\s,]+/)
         .find((v) => v && !/^(data|blob):/i.test(v) && !isPlaceholderHostUrl(v) && /[/.]/.test(v)) || '');
     const placeholder = !live || isPlaceholderHostUrl(live);
     if (w > 0 && h > 0) {
@@ -632,18 +632,20 @@ function collectPageHostsInFrame(minSize) {
       const lazyIds = ['src', 'data-src', 'data-original', 'data-lazy-src',
         'data-lazy', 'data-url'].map((n) => picIdentity(attr(im, n))).filter(Boolean);
       const setIds = [...srcsetUrls(attr(im, 'srcset')),
-        ...srcsetUrls(attr(im, 'data-srcset'))]
+        ...srcsetUrls(attr(im, 'data-srcset')),
+        ...srcsetUrls(attr(im, 'data-lazy-srcset'))]
         .map((u) => picIdentity(u)).filter(Boolean);
       try {
         const pic = im.parentElement;
         if (pic && (pic.tagName || '').toLowerCase() === 'picture' && pic.querySelectorAll) {
           for (const src of pic.querySelectorAll('source')) {
-            for (const n of ['src', 'data-src']) {
+            for (const n of ['src', 'data-src', 'data-lazy-src']) {
               const id = picIdentity(attr(src, n));
               if (id) lazyIds.push(id);
             }
             for (const u of [...srcsetUrls(attr(src, 'srcset')),
-              ...srcsetUrls(attr(src, 'data-srcset'))]) {
+              ...srcsetUrls(attr(src, 'data-srcset')),
+              ...srcsetUrls(attr(src, 'data-lazy-srcset'))]) {
               const id = picIdentity(u);
               if (id) setIds.push(id);
             }
@@ -664,13 +666,14 @@ function collectPageHostsInFrame(minSize) {
     }
     addSrcset(attr(im, 'srcset'));
     addSrcset(attr(im, 'data-srcset'));
+    addSrcset(attr(im, 'data-lazy-srcset'));
     // <picture><source> candidates for this same eligible picture.
     try {
       const pic = im.parentElement;
       if (pic && (pic.tagName || '').toLowerCase() === 'picture' && pic.querySelectorAll) {
         for (const src of pic.querySelectorAll('source')) {
-          addUrl(attr(src, 'src')); addUrl(attr(src, 'data-src'));
-          addSrcset(attr(src, 'srcset')); addSrcset(attr(src, 'data-srcset'));
+          addUrl(attr(src, 'src')); addUrl(attr(src, 'data-src')); addUrl(attr(src, 'data-lazy-src'));
+          addSrcset(attr(src, 'srcset')); addSrcset(attr(src, 'data-srcset')); addSrcset(attr(src, 'data-lazy-srcset'));
         }
       }
     } catch {}
@@ -710,7 +713,7 @@ async function hasOriginAccess(host, schemes) {
   // Round8 B2 scheme-aware: a wrong-scheme grant does not cover
   // this page/picture. schemes = one scheme or every scheme the
   // host's pictures use (each must be covered); absent = legacy
-  // any-scheme (recorded hosts carry no scheme).
+  // any-scheme (legacy recorded hosts carry no scheme).
   const list = (Array.isArray(schemes) ? schemes : [schemes])
     .map(x => String(x || '').replace(/:$/, '').toLowerCase())
     .filter(x => x === 'http' || x === 'https');
@@ -861,15 +864,25 @@ async function refreshSite(settings) {
   if (stale()) return; // a newer refresh owns cachedImageHosts now
   cachedImageHosts = foundHosts;
   cachedImageHostSchemes = foundSchemes;
+  // Round9 B2: recorded/grant entries carry their scheme
+  // ('http://cdn…'). Merge host AND scheme — merging the bare
+  // host alone read as any-scheme below, so a wrong-scheme
+  // grant hid the grant row for a still-missing host.
+  const mergeSchemeEntry = (entry) => {
+    const parsed = parseSchemeHostEntry(entry);
+    if (!parsed || parsed.host === host || isCrossHostPrivateHost(parsed.host, host)) return;
+    if (!cachedImageHosts.includes(parsed.host)) cachedImageHosts.push(parsed.host);
+    if (parsed.scheme) {
+      if (!cachedImageHostSchemes.has(parsed.host)) cachedImageHostSchemes.set(parsed.host, new Set());
+      cachedImageHostSchemes.get(parsed.host).add(parsed.scheme);
+    }
+  };
   try {
     // Scoped to THIS site: a previous site's missing hosts must never
     // merge into this site's grant ask.
     const got = await chrome.storage.local.get(MISSING_HOSTS_KEY);
     if (stale()) return;
-    for (const h of missingHostsForSite(got[MISSING_HOSTS_KEY], host)) {
-      const lh = sanitizeHost(h);
-      if (lh && lh !== host && !isCrossHostPrivateHost(lh, host) && !cachedImageHosts.includes(lh)) cachedImageHosts.push(lh);
-    }
+    for (const h of missingHostsForSite(got[MISSING_HOSTS_KEY], host)) mergeSchemeEntry(h);
   } catch { /* no recorded hosts — the content-script list is enough */ }
   if (stale()) return;
   // The last failed run (the permission gate) named EVERY host that needs a
@@ -881,16 +894,10 @@ async function refreshSite(settings) {
   // its tabId, so tabId alone is never proof once an owner exists.
   const lastStatusOwnsGrant = grantStatusOwnedBySite(lastStatus, host, tab && tab.id);
   if (lastStatusOwnsGrant && Array.isArray(lastStatus.grantHosts)) {
-    for (const h of lastStatus.grantHosts) {
-      const lh = sanitizeHost(h);
-      if (lh && lh !== host && !isCrossHostPrivateHost(lh, host) && !cachedImageHosts.includes(lh)) cachedImageHosts.push(lh);
-    }
+    for (const h of lastStatus.grantHosts) mergeSchemeEntry(h);
   }
   // The single grantHost too, for runs that named only one host.
-  if (lastStatusOwnsGrant && lastStatus.grantHost) {
-    const lh = sanitizeHost(lastStatus.grantHost);
-    if (lh && lh !== host && !isCrossHostPrivateHost(lh, host) && !cachedImageHosts.includes(lh)) cachedImageHosts.push(lh);
-  }
+  if (lastStatusOwnsGrant && lastStatus.grantHost) mergeSchemeEntry(lastStatus.grantHost);
   if (stale()) return;
   const list = settings.siteWhitelist || [];
   const btn = $('whitelistBtn');
@@ -971,8 +978,11 @@ async function refreshSite(settings) {
   if (grantRow.style.display === 'none' && lastStatusOwnsGrant && lastStatus.stage === 'error' &&
       lastStatus.grantHost && !isCrossHostPrivateHost(lastStatus.grantHost, host) &&
       chrome.permissions && chrome.permissions.request) {
-    const gh = lastStatus.grantHost;
-    if (!(await hasOriginAccess(gh, [...(cachedImageHostSchemes.get(sanitizeHost(gh)) || [])]).catch(() => true)) && !stale()) {
+    const ghParsed = parseSchemeHostEntry(lastStatus.grantHost);
+    const gh = ghParsed ? ghParsed.host : lastStatus.grantHost;
+    const ghSchemes = (ghParsed && ghParsed.scheme) ? [ghParsed.scheme]
+      : [...(cachedImageHostSchemes.get(gh) || [])];
+    if (!(await hasOriginAccess(gh, ghSchemes).catch(() => true)) && !stale()) {
       const gl = lastStatus.grantLabel || displayHost(gh, host);
       grantRow.style.display = '';
       $('grantBtn').classList.add('remind'); grantRow.scrollIntoView({ block: 'nearest' });

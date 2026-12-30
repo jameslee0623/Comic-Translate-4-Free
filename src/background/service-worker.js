@@ -23,7 +23,7 @@ import {
   pageCacheGet, pageCachePut,
   pageCacheStats, clearPageCache,
 } from '../shared/page-cache.js';
-import { baseDomain, displayHost, fetchWithRedirectGuard, hasChromiumLocalNetworkGuard, hostOf, isPrivateHost, isSameHost, privateHostBlockedError, privateHostDnrRegexFilters, sameHostDnrAllowRegexFilter, privateBlockResourceTypeLists, isSiteAllowed, isPublicSuffix, siteGrantOrigins, pictureHostGrantOrigins, originAccessPatterns, recordGrantOwners, MISSING_HOSTS_KEY, addMissingHosts, clearMissingHosts, isCrossHostPrivateHost, overCapContinuationWanted, displayedPictureEligible, pickRunImages, createProgressMarkers } from '../shared/site-access.js';
+import { baseDomain, displayHost, fetchWithRedirectGuard, hasChromiumLocalNetworkGuard, hostOf, isPrivateHost, isSameHost, privateHostBlockedError, privateHostDnrRegexFilters, sameHostDnrAllowRegexFilter, privateBlockResourceTypeLists, isSiteAllowed, isPublicSuffix, siteGrantOrigins, pictureHostGrantOrigins, originAccessPatterns, recordGrantOwners, MISSING_HOSTS_KEY, addMissingHosts, clearMissingHosts, isCrossHostPrivateHost, overCapContinuationWanted, displayedPictureEligible, pickRunImages, createProgressMarkers, parseSchemeHostEntry, mergeSchemeHostEntries } from '../shared/site-access.js';
 import { newOcrCheckpoint, validOcrCheckpoint, ocrCropState, markOcrAttempt, unmarkOcrAttempt, recordOcrResult, ocrCheckpointProgress, ocrResumeCap, ocrStrategyForAttempt, checkpointKeyFor, checkpointKeyMatches, ocrCheckpointFresh } from '../shared/ocr-checkpoint.js';
 import { urlShape, applyPattern, patternNumber, observeRules, observeLinkRules, observePicLinkRules, activeRuleFor, activeLinkTexts, activePicLinkRule, noteLearnResult } from '../shared/next-page-learn.js';
 
@@ -103,6 +103,21 @@ async function countQuotaLogged(entries, settings, label) {
 // Human-readable log format (James, 2026-11-26): plain words, no repeats,
 // no noise. One run header, one block per picture, one run footer.
 // These helpers keep every call site producing the same shape.
+// Round9 B1: persist quota debt the moment cache proof lands,
+// BEFORE any cancel check / render / count that a cancel or
+// worker death could interrupt — otherwise the finished picture
+// cache-serves free forever and counts zero. Awaited: a
+// fire-and-forget debt write dies with the worker. Gate matches
+// countQuotaLogged (Pro / features-off work owes nothing);
+// incognito entries are hashed inside recordPendingProUsage
+// before anything is stored. Distinct-once flush makes the
+// later count safe.
+async function recordQuotaDebt(entries, settings) {
+  if (!settings || proIsActive(settings) || !anyProFeatureOn(settings)) return;
+  if (typeof recordPendingProUsage !== 'function') return;
+  try { await recordPendingProUsage(entries); } catch { /* memory copy in pro.js still holds it */ }
+}
+
 function fmtBytes(n) {
   if (n == null || !Number.isFinite(n)) return '';
   if (n < 1024) return n + ' B';
@@ -2374,7 +2389,7 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
     // with that URL. A pasted log must show which path ran; the old
     // silent fallback is what let "run done, screen unchanged" hide.
     if (!opts.quiet) diagPush('Manual send: picture matched by ' + (info.match === 'uid' ? 'the pressed picture (uid)' : 'URL (visible copy)') + (manualUid && info.match !== 'uid' ? ' — the uid did not match any element' : ''));
-    return { images: [info], skipped: [], ignored: 0, inventoryImages: [info] };
+    return { images: [info], skipped: [], ignored: 0, inventoryImages: [info], workCount: 1, inventoryTailEligible: 0, inventoryWindowOffset: 0, inventoryWindowHead: 0 };
   }
   let list = [], total = 0, unresolved = null, blockedBig = null;
   let listFailed = false;
@@ -2382,6 +2397,7 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
   // missing host permission. Computed here, logged once in the run
   // header — not as a separate inventory line.
   let inventoryHosts = [], inventoryMissing = null; // null = unchecked (quiet poll); [] = checked, none missing
+  let inventoryTailEligible = 0, inventoryWindowOffset = 0, inventoryWindowHead = 0; // round9 D1
   try {
     const claimPic = (typeof drivePicFromClaimUrl === 'function') ? drivePicFromClaimUrl(tabUrl || '') : '';
     let expectedDriveId = (typeof drivePicId === 'function') ? drivePicId(claimPic) : '';
@@ -2473,6 +2489,9 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
     // all-already-translated done record — the page is not proven
     // fully done while one sits untranslated.
     blockedBig = (typeof r.blockedBig === 'number') ? r.blockedBig : null;
+    inventoryTailEligible = (typeof r?.tailEligible === 'number') ? r.tailEligible : 0;
+    inventoryWindowOffset = (typeof r?.windowOffset === 'number') ? r.windowOffset : 0;
+    inventoryWindowHead = (typeof r?.windowHead === 'number') ? r.windowHead : 0;
     // Content-script inventory note: only present when big pictures were
     // left out of the inventory (e.g. still loading). Plain, one line.
     if (!opts.quiet && r?.diag) {
@@ -2574,7 +2593,7 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
   }
   // Pictures the inventory never considered (icons, spacers, hidden or
   // still-loading <img>) — reported so untranslated ones are accounted for.
-  return { images: picked, skipped, skippedDetail, ignored: Math.max(0, total - list.length), inventoryHosts, inventoryMissing, inventoryTotal: total, unresolved, blockedBig, settledSkipped: pick.settledSkipped, settledFailedSkipped: pick.settledFailedSkipped, translatedImages: pick.translatedImages, translatedCount: pick.translatedImages.length, inventoryImages: eligible };
+  return { images: picked, skipped, skippedDetail, ignored: Math.max(0, total - list.length), inventoryHosts, inventoryMissing, inventoryTotal: total, unresolved, blockedBig, settledSkipped: pick.settledSkipped, settledFailedSkipped: pick.settledFailedSkipped, translatedImages: pick.translatedImages, translatedCount: pick.translatedImages.length, inventoryImages: eligible, workCount: pick.workCount || 0, inventoryTailEligible, inventoryWindowOffset, inventoryWindowHead };
 }
 
 // One picture's pixels, loaded just before its stages run and released after.
@@ -2990,7 +3009,11 @@ async function loadPipelineImagePixels(tabId, info, settings, tabUrl, opts = {})
     `couldn't read the page's picture (${failures.join('; ')}). ` +
     explanation);
   // The pill renders an "Allow <host>" button for this case (see broadcastError).
-  if (grantable) err.grantHost = imgHost;
+  if (grantable) {
+    let imgScheme = '';
+    try { imgScheme = new URL(info.src).protocol.replace(':', ''); } catch {}
+    err.grantHost = (imgScheme === 'http' || imgScheme === 'https') ? imgScheme + '://' + imgHost : imgHost;
+  }
   // A server refusal (401/403) can be worked around by opening the image URL
   // directly in a tab: there it's same-origin, so the canvas tier reads it
   // with no download. The manual-send handler uses this for an automatic
@@ -3950,6 +3973,11 @@ async function renderFromTier1(tabId, runId, tier1Entry, tier1Key, settings, tim
     diagPush('  All translations empty — not counting quota.');
     return { runId, ok: true, noText: true };
   }
+  // Round9 B1: cache proven = work done. Persist the quota debt
+  // NOW, awaited, before the cancel check/render — a cancel or
+  // worker death after Tier-2 landed counted zero and the retry
+  // cache-served free.
+  if (tier2Saved && typeof onWorkDone === 'function') await onWorkDone();
   checkCancelled(runId);
   try {
     const renderRes = await renderFromPageCache(tabId, runId, { ...tier1Entry, blocks }, settings, timings, srcUrl, { uid, onProgress: progress, frameId, frameUnknown: !!frameUnknown });
@@ -5937,7 +5965,7 @@ function extractNextPageImages(html, baseUrl) {
     let src = lazyCands.find((v) => !isPh(v)) || '';
     if (!src && attr('src') && !isPh(attr('src'))) src = attr('src');
     if (!src) {
-      const srcset = attr('data-srcset') || attr('srcset');
+      const srcset = attr('data-srcset') || attr('data-lazy-srcset') || attr('srcset'); // round9 D2
       if (srcset) { const cands = srcset.split(',').map(x=>x.trim().split(/\s+/)).filter(x=>x[0] && !isPh(x[0])); cands.sort((a,b)=>((parseFloat((b[1]||'').replace(/[^0-9.]/g,''))||0)-(parseFloat((a[1]||'').replace(/[^0-9.]/g,''))||0))); src = cands.length ? cands[0][0] : ''; }
     }
     if (!src) {
@@ -7850,6 +7878,19 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
     };
     const [, inpaintOut] = await Promise.all([runTranslate(), runMaskInpaint()]);
     const inpainted = inpaintOut.inpainted;
+    // Round9 B1: both stage saves landed = cache proven = work
+    // done. Persist quota debt NOW, awaited, before the cancel
+    // check — cancel/death here counted zero and the cached
+    // picture then served free. Same entry (incognito hashed in
+    // pro.js) rides the count below, distinct-once.
+    let quotaEntryPre = null;
+    let quotaDebtPre = false;
+    if (stageSaved.inpaint === true && stageSaved.translate === true &&
+        blocks.some(b => typeof b.translation === 'string' && b.translation.trim())) {
+      quotaEntryPre = { key: imageUrl, w, h, incognito: await isIncognitoTab(sourceTabId) };
+      await recordQuotaDebt([quotaEntryPre], settings);
+      quotaDebtPre = true;
+    }
     checkCancelled(runId);
     preEmit('translate', {
       title: `Translation — ${BACKEND_LABEL[blocks[0]?.backendUsed || settings.translationBackend] || settings.translationBackend}`,
@@ -7872,10 +7913,17 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
     // Charging quota for it took 1 of the free 40 for work that produced
     // nothing, and marking the page done blocked the retry. Neither.
     const hasTranslation = blocks.some(b => typeof b.translation === 'string' && b.translation.trim());
-    checkCancelled(runId); // cancelled/superseded pre: no quota, not done
+    // Backstop write just proved the cache: same debt, same
+    // moment, before the cancel check (round9 B1).
+    if (hasTranslation && cacheProvenPre && !quotaDebtPre) {
+      quotaEntryPre = { key: imageUrl, w, h, incognito: await isIncognitoTab(sourceTabId) };
+      await recordQuotaDebt([quotaEntryPre], settings);
+      quotaDebtPre = true;
+    }
+    checkCancelled(runId); // cancelled/superseded pre: debt above already landed
     let quotaCountedPre = false;
     if (hasTranslation && !cacheProvenPre) { diagPush('Pre-translate: cache write not proven, not counting quota: ' + imageUrl.slice(0, 80)); return false; }
-    if (hasTranslation && cacheProvenPre) { quotaCountedPre = (await countQuotaLogged([{ key: imageUrl, w, h }], settings, 'pre-translate')) >= 0; if (!quotaCountedPre) return false; }
+    if (hasTranslation && cacheProvenPre) { quotaCountedPre = (await countQuotaLogged([quotaEntryPre || { key: imageUrl, w, h }], settings, 'pre-translate')) >= 0; if (!quotaCountedPre) return false; }
     if (!hasTranslation) {
       diagPush('Pre-translate: all translations empty, not counting quota: ' + imageUrl.slice(0, 80));
       return false;
@@ -7894,7 +7942,7 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
     // height (long strips are 1:1). Pre-translate only runs when it is
     // on, so a Pro feature is always on here, but the gate keeps the
     // rule in one place (anyProFeatureOn).
-    if (!quotaCountedPre && (await countQuotaLogged([{ key: imageUrl, w, h }], settings, 'pre-translate')) < 0) return false;
+    if (!quotaCountedPre && (await countQuotaLogged([quotaEntryPre || { key: imageUrl, w, h }], settings, 'pre-translate')) < 0) return false;
     return true;
   } finally {
     for (const k of pxKeys.splice(0)) await pixelDrop(k);
@@ -7984,10 +8032,16 @@ async function pretranslateTier1Only(job, tier1Entry, tier1Key, settings, imageU
     diagPush('Pre-translate: all translations empty, not counting quota: ' + imageUrl.slice(0, 80));
     return false;
   }
-  checkCancelled(runId); // cancelled/superseded pre: no quota, not done
+  // Round9 B1: Tier-2 proven above — debt now, awaited, before
+  // the cancel check/count. Source tab names incognito (hashed
+  // in pro.js); same entry rides the count, distinct-once.
+  const quotaEntryPre1 = { key: imageUrl, w: tier1Entry.width, h: tier1Entry.height,
+    incognito: await isIncognitoTab((job && job.sourceTabId != null) ? job.sourceTabId : (runs.get(runId)?.sourceTabId)) };
+  await recordQuotaDebt([quotaEntryPre1], settings);
+  checkCancelled(runId); // cancelled/superseded pre: debt above already landed
   // Freemium: one newly translated image against the free daily limit
   // (SC-7) — same as the full pre-translate path. Distinct images only.
-  if ((await countQuotaLogged([{ key: imageUrl, w: tier1Entry.width, h: tier1Entry.height }], settings, 'pre-translate')) < 0) return false;
+  if ((await countQuotaLogged([quotaEntryPre1], settings, 'pre-translate')) < 0) return false;
   return true;
 }
 
@@ -8192,8 +8246,9 @@ async function runPipeline(tabId, opts = {}) {
     doneCountEntries.push(entry);
     if (opts.auto && settings && !proIsActive(settings) && anyProFeatureOn(settings) &&
         typeof recordPendingProUsage === 'function') {
-      recordPendingProUsage([entry]).catch(() => {});
+      return recordPendingProUsage([entry]).catch(() => {});
     }
+    return null;
   };
   try {
     // 2.2.12: getSettings() lives inside the try now. It used to run before
@@ -8623,6 +8678,29 @@ async function runPipeline(tabId, opts = {}) {
       result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], noText: true, ...(forceLoadPartial ? { partial: true } : {}) };
       return result;
     }
+    // Round9 D1: settled inventory window + known eligible tail
+    // past the cap. Running the settled batch settles nothing
+    // new, so the progress-gated over-cap continuation never
+    // refired and the tail stopped. Page inventory windows
+    // (each capped inventory rotates) until a window holds work
+    // or every window was seen — bounded by the window count
+    // derived from the eligible head, never an open loop. Auto
+    // only: a manual tap already rotates on the next tap.
+    if (opts.auto && !manualSrc) {
+      const seenWindowOffsets = new Set();
+      while ((inv.inventoryTailEligible || 0) > 0 && !(inv.workCount > 0)) {
+        const off = inv.inventoryWindowOffset || 0;
+        if (seenWindowOffsets.has(off)) break;
+        seenWindowOffsets.add(off);
+        const windowCount = inv.inventoryWindowHead > 0
+          ? Math.ceil(inv.inventoryWindowHead / 1000) : 0;
+        if (windowCount && seenWindowOffsets.size > windowCount) break;
+        checkCancelled(runId);
+        diagPush('Inventory window holds no untranslated work but ' +
+          inv.inventoryTailEligible + ' eligible picture(s) sit past the cap — paging to the next inventory window.');
+        inv = await getPipelineImages(tabId, settings, tabUrl, { srcUrl: manualSrc, uid: opts.uid || null, frameId: opts.frameId, auto: !!opts.auto });
+      }
+    }
     let { images, skipped, skippedDetail, ignored, inventoryHosts, inventoryMissing, inventoryTotal, unresolved: invUnresolved, blockedBig: invBlockedBig, settledFailedSkipped: invSettledFailed, translatedImages: invTranslatedImages, translatedCount: invTranslatedCount, inventoryImages: invInventoryImages } = inv;
     if (isPipelined) {
       // First batch through the queue state: already-translated pictures
@@ -8882,7 +8960,7 @@ async function runPipeline(tabId, opts = {}) {
     let tailMissing = [];
     if (Array.isArray(inventoryMissing) && inventoryMissing.length) {
       tailMissing = opts.cacheOnlyAuto ? [...inventoryMissing]
-        : await checkImageHostPermissions(inventoryMissing.map(h => ({ src: '//' + h + '/' })), tabUrl); // scheme unknown: legacy any-scheme recheck
+        : await checkImageHostPermissions(inventoryMissing.map(h => ({ src: (parseSchemeHostEntry(h) && parseSchemeHostEntry(h).scheme) ? h + '/' : '//' + h + '/' })), tabUrl); // scheme entry rechecks its scheme; bare = legacy any-scheme (round9 B2)
       inventoryMissing = tailMissing;
     }
     if (pipe) pipe.lateMissingHosts = [...tailMissing];
@@ -8967,7 +9045,7 @@ async function runPipeline(tabId, opts = {}) {
       const noteWorkDone = () => {
         if (quotaEntryPushed || !opts.auto || !img.src) return;
         quotaEntryPushed = true;
-        pushDoneCountEntry(img);
+        return pushDoneCountEntry(img);
       };
       // ---- 1. capture: the page's own picture (min-size gated), else viewport
       imgSetProgress('capture', 0.02);
@@ -10004,7 +10082,7 @@ async function runPipeline(tabId, opts = {}) {
         cacheProven = (await withLivenessBeat(() => imgSetProgress('render', 0.96), () => writePageCache(rgba, w, h, finalDataUrl, blocks, effSettings, settings, tabId, mode,
           { inpaint: stageSaved.inpaint !== true, translate: stageSaved.translate !== true }))) === true;
       }
-      if (cacheProven) noteWorkDone();
+      if (cacheProven) await noteWorkDone(); // debt persisted at cache proof (round9 B1)
       // Render: translated text composited onto the image.
       // mode 'replace' swaps the page's original <img>; 'overlay' shows it in the overlay.
       // NOTE: the finished picture travels as a WebP data URL — raw pixel buffers
@@ -10020,7 +10098,7 @@ async function runPipeline(tabId, opts = {}) {
       // The content script measures the render (canvas compose + text draw)
       // and returns it on the RENDER reply; the benchmark log needs it.
       if (!cacheProven && opts.drivePre) return { ok: false, cached: false, error: 'cache write not proven' };
-      if (!cacheProven) noteWorkDone(); // render succeeded (sendRender throws on failure)
+      if (!cacheProven) await noteWorkDone(); // render succeeded (sendRender throws on failure)
       imgTimings.render = (renderRes && Number.isFinite(renderRes.renderMs)) ? Math.round(renderRes.renderMs) : 0;
       // 2.4.5 fix 2: total was set before the render, so the bench log's
       // total left render out while the panel breakdown included it.
@@ -12109,7 +12187,7 @@ async function promptForHostPermissions(allOrigins) {
 // grant without a user gesture, so never silent-fail — record it, pill
 // naming every host, and open the popup with the highlighted grant row.
 async function surfaceMissingHosts(tabId, missingHosts, opts = {}) {
-  let hosts = [...new Set((missingHosts || []).filter(Boolean))];
+  let hosts = mergeSchemeHostEntries(missingHosts || []); // scheme entries survive (round9 B2)
   if (!hosts.length) return [];
   let ownerHost = hostOf(opts.pageUrl || opts.manualPageUrl || '') || '';
   if (!ownerHost && tabId != null) {
@@ -12133,7 +12211,7 @@ async function surfaceMissingHosts(tabId, missingHosts, opts = {}) {
   if (runEntry) {
     if (!Array.isArray(runEntry.surfacedMissingHosts)) runEntry.surfacedMissingHosts = [];
     fresh = hosts.filter(h => !runEntry.surfacedMissingHosts.includes(h));
-    runEntry.surfacedMissingHosts.push(...fresh);
+    runEntry.surfacedMissingHosts = mergeSchemeHostEntries([...runEntry.surfacedMissingHosts, ...hosts]);
     cumulative = [...runEntry.surfacedMissingHosts];
   }
   await recordMissingHosts(ownerHost, cumulative);
@@ -12188,7 +12266,10 @@ async function checkImageHostPermissions(images, pageUrl) {
         if (await chrome.permissions.contains({ origins: [p] }).catch(() => false)) { has = true; break; }
       }
     } catch { has = true; /* check errored — fail open, do not block the run */ }
-    if (!has && !missing.includes(h)) missing.push(h);
+    // Round9 B2: return the scheme WITH the host. Bare hosts
+    // recorded/surfaced downstream read as any-scheme, so a
+    // wrong-scheme grant hid the popup grant row.
+    if (!has) { const entry = scheme ? scheme + '://' + h : h; if (!missing.includes(entry)) missing.push(entry); }
   }
   return missing;
 }
@@ -12280,13 +12361,18 @@ async function fallbackCaptureViaTab(origTabId, imageUrl, quiet, sourceUrl = '',
     // Cross-host private redirect: no grant can fix the same-host
     // block, so never ask for one.
     if (isPrivateHost(realHost) && !isSameHost(realHost, sourceHost)) return;
-    e.grantHost = realHost;
+    // Scheme rides the entry (round9 B2): the tab URL is where
+    // injection actually failed.
+    let realScheme = '';
+    try { realScheme = new URL((e && e.tabUrl) || imageUrl).protocol.replace(':', ''); } catch {}
+    const realEntry = (realScheme === 'http' || realScheme === 'https') ? realScheme + '://' + realHost : realHost;
+    e.grantHost = realEntry;
     // Cumulative per run: repeat pictures on the same redirect
     // host do not re-pill/re-popup; the terminal error names
     // every host surfaced this run in one ask.
-    const cumulative = await surfaceMissingHosts(origTabId, [realHost],
+    const cumulative = await surfaceMissingHosts(origTabId, [realEntry],
       { pageUrl: sourceUrl, drivePre: quiet, runId });
-    e.grantHosts = (Array.isArray(cumulative) && cumulative.length) ? cumulative : [realHost];
+    e.grantHosts = (Array.isArray(cumulative) && cumulative.length) ? cumulative : [realEntry];
   };
   // Label for an error-page tab URL: host+path when there is one (a
   // server error page), else the whole URL (about:neterror has no host).

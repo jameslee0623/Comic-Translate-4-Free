@@ -98,12 +98,12 @@ check('popup refresh: stale check after missing-host storage await',
 check('sw fallback: real tab host from e.tabUrl',
   sw.includes("const realHost = hostOf((e && e.tabUrl) || '') || hostOf(imageUrl) || '';"));
 check('sw fallback: surfaces real host (record + pill + popup highlight)',
-  sw.includes('await surfaceMissingHosts(origTabId, [realHost],') &&
+  sw.includes('await surfaceMissingHosts(origTabId, [realEntry],') &&
   sw.includes('{ pageUrl: sourceUrl, drivePre: quiet, runId }'));
 check('sw fallback: no record of the requested image host remains',
   !sw.includes('recordMissingHost(imageUrl'));
 check('sw fallback: grant host rides the error',
-  sw.includes('e.grantHost = realHost;'));
+  sw.includes('e.grantHost = realEntry;'));
 
 // --- 5. pill Allow preserves scope + page host in one ask ---
 check('sw broadcast: manual scope rides the grant payload',
