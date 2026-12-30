@@ -4416,10 +4416,16 @@
     // script; only the frame the worker means may answer. viewerOnly
     // means the Drive viewer frame specifically (not any iframe — an
     // ad frame's fast error/success used to win over the real frame);
-    // everything else that replies is top-frame only.
+    // everything else that replies is top-frame only. Exception:
+    // targetedFrame — the worker addressed this exact frame by
+    // frameId (the tap frame of a right-click/long-press picture,
+    // Drive viewer or a plain iframe), so only this frame received
+    // it and it must answer/paint. Broadcasts never carry it.
     const isViewerFrame = window.top !== window.self &&
       /(^|\.)drive\.google\.com$/i.test(location.hostname) && /^\/viewer\//.test(location.pathname);
-    const frameAllowed = msg.viewerOnly ? isViewerFrame : window.top === window.self;
+    const frameAllowed = msg.viewerOnly
+      ? (isViewerFrame || !!msg.targetedFrame)
+      : (window.top === window.self || !!msg.targetedFrame);
     // Fresh image scan per image-reading message ("run"): the DOM
     // may have changed since the last scan (lazy-load, SPA
     // navigation). Broadcast/progress/pill messages do not read
@@ -4490,7 +4496,7 @@
       if (!frameAllowed) return false;
       mainImagePixels(msg.srcUrl).then(
         r => sendResponse({ ok: true, ...r }),
-        e => { if (window.top === window.self) sendResponse({ ok: false, error: String((e && e.message) || e) }); }
+        e => { if (window.top === window.self || msg.targetedFrame) sendResponse({ ok: false, error: String((e && e.message) || e) }); }
       );
       return true; // async response
     }
@@ -4917,7 +4923,7 @@
     if (msg.type === 'ct/render') {
       if (!frameAllowed) return false;
       const isDriveViewerFrame = window.top !== window.self && /(^|\.)drive\.google\.com$/i.test(location.hostname) && /^\/viewer\//.test(location.pathname);
-      const canRefuse = window.top === window.self || isDriveViewerFrame;
+      const canRefuse = window.top === window.self || isDriveViewerFrame || !!msg.targetedFrame;
       if (msg.runId !== latestRunId) { if (canRefuse && !isDriveViewerFrame) sendResponse({ ok: false, error: 'stale run' }); return false; }
       let driveViewerProven = false;
       if (isDriveViewerFrame) {
@@ -5229,7 +5235,7 @@
             if (pill) pill.style.display = 'none';
             renderDebugTab('render');
           }
-          if (replaced || window.top === window.self) sendResponse({ ok: true, replaced, renderMs: allTimings.render, ...(renderMissDiag ? { diag: renderMissDiag } : {}) });
+          if (replaced || (canRefuse && !isDriveViewerFrame)) sendResponse({ ok: true, replaced, renderMs: allTimings.render, ...(renderMissDiag ? { diag: renderMissDiag } : {}) });
           // The keep-alive stays open: a multi-pic run renders once per
           // picture, and closing here killed the tab-held port after the
           // first render, leaving the rest of the run on the worker-side

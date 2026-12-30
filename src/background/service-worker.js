@@ -2172,26 +2172,28 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
       const vf = (!opts.drivePre && driveSrc && typeof driveViewerFrameFor === 'function') ? driveViewerFrameFor(tabId, manualSrc) : null;
       // Tap frame first (branch parity): right-click in the Drive
       // preview, grid thumbnail virtualized out — frame 0 alone
-      // missed the picture the user just tapped. Then the live
-      // viewer frame, then top (grid), then an identity-only
-      // broadcast (only a frame holding a visible copy answers, so
-      // a miss cannot beat the holding frame). Non-Drive manual
-      // keeps the old top-frame find exactly.
+      // missed the picture the user just tapped. Same for a
+      // non-Drive picture inside an iframe: the tap frame is where
+      // the pressed picture lives, and frame 0 alone never found
+      // it. Then the live viewer frame (Drive), then top, then an
+      // identity-only broadcast (Drive; only a frame holding a
+      // visible copy answers, so a miss cannot beat the holding
+      // frame). A normal top-frame tap is attempts [0], unchanged.
       const attempts = [];
-      if (driveSrc) {
-        for (const f of [opts.frameId, vf, 0]) {
-          if (f != null && !attempts.includes(f)) attempts.push(f);
-        }
-      } else attempts.push(0);
+      for (const f of [opts.frameId, vf, 0]) {
+        if (f != null && !attempts.includes(f)) attempts.push(f);
+      }
       let r = null; let hiddenViewerInfo = null; let answered = false;
       for (const f of attempts) {
         r = await withTimeout(chrome.tabs.sendMessage(tabId,
           { type: 'ct/find-image-by-src', srcUrl: manualSrc, uid: manualUid, targetedFrame: true, ...(f !== 0 && f === vf ? { viewerOnly: true } : {}) },
           { frameId: f }), MSG_TIMEOUT_MS, 'find-image-by-src').catch(() => null);
         if (r) answered = true;
-        if (r && r.image && f !== 0 && r.viewerVisible === false) {
+        if (r && r.image && f !== 0 && f === vf && r.viewerVisible === false) {
           // Hidden viewer copy: keep as fallback, a visible grid
-          // copy wins (existing rule).
+          // copy wins (existing rule). A tapped non-Drive iframe
+          // copy is the pressed picture itself — it wins at once,
+          // hidden-tab visibility reading or not.
           hiddenViewerInfo = { ...r.image, frameId: f }; r = null; continue;
         }
         if (r && r.image) { info = { ...r.image, ...(f !== 0 ? { frameId: f } : {}) }; break; }
@@ -2251,7 +2253,11 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
         typeof drivePreviewLive === 'function') {
       const lastId = (typeof lastDriveFileId !== 'undefined') ? (lastDriveFileId.get(tabId) || '') : '';
       const liveId = await drivePreviewLive(tabId, lastId).catch(() => '');
-      if (liveId && liveId !== 'open') { expectedDriveId = liveId; drivePreviewRun = true; }
+      // 'open' is a proven-open preview whose picture id is unknown
+      // (token viewer URL): still a preview run — the viewer
+      // inventory below serves its picture. Excluding 'open' sent
+      // popup Translate to the grid behind the open preview.
+      if (liveId) { if (liveId !== 'open') expectedDriveId = liveId; drivePreviewRun = true; }
     }
     const viewerFrame = (!opts.drivePre && isDriveTab && typeof driveViewerFrameFor === 'function') ? driveViewerFrameFor(tabId, expectedDriveId || claimPic) : null;
     let r = viewerFrame != null ? await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/list-images', viewerOnly: true, minImageSize: minSize }, { frameId: viewerFrame }), DATA_TIMEOUT_MS, 'list-images').catch(()=>null) : null;
@@ -2611,7 +2617,7 @@ async function loadPipelineImagePixels(tabId, info, settings, tabUrl, opts = {})
           // an SPA reader can recycle the <img> for a different picture
           // between inventory and capture, and uid alone would then
           // capture the wrong picture under this picture's name.
-          info.uid ? { type: 'ct/get-image-pixels-by-uid', uid: info.uid, srcUrl: info.src, viewerOnly: info.frameId != null } : { type: 'ct/get-image-pixels', srcUrl: info.src, viewerOnly: info.frameId != null }, { frameId: info.frameId != null ? info.frameId : 0 }),
+          info.uid ? { type: 'ct/get-image-pixels-by-uid', uid: info.uid, srcUrl: info.src, viewerOnly: info.frameId != null, targetedFrame: info.frameId != null } : { type: 'ct/get-image-pixels', srcUrl: info.src, viewerOnly: info.frameId != null, targetedFrame: info.frameId != null }, { frameId: info.frameId != null ? info.frameId : 0 }),
         new Promise((_, rej) => setTimeout(() => rej(new Error('page canvas timed out after ' + CAPTURE_CANVAS_TIMEOUT_MS + 'ms')), CAPTURE_CANVAS_TIMEOUT_MS)),
       ]));
       if (p && p.ok && typeof p.dataUrl === 'string') {
@@ -2683,7 +2689,7 @@ async function loadPipelineImagePixels(tabId, info, settings, tabUrl, opts = {})
     // referrer/cookies, and sendMessage can hang without settling, so a
     // race is the only guard.
     const f = await raceCancel(Promise.race([
-      chrome.tabs.sendMessage(tabId, { type: 'ct/fetch-image-bytes', srcUrl: info.src, pageUrl: tabUrl || '', viewerOnly: info.frameId != null }, { frameId: info.frameId != null ? info.frameId : 0 }),
+      chrome.tabs.sendMessage(tabId, { type: 'ct/fetch-image-bytes', srcUrl: info.src, pageUrl: tabUrl || '', viewerOnly: info.frameId != null, targetedFrame: info.frameId != null }, { frameId: info.frameId != null ? info.frameId : 0 }),
       new Promise((_, rej) => setTimeout(() => rej(new Error('page download timed out after ' + (CAPTURE_FETCH_TIMEOUT_MS / 1000) + 's')), CAPTURE_FETCH_TIMEOUT_MS)),
     ]));
     if (f && f.ok && typeof f.dataUrl === 'string' && f.dataUrl.startsWith('data:')) {
@@ -2740,7 +2746,7 @@ async function loadPipelineImagePixels(tabId, info, settings, tabUrl, opts = {})
     // Full Drive fetch failed: thumbnail canvas is better than hard error.
     try {
       const p = await raceCancel(chrome.tabs.sendMessage(tabId,
-        info.uid ? { type: 'ct/get-image-pixels-by-uid', uid: info.uid, srcUrl: info.src, viewerOnly: info.frameId != null } : { type: 'ct/get-image-pixels', srcUrl: info.src, viewerOnly: info.frameId != null },
+        info.uid ? { type: 'ct/get-image-pixels-by-uid', uid: info.uid, srcUrl: info.src, viewerOnly: info.frameId != null, targetedFrame: info.frameId != null } : { type: 'ct/get-image-pixels', srcUrl: info.src, viewerOnly: info.frameId != null, targetedFrame: info.frameId != null },
         { frameId: info.frameId != null ? info.frameId : 0 }));
       if (p && p.ok && typeof p.dataUrl === 'string') {
         const { rgba, w, h } = await dataUrlToRGBA(p.dataUrl);
@@ -3519,7 +3525,7 @@ async function sendRender(tabId, runId, mode, imageDataUrl, w, h, blocks, timing
       if (!drivePreviewOpen) viewerFrame = null;
     } else if (!extra.noViewer && extra.frameId != null) viewerFrame = extra.frameId;
     const attemptRender = (frameId, broadcastViewer) => withTimeout(chrome.tabs.sendMessage(tabId, {
-      type: MSG.RENDER, runId, mode, viewerOnly: frameId != null || !!broadcastViewer,
+      type: MSG.RENDER, runId, mode, viewerOnly: frameId != null || !!broadcastViewer, targetedFrame: !broadcastViewer && frameId != null,
       imageDataUrl, width: w, height: h,
       blocks, timings, debug,
       ...(extra.srcUrl ? { srcUrl: extra.srcUrl } : {}),
@@ -5863,6 +5869,34 @@ function siteAllowedForUrl(settings, url) {
     return !!host && !!(settings && (settings.allowAllSites || isSiteAllowed(host, settings.siteWhitelist || [])));
   } catch { return false; }
 }
+// A foreground run for the pre job's own picture is joining that
+// job (or about to join it): it waits on job.done, then does the
+// work itself. When the user leaves that picture — preview closed
+// (proven) or a proven switch away — cancelling only the pre woke
+// the joining run, which claim-fetched the closed picture, painted
+// the grid thumbnail and counted quota. Cancel the joining run
+// first, so its join wait aborts before the pre settles. Only the
+// job's picture on the job's source tab; a run for any other
+// picture/page is untouched.
+function cancelJoiningDriveRun(tabId, job) {
+  try {
+    if (!job || typeof runs === 'undefined') return;
+    const jobPicId = (typeof drivePicId === 'function') ? drivePicId(job.url || '') : '';
+    if (!jobPicId) return;
+    const isJoining = (r) => !!(r && r.tabId === tabId && !r.drivePre && !r.cancelled &&
+      ((r.picId && r.picId === jobPicId) ||
+       (typeof drivePicId === 'function' && typeof drivePicFromClaimUrl === 'function' &&
+        drivePicId(drivePicFromClaimUrl(r.pageUrl || '')) === jobPicId)));
+    let found = false;
+    for (const r of runs.values()) if (isJoining(r)) { found = true; break; }
+    if (!found) return;
+    diagPush('Drive preview closed / switched away — cancelling the run joining the pre-translate of that picture.');
+    if (typeof cancelRunsWhere === 'function') cancelRunsWhere(isJoining, { quietPill: true }).catch(() => {});
+    else if (typeof abortRunResources === 'function') {
+      for (const [id, r] of runs) if (isJoining(r)) abortRunResources(id, r, { quietPill: true });
+    }
+  } catch {}
+}
 // Non-queued switch cancels pre even when the auto gate skips
 // (auto off / host / inactive return before runPipeline's
 // join-or-cancel, so the job kept going and counted quota for a
@@ -5916,11 +5950,13 @@ function cancelPreOnSwitch(tabId, claimUrl, source) {
           if (r.viewer && (r.open ?? r.visible)) return; // preview still open: keep
           if (pretranslateJob !== jobAtClaim || preJobCancelled(jobAtClaim)) return;
           diagPush('Pre-translate cancelled — Drive preview closed.');
+          cancelJoiningDriveRun(tabId, jobAtClaim);
           cancelPretranslate();
         })().catch(() => {});
         return;
       }
       diagPush('Pre-translate cancelled — switched away from the Drive picture.');
+      cancelJoiningDriveRun(tabId, job);
       cancelPretranslate();
       return;
     }
@@ -11786,7 +11822,7 @@ if (chrome.contextMenus && chrome.contextMenus.onClicked) {
             const vf = (driveTap && typeof driveViewerFrameFor === 'function')
               ? driveViewerFrameFor(tab.id, info.srcUrl) : null;
             const frames = [];
-            for (const f of (driveTap ? [info.frameId, vf, 0] : [0])) {
+            for (const f of [info.frameId, vf, 0]) {
               if (f != null && !frames.includes(f)) frames.push(f);
             }
             for (const f of frames) {
