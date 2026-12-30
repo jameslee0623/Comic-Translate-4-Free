@@ -1227,7 +1227,7 @@ const handlers = {
     }
     return handlers.__downloadOne(msg);
   },
-  async __downloadOne({ fileId }) {
+  async __downloadOne({ fileId, attemptId }) {
     const spec = ALL_FILES.find(f => f.id === fileId);
     if (!spec) throw new Error('unknown model file ' + fileId);
     // Broadcast completion one-way: the SW's request/response channel does
@@ -1244,12 +1244,12 @@ const handlers = {
       // popup/options listeners still need.
       try {
         if (typeof globalThis !== 'undefined') {
-          if (payload && payload.done && typeof globalThis.__ctModelDone === 'function') globalThis.__ctModelDone(fileId);
-          else if (payload && typeof payload.error === 'string' && payload.error && typeof globalThis.__ctModelError === 'function') globalThis.__ctModelError(fileId, payload.error);
+          if (payload && payload.done && typeof globalThis.__ctModelDone === 'function') globalThis.__ctModelDone(fileId, attemptId);
+          else if (payload && typeof payload.error === 'string' && payload.error && typeof globalThis.__ctModelError === 'function') globalThis.__ctModelError(fileId, payload.error, attemptId);
         }
       } catch { /* in-process hook is best-effort; the broadcast below still fires */ }
       return chrome.runtime.sendMessage(
-        { type: MSG.MODEL_PROGRESS, fileId, ...payload }).catch(() => {});
+        { type: MSG.MODEL_PROGRESS, fileId, attemptId, ...payload }).catch(() => {});
     };
     const dlCtrl = registerDownloadController(fileId);
     try {
@@ -1257,11 +1257,11 @@ const handlers = {
         // (M3-F1, see the note above the handler.) Best-effort: a hook
         // failure must never break the download.
         try {
-          if (typeof globalThis !== 'undefined' && typeof globalThis.__ctModelProgress === 'function') globalThis.__ctModelProgress(spec.id, loaded);
+          if (typeof globalThis !== 'undefined' && typeof globalThis.__ctModelProgress === 'function') globalThis.__ctModelProgress(spec.id, loaded, attemptId);
         } catch { /* in-process hook is best-effort; the broadcast below still fires */ }
         chrome.runtime.sendMessage({
           type: MSG.MODEL_PROGRESS, id: spec.group, fileId: spec.id,
-          loaded, total: totalBytes,
+          attemptId, loaded, total: totalBytes,
         }).catch(() => {});
       }, dlCtrl.signal);
       // 2.2.12: mark the group stale instead of resetting it here. The

@@ -1327,6 +1327,7 @@ async function grantLiveness() {
     // every marker host is a pending-save site for owner
     // classification / prune liveness.
     const pendingSites = new Set(normalizePendingMarkers(got && got[PENDING_SITE_GRANT_KEY])
+      .filter(m => !m.state)
       .map(m => grantOwnerSite(m.host)).filter(Boolean));
     return {
       whitelistSites: new Set(strList(st.siteWhitelist)
@@ -1656,10 +1657,59 @@ export function normalizePendingMarkers(raw) {
       at,
       kind,
       leaseUntil: Number(m.leaseUntil) || (at + PENDING_LEASE_MS),
-      ...(m.state === 'declined-typed' ? { state: 'declined-typed' } : {}),
+      // Round15 B2/B3: proof and tombstone state survive
+      // normalize — proofAt/outcome decide supersede, the
+      // removed tombstone's at decides resurrect.
+      ...(m.state === 'declined-typed' || m.state === 'removed'
+        ? { state: m.state } : {}),
+      ...(Number(m.proofAt) ? { proofAt: Number(m.proofAt) } : {}),
+      ...(m.outcome === 'granted' || m.outcome === 'declined'
+        ? { outcome: m.outcome } : {}),
     });
   }
   return out;
+}
+
+// Round15 B2: ONE supersede predicate, shared by reconcile
+// and the popup resolver. A 'grant' intent (already-allowed
+// site, extra hosts) never supersedes a popup-allow
+// rollback — it carries no whitelist intent. A typed
+// (options-add) proof supersedes only when the typed intent
+// came AFTER the popup marker (at > marker.at); a granted
+// proof supersedes only when the grant landed after the
+// popup marker started (proofAt > marker.at) — an older
+// proof must not protect a newer optimistic entry from its
+// own decline rollback.
+export function pendingIntentSupersedesPopup(x, marker) {
+  if (!x || !marker || x.token === marker.token) return false;
+  if (String(x.host || '').toLowerCase() !==
+      String(marker.host || '').toLowerCase()) return false;
+  if (x.state === 'removed') return false;
+  if (x.state === 'declined-typed') {
+    if (x.outcome === 'granted') {
+      return (Number(x.proofAt) || 0) > (Number(marker.at) || 0);
+    }
+    return x.kind === 'options-add' &&
+      (Number(x.at) || 0) > (Number(marker.at) || 0);
+  }
+  if (x.kind === 'grant') return false;
+  return (Number(x.at) || 0) > (Number(marker.at) || 0);
+}
+function removedTombstoneFor(markers, host) {
+  const hostLc = String(host || '').toLowerCase();
+  return markers.find(m => m.state === 'removed' &&
+    (m.host.toLowerCase() === hostLc ||
+     hostLc.endsWith('.' + m.host.toLowerCase()))) || null;
+}
+// Resolver check (round15 B3): was this site removed after
+// the intent started? A tombstone newer than the intent
+// means the resolver must not re-add the site.
+export async function siteRemovedAfterIntent(host, intentAt) {
+  try {
+    const markers = await readPendingMarkersLocal();
+    const tomb = removedTombstoneFor(markers, host);
+    return !!(tomb && (Number(tomb.at) || 0) > (Number(intentAt) || 0));
+  } catch { return false; }
 }
 
 async function readPendingMarkersLocal() {
@@ -1719,6 +1769,16 @@ async function writePendingSiteGrantLocal(marker) {
   const m = normalizePendingMarkers([marker])[0];
   if (!m || !m.host) return '';
   const markers = await readPendingMarkersLocal();
+  // Round15 B3: an intent that started before a remove
+  // tombstone must not re-enter the marker list (its write
+  // was queued behind the remove) and resurrect the site.
+  const tomb = removedTombstoneFor(markers, m.host);
+  if (tomb && (Number(tomb.at) || 0) >= (Number(m.at) || 0)) return '';
+  // Strictly order sequential intents: two markers written
+  // in the same millisecond still have a before/after, and
+  // the supersede predicate compares at strictly.
+  const maxAt = markers.reduce((a, x) => Math.max(a, Number(x.at) || 0), 0);
+  if (maxAt >= m.at) m.at = maxAt + 1;
   if (!markers.some(x => x.token === m.token)) {
     markers.push(m);
     await writePendingMarkersLocal(markers);
@@ -1729,7 +1789,7 @@ async function writePendingSiteGrantLocal(marker) {
 async function touchPendingSiteGrantLocal(token) {
   const markers = await readPendingMarkersLocal();
   const m = markers.find(x => x.token === token);
-  if (!m || m.state === 'declined-typed') return false;
+  if (!m || m.state) return false;
   m.leaseUntil = Math.max(m.leaseUntil || 0, Date.now() + PENDING_TOUCH_LEASE_MS);
   await writePendingMarkersLocal(markers);
   return true;
@@ -1772,18 +1832,37 @@ async function reconcilePendingSiteGrantLocal(minAgeMs) {
   const results = [];
   const pending = [];
   for (const marker of markers) {
+    if (marker.state === 'removed') {
+      // Round15 B3 tombstone: never settles as a decline,
+      // never expires while a late resolver could still
+      // re-add — at comparisons make it harmless to newer
+      // intents. Kept in storage, out of the pending list.
+      continue;
+    }
     if (marker.state === 'declined-typed') {
-      // Typed-intent proof left by a declined options add:
-      // it only guards a same-host popup-allow rollback.
-      // Clean it up once no such marker remains, or its
-      // lease expires; never settle it as a fresh decline.
+      // Intent proof: it only guards a same-host
+      // popup-allow rollback it actually supersedes
+      // (round15 B2 predicate). Round15 B1: never expire
+      // it while the guarded popup marker is still
+      // unsettled — lease expiry deleted the proof, then
+      // the popup decline rolled back a typed/granted
+      // entry. Clean up only once nothing is guarded.
       const guards = markers.some(x => x.token !== marker.token &&
-        x.kind === 'popup-allow' &&
-        x.host.toLowerCase() === marker.host.toLowerCase() &&
-        !settled.has(x.token));
-      if (!guards || marker.leaseUntil <= now || minAgeMs === 0) {
+        x.kind === 'popup-allow' && !x.state &&
+        !settled.has(x.token) &&
+        pendingIntentSupersedesPopup(marker, x));
+      if (!guards) {
         settled.set(marker.token, { marker, action: 'declined' });
       } else pending.push(marker);
+      continue;
+    }
+    // Round15 B3: an intent older than a remove tombstone
+    // settles as removed — no whitelist re-add, no
+    // provenance, whatever the prompt answered.
+    const tomb = removedTombstoneFor(markers, marker.host);
+    if (tomb && (Number(tomb.at) || 0) > (Number(marker.at) || 0)) {
+      settled.set(marker.token, { marker, action: 'removed' });
+      results.push({ action: 'removed', host: marker.host, kind: marker.kind });
       continue;
     }
     const origins = strList(marker.origins);
@@ -1836,9 +1915,8 @@ async function reconcilePendingSiteGrantLocal(minAgeMs) {
       let current = markers;
       try { current = await readPendingMarkersLocal(); } catch {}
       const hostLc = String(marker.host).toLowerCase();
-      const superseded = current.some(x => x.token !== marker.token &&
-        x.host.toLowerCase() === hostLc &&
-        (x.kind === 'options-add' || x.at > marker.at));
+      const superseded = current.some(x =>
+        pendingIntentSupersedesPopup(x, marker));
       if (!superseded) {
         await updateSettingsTransform((fresh) => {
           const wl = Array.isArray(fresh.siteWhitelist) ? fresh.siteWhitelist : [];
@@ -1859,15 +1937,35 @@ async function reconcilePendingSiteGrantLocal(minAgeMs) {
     // during settlement (prompt still open) is kept.
     try {
       const current = await readPendingMarkersLocal();
-      const kept = current.filter(x => {
+      const kept = [];
+      for (const x of current) {
         const s = settled.get(x.token);
-        if (!s) return true;
+        if (!s) { kept.push(x); continue; }
         if (s.action !== 'granted' && minAgeMs > 0 &&
             (Number(x.leaseUntil) || 0) > (Number(s.marker.leaseUntil) || 0) &&
-            (Number(x.leaseUntil) || 0) > Date.now()) return true;
-        return false;
-      });
-      if (kept.length !== current.length) {
+            (Number(x.leaseUntil) || 0) > Date.now()) { kept.push(x); continue; }
+        // Round15 B1: reconcile settling a granted (or
+        // typed-declined) intent before its resolver could
+        // clear it with proof left NO proof behind — a
+        // same-host popup-allow decline then rolled back
+        // the granted/typed entry. Leave the proof here
+        // when such a popup marker remains unsettled.
+        const proofOutcome = s.action === 'granted' ? 'granted'
+          : (s.marker.kind === 'options-add' && s.action === 'declined')
+            ? 'declined' : '';
+        if (proofOutcome && s.marker.kind !== 'grant' && !x.state) {
+          const proof = { ...x, state: 'declined-typed',
+            outcome: proofOutcome, proofAt: Date.now(),
+            leaseUntil: Date.now() + PENDING_LEASE_MS };
+          const guards = current.some(y => y.token !== x.token &&
+            y.kind === 'popup-allow' && !y.state &&
+            !settled.has(y.token) &&
+            pendingIntentSupersedesPopup(proof, y));
+          if (guards) { kept.push(proof); continue; }
+        }
+      }
+      if (kept.length !== current.length ||
+          kept.some((x, i) => x !== current[i])) {
         await writePendingMarkersLocal(kept);
       }
     } catch { /* next reconcile retries */ }
@@ -1903,6 +2001,10 @@ async function clearPendingSiteGrantLocal(host, selector) {
         // popup-allow marker for the host remains.
         if (sel.typedProof || sel.proof) {
           kept.push({ ...m, state: 'declined-typed',
+            outcome: sel.outcome === 'granted' || sel.outcome === 'declined'
+              ? sel.outcome
+              : (m.kind === 'options-add' ? 'declined' : 'granted'),
+            proofAt: Date.now(),
             leaseUntil: Date.now() + PENDING_LEASE_MS });
         }
         continue;
@@ -1916,15 +2018,61 @@ async function clearPendingSiteGrantLocal(host, selector) {
       }
       // Explicit remove: host + every subdomain marker, all
       // kinds — a sub marker must not resurrect a removed
-      // parent (round14 B3).
+      // parent (round14 B3). Round15 B3: leave a tombstone
+      // (state removed, at) so a late resolver / queued
+      // intent older than the remove cannot re-add it.
       if (hostLc && (mHost === hostLc || mHost.endsWith('.' + hostLc))) {
         changed = true; continue;
       }
       kept.push(m);
     }
+    if (!sel.token && !sel.kind && hostLc) {
+      const now = Date.now();
+      const prior = kept.find(m => m.state === 'removed' &&
+        m.host.toLowerCase() === hostLc);
+      const at = Math.max(now,
+        markers.reduce((a, x) => Math.max(a, (Number(x.at) || 0) + 1), 0));
+      const rest = kept.filter(m => m !== prior);
+      rest.push({ token: 'removed:' + hostLc + ':' + at, host: hostLc,
+        origins: [], requestedHosts: [], at, kind: 'grant',
+        state: 'removed', leaseUntil: at + PENDING_LEASE_MS });
+      await writePendingMarkersLocal(rest);
+      return true;
+    }
     if (changed) await writePendingMarkersLocal(kept);
     return changed;
   } catch { return false; /* reconcile will settle it */ }
+}
+
+// Round15 B3: atomic remove — markers cleared, tombstone
+// left, and whitelist entries removed in ONE grant-store
+// queue step. The old flow (whitelist save, then marker
+// clear as a separate op) let a reconcile queued between
+// them re-add the site, and a resolver settling after the
+// clear re-added it with no tombstone to check.
+async function removeSiteGrantLocal(hosts) {
+  const list = strList(hosts).map(h => h.toLowerCase()).filter(Boolean);
+  if (!list.length) return false;
+  const markers = await readPendingMarkersLocal();
+  const now = Date.now();
+  const kept = markers.filter(m => {
+    const mh = m.host.toLowerCase();
+    return !list.some(h => mh === h || mh.endsWith('.' + h));
+  });
+  for (const h of list) {
+    const at = Math.max(now,
+      markers.reduce((a, x) => Math.max(a, (Number(x.at) || 0) + 1), 0));
+    kept.push({ token: 'removed:' + h + ':' + at, host: h,
+      origins: [], requestedHosts: [], at, kind: 'grant',
+      state: 'removed', leaseUntil: at + PENDING_LEASE_MS });
+  }
+  await writePendingMarkersLocal(kept);
+  await updateSettingsTransform((fresh) => {
+    const wl = Array.isArray(fresh.siteWhitelist) ? fresh.siteWhitelist : [];
+    const next = wl.filter(e => !list.includes(String(e).toLowerCase()));
+    return next.length === wl.length ? null : { siteWhitelist: next };
+  });
+  return true;
 }
 
 async function runGrantStoreOp(op, msg) {
@@ -1942,6 +2090,7 @@ async function runGrantStoreOp(op, msg) {
     case 'clear-pending': return clearPendingSiteGrantLocal(
       String(msg.host || ''), msg.selector);
     case 'reconcile-pending': return reconcilePendingSiteGrantLocal(Number(msg.minAgeMs) || 0);
+    case 'remove-site': return removeSiteGrantLocal(strList(msg.hosts));
     default: return null;
   }
 }
@@ -2067,6 +2216,9 @@ export function clearPendingSiteGrant(host, selector) {
   return grantStoreOp('clear-pending', {
     host: String(host || ''), selector: selector || null,
   });
+}
+export function removeSiteGrant(hosts) {
+  return grantStoreOp('remove-site', { hosts: strList(hosts) });
 }
 export function reconcilePendingSiteGrant(minAgeMs = 0) {
   return grantStoreOp('reconcile-pending', { minAgeMs: Number(minAgeMs) || 0 });

@@ -71,12 +71,47 @@
   // page). Only exceeding the best-ever loaded/total/offset
   // for this href is progress; re-covering old ground is not.
   let ctPartialProgressMark = null;
-  // Round14 D2: episode/resume/window key is pageIdentity,
-  // not the raw href (anchor/scrollspy/tracking churn is the
-  // same page; a genuine route/page change keys differently).
+  // Round14 D2: episode/resume/window key is not the raw
+  // href (anchor/scrollspy/tracking churn is the same page).
+  // Round15 D2: pageIdentity is too coarse for an EPISODE —
+  // it drops every query but numeric page/chapter keys, so
+  // ?id=chapter-a -> ?id=chapter-b (same path) kept the old
+  // partial cap/resume/window and the new episode never got
+  // its own refires. The episode key is separate and finer:
+  // origin + path + sorted query minus tracking params +
+  // route hash. pageIdentity itself is NOT widened — render
+  // and marker comparisons keep their coarser identity.
+  function ctEpisodeKey(url) {
+    try {
+      const u = new URL(String(url || ''), location.href);
+      const tracking = /^(utm_.*|fbclid|gclid|dclid|gbraid|wbraid|msclkid|yclid|twclid|igshid|mc_cid|mc_eid|_ga|_gl|spm|scm)$/i;
+      const pairs = [];
+      for (const [k, v] of u.searchParams) {
+        if (!tracking.test(k)) pairs.push(k + '=' + v);
+      }
+      pairs.sort();
+      const h = u.hash.slice(1);
+      const route = h && (h.includes('/') || /^\d+$/.test(h) ||
+        /^[a-z_-]+=\d+/i.test(h) ||
+        /^(page|chapter|ch|episode|ep|p)[-_/=]?\d+/i.test(h)) ? '#' + h : '';
+      return u.origin + u.pathname +
+        (pairs.length ? '?' + pairs.join('&') : '') + route;
+    } catch { return String(url || '').split('#')[0]; }
+  }
   function ctPageKey() {
-    return (typeof pageIdentity === 'function')
-      ? pageIdentity(location.href) : location.href;
+    return ctEpisodeKey(location.href);
+  }
+  // Round15 D2: an episode change retires the old episode's
+  // partial state at once (pending flag, refire count,
+  // progress mark, scroll resume, inventory window) instead
+  // of letting it leak into the new episode until the next
+  // force-load happens to re-key it.
+  function ctResetEpisodeState() {
+    ctPartialForceLoadPending = false;
+    ctPartialRefireCount = 0;
+    ctPartialProgressMark = null;
+    try { forceLoadResume = null; } catch {}
+    try { inventoryPageWindow = { href: '', offset: 0 }; } catch {}
   }
   function notePartialProgress(r) {
     ctPartialForceLoadPending = !!(r && r.partial);
@@ -854,6 +889,11 @@
       const prevUrl = lastUrl;
       lastUrl = u;
       if (isAnchorOnlyJump(prevUrl, u)) return;
+      // Round15 D2: episode change (finer than pageIdentity)
+      // resets partial/resume/window state for the new page.
+      try {
+        if (ctEpisodeKey(prevUrl) !== ctEpisodeKey(u)) ctResetEpisodeState();
+      } catch {}
       // New page: the old ack no longer applies — reset so the new
       // page gets its own acknowledged trigger. Bumping the generation
       // also retires any retry loop still running for the old URL,
@@ -2310,6 +2350,24 @@
       return cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse';
     } catch { return false; }
   }
+  // Round15 D1/D3: an ancestor's display:none zeroes the
+  // rect but the element's own computed display stays
+  // visible — imgStyleHidden misses it, so a declared-size
+  // picture inside a hidden subtree counted as eligible
+  // work / progress. Walk ancestors (bounded, shadow hosts
+  // included) — only called when the rect is 0, where a
+  // display:none ancestor is the usual cause.
+  function imgAncestorDisplayNone(im) {
+    try {
+      if (typeof getComputedStyle !== 'function') return false;
+      let el = im && im.parentElement;
+      for (let depth = 0; el && depth < 20; depth++) {
+        if (getComputedStyle(el).display === 'none') return true;
+        el = el.parentElement || (el.getRootNode && el.getRootNode().host);
+      }
+      return false;
+    } catch { return false; }
+  }
   function imgOpacityZero(im) {
     try {
       if (typeof getComputedStyle !== 'function') return false;
@@ -2560,7 +2618,15 @@
         hasW = w != null && w !== ''; hasH = h != null && h !== '';
         attrW = parseInt(w || '0', 10) || 0; attrH = parseInt(h || '0', 10) || 0;
       } catch { /* attributes unreadable — do not skip */ }
-      if (hasW && hasH && Math.max(attrW, attrH) < 120) return 'tiny-attrs';
+      if (hasW && hasH && Math.max(attrW, attrH) < 120) {
+        // Round15 D1: tiny declared attrs do not veto a
+        // picture CSS displays big — the displayed box is
+        // what lists/translates, and skipping it left a
+        // displayed-big hung picture untriggered/unscrolled.
+        let boxMax = 0;
+        try { const r = im.getBoundingClientRect(); boxMax = Math.max(r.width || 0, r.height || 0); } catch {}
+        if (boxMax < 120) return 'tiny-attrs';
+      }
       const real = realSrc(im);
       const hasDataSrc = !!(im.dataset.src || im.dataset.original || im.dataset.lazySrc ||
         im.dataset.lazy || im.dataset.url ||
@@ -2573,6 +2639,30 @@
       return null;
     };
     let filterSkipped = 0;
+    // Round15 D1: shared eligibility for scroll/pending
+    // work — a picture only holds a force-load open if it
+    // could become LISTED work: displayed or declared max
+    // dimension at/above min(120, user floor), or size
+    // unknown (no box, incomplete attrs — cannot prove
+    // tiny). A hung 200px thumbnail under a 460 minimum
+    // lists but never translates; below the listed floor
+    // it can do neither, and scrolling for it kept every
+    // run partial. Ancestor display:none (rect 0) is
+    // proven not-work however big the declared size.
+    const couldBecomeListedWork = (im) => {
+      let boxW = 0, boxH = 0, attrW = 0, attrH = 0, hasW = false, hasH = false;
+      try { const r = im.getBoundingClientRect(); boxW = r.width || 0; boxH = r.height || 0; } catch {}
+      try {
+        const w = im.getAttribute('width'), h = im.getAttribute('height');
+        hasW = w != null && w !== ''; hasH = h != null && h !== '';
+        attrW = parseInt(w || '0', 10) || 0; attrH = parseInt(h || '0', 10) || 0;
+      } catch {}
+      if (!(boxW > 0 && boxH > 0) && imgAncestorDisplayNone(im)) return false;
+      const threshold = Math.min(120, ctMainFloor());
+      if (Math.max(boxW, boxH, attrW, attrH) >= threshold) return true;
+      if (boxW > 0 && boxH > 0) return false; // displayed size is proven
+      return !(hasW && hasH); // unknown dimension could still list
+    };
     const countPending = () => {
       // Fresh scan every check: pictures appended during the waits
       // (infinite scroll) are not in the cached list — reading it
@@ -2590,7 +2680,7 @@
         // return. (Tiny-attrs is already skipForceLoad;
         // translated is already no forceLoadTarget.)
         if (im.isConnected && forceLoadTarget(im) && !skipForceLoad(im) &&
-            !imgStyleHidden(im) &&
+            !imgStyleHidden(im) && couldBecomeListedWork(im) &&
             (!im.complete || !triggered.has(im))) n++;
       }
       return n;
@@ -2725,14 +2815,7 @@
       if (/^data:/i.test(live) && im.dataset.ctRendered === dataStamp(live)) return false;
       if (skipForceLoad(im) === 'tiny-attrs') return false;
       if (imgStyleHidden(im)) return false;
-      let boxW = 0, boxH = 0, attrW = 0, attrH = 0;
-      try { const r = im.getBoundingClientRect(); boxW = r.width || 0; boxH = r.height || 0; } catch {}
-      try {
-        attrW = parseInt(im.getAttribute('width') || '0', 10) || 0;
-        attrH = parseInt(im.getAttribute('height') || '0', 10) || 0;
-      } catch {}
-      if (Math.max(boxW, boxH, attrW, attrH) >= 120) return true;
-      return boxW === 0 && boxH === 0 && !attrW && !attrH;
+      return couldBecomeListedWork(im);
     };
     // Round14 D3: an incomplete picture needs the scroll
     // only if it could become eligible work. The old
@@ -2750,11 +2833,12 @@
       const skip = skipForceLoad(im);
       if (skip === 'tiny-attrs') return false;
       if (skip === 'placeholder') return placeholderNeedsScroll(im);
-      return true;
+      return couldBecomeListedWork(im);
     };
     const scrollWorkPic = (im) => incompleteNeedsScroll(im) ||
       placeholderNeedsScroll(im) ||
       !!(forceLoadTarget(im) && !skipForceLoad(im) && !imgStyleHidden(im) &&
+        couldBecomeListedWork(im) &&
         !(im.dataset.ctOriginal &&
           !translatedMarkerStale(im, im.dataset.ctOriginal)));
     const needsScroll = () => {
@@ -2928,29 +3012,50 @@
     let loaded = 0, total = 0;
     {
       const min = ctMainFloor();
+      // Round15 D3: count DISTINCT picture identities.
+      // Duplicated elements of one picture (carousel clones,
+      // responsive copies) counted once — DOM churn adding
+      // copies exceeded the high-water mark and reset the
+      // refire cap. A translated picture is finished work:
+      // it counts in total AND loaded (excluding it made
+      // total DROP as pictures finished, masking tail
+      // progress). Our stamped render with no original
+      // marker is not a picture at all — excluded. A
+      // declared-size picture inside a display:none
+      // ancestor is not work; a visibility:hidden DISPLAYED
+      // picture keeps its box and stays counted (it is
+      // laid out work the run can reach).
+      const seen = new Map(); // identity -> loaded?
       for (const im of allImages()) {
         if (!im.isConnected) continue;
-        if (im.dataset.ctOriginal && !translatedMarkerStale(im, im.dataset.ctOriginal)) continue;
+        const live = im.currentSrc || im.src || '';
+        const stamped = /^data:/i.test(live) &&
+          im.dataset.ctRendered === dataStamp(live);
+        const translated = !!(im.dataset.ctOriginal &&
+          !translatedMarkerStale(im, im.dataset.ctOriginal));
+        if (stamped && !translated) continue;
         let boxW = 0, boxH = 0, attrW = 0, attrH = 0;
         try { const r = im.getBoundingClientRect(); boxW = r.width || 0; boxH = r.height || 0; } catch {}
         try {
           attrW = parseInt(im.getAttribute('width') || '0', 10) || 0;
           attrH = parseInt(im.getAttribute('height') || '0', 10) || 0;
         } catch {}
-        // listedSize shape at the minimum: both dimensions
-        // laid out, long dimension at/above the minimum
-        // (a thin slice above the limit is eligible work).
         const displayedEligible = boxW > 0 && boxH > 0 &&
           Math.max(boxW, boxH) >= min;
         const declaredEligible = !(boxW > 0 && boxH > 0) &&
-          Math.max(attrW, attrH) >= min && !imgStyleHidden(im);
+          Math.max(attrW, attrH) >= min && !imgStyleHidden(im) &&
+          !imgAncestorDisplayNone(im);
         if (!displayedEligible && !declaredEligible) continue;
-        total++;
-        const live = im.currentSrc || im.src || '';
-        if (im.complete && im.naturalWidth && live &&
-            !isPlaceholderUrl(live) &&
-            !(/^data:/i.test(live) && im.dataset.ctRendered === dataStamp(live))) loaded++;
+        const identity = translated ? im.dataset.ctOriginal
+          : (realSrc(im) || live || '');
+        const key = identity ? 'src:' + identity
+          : 'el:' + (im.dataset.ctUid || seen.size);
+        const isLoaded = translated || !!(im.complete && im.naturalWidth &&
+          live && !isPlaceholderUrl(live) && !stamped);
+        seen.set(key, !!(seen.get(key) || isLoaded));
       }
+      total = seen.size;
+      for (const v of seen.values()) if (v) loaded++;
     }
     // Round11 D1: keep offsets only while a truncated/aborted
     // scroll still has tail to reach; a completed scroll (or no
@@ -5580,6 +5685,7 @@
         // main-sized element is named (largestDisplayedImageEl
         // floor), never a filmstrip thumbnail.
         let viewerMainSrc = '', viewerMainW = 0, viewerMainH = 0;
+        let viewerMainSmall = false, viewerMainUid = '';
         if (window.top !== window.self) {
           try {
             const main0 = largestDisplayedImageEl(msg.minImageSize);
@@ -5587,10 +5693,31 @@
               const r0 = main0.getBoundingClientRect();
               viewerMainSrc = elementIdentitySrc(main0) || '';
               viewerMainW = Math.round(r0.width); viewerMainH = Math.round(r0.height);
+              viewerMainUid = ensureImgUid(main0) || '';
+            } else {
+              // Round15 A1: a small preview (400x300 under a
+              // 460 minimum) was never named, so a manual
+              // token preview with no file id threw "not
+              // ready" forever. Name a below-floor candidate
+              // only under the capture proof: largest visible
+              // + preview scale (belowFloorMainLike) +
+              // dominant (area >= 2x runner-up). A sole
+              // filmstrip thumbnail fails the scale leg and
+              // stays unnamed. viewerMainSmall flags it so
+              // the worker can refuse it for auto runs while
+              // serving a manual Translate.
+              const cand = largestVisibleImageEl();
+              if (cand.el && belowFloorMainLike(cand) &&
+                  cand.area >= 2 * cand.secondArea) {
+                viewerMainSrc = elementIdentitySrc(cand.el) || '';
+                viewerMainW = Math.round(cand.w); viewerMainH = Math.round(cand.h);
+                viewerMainSmall = true;
+                viewerMainUid = ensureImgUid(cand.el) || '';
+              }
             }
           } catch {}
         }
-        sendResponse({ ok: true, images, total: allImages().length, unresolved: lastInventoryUnresolved, blockedBig: lastInventoryBlockedBig, tailEligible: lastInventoryTailEligible, windowOffset: lastInventoryWindowOffset, windowHead: lastInventoryWindowHead, diag: lastInventoryDiag, bigSrcs: lastBigSrcs, bigHosts: lastBigHosts, bigHostSchemes: lastBigHostSchemes, viewerPicId: (window.top !== window.self && vm) ? vm[1] : '', viewerMainSrc, viewerMainW, viewerMainH, viewerVisible: window.top === window.self || (window.innerWidth > 0 && window.innerHeight > 0 && document.visibilityState === 'visible') }); }
+        sendResponse({ ok: true, images, total: allImages().length, unresolved: lastInventoryUnresolved, blockedBig: lastInventoryBlockedBig, tailEligible: lastInventoryTailEligible, windowOffset: lastInventoryWindowOffset, windowHead: lastInventoryWindowHead, diag: lastInventoryDiag, bigSrcs: lastBigSrcs, bigHosts: lastBigHosts, bigHostSchemes: lastBigHostSchemes, viewerPicId: (window.top !== window.self && vm) ? vm[1] : '', viewerMainSrc, viewerMainW, viewerMainH, viewerMainSmall, viewerMainUid, viewerVisible: window.top === window.self || (window.innerWidth > 0 && window.innerHeight > 0 && document.visibilityState === 'visible') }); }
       catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
       return false;
     }

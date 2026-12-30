@@ -331,24 +331,34 @@ const modelSpecs = read('../src/shared/model-specs.js');
   const fnAt = modelSpecs.indexOf('export async function downloadFileToIdb');
   const fn = modelSpecs.slice(fnAt);
   check('C1 only deleteOwnRecords prefix-deletes in download',
-    (fn.match(/deleteChunksByPrefix\(db, fileId\)/g) || []).length === 1 &&
-    fn.includes('const deleteOwnRecords = async () => {') &&
-    fn.includes('if (await newerAttemptOwns()) return false;'));
+    (fn.match(/deleteChunksByPrefix\(db, fileId\)/g) || []).length === 0 &&
+    fn.includes('const deleteOwnRecords = async () =>') &&
+    fn.includes('idbConditionalFile(db, fileId'));
   check('C1 hash/oversize cleanups guard fresh manifest',
     (fn.match(/if \(await foreignFreshManifest\(\)\) return spec\.bytes;/g) || []).length >= 4);
   check('C1 manifest carries attempt token',
     fn.includes('attempt: attemptToken'));
-  const segAt = fn.indexOf('const foreignFreshManifest');
+  const segAt = fn.indexOf('const isForeignFresh');
   const seg = fn.slice(segAt, fn.indexOf('const assertNotDeleted', segAt));
   const run = async (records) => {
     const deleted = [];
     const api = new Function(
       'idbGet', 'db', 'fileId', 'spec', 'attemptToken', 'attemptStartedAt',
-      'attemptKey', 'deleteChunksByPrefix', 'idbDel',
+      'attemptKey', 'deleteChunksByPrefix', 'idbDel', 'attemptStart0',
+      'manifestOrderingOf', 'idbConditionalFile', 'deleteStampAtStart',
       seg + '; return { deleteOwnRecords, foreignFreshManifest };')(
       async (_db, k) => records[k] || null, {}, 'f1', { bytes: 100 },
       'mine', 1000, 'ct-download~f1',
-      async () => deleted.push('chunks'), async () => deleted.push('manifest'));
+      async () => deleted.push('chunks'), async () => deleted.push('manifest'),
+      1000,
+      (rec) => rec ? (Number(rec.attemptAt) || Number(rec.downloadedAt) || 0) : 0,
+      async (_db, fid, decide) => {
+        const plan = decide({ attempt: records['ct-download~f1'] || null,
+          manifest: records[fid] || null, tombstone: null,
+          keys: Object.keys(records) }) || {};
+        for (const k of plan.deletes || []) deleted.push(k);
+        return plan.result;
+      }, 0);
     const did = await api.deleteOwnRecords();
     return { did, deleted, fresh: !!(await api.foreignFreshManifest()) };
   };
@@ -357,7 +367,7 @@ const modelSpecs = read('../src/shared/model-specs.js');
   r = await run({ 'ct-download~f1': { at: 2000, token: 'fresh' } });
   check('C1 zombie cleanup skips in-progress fresh attempt', !r.did && r.deleted.length === 0);
   r = await run({ 'ct-download~f1': { at: 1000, token: 'mine' } });
-  check('C1 own cleanup still deletes (delete sticks)', r.did && r.deleted.length === 2);
+  check('C1 own cleanup still deletes (delete sticks)', r.did && r.deleted.includes('f1'));
   r = await run({ f1: { bytes: 100, chunks: 2, downloadedAt: 2000, attempt: 'mine' },
     'ct-download~f1': { at: 1000, token: 'mine' } });
   check('C1 own manifest not mistaken for fresh foreign', r.did && !r.fresh);

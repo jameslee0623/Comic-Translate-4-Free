@@ -2454,9 +2454,17 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
     // main is judged by the synthetic branch below, which
     // throws on a flipped/canvas/blob main without losing
     // the frame record a retry needs.
+    // Round15 A1: a below-minimum preview main (400x300
+    // under 460) named under the content capture proof
+    // (viewerMainSmall) is usable for a MANUAL run only —
+    // manual bypasses the user minimum for the picture on
+    // screen; auto still refuses it.
+    const viewerMainSizeOk = !!(r &&
+      (Math.max(r.viewerMainW || 0, r.viewerMainH || 0) >= minSize ||
+       (!opts.auto && r.viewerMainSmall)));
     const viewerEmptyProof = !!(r && r.ok === true && Array.isArray(r.images) &&
       !r.images.length && r.viewerVisible !== false && r.viewerMainSrc &&
-      Math.max(r.viewerMainW || 0, r.viewerMainH || 0) >= minSize);
+      viewerMainSizeOk);
     const viewerBad = viewerFrame != null && (!r || r.ok !== true || !Array.isArray(r.images) || r.viewerVisible === false ||
       (expectedDriveId && r.viewerPicId && r.viewerPicId !== expectedDriveId) ||
       (!r.images.length && !viewerEmptyProof));
@@ -2518,8 +2526,15 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
           // identity-match the bound src; none matching +
           // bound src current = synthetic, never substitution.
           const boundPic = claimPic || (r && r.viewerMainSrc) || '';
+          // Round15 A1: a listed copy of a small main must
+          // BE the main element (its exact dims, and uid
+          // when named) — a same-src filmstrip thumbnail
+          // below the minimum is not the preview picture.
           const viewerPics = list.filter(im => im && im.src && boundPic &&
-            Math.max(im.w || 0, im.h || 0) >= minSize &&
+            (Math.max(im.w || 0, im.h || 0) >= minSize ||
+             (!opts.auto && r && r.viewerMainSmall &&
+              im.w === r.viewerMainW && im.h === r.viewerMainH &&
+              (!r.viewerMainUid || im.uid === r.viewerMainUid))) &&
             typeof sameDrivePic === 'function' &&
             sameDrivePic(im.src, boundPic));
           const claimFetchable = (() => {
@@ -2529,8 +2544,7 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
                 /(?:^|\.)google(?:usercontent)?\.com$/i.test(u.hostname);
             } catch { return false; }
           })();
-          const mainCurrent = !!(r && r.viewerMainSrc &&
-            Math.max(r.viewerMainW || 0, r.viewerMainH || 0) >= minSize);
+          const mainCurrent = !!(r && r.viewerMainSrc && viewerMainSizeOk);
           const claimCurrent = !!(claimPic && mainCurrent &&
             typeof sameDrivePic === 'function' &&
             sameDrivePic(claimPic, r.viewerMainSrc));
@@ -2552,6 +2566,9 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
             if (!opts.quiet) diagPush('Drive preview: token preview failed/hung — using the preview picture the viewer still shows.');
           } else {
             viewerPics.sort((a, b) => ((b.w || 0) * (b.h || 0)) - ((a.w || 0) * (a.h || 0)));
+            // Stamp the claim so the eligible filter below
+            // exempts a small manual main (round15 A1).
+            viewerPics[0].drivePreviewClaim = true;
             list = [viewerPics[0]];
             if (!opts.quiet) diagPush('Drive preview: token preview with no file id — using the usable viewer picture from inventory.');
           }
@@ -2638,7 +2655,12 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
     seenInv.add(key);
     return true;
   });
-  const eligible = dedupedList.filter(im => displayedPictureEligible(im.w || 0, im.h || 0, minSize));
+  // Round15 A1: the proven preview picture of a manual run
+  // is exempt from the minimum (small preview); auto never
+  // reaches here with a small claim (sizeOk refused it).
+  const eligible = dedupedList.filter(im =>
+    (im.drivePreviewClaim && !opts.auto) ||
+    displayedPictureEligible(im.w || 0, im.h || 0, minSize));
   const skipped = [];
   // Per-picture skip detail (not just the aggregate count): the run-end
   // accounting lists EVERY picture not translated, with its size, host and
@@ -2647,7 +2669,8 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
   // pushed out of the log buffer.
   const skippedDetail = [];
   for (const im of dedupedList) {
-    if (!displayedPictureEligible(im.w || 0, im.h || 0, minSize)) skippedDetail.push({ w: im.w || 0, h: im.h || 0, src: im.src || '', uid: im.uid || '', reason: `below min size ${minSize}px` });
+    if (!(im.drivePreviewClaim && !opts.auto) &&
+        !displayedPictureEligible(im.w || 0, im.h || 0, minSize)) skippedDetail.push({ w: im.w || 0, h: im.h || 0, src: im.src || '', uid: im.uid || '', reason: `below min size ${minSize}px` });
   }
   if (dedupedList.length - eligible.length) skipped.push(`${dedupedList.length - eligible.length} below the minimum image size of ${minSize}px (change it in Settings)`);
   // Unmarked untranslated first, settled (no-text/failed marker)
@@ -4208,6 +4231,34 @@ const modelDownloadErrors = new Map(); // fileId -> { error, at } (last hard fai
 // (zombie) attempt must not poison a completed file's error record, or a
 // later delete + re-download would skip the file as gave-up.
 const modelDownloadCompleted = new Set(); // fileId
+// Round15 C3: latest attempt per file. Done/error announces
+// carry the SW attempt id (ML_DOWNLOAD -> offscreen announce
+// -> hooks/message branch); only the LATEST attempt may set
+// the completed marker or record an error. A zombie attempt
+// finishing after a delete + re-download started used to set
+// completed (suppressing the live attempt's genuine error)
+// or record its stale error over the live attempt.
+const modelDownloadLatestAttempt = new Map(); // fileId -> attempt
+function isLatestModelAttempt(fileId, attemptId) {
+  const latest = modelDownloadLatestAttempt.get(fileId);
+  if (latest === undefined) return attemptId == null;
+  return attemptId === latest;
+}
+// Round15 C4: per-group delete generation. A download-all /
+// wait / watchdog pass captures the generation with its
+// missing-file want; a delete bumps it, and the trigger
+// rechecks synchronously — a want computed before the
+// delete must not resurrect the deleted model. The trigger
+// itself captures the generation and rechecks after
+// ensureMlHost, before ML_DOWNLOAD is sent.
+const modelGroupDeleteGen = new Map(); // groupId -> int
+function modelGroupOf(fileId) {
+  const g = MODEL_GROUPS.find(x => x.files.some(f => f.id === fileId));
+  return g ? g.id : '';
+}
+function modelDeleteGenFor(fileId) {
+  return modelGroupDeleteGen.get(modelGroupOf(fileId)) || 0;
+}
 const modelDownloadGaveUp = new Map(); // fileId -> { reason, at } (watchdog gave up this lifetime)
 const modelWatchdogRestarts = new Map(); // fileId -> consecutive restarts without progress
 const MODEL_MAX_RESTARTS = 3; // restarts per file per run, then give up
@@ -4258,7 +4309,9 @@ function isNetworkModelDownloadError(text) {
   if (typeof text !== 'string') return false;
   return /network\/CORS error/i.test(text) || /failed to fetch/i.test(text) || /NetworkError when attempting to fetch resource/i.test(text);
 }
-function recordModelDownloadError(fileId, err) {
+function recordModelDownloadError(fileId, err, attemptId) {
+  // Round15 C3: only the latest attempt records an error.
+  if (!isLatestModelAttempt(fileId, attemptId)) return;
   const text = String((err && err.message) || err || '').slice(0, 300);
   if (!fileId || !text) return;
   // Guide Stop button: a user stop must not become a recorded failure
@@ -4548,7 +4601,8 @@ function noteModelDownloadProgress(fileId, loaded) {
 // delivery carries the same loaded value, so it is ignored, and the
 // modelByteProgress.set is idempotent. Best-effort: a hook failure must
 // never break the pipeline, and the message path still works without it.
-function feedModelDownloadProgress(fileId, loaded) {
+function feedModelDownloadProgress(fileId, loaded, attemptId) {
+  if (!isLatestModelAttempt(fileId, attemptId)) return;
   // 2.4.40 M3-F2: same non-finite guard as noteModelDownloadProgress
   // — a NaN here would otherwise land in modelByteProgress, where
   // modelLiveLoaded's Math.max(chunkLoaded, NaN) is NaN and the
@@ -4581,8 +4635,11 @@ try {
 // firing for the same file are idempotent deletes / same-text records
 // (recordModelDownloadError logs a distinct text once). Best-effort,
 // like the progress hook: a hook failure must never break the pipeline.
-function feedModelDownloadDone(fileId) {
+function feedModelDownloadDone(fileId, attemptId) {
   if (!fileId) return;
+  // Round15 C3: a zombie done announce must not set the
+  // completed marker over a newer live attempt.
+  if (!isLatestModelAttempt(fileId, attemptId)) return;
   // 2.4.41 M3-F1: remember the completion, so a late error from a
   // superseded attempt is not recorded for this file (see
   // recordModelDownloadError).
@@ -4598,9 +4655,9 @@ function feedModelDownloadDone(fileId) {
     modelDownloadErrors.delete(fileId);
   }
 }
-function feedModelDownloadError(fileId, err) {
+function feedModelDownloadError(fileId, err, attemptId) {
   if (!fileId) return;
-  recordModelDownloadError(fileId, err);
+  recordModelDownloadError(fileId, err, attemptId);
 }
 try {
   if (typeof globalThis !== 'undefined') {
@@ -4697,6 +4754,7 @@ function clearModelDownloadStateForGroup(groupId) {
     modelDownloadErrors.delete(f.id);
     modelByteProgress.delete(f.id);
     modelDownloadCompleted.delete(f.id);
+    modelDownloadLatestAttempt.delete(f.id);
     modelWatchdogRestarts.delete(f.id);
     modelWatchdogProgress.delete(f.id);
     if (modelDownloadGaveUp.delete(f.id)) gaveUpChanged = true;
@@ -4746,7 +4804,7 @@ loadModelDownloadStopped();
 // in-flight mark. But a failure before the first chunk is written does
 // clear it (see below) — otherwise the wait loop skips the file forever
 // and no retry ever starts.
-function triggerModelDownload(fileId) {
+function triggerModelDownload(fileId, wantDeleteGen) {
   // User stopped the download: no auto path may restart it. Explicit
   // actions clear the flag before reaching here (see above).
   if (modelDownloadStopped) return null;
@@ -4762,11 +4820,15 @@ function triggerModelDownload(fileId) {
     const restoreP = modelDownloadInflightRestore;
     const deferred = restoreP.then(() => {
       if (modelDownloadInflightRestore === restoreP) modelDownloadInflightRestore = null;
-      return triggerModelDownload(fileId);
+      return triggerModelDownload(fileId, wantDeleteGen);
     });
     deferred.catch(() => {});
     return deferred;
   }
+  // Round15 C4: the caller's want predates a delete of
+  // this group — do not resurrect the deleted model.
+  if (wantDeleteGen !== undefined &&
+      wantDeleteGen !== modelDeleteGenFor(fileId)) return null;
   if (modelDownloadInflight.has(fileId)) return null;
   // Per-file concurrency guard at the single entry point: an attempt
   // whose host call has not settled is still downloading (or waiting
@@ -4779,6 +4841,8 @@ function triggerModelDownload(fileId) {
   modelDownloadCompleted.delete(fileId);
   // 2.4.41 M3-F1b: stamp this attempt's identity on the mark (see above).
   const attempt = ++modelDownloadAttemptSeq;
+  modelDownloadLatestAttempt.set(fileId, attempt);
+  const deleteGenAtTrigger = modelDeleteGenFor(fileId);
   modelDownloadInflight.set(fileId, { startedAt: Date.now(), attempt });
   modelDownloadLiveAttempts.set(fileId, { attempt, startedAt: Date.now() });
   persistModelDownloadInflight();
@@ -4801,7 +4865,12 @@ function triggerModelDownload(fileId) {
       // Stop pressed while the host was starting: the abort registry
       // had nothing to abort yet, so re-check the flag before sending.
       if (modelDownloadStopped) throw new Error('download stopped by user for ' + fileId);
-      return callMl({ type: MSG.ML_DOWNLOAD, fileId });
+      // Round15 C4: deleted while the host was starting —
+      // the main generation check before ML_DOWNLOAD.
+      if (modelDeleteGenFor(fileId) !== deleteGenAtTrigger) {
+        throw new Error('download cancelled: ' + fileId + ' was deleted during download');
+      }
+      return callMl({ type: MSG.ML_DOWNLOAD, fileId, attemptId: attempt });
     },
     (e) => {
       // 2.4.41 M3-F1b: only clear the mark when it is still this
@@ -4839,7 +4908,7 @@ function triggerModelDownload(fileId) {
     // 2.4.41 M3-F1: a hash-verified success means the file is done, even
     // when this attempt was superseded — mark it completed so a late
     // error from the still-running attempt is not recorded for it.
-    modelDownloadCompleted.add(fileId);
+    if (isLatestModelAttempt(fileId, attempt)) modelDownloadCompleted.add(fileId);
   }, (e) => {
     if ((modelDownloadLiveAttempts.get(fileId) || {}).attempt === attempt) modelDownloadLiveAttempts.delete(fileId);
     // 2.3.4: a hard failure (the worker replied with an error) means the
@@ -4867,7 +4936,7 @@ function triggerModelDownload(fileId) {
         modelDownloadInflight.delete(fileId);
         persistModelDownloadInflight();
       }
-      recordModelDownloadError(fileId, e);
+      recordModelDownloadError(fileId, e, attempt);
       return;
     }
     getModelDownloadState().then(state => {
@@ -4876,6 +4945,7 @@ function triggerModelDownload(fileId) {
       if (f && !f.done && !f.started && (!cur || cur.attempt === attempt)) { modelDownloadInflight.delete(fileId); persistModelDownloadInflight(); }
     }).catch(() => {});
   }).catch(() => { /* a handler throw must not surface as an unhandled rejection (SW-B L8) */ });
+  p.attemptId = attempt;
   return p;
 }
 
@@ -4915,6 +4985,8 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
   // flag must not flip mid-run. Callers outside a run (install,
   // watchdog, Settings) pass nothing and read it fresh, as before.
   const useDistil = (typeof includeDistil === 'boolean') ? includeDistil : await includeDistilModels();
+  const wantGenAtDownloadAll = new Map(MODEL_GROUPS.map(g =>
+    [g.id, modelGroupDeleteGen.get(g.id) || 0]));
   try { state = await getModelDownloadState({ includeDistil: useDistil, includeInpaint , onlyGroups: groupIds }); } catch { return { started: [], skippedGaveUp: [], stopped: false }; }
   // 2.4.31 (R5): a caller may scope the download to specific groups
   // (the per-file Download button in Settings) — only files in those
@@ -4926,6 +4998,10 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
     : state.missing;
   const scope = (Array.isArray(groupIds) && groupIds.length) ? ' [' + groupIds.join(', ') + ']' : '';
   const started = [];
+  // Round15 C4: capture the delete generation with this
+  // missing-file want; rechecked synchronously at trigger.
+  const wantDeleteGens = new Map(missing.map(f =>
+    [f.id, wantGenAtDownloadAll.get(modelGroupOf(f.id)) || 0]));
   const skippedGaveUp = []; // { id, reason } — files the give-up still blocks
   let gaveUpChanged = false;
   for (const f of missing) {
@@ -5024,7 +5100,8 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
         modelWatchdogRestarts.delete(f.id);
         modelWatchdogProgress.delete(f.id);
       }
-      const p = triggerModelDownload(f.id);
+      if (wantDeleteGens.get(f.id) !== modelDeleteGenFor(f.id)) continue;
+      const p = triggerModelDownload(f.id, wantDeleteGens.get(f.id));
       if (p) started.push(f.id);
     } catch {}
   }
@@ -5059,6 +5136,8 @@ async function waitForModels(runId, includeDistil, includeInpaint, onlyGroups) {
   for (;;) {
     if (isCancelled(runId)) throw Object.assign(new Error('cancelled'), { cancelled: true });
     let state;
+    const wantGenAtState = new Map(MODEL_GROUPS.map(g =>
+      [g.id, modelGroupDeleteGen.get(g.id) || 0]));
     try { state = await getModelDownloadState({ includeDistil: useDistil, includeInpaint , onlyGroups }); } catch (e) {
       throw new Error('could not check downloaded models: ' + String((e && e.message) || e).slice(0, 100));
     }
@@ -5123,7 +5202,7 @@ async function waitForModels(runId, includeDistil, includeInpaint, onlyGroups) {
         }
         diagPush('Model download not in flight, restarting: ' + f.id);
         perFileProgress.delete(f.id);
-        if (!triggerModelDownload(f.id) && counted) refundRestartCount(restartCounts, f.id);
+        if (!triggerModelDownload(f.id, wantGenAtState.get(modelGroupOf(f.id)) || 0) && counted) refundRestartCount(restartCounts, f.id);
         continue;
       }
       if (f.started) continue;
@@ -5140,7 +5219,7 @@ async function waitForModels(runId, includeDistil, includeInpaint, onlyGroups) {
           if (decision === 'backoff') continue;
           counted = decision === 'restart';
         }
-        if (!triggerModelDownload(f.id) && counted) refundRestartCount(restartCounts, f.id);
+        if (!triggerModelDownload(f.id, wantGenAtState.get(modelGroupOf(f.id)) || 0) && counted) refundRestartCount(restartCounts, f.id);
         continue;
       }
       // A live attempt with no bytes yet may be waiting out a 429/5xx
@@ -5152,7 +5231,7 @@ async function waitForModels(runId, includeDistil, includeInpaint, onlyGroups) {
         if (decision === 'backoff') continue;
         diagPush('Model download never started, restarting: ' + f.id);
         modelDownloadInflight.delete(f.id);
-        if (!triggerModelDownload(f.id)) refundRestartCount(restartCounts, f.id);
+        if (!triggerModelDownload(f.id, wantGenAtState.get(modelGroupOf(f.id)) || 0)) refundRestartCount(restartCounts, f.id);
       }
     }
     const frac = state.totalBytes ? state.loadedBytes / state.totalBytes : 0;
@@ -5198,7 +5277,7 @@ async function waitForModels(runId, includeDistil, includeInpaint, onlyGroups) {
         diagPush('Model download stalled, restarting: ' + f.id);
         modelDownloadInflight.delete(f.id);
         perFileProgress.delete(f.id);
-        if (!triggerModelDownload(f.id)) refundRestartCount(restartCounts, f.id);
+        if (!triggerModelDownload(f.id, wantGenAtState.get(modelGroupOf(f.id)) || 0)) refundRestartCount(restartCounts, f.id);
       }
     }
     if (Date.now() - t0 > MODEL_DOWNLOAD_WAIT_MS) {
@@ -5274,6 +5353,8 @@ async function modelWatchdogTick() {
     if (r.tabId !== null && r.tabId !== undefined && !r.cancelled && !isRunStale(r)) return;
   }
   let state;
+  const wantGenAtState = new Map(MODEL_GROUPS.map(g =>
+    [g.id, modelGroupDeleteGen.get(g.id) || 0]));
   try { state = await getModelDownloadState({ includeDistil: await includeDistilModels() }); } catch { return; }
   // 2.4.41 M3-F1(b): the done-file sweep runs BEFORE the early return
   // below, for the same reason as in waitForModels — when the last
@@ -5318,7 +5399,7 @@ async function modelWatchdogTick() {
           if (decision === 'backoff') continue;
           counted = decision === 'restart';
         }
-        if (!triggerModelDownload(f.id) && counted) refundRestartCount(modelWatchdogRestarts, f.id);
+        if (!triggerModelDownload(f.id, wantGenAtState.get(modelGroupOf(f.id)) || 0) && counted) refundRestartCount(modelWatchdogRestarts, f.id);
         continue;
       }
       if (!modelDownloadAttemptLive(f.id) && Date.now() - modelDownloadLastActive(inflight) > MODEL_DOWNLOAD_STALL_MS) {
@@ -5328,7 +5409,7 @@ async function modelWatchdogTick() {
         if (decision === 'backoff') continue;
         diagPush('Model download never started, restarting: ' + f.id);
         modelDownloadInflight.delete(f.id);
-        if (!triggerModelDownload(f.id)) refundRestartCount(modelWatchdogRestarts, f.id);
+        if (!triggerModelDownload(f.id, wantGenAtState.get(modelGroupOf(f.id)) || 0)) refundRestartCount(modelWatchdogRestarts, f.id);
       }
       continue;
     }
@@ -5347,7 +5428,7 @@ async function modelWatchdogTick() {
       }
       diagPush('Model download not in flight, restarting: ' + f.id);
       modelWatchdogProgress.delete(f.id);
-      if (!triggerModelDownload(f.id) && counted) refundRestartCount(modelWatchdogRestarts, f.id);
+      if (!triggerModelDownload(f.id, wantGenAtState.get(modelGroupOf(f.id)) || 0) && counted) refundRestartCount(modelWatchdogRestarts, f.id);
       continue;
     }
     const prev = modelWatchdogProgress.get(f.id);
@@ -5384,7 +5465,7 @@ async function modelWatchdogTick() {
       diagPush('Model download stalled, restarting: ' + f.id);
       modelDownloadInflight.delete(f.id);
       modelWatchdogProgress.delete(f.id);
-      if (!triggerModelDownload(f.id)) refundRestartCount(modelWatchdogRestarts, f.id);
+      if (!triggerModelDownload(f.id, wantGenAtState.get(modelGroupOf(f.id)) || 0)) refundRestartCount(modelWatchdogRestarts, f.id);
     }
   }
   // 2.4.30 (A-D8): the watchdog may have set or cleared give-ups above
@@ -12973,18 +13054,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       // Progress and noteModelDownloadProgress) — a non-finite loaded
       // here would poison modelLiveLoaded via Math.max, so it is
       // rejected at the same bar as the hook path.
-      if (Number.isFinite(msg.loaded)) {
+      if (Number.isFinite(msg.loaded) &&
+          isLatestModelAttempt(msg.fileId, msg.attemptId)) {
         modelByteProgress.set(msg.fileId, { loaded: msg.loaded, at: Date.now() });
         // 2.4.38 M3: heartbeat — keep the persisted in-flight mark alive
         // while bytes advance (see noteModelDownloadProgress).
         noteModelDownloadProgress(msg.fileId, msg.loaded);
       }
-      if (typeof msg.error === 'string' && msg.error) recordModelDownloadError(msg.fileId, msg.error);
-      if (msg.stopped) modelDownloadErrors.delete(msg.fileId);
+      if (typeof msg.error === 'string' && msg.error) recordModelDownloadError(msg.fileId, msg.error, msg.attemptId);
+      if (msg.stopped && isLatestModelAttempt(msg.fileId, msg.attemptId)) modelDownloadErrors.delete(msg.fileId);
       // 2.4.41 M3-F1/F2: as feedModelDownloadDone above — remember the
       // completion, and only clear the live maps when no attempt is in
       // flight, so a zombie done message cannot wipe the live attempt.
-      if (msg.done) {
+      if (msg.done && isLatestModelAttempt(msg.fileId, msg.attemptId)) {
         modelDownloadCompleted.add(msg.fileId);
         if (!modelDownloadInflight.has(msg.fileId)) {
           modelByteProgress.delete(msg.fileId);
@@ -13311,9 +13393,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           if (p) p.then(
             () => chrome.runtime.sendMessage({
               type: MSG.MODEL_PROGRESS, fileId: msg.fileId, done: true,
+              attemptId: p.attemptId,
             }).catch(() => {}),
             e => chrome.runtime.sendMessage({
               type: MSG.MODEL_PROGRESS, fileId: msg.fileId,
+              attemptId: p.attemptId,
               error: String((e && e.message) || e),
             }).catch(() => {}),
           );
@@ -13354,6 +13438,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
         case 'ct/clear-diag-log': { await clearDiagLog(); sendResponse({ ok: true }); break; }
         case MSG.DELETE_MODEL: {
+          // Round15 C4: bump the delete generation FIRST,
+          // synchronously, so any want/trigger captured
+          // before this delete rechecks and stands down.
+          modelGroupDeleteGen.set(msg.id,
+            (modelGroupDeleteGen.get(msg.id) || 0) + 1);
           await deleteModelGroup(msg.id);
           clearModelDownloadStateForGroup(msg.id);
           // Drop any loaded session built from the deleted bytes.
