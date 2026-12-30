@@ -77,9 +77,9 @@ check('quota total stays 5', (await getProUsageCount()) === 5);
 check('content inventory: translated picture host excluded',
   content.includes('!wasTranslatedEl(im, src, im.dataset.ctOriginal)'));
 check('content collector: translated picture skipped',
-  content.includes("if (/^data:/i.test(liveSrc) && attr(im, 'data-ct-original')) return;"));
+  content.includes("if (/^data:/i.test(liveSrc) && !staleMarker) return;"));
 check('popup collector twin: translated picture skipped',
-  popup.includes("if (/^data:/i.test(liveSrc) && attr(im, 'data-ct-original')) return;"));
+  popup.includes("if (/^data:/i.test(liveSrc) && !staleMarker) return;"));
 
 // --- 3. popup refreshSite stale race ---
 const refresh = popup.slice(popup.indexOf('async function refreshSite(settings) {'),

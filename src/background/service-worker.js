@@ -323,6 +323,16 @@ function diagTracePersist(line) {
     diagTraceFlush();
   }, delay);
 }
+// Run records to KEEP through a log/record clear: runs still live
+// in this worker. Their record is the orphan-recovery proof if
+// the background dies next; wiping it strands the pill.
+function keepLiveRunRecords(all) {
+  const kept = {};
+  for (const [id, rec] of Object.entries(all || {})) {
+    if (typeof runs !== 'undefined' && runs.has(id)) kept[id] = rec;
+  }
+  return kept;
+}
 // Clear the diagnostic log + run records, serialized through the
 // SAME chains as the writers it races (round-2 slice D). The old
 // direct storage write lost to an in-flight trace flush (read old
@@ -367,11 +377,7 @@ async function clearDiagLog() {
         for (let attempt = 0; attempt < 2; attempt++) {
           try {
             const all = (await chrome.storage.local.get(ACTIVE_RUNS_KEY))[ACTIVE_RUNS_KEY] || {};
-            const kept = {};
-            for (const [id, rec] of Object.entries(all)) {
-              if (typeof runs !== 'undefined' && runs.has(id)) kept[id] = rec;
-            }
-            await chrome.storage.local.set({ [ACTIVE_RUNS_KEY]: kept });
+            await chrome.storage.local.set({ [ACTIVE_RUNS_KEY]: keepLiveRunRecords(all) });
             return;
           } catch { /* retry once; then a stale record ages out on recovery */ }
         }
@@ -484,15 +490,30 @@ async function replayDiagTraceInner() {
         // races (diag persist chain + run-record queue), so it cannot
         // wipe lines/records written after load but before it lands.
         // Held diag persists flush only after replay, so they survive.
+        // Round-4 HIGH D2: BOTH wipes keep live run records. A run
+        // can start in this lifetime before the replay's version
+        // clear lands; wiping its record (the old {} writes) left
+        // no orphan proof if the background then died. The first
+        // wipe's record read-modify-write also runs on the record
+        // queue, so a record persist landing between its read and
+        // write cannot be overwritten by the older snapshot.
         const clearOp = async () => {
-          await chrome.storage.local.set({ [DIAG_TRACE_KEY]: [], [ACTIVE_RUNS_KEY]: {}, diagLogVersion: cur });
+          const doClear = async () => {
+            const all = (await chrome.storage.local.get(ACTIVE_RUNS_KEY))[ACTIVE_RUNS_KEY] || {};
+            await chrome.storage.local.set({ [DIAG_TRACE_KEY]: [], [ACTIVE_RUNS_KEY]: keepLiveRunRecords(all), diagLogVersion: cur });
+          };
+          if (typeof queueRecordOp === 'function') await queueRecordOp(doClear);
+          else await doClear();
         };
         diagTraceChain = diagTraceChain.then(clearOp).catch(() => {});
         await diagTraceChain;
         if (typeof queueRecordOp === 'function') {
           try { await queueRecordOp(async () => {
             const v = await chrome.storage.local.get('diagLogVersion').catch(() => null);
-            if (v && v.diagLogVersion === cur) await chrome.storage.local.set({ [ACTIVE_RUNS_KEY]: {} });
+            if (v && v.diagLogVersion === cur) {
+              const all = (await chrome.storage.local.get(ACTIVE_RUNS_KEY))[ACTIVE_RUNS_KEY] || {};
+              await chrome.storage.local.set({ [ACTIVE_RUNS_KEY]: keepLiveRunRecords(all) });
+            }
           }); } catch {}
         }
         diagTraceKnown = new Set();
