@@ -393,9 +393,20 @@ function pictureHostSharesSiteBase(host, siteHost) {
   const base = baseDomain(site);
   return !!base && baseDomain(h) === base && whitelistEntryCanParentMatch(base);
 }
+// A private/localhost picture host on a DIFFERENT host than the
+// page can never be fetched (same-host rule), so no grant ask may
+// name it: Allow / grant row / pill / manual gate asking for it
+// sent the user on an errand that fixes nothing. Unknown page
+// host fails closed for private hosts. Same-host private (the
+// user navigated to that LAN host) is a normal grant.
+export function isCrossHostPrivateHost(host, siteHost) {
+  const h = sanitizeHost(host);
+  return !!h && isPrivateHost(h) && !isSameHost(h, siteHost);
+}
 export function pictureHostGrantOrigins(host, siteHost = '') {
   const h = sanitizeHost(host);
   if (!h) return [];
+  if (isCrossHostPrivateHost(h, siteHost)) return [];
   // Same base domain as the page: one wildcard covers the related
   // picture subdomains (nhentai i1-i4, img.example.com). An unrelated
   // CDN gets its EXACT host only — widening it to base+*.base granted
@@ -500,7 +511,7 @@ export function addMissingHosts(stored, ownerHost, hosts, now = Date.now()) {
   const store = missingHostsStore(stored);
   if (!owner) return store;
   const add = [...new Set((Array.isArray(hosts) ? hosts : [hosts])
-    .map(sanitizeHost).filter(Boolean))];
+    .map(sanitizeHost).filter(h => h && !isCrossHostPrivateHost(h, ownerHost)))];
   if (!add.length) return store;
   const cur = store[owner] ? store[owner].hosts : [];
   store[owner] = { hosts: [...new Set([...cur, ...add])], at: now };
@@ -518,7 +529,9 @@ export function missingHostsForSite(stored, siteHost) {
   const owner = grantOwnerSite(siteHost);
   if (!owner) return [];
   const rec = missingHostsStore(stored)[owner];
-  return rec ? [...rec.hosts] : [];
+  // Stored cross-host private hosts (recorded before the filter)
+  // never surface in this site's grant ask either.
+  return rec ? rec.hosts.filter(h => !isCrossHostPrivateHost(h, siteHost)) : [];
 }
 // Clear granted hosts for one owner site (all of them when hosts is
 // null). Other sites' records are untouched.

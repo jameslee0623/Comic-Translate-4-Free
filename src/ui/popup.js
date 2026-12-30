@@ -1,5 +1,5 @@
 // Popup: trigger runs, show progress, backend + language quick-switch, whitelist.
-import { siteGrantOrigins, originAccessPatterns, displayHost, hostOf, isSiteAllowed, sanitizeHost, originsToRevoke, recordGrantOwners, readGrantOwners, forgetGrantOwners, grantStatusOwnedBySite, MISSING_HOSTS_KEY, missingHostsForSite, clearMissingHosts } from '../shared/site-access.js';
+import { siteGrantOrigins, originAccessPatterns, displayHost, hostOf, isSiteAllowed, sanitizeHost, originsToRevoke, recordGrantOwners, readGrantOwners, forgetGrantOwners, grantStatusOwnedBySite, MISSING_HOSTS_KEY, missingHostsForSite, clearMissingHosts, isCrossHostPrivateHost } from '../shared/site-access.js';
 import { NATIVE_LANGS as LANGS, TARGET_LANGS, getSettings, updateSettings as writeSettings } from '../shared/settings.js';
 import { PRO_FREE_DAILY_LIMIT, DODO_CHECKOUT_URL, getProUsageCount, proIsActive } from '../shared/pro.js';
 import { PROMO_CALENDAR, getActivePromo } from '../shared/promo.js';
@@ -476,13 +476,62 @@ function collectPageHostsInFrame(minSize) {
     if (tokens[0] === 'pixel') return tokens.slice(1).every((t) => /^(\d+|\d+x\d+)$/.test(t));
     return false;
   };
+  // Cross-host private/localhost picture hosts never join the
+  // grant ask: the same-host rule blocks fetching them whatever
+  // grant the user gives. Same-host private (this frame's host)
+  // stays. Self-contained twin in popup.js/content.js collectors;
+  // keep in sync with isPrivateHost in site-access.js.
+  const isPrivateCollectorHost = (h) => {
+    h = String(h || '').toLowerCase().replace(/\.$/, '');
+    if (!h) return false;
+    if (h === 'localhost' || h.endsWith('.localhost') || h === 'local' ||
+        h.endsWith('.local') || h.endsWith('.internal') || h.endsWith('.home.arpa')) return true;
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+    if (m) {
+      const a = Number(m[1]), b = Number(m[2]);
+      return a === 0 || a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) ||
+        (a === 192 && b === 168) || (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127);
+    }
+    if (h.includes(':')) {
+      let t = h.replace(/^\[|\]$/g, '').split('%')[0];
+      const v4 = /(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(t);
+      if (v4) {
+        const o = v4.slice(1).map(Number);
+        t = t.slice(0, v4.index) + ((o[0] << 8) | o[1]).toString(16) + ':' + ((o[2] << 8) | o[3]).toString(16);
+      }
+      const halves = t.split('::');
+      if (halves.length > 2) return true;
+      const part = x => (x === '' ? [] : x.split(':'));
+      let groups;
+      if (halves.length === 2) {
+        const l = part(halves[0]), r = part(halves[1]);
+        if (l.length + r.length > 7) return true;
+        groups = [...l, ...Array(8 - l.length - r.length).fill('0'), ...r];
+      } else {
+        groups = part(t);
+        if (groups.length !== 8) return true;
+      }
+      const g = groups.map(x => (/^[0-9a-f]{1,4}$/.test(x) ? parseInt(x, 16) : NaN));
+      if (g.some(Number.isNaN)) return true;
+      const priv4 = (a, b) => a === 127 || a === 10 || a === 0 ||
+        (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) ||
+        (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127);
+      if (g.slice(0, 5).every(n => n === 0) && (g[5] === 0xffff || g[5] === 0)) return priv4(g[6] >> 8, g[6] & 0xff);
+      if (g[0] === 0x2002) return priv4(g[1] >> 8, g[1] & 0xff);
+      if (g[0] === 0x2001 && g[1] === 0) return priv4(g[2] >> 8, g[2] & 0xff);
+      return (g[0] & 0xe000) !== 0x2000;
+    }
+    return false;
+  };
   const addUrl = (raw) => {
     try {
       const s = String(raw || '').trim();
       if (!s || /^(data|blob|javascript|about):/i.test(s)) return;
       if (isPlaceholderHostUrl(s)) return; // real host only
       const u = new URL(s, location.href);
-      if (/^https?:$/.test(u.protocol) && u.hostname) hosts.add(u.hostname.toLowerCase());
+      const hn = u.hostname.toLowerCase();
+      if (/^https?:$/.test(u.protocol) && hn &&
+          !(isPrivateCollectorHost(hn) && hn !== String(location.hostname || '').toLowerCase())) hosts.add(hn);
     } catch {}
   };
   const addSrcset = (raw) => {
@@ -700,7 +749,7 @@ async function refreshSite(settings) {
       const frames = await chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, func: collectPageHostsInFrame, args: [settings.minImageSize] }).catch(() => null);
       if (Array.isArray(frames)) {
         const found = frames.flatMap(f => Array.isArray(f && f.result) ? f.result : []);
-        foundHosts = [...new Set(found.map(sanitizeHost).filter(h => h && h !== host))];
+        foundHosts = [...new Set(found.map(sanitizeHost).filter(h => h && h !== host && !isCrossHostPrivateHost(h, host)))];
       }
     } catch { /* no activeTab/grant yet — content message below */ }
     try {
@@ -708,7 +757,7 @@ async function refreshSite(settings) {
       if (r && r.ok && Array.isArray(r.hosts)) {
         // Validate each host (audit M11): content-script strings are
         // not trusted to be plain hostnames.
-        foundHosts = [...new Set([...foundHosts, ...r.hosts.map(sanitizeHost).filter(h => h && h !== host)])];
+        foundHosts = [...new Set([...foundHosts, ...r.hosts.map(sanitizeHost).filter(h => h && h !== host && !isCrossHostPrivateHost(h, host))])];
       }
     } catch { /* content script not injected yet — page host is enough to try */ }
     if (!foundHosts.length) {
@@ -717,7 +766,7 @@ async function refreshSite(settings) {
         const src = r && r.image && r.image.src;
         if (src && /^https?:\/\//i.test(src)) {
           const ih = new URL(src).hostname.toLowerCase();
-          if (ih && ih !== host) foundHosts = [ih];
+          if (ih && ih !== host && !isCrossHostPrivateHost(ih, host)) foundHosts = [ih];
         }
       } catch { /* content script not injected yet — page host is enough to try */ }
     }
@@ -731,7 +780,7 @@ async function refreshSite(settings) {
     if (stale()) return;
     for (const h of missingHostsForSite(got[MISSING_HOSTS_KEY], host)) {
       const lh = sanitizeHost(h);
-      if (lh && lh !== host && !cachedImageHosts.includes(lh)) cachedImageHosts.push(lh);
+      if (lh && lh !== host && !isCrossHostPrivateHost(lh, host) && !cachedImageHosts.includes(lh)) cachedImageHosts.push(lh);
     }
   } catch { /* no recorded hosts — the content-script list is enough */ }
   if (stale()) return;
@@ -746,13 +795,13 @@ async function refreshSite(settings) {
   if (lastStatusOwnsGrant && Array.isArray(lastStatus.grantHosts)) {
     for (const h of lastStatus.grantHosts) {
       const lh = sanitizeHost(h);
-      if (lh && lh !== host && !cachedImageHosts.includes(lh)) cachedImageHosts.push(lh);
+      if (lh && lh !== host && !isCrossHostPrivateHost(lh, host) && !cachedImageHosts.includes(lh)) cachedImageHosts.push(lh);
     }
   }
   // The single grantHost too, for runs that named only one host.
   if (lastStatusOwnsGrant && lastStatus.grantHost) {
     const lh = sanitizeHost(lastStatus.grantHost);
-    if (lh && lh !== host && !cachedImageHosts.includes(lh)) cachedImageHosts.push(lh);
+    if (lh && lh !== host && !isCrossHostPrivateHost(lh, host) && !cachedImageHosts.includes(lh)) cachedImageHosts.push(lh);
   }
   if (stale()) return;
   const list = settings.siteWhitelist || [];
@@ -831,7 +880,8 @@ async function refreshSite(settings) {
   // cachedImageHosts, which now includes the run's full grantHosts list) —
   // one ask for every picture, not one ask per host.
   if (grantRow.style.display === 'none' && lastStatusOwnsGrant && lastStatus.stage === 'error' &&
-      lastStatus.grantHost && chrome.permissions && chrome.permissions.request) {
+      lastStatus.grantHost && !isCrossHostPrivateHost(lastStatus.grantHost, host) &&
+      chrome.permissions && chrome.permissions.request) {
     const gh = lastStatus.grantHost;
     if (!(await hasOriginAccess(gh).catch(() => true)) && !stale()) {
       const gl = lastStatus.grantLabel || displayHost(gh, host);

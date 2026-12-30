@@ -1286,13 +1286,62 @@
       if (tokens[0] === 'pixel') return tokens.slice(1).every((t) => /^(\d+|\d+x\d+)$/.test(t));
       return false;
     };
+  // Cross-host private/localhost picture hosts never join the
+    // grant ask: the same-host rule blocks fetching them whatever
+    // grant the user gives. Same-host private (this frame's host)
+    // stays. Self-contained twin in popup.js/content.js collectors;
+    // keep in sync with isPrivateHost in site-access.js.
+    const isPrivateCollectorHost = (h) => {
+      h = String(h || '').toLowerCase().replace(/\.$/, '');
+      if (!h) return false;
+      if (h === 'localhost' || h.endsWith('.localhost') || h === 'local' ||
+          h.endsWith('.local') || h.endsWith('.internal') || h.endsWith('.home.arpa')) return true;
+      const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+      if (m) {
+        const a = Number(m[1]), b = Number(m[2]);
+        return a === 0 || a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) ||
+          (a === 192 && b === 168) || (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127);
+      }
+      if (h.includes(':')) {
+        let t = h.replace(/^\[|\]$/g, '').split('%')[0];
+        const v4 = /(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(t);
+        if (v4) {
+          const o = v4.slice(1).map(Number);
+          t = t.slice(0, v4.index) + ((o[0] << 8) | o[1]).toString(16) + ':' + ((o[2] << 8) | o[3]).toString(16);
+        }
+        const halves = t.split('::');
+        if (halves.length > 2) return true;
+        const part = x => (x === '' ? [] : x.split(':'));
+        let groups;
+        if (halves.length === 2) {
+          const l = part(halves[0]), r = part(halves[1]);
+          if (l.length + r.length > 7) return true;
+          groups = [...l, ...Array(8 - l.length - r.length).fill('0'), ...r];
+        } else {
+          groups = part(t);
+          if (groups.length !== 8) return true;
+        }
+        const g = groups.map(x => (/^[0-9a-f]{1,4}$/.test(x) ? parseInt(x, 16) : NaN));
+        if (g.some(Number.isNaN)) return true;
+        const priv4 = (a, b) => a === 127 || a === 10 || a === 0 ||
+          (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) ||
+          (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127);
+        if (g.slice(0, 5).every(n => n === 0) && (g[5] === 0xffff || g[5] === 0)) return priv4(g[6] >> 8, g[6] & 0xff);
+        if (g[0] === 0x2002) return priv4(g[1] >> 8, g[1] & 0xff);
+        if (g[0] === 0x2001 && g[1] === 0) return priv4(g[2] >> 8, g[2] & 0xff);
+        return (g[0] & 0xe000) !== 0x2000;
+      }
+      return false;
+    };
     const addUrl = (raw) => {
       try {
         const s = String(raw || '').trim();
         if (!s || /^(data|blob|javascript|about):/i.test(s)) return;
         if (isPlaceholderHostUrl(s)) return; // real host only
         const u = new URL(s, location.href);
-        if (/^https?:$/.test(u.protocol) && u.hostname) hosts.add(u.hostname.toLowerCase());
+        const hn = u.hostname.toLowerCase();
+        if (/^https?:$/.test(u.protocol) && hn &&
+            !(isPrivateCollectorHost(hn) && hn !== String(location.hostname || '').toLowerCase())) hosts.add(hn);
       } catch {}
     };
     const addSrcset = (raw) => {
@@ -5046,7 +5095,11 @@
         try { const wm = want && /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(want[1])); wantId = wm ? wm[1] : ''; } catch {}
         if (!wantId && msg.srcUrl) { const sm = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(String(msg.srcUrl)); wantId = sm ? sm[1] : ''; }
         if ((wantId && vm && wantId !== vm[1]) || window.innerWidth <= 0 || window.innerHeight <= 0 || document.visibilityState !== 'visible') {
-          sendResponse({ ok: false, error: 'stale Drive viewer frame' });
+          // frameClosed is proof for the worker's top-frame
+          // fallback: zero layout size = closed retained viewer.
+          // A different picture / hidden tab is NOT closed.
+          const frameClosed = window.innerWidth <= 0 || window.innerHeight <= 0;
+          sendResponse({ ok: false, error: 'stale Drive viewer frame', ...(frameClosed ? { frameClosed: true } : {}) });
           return false;
         }
         driveViewerProven = !!(wantId && vm && wantId === vm[1]);

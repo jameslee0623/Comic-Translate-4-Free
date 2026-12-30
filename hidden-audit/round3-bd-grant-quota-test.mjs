@@ -99,7 +99,7 @@ check('sw fallback: real tab host from e.tabUrl',
   sw.includes("const realHost = hostOf((e && e.tabUrl) || '') || hostOf(imageUrl) || '';"));
 check('sw fallback: surfaces real host (record + pill + popup highlight)',
   sw.includes('await surfaceMissingHosts(origTabId, [realHost],') &&
-  sw.includes('{ pageUrl: sourceUrl, drivePre: quiet }'));
+  sw.includes('{ pageUrl: sourceUrl, drivePre: quiet, runId }'));
 check('sw fallback: no record of the requested image host remains',
   !sw.includes('recordMissingHost(imageUrl'));
 check('sw fallback: grant host rides the error',

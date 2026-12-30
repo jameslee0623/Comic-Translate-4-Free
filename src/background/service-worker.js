@@ -23,7 +23,7 @@ import {
   pageCacheGet, pageCachePut,
   pageCacheStats, clearPageCache,
 } from '../shared/page-cache.js';
-import { baseDomain, displayHost, fetchWithRedirectGuard, hasChromiumLocalNetworkGuard, hostOf, isPrivateHost, isSameHost, privateHostBlockedError, privateHostDnrRegexFilters, sameHostDnrAllowRegexFilter, privateBlockResourceTypeLists, isSiteAllowed, isPublicSuffix, siteGrantOrigins, pictureHostGrantOrigins, originAccessPatterns, recordGrantOwners, MISSING_HOSTS_KEY, addMissingHosts, clearMissingHosts, overCapContinuationWanted, displayedPictureEligible, pickRunImages, createProgressMarkers } from '../shared/site-access.js';
+import { baseDomain, displayHost, fetchWithRedirectGuard, hasChromiumLocalNetworkGuard, hostOf, isPrivateHost, isSameHost, privateHostBlockedError, privateHostDnrRegexFilters, sameHostDnrAllowRegexFilter, privateBlockResourceTypeLists, isSiteAllowed, isPublicSuffix, siteGrantOrigins, pictureHostGrantOrigins, originAccessPatterns, recordGrantOwners, MISSING_HOSTS_KEY, addMissingHosts, clearMissingHosts, isCrossHostPrivateHost, overCapContinuationWanted, displayedPictureEligible, pickRunImages, createProgressMarkers } from '../shared/site-access.js';
 import { newOcrCheckpoint, validOcrCheckpoint, ocrCropState, markOcrAttempt, unmarkOcrAttempt, recordOcrResult, ocrCheckpointProgress, ocrResumeCap, ocrStrategyForAttempt, checkpointKeyFor, checkpointKeyMatches, ocrCheckpointFresh } from '../shared/ocr-checkpoint.js';
 import { urlShape, applyPattern, patternNumber, observeRules, observeLinkRules, observePicLinkRules, activeRuleFor, activeLinkTexts, activePicLinkRule, noteLearnResult } from '../shared/next-page-learn.js';
 
@@ -2918,7 +2918,9 @@ async function loadPipelineImagePixels(tabId, info, settings, tabUrl, opts = {})
   // problems either (SW-A L5): the bytes arrived, so a grant errand
   // for an already-granted host is a dead end.
   const notPermission = /server returned |empty response body|different image than the page shows|blank pixels|too big|decode|not an image/i.test(failText);
-  const grantable = !serverRefused && !notFound && !rateLimited && !permanent4xx && !corsFailure && !offlineFailure && !serverError && !timedOut && !notPermission && !!imgHost && !staleOriginal;
+  const crossPrivate = !!imgHost && typeof isPrivateHost === 'function' && isPrivateHost(imgHost) &&
+    !(typeof isSameHost === 'function' && isSameHost(imgHost, hostOf(tabUrl || '') || ''));
+  const grantable = !serverRefused && !notFound && !rateLimited && !permanent4xx && !corsFailure && !offlineFailure && !serverError && !timedOut && !notPermission && !!imgHost && !staleOriginal && !crossPrivate;
   // For auto-translate 403s (not manual sends — those trigger the automatic
   // background-tab fallback), lead with the bypass: right-click the picture
   // and use "Send to Comic Translate 4 Free". Localized via i18n (the menu
@@ -2950,7 +2952,9 @@ async function loadPipelineImagePixels(tabId, info, settings, tabUrl, opts = {})
                   ? `The image download timed out — the server may be slow; wait a bit and retry.`
                   : serverRefused
                     ? `The image server${imgHostLabel ? ' (' + imgHostLabel + ')' : ''} refused the download${staleOriginal ? ' — the saved image link has likely expired' : ' even though access was granted'}. The page's own download attempt was blocked before it got an answer (cross-origin restrictions), and the background download got an HTTP refusal — this points to bot protection (e.g. Cloudflare) telling our automated download apart from the page's own image load, rather than a permission problem. This can be intermittent (works sometimes, blocked other times). Reload the page and try again; if it persists, wait a bit and retry — repeated attempts can trigger rate limiting.`
-                    : imgHost
+                    : crossPrivate
+                      ? `The picture is on a private/localhost host (${imgHostLabel}) different from this page, so it is blocked and no access grant can allow it.`
+                      : imgHost
                       ? staleOriginal
                         ? `The picture lives on ${imgHostLabel} but its saved image link no longer loads (these links expire, or the access grant was revoked) — reload the page for a fresh link and translate again; if the popup offers it, grant access to ${imgHostLabel} first.`
                         : `The picture is hosted on ${imgHostLabel} — click "Allow ${imgHostLabel}" in the notice on the page, or grant it from the extension popup ("Grant access to ${imgHostLabel}").`
@@ -3671,14 +3675,14 @@ async function sendRender(tabId, runId, mode, imageDataUrl, w, h, blocks, timing
           ? extra.frameId : null;
       }
     } else if (!extra.noViewer && extra.frameId != null) viewerFrame = extra.frameId;
-    const attemptRender = (frameId, broadcastViewer) => withTimeout(chrome.tabs.sendMessage(tabId, {
+    const attemptRender = (frameId, broadcastViewer) => { checkCancelled(runId); return withTimeout(chrome.tabs.sendMessage(tabId, {
       type: MSG.RENDER, runId, mode, viewerOnly: frameId != null || !!broadcastViewer, targetedFrame: !broadcastViewer && frameId != null,
       imageDataUrl, width: w, height: h,
       blocks, timings, debug,
       ...(extra.srcUrl ? { srcUrl: extra.srcUrl } : {}),
       ...(extra.uid ? { uid: extra.uid } : {}),
       ...(pageUrl ? { pageUrl } : {}),
-    }, broadcastViewer ? undefined : { frameId: frameId != null ? frameId : 0 }), DATA_TIMEOUT_MS, 'render');
+    }, broadcastViewer ? undefined : { frameId: frameId != null ? frameId : 0 }), DATA_TIMEOUT_MS, 'render'); };
     if (drivePreviewOpen) {
       // Viewer is the picture on screen: it must confirm. A top-frame
       // thumbnail confirm alone reported done, screen unchanged.
@@ -3691,18 +3695,46 @@ async function sendRender(tabId, runId, mode, imageDataUrl, w, h, blocks, timing
         await attemptRender(null).catch(() => null); // grid thumbnail copy, best effort
       }
     } else {
+      let tapError = null;
       renderRes = await attemptRender(viewerFrame).catch((e) => {
         if (viewerFrame == null || viewerFrame === 0) throw e;
-        return null; // tap frame gone/refused: top frame below
+        tapError = e;
+        return null;
       });
       if ((!renderRes || renderRes.ok === false || renderRes.replaced === false) &&
           viewerFrame != null && viewerFrame !== 0) {
-        // Tap/inventory frame refused (closed retained viewer
-        // refuses in content, frame navigated): the top-frame copy
-        // is the screen now — never fail a finished picture on a
-        // dead frame when the grid copy can confirm.
-        checkCancelled(runId);
-        renderRes = await attemptRender(null);
+        // Tap-frame fallback to the top copy ONLY on proof the tap
+        // frame is gone/closed: an explicit frameClosed refusal
+        // (zero-size retained viewer), a send error naming a gone
+        // frame, or a probe proving the preview closed. Any other
+        // refusal (stale run, page changed, picture not found,
+        // timeout) means the tap frame may still be the screen —
+        // a top thumbnail confirm then reported done with the
+        // screen unchanged. No proof: keep the refusal, fail.
+        let goneOrClosed = !!(renderRes && renderRes.frameClosed === true);
+        const errText = String((tapError && tapError.message) || tapError || '');
+        if (!goneOrClosed && /no frame with id|receiving end does not exist|message port closed|no tab with id|tab was closed/i.test(errText)) {
+          goneOrClosed = true;
+        }
+        if (!goneOrClosed) {
+          const probe = async (frameId) => {
+            try { return await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/drive-current-picture' }, { frameId }), MSG_TIMEOUT_MS, 'drive current'); }
+            catch { return null; }
+          };
+          const tapProbe = await probe(viewerFrame);
+          if (tapProbe && tapProbe.ok === true && tapProbe.viewer && !(tapProbe.open ?? tapProbe.visible)) goneOrClosed = true;
+          else if (driveId) {
+            const topProbe = await probe(0);
+            if (topProbe && topProbe.ok === true &&
+                (topProbe.viewer === false || (topProbe.viewer && !(topProbe.open ?? topProbe.visible)))) goneOrClosed = true;
+          }
+        }
+        if (goneOrClosed) {
+          checkCancelled(runId);
+          renderRes = await attemptRender(null);
+        } else if (!renderRes && tapError) {
+          throw tapError;
+        }
       }
     }
   } catch (e) {
@@ -6172,15 +6204,27 @@ function cancelPreOnSwitch(tabId, claimUrl, source) {
       // source picture, and an already-done target keep the job.
       const claim = String(claimUrl || '');
       if (!claim) return;
+      const claimPicId = drivePicId(drivePicFromClaimUrl(claim));
+      const jobPicId = drivePicId(job.url);
       // Already-done target keeps the job for every claim type —
       // a non-Drive done page included (only Drive-pic claims
       // checked this before, so flipping to a done page cancelled
-      // the pre the model says to keep).
-      if (typeof preTargetDone === 'function' && preTargetDone(claim)) return;
-      const claimPicId = drivePicId(drivePicFromClaimUrl(claim));
+      // the pre the model says to keep). But a proven claim that
+      // is NOT the queued picture (source / done picture / done
+      // page) means the user left the queued picture: the run
+      // joining its pre must stop, or it waits, paints the left
+      // picture and blocks the current page. Cancel joining only,
+      // keep the pre. A folder claim proves nothing (preview may
+      // still be open on the queued picture) — joining kept.
+      if (typeof preTargetDone === 'function' && preTargetDone(claim)) {
+        const folderClaim = !claimPicId && /drive\.google\.com/.test(claim);
+        if (!folderClaim && claimPicId !== jobPicId) cancelJoiningDriveRun(tabId, job);
+        return;
+      }
       if (claimPicId) {
         const sourcePicId = drivePicId(drivePicFromClaimUrl(job.sourceUrl || ''));
-        if (claimPicId === drivePicId(job.url) || claimPicId === sourcePicId) return;
+        if (claimPicId === jobPicId) return; // queued picture itself: joining is current
+        if (claimPicId === sourcePicId) { cancelJoiningDriveRun(tabId, job); return; }
       } else if (/drive\.google\.com/.test(claim)) {
         // Folder claim: NOT proof of a switch by itself. The
         // folder document's content script fires content:poll /
@@ -6215,11 +6259,21 @@ function cancelPreOnSwitch(tabId, claimUrl, source) {
     }
     const idOf = (u) => (typeof navIdentityOf === 'function') ? navIdentityOf(u || '') : String(u || '');
     const claim = idOf(claimUrl);
-    if (!claim || claim === idOf(job.url) || claim === idOf(job.sourceUrl)) return;
+    if (!claim || claim === idOf(job.url)) return;
     if (Array.isArray(job.aliases) && job.aliases.some(a => idOf(a) === claim)) return;
-    // Switch target already done/cached: serving it needs no new
-    // work, so the running pre for its own target stays.
-    if (typeof preTargetDone === 'function' && preTargetDone(claimUrl)) return;
+    // Switch back to the source page, or to an already-done page:
+    // the pre stays (serving the claim needs no new work), but a
+    // proven claim that is not the queued page means the user
+    // left it — cancel the joining run only, or it waits on the
+    // pre, paints the left page and blocks the current one.
+    if (claim === idOf(job.sourceUrl)) {
+      if (typeof cancelJoiningGeneralRun === 'function') cancelJoiningGeneralRun(tabId, job);
+      return;
+    }
+    if (typeof preTargetDone === 'function' && preTargetDone(claimUrl)) {
+      if (typeof cancelJoiningGeneralRun === 'function') cancelJoiningGeneralRun(tabId, job);
+      return;
+    }
     diagPush('Pre-translate cancelled — switched to a different page.');
     if (typeof cancelJoiningGeneralRun === 'function') cancelJoiningGeneralRun(tabId, job);
     cancelPretranslate();
@@ -7400,7 +7454,7 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
         return false;
       }
       try {
-        ({ rgba, w, h } = await fallbackCaptureViaTab(sourceTabId, imageUrl, true, job.sourceUrl || ''));
+        ({ rgba, w, h } = await fallbackCaptureViaTab(sourceTabId, imageUrl, true, job.sourceUrl || '', job.runId || null));
         diagPush('Pre-translate: download blocked, read via background tab.');
       } catch (e2) {
         diagPush('Pre-translate: picture download failed, skipping: ' + String((e2 && e2.message) || e2).slice(0, 120) +
@@ -8736,7 +8790,7 @@ async function runPipeline(tabId, opts = {}) {
     const missingHosts = [...new Set([...gateMissing, ...tailMissing])];
     if (gateMissing.length) {
       const label = missingHosts.map(h => displayHost(h, pageHost)).join(', ');
-      await surfaceMissingHosts(tabId, missingHosts, { ...opts, pageUrl: tabUrl });
+      await surfaceMissingHosts(tabId, missingHosts, { ...opts, runId, pageUrl: tabUrl });
       const gateErr = new Error(
         `Pictures on ${label} need permission — open the extension popup and tap "Grant access", then run translate again. (${missingHosts.length} host${missingHosts.length > 1 ? 's' : ''} missing permission)`,
       );
@@ -8756,7 +8810,7 @@ async function runPipeline(tabId, opts = {}) {
       // (e.g. still loading) does not block this run — it is not being
       // translated — but it is logged, so the reason it never appears is
       // visible. (The old "inventory-diag big-pic hosts" line did this.)
-      if (tailMissing.length) { diagPush('Host permission missing for ' + tailMissing.join(', ') + ' (pictures not in this run).'); await surfaceMissingHosts(tabId, tailMissing, { ...opts, pageUrl: tabUrl }); }
+      if (tailMissing.length) { diagPush('Host permission missing for ' + tailMissing.join(', ') + ' (pictures not in this run).'); await surfaceMissingHosts(tabId, tailMissing, { ...opts, runId, pageUrl: tabUrl }); }
       // Pipelined: more pictures may still load, so the header count
       // is "so far", not the final total (SW-C M5).
       diagPush(`Run (v${BUILD} ${COMMIT}): ${runTotal} picture${runTotal === 1 ? '' : 's'}${pipe ? ' so far' : ''} on ${headerHosts}, ${runAlreadyDone} already translated, all hosts allowed`);
@@ -9941,7 +9995,7 @@ async function runPipeline(tabId, opts = {}) {
             // already in that ask.
             const fresh = lateMissing.filter(h => !pipe.lateMissingHosts.includes(h));
             pipe.lateMissingHosts.push(...fresh);
-            if (fresh.length) await surfaceMissingHosts(tabId, [...pipe.lateMissingHosts], { ...opts, pageUrl: tabUrl });
+            if (fresh.length) await surfaceMissingHosts(tabId, [...pipe.lateMissingHosts], { ...opts, runId, pageUrl: tabUrl });
             else await recordMissingHosts(hostOf(tabUrl) || '', lateMissing);
             const lateErr = new Error(`Pictures on ${lateMissing.map(h => displayHost(h, hostOf(tabUrl) || '')).join(', ')} need permission — open the extension popup and tap the highlighted "Grant access", then run translate again.`);
             lateErr.grantHost = pipe.lateMissingHosts[0]; lateErr.grantHosts = [...pipe.lateMissingHosts];
@@ -10012,7 +10066,7 @@ async function runPipeline(tabId, opts = {}) {
             // so the longest silence is ~231s. The retry's runOneImage
             // ticks capture again at its start. (Exact line kept:
             // multi-pic-test asserts it verbatim.)
-            const pre = await fallbackCaptureViaTab(tabId, e.fallbackUrl, false, runTabUrl);
+            const pre = await fallbackCaptureViaTab(tabId, e.fallbackUrl, false, runTabUrl, runId);
             const r2 = await runOneImage(img, imgSetProgress, imgEmitDebug, imgTimings, imgPxKeys, imgT0, pre, imgIdx + 1);
             // No text: same as above — not translated, not counted.
             if (!r2 || !r2.noText) {
@@ -10033,7 +10087,7 @@ async function runPipeline(tabId, opts = {}) {
             // Hidden redirect host: ride the terminal error so the
             // pill Allow names it (surfaceMissingTabHost already
             // recorded + highlighted it in the popup).
-            if (e2 && e2.grantHost && !fallbackGrantHosts.includes(e2.grantHost)) fallbackGrantHosts.push(e2.grantHost);
+            if (e2 && e2.grantHost) { for (const gh of (Array.isArray(e2.grantHosts) && e2.grantHosts.length ? e2.grantHosts : [e2.grantHost])) if (!fallbackGrantHosts.includes(gh)) fallbackGrantHosts.push(gh); }
             console.warn('[ct] auto fallback capture failed for image ' + (imgIdx + 1) + ':', String((e2 && e2.message) || e2).slice(0, 120));
           }
         }
@@ -11252,8 +11306,13 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
       // (joinOrCancelPretranslate already keeps it — but this gate
       // stage runs first and cancelled before that could apply.)
       const sourcePic0 = drivePicFromClaimUrl(driveJob0.sourceUrl || '');
-      if (!(sourcePic0 && sameDrivePic(picNorm, sourcePic0)) &&
-          !(typeof preTargetDone === 'function' && preTargetDone(picNorm))) {
+      if ((sourcePic0 && sameDrivePic(picNorm, sourcePic0)) ||
+          (typeof preTargetDone === 'function' && preTargetDone(picNorm))) {
+        // Switch back to source / done picture: pre stays, but the
+        // joining run for the queued picture the user just left
+        // must stop (it would wait, paint it, block current).
+        if (typeof cancelJoiningDriveRun === 'function') cancelJoiningDriveRun(tabId, driveJob0);
+      } else {
         // Joining run first: cancelling only the pre woke it to
         // paint the picture just left (manual joining included).
         if (typeof cancelJoiningDriveRun === 'function') cancelJoiningDriveRun(tabId, driveJob0);
@@ -11269,12 +11328,17 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
   }
   if (pendingClaim && pendingClaim.url === claimUrl && Date.now() - (pendingClaim.at || 0) < 120000 && !liveObsoleteAuto()) {
     diagPush('Auto-translate skipped — same page within 2 minutes: ' + claimUrl.slice(0, 120) + srcTag0);
+    // A proven flip back to source/done (or away) is still a
+    // switch: dedupe must not keep the joining run for the page
+    // just left (source/done: joining only, pre stays).
+    if (provenFlip) cancelPreOnSwitch(tabId, claimUrl, source);
     queueGeneralIfLiveFlip();
     return { skipped: 'dedupe' };
   }
   const prevClaim = autoFired.get(tabId);
   if (prevClaim && prevClaim.url === claimUrl && Date.now() - prevClaim.at < 120000 && !liveObsoleteAuto()) {
     diagPush('Auto-translate skipped — same page within 2 minutes: ' + claimUrl.slice(0, 120) + srcTag0);
+    if (provenFlip) cancelPreOnSwitch(tabId, claimUrl, source);
     queueGeneralIfLiveFlip();
     return { skipped: 'dedupe' };
   }
@@ -11333,7 +11397,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
       if (!tab || !tab.active) { diagPush('Auto-translate skipped — tab not active: ' + url.slice(0, 120) + srcTag); cancelPreIfLatest(); if (typeof findLiveRunOnTab === 'function') await cancelObsoleteAuto(findLiveRunOnTab(tabId, url.slice(0, 120) + srcTag)); return { skipped: 'inactive' }; }
       const prev = autoFired.get(tabId);
       const now = Date.now();
-      if (prev && prev.url === url && now - prev.at < 120000 && !liveObsoleteAuto()) { diagPush('Auto-translate skipped — same page within 2 minutes: ' + url.slice(0, 120) + srcTag); queueGeneralIfLiveFlip(); return { skipped: 'dedupe' }; } // same load, don't double-fire
+      if (prev && prev.url === url && now - prev.at < 120000 && !liveObsoleteAuto()) { diagPush('Auto-translate skipped — same page within 2 minutes: ' + url.slice(0, 120) + srcTag); if (provenFlip) cancelPreIfLatest(); queueGeneralIfLiveFlip(); return { skipped: 'dedupe' }; } // same load, don't double-fire; proven flip still cancels joining (source/done: joining only)
       // Same page and a run for this tab is still working: a late 'complete'
       // (slow iframe, ad slot, …) is not a new page and must not kill the run
       // and restart it from scratch. This matters more now that tiled inpaint
@@ -11358,6 +11422,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
             try { setProgress(inFlightId, currentRun.stage, currentRun.progress); } catch {}
           }
           if (pretranslateJob && pretranslateJob.drive && pretranslateJob.sourceTabId === tabId && drivePicFromClaimUrl(claimUrl) && sameDrivePic(pretranslateJob.url, drivePicFromClaimUrl(claimUrl))) { if (typeof queueDriveSwitchPending === 'function') queueDriveSwitchPending(tabId, source, claimUrl, drivePicId(drivePicFromClaimUrl(claimUrl)) || ''); else driveSwitchPending.set(tabId, { source, claimUrl, picId: drivePicId(drivePicFromClaimUrl(claimUrl)) || '', at: Date.now() }); }
+          if (provenFlip) cancelPreIfLatest(); // manual joining run for the left page stops too (source/done: joining only, pre stays)
           queueIfGeneralBlocked(inFlightId); return liveOtherSkip(inFlightId) || { skipped: 'live-own' };
         }
       }
@@ -11430,6 +11495,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
             try { setProgress(liveOwnId, currentRun.stage, currentRun.progress); } catch {}
           }
           if (pretranslateJob && pretranslateJob.drive && pretranslateJob.sourceTabId === tabId && drivePicFromClaimUrl(claimUrl) && sameDrivePic(pretranslateJob.url, drivePicFromClaimUrl(claimUrl))) { if (typeof queueDriveSwitchPending === 'function') queueDriveSwitchPending(tabId, source, claimUrl, drivePicId(drivePicFromClaimUrl(claimUrl)) || ''); else driveSwitchPending.set(tabId, { source, claimUrl, picId: drivePicId(drivePicFromClaimUrl(claimUrl)) || '', at: Date.now() }); }
+          if (provenFlip) cancelPreIfLatest(); // manual joining run for the left page stops too (source/done: joining only, pre stays)
           queueIfGeneralBlocked(liveOwnId); return liveOtherSkip(liveOwnId) || { skipped: 'live-own' };
         }
         if (foregroundRunState(tabId).other) {
@@ -11920,17 +11986,38 @@ async function promptForHostPermissions(allOrigins) {
 // grant without a user gesture, so never silent-fail — record it, pill
 // naming every host, and open the popup with the highlighted grant row.
 async function surfaceMissingHosts(tabId, missingHosts, opts = {}) {
-  const hosts = [...new Set((missingHosts || []).filter(Boolean))];
-  if (!hosts.length) return;
+  let hosts = [...new Set((missingHosts || []).filter(Boolean))];
+  if (!hosts.length) return [];
   let ownerHost = hostOf(opts.pageUrl || opts.manualPageUrl || '') || '';
   if (!ownerHost && tabId != null) {
     const t = await chrome.tabs.get(tabId).catch(() => null);
     ownerHost = hostOf((t && t.url) || '') || '';
   }
-  await recordMissingHosts(ownerHost, hosts);
-  const label = hosts.map(h => displayHost(h, ownerHost)).join(', ');
-  diagPush('Host permission missing for ' + hosts.join(', ') + ' — popup grant row highlighted; tap Grant access once for all of them.');
-  if (opts.drivePre) return; // background pre: recorded for popup; switch/auto surfaces it
+  // Cross-host private hosts can never be fetched (same-host
+  // rule): never record, pill or popup-ask for one.
+  hosts = hosts.filter(h => !(typeof isCrossHostPrivateHost === 'function'
+    ? isCrossHostPrivateHost(h, ownerHost)
+    : (typeof isPrivateHost === 'function' && isPrivateHost(h) && !(typeof isSameHost === 'function' && isSameHost(h, ownerHost)))));
+  if (!hosts.length) return [];
+  // Run-scoped cumulative dedupe: the fallback-tab redirect host
+  // re-surfaced pill + popup on EVERY picture. Within one run a
+  // host surfaces once; a NEW host re-surfaces the cumulative
+  // list (one ask covers all). The set lives on the run entry,
+  // so it dies with the run; no runId = single surface as before.
+  const runEntry = (opts.runId && typeof runs !== 'undefined') ? runs.get(opts.runId) : null;
+  let cumulative = hosts;
+  let fresh = hosts;
+  if (runEntry) {
+    if (!Array.isArray(runEntry.surfacedMissingHosts)) runEntry.surfacedMissingHosts = [];
+    fresh = hosts.filter(h => !runEntry.surfacedMissingHosts.includes(h));
+    runEntry.surfacedMissingHosts.push(...fresh);
+    cumulative = [...runEntry.surfacedMissingHosts];
+  }
+  await recordMissingHosts(ownerHost, cumulative);
+  if (!fresh.length) return cumulative; // already surfaced this run
+  const label = cumulative.map(h => displayHost(h, ownerHost)).join(', ');
+  diagPush('Host permission missing for ' + cumulative.join(', ') + ' — popup grant row highlighted; tap Grant access once for all of them.');
+  if (opts.drivePre) return cumulative; // background pre: recorded for popup; switch/auto surfaces it
   try {
     await withTimeout(chrome.tabs.sendMessage(tabId, {
       type: MSG.PILL_NOTICE,
@@ -11943,6 +12030,7 @@ async function surfaceMissingHosts(tabId, missingHosts, opts = {}) {
     const open = (chrome.action && chrome.action.openPopup) || (chrome.browserAction && chrome.browserAction.openPopup);
     if (open) await open.call(chrome.action || chrome.browserAction, tab && tab.windowId != null ? { windowId: tab.windowId } : undefined);
   } catch { diagPush('Could not open the popup automatically — open it and tap the highlighted Grant access.'); }
+  return cumulative;
 }
 async function checkImageHostPermissions(images, pageUrl) {
   const hosts = [];
@@ -11979,7 +12067,7 @@ async function checkImageHostPermissions(images, pageUrl) {
 // navigated to a private page mid-run must not lend that host's
 // trust to a picture from the page the run started on. No
 // sourceUrl = no same-host trust (fail closed).
-async function fallbackCaptureViaTab(origTabId, imageUrl, quiet, sourceUrl = '') {
+async function fallbackCaptureViaTab(origTabId, imageUrl, quiet, sourceUrl = '', runId = null) {
   // 2.4.5 fix 1: time the whole background-tab read (open tab, load the
   // picture, read its pixels, close the tab) and carry it on the returned
   // pixels as captureMs. The pipeline's capture timer starts after this
@@ -12062,9 +12150,12 @@ async function fallbackCaptureViaTab(origTabId, imageUrl, quiet, sourceUrl = '')
     // block, so never ask for one.
     if (isPrivateHost(realHost) && !isSameHost(realHost, sourceHost)) return;
     e.grantHost = realHost;
-    e.grantHosts = [realHost];
-    await surfaceMissingHosts(origTabId, [realHost],
-      { pageUrl: sourceUrl, drivePre: quiet });
+    // Cumulative per run: repeat pictures on the same redirect
+    // host do not re-pill/re-popup; the terminal error names
+    // every host surfaced this run in one ask.
+    const cumulative = await surfaceMissingHosts(origTabId, [realHost],
+      { pageUrl: sourceUrl, drivePre: quiet, runId });
+    e.grantHosts = (Array.isArray(cumulative) && cumulative.length) ? cumulative : [realHost];
   };
   // Label for an error-page tab URL: host+path when there is one (a
   // server error page), else the whole URL (about:neterror has no host).
