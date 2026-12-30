@@ -4,7 +4,7 @@
 // Verified: ort 1.30 threaded WASM runs here with numThreads=1 and no COOP/COEP
 // (chrome-extension: pages get SharedArrayBuffer without crossOriginIsolated).
 import { MSG, openDb, idbGet, idbPut } from '../shared/contracts.js';
-import { ALL_FILES, downloadFileToIdb, isModelDownloadStoppedError, readChunked, verifyBufferHash, ocrEngineForLang, BABERU_VOCAB_ASSET, DISTIL_VOCAB_ASSET } from '../shared/model-specs.js';
+import { ALL_FILES, downloadFileToIdb, stampVerifiedSha256, isModelDownloadStoppedError, readChunked, verifyBufferHash, ocrEngineForLang, BABERU_VOCAB_ASSET, DISTIL_VOCAB_ASSET } from '../shared/model-specs.js';
 import { Detector } from './ml/detector.js';
 import { BaberuOCR } from './ml/baberu.js';
 import { DistilOCR } from './ml/distil.js';
@@ -646,7 +646,7 @@ async function modelBuffer(id) {
       throw new Error(`cached model "${id}" failed integrity check (SHA-256 mismatch) — it is the wrong file. Delete it in the popup and download it again.`);
     }
     if (ok === true) {
-      try { await idbPut(db, { ...rec, verifiedSha256: spec.sha256 }); } catch { /* best effort: re-verified on the next load */ }
+      try { await stampVerifiedSha256(db, id, rec, spec.sha256); } catch { /* best effort: re-verified on the next load */ }
     }
     // ok null: no usable hash, or crypto.subtle missing — proceed with
     // the size check only, as before.
@@ -1227,7 +1227,7 @@ const handlers = {
     }
     return handlers.__downloadOne(msg);
   },
-  async __downloadOne({ fileId, attemptId }) {
+  async __downloadOne({ fileId, attemptId, wantTombstoneAt }) {
     const spec = ALL_FILES.find(f => f.id === fileId);
     if (!spec) throw new Error('unknown model file ' + fileId);
     // Broadcast completion one-way: the SW's request/response channel does
@@ -1263,7 +1263,7 @@ const handlers = {
           type: MSG.MODEL_PROGRESS, id: spec.group, fileId: spec.id,
           attemptId, loaded, total: totalBytes,
         }).catch(() => {});
-      }, dlCtrl.signal);
+      }, dlCtrl.signal, { wantTombstoneAt });
       // 2.2.12: mark the group stale instead of resetting it here. The
       // old unconditional resetGroup disposed a live run's session when
       // a download completed mid-run, killing its inference. The next

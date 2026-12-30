@@ -61,7 +61,7 @@ function disposeAll(out) {
   for (const t of Object.values(out || {})) { try { t.dispose(); } catch {} }
 }
 
-async function loadModel(db, idbGet, idbPut, readChunked, verifyBufferHash, ALL_FILES, id) {
+async function loadModel(db, idbGet, stampVerifiedSha256, readChunked, verifyBufferHash, ALL_FILES, id) {
   const rec = await idbGet(db, id);
   if (!rec) throw new Error('model "' + id + '" not in local cache');
   let bytes;
@@ -86,7 +86,7 @@ async function loadModel(db, idbGet, idbPut, readChunked, verifyBufferHash, ALL_
       throw new Error(`cached model "${id}" failed integrity check (SHA-256 mismatch) — it is the wrong file. Delete it in the popup and download it again.`);
     }
     if (ok === true) {
-      try { await idbPut(db, { ...rec, verifiedSha256: spec.sha256 }); } catch { /* best effort: re-verified on the next load */ }
+      try { await stampVerifiedSha256(db, id, rec, spec.sha256); } catch { /* best effort: re-verified on the next load */ }
     }
   }
   return ort.InferenceSession.create(u8, { executionProviders: ['wasm'] });
@@ -103,17 +103,17 @@ function median(xs) {
 
 async function benchOne(threads, steps, warmup) {
   ort.env.wasm.numThreads = Math.max(1, threads);
-  const { openDb, idbGet, idbPut } = await import('../shared/contracts.js');
-  const { readChunked, verifyBufferHash, ALL_FILES } = await import('../shared/model-specs.js');
+  const { openDb, idbGet } = await import('../shared/contracts.js');
+  const { readChunked, verifyBufferHash, ALL_FILES, stampVerifiedSha256 } = await import('../shared/model-specs.js');
   const db = await openDb();
   // Loads inside the try, sessions nullable: if prefill/step load
   // throws, the sessions already created are still released by the
   // finally below instead of leaking until host termination.
   let vis = null, pre = null, stp = null;
   try {
-    vis = await loadModel(db, idbGet, idbPut, readChunked, verifyBufferHash, ALL_FILES, VISION_MODEL_ID);
-    pre = await loadModel(db, idbGet, idbPut, readChunked, verifyBufferHash, ALL_FILES, PREFILL_MODEL_ID);
-    stp = await loadModel(db, idbGet, idbPut, readChunked, verifyBufferHash, ALL_FILES, STEP_MODEL_ID);
+    vis = await loadModel(db, idbGet, stampVerifiedSha256, readChunked, verifyBufferHash, ALL_FILES, VISION_MODEL_ID);
+    pre = await loadModel(db, idbGet, stampVerifiedSha256, readChunked, verifyBufferHash, ALL_FILES, PREFILL_MODEL_ID);
+    stp = await loadModel(db, idbGet, stampVerifiedSha256, readChunked, verifyBufferHash, ALL_FILES, STEP_MODEL_ID);
     // --- vision: dummy pixels [1,3,224,224] ---
     const runVision = async () => {
       const tPixel = new ort.Tensor('float32', new Float32Array(3 * IMG * IMG), [1, 3, IMG, IMG]);

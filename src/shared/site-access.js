@@ -1697,9 +1697,19 @@ export function pendingIntentSupersedesPopup(x, marker) {
 }
 function removedTombstoneFor(markers, host) {
   const hostLc = String(host || '').toLowerCase();
-  return markers.find(m => m.state === 'removed' &&
-    (m.host.toLowerCase() === hostLc ||
-     hostLc.endsWith('.' + m.host.toLowerCase()))) || null;
+  // Round16 B: newest matching tombstone, not first match.
+  // A parent-host remove followed by a sub-host remove (or
+  // the reverse) left two tombstones; first-match returned
+  // the older one, so an intent between the two removes
+  // read as after-the-remove and resurrected the site.
+  let best = null;
+  for (const m of markers || []) {
+    if (!m || m.state !== 'removed' || !m.host) continue;
+    const mh = String(m.host).toLowerCase();
+    if (mh !== hostLc && !hostLc.endsWith('.' + mh)) continue;
+    if (!best || (Number(m.at) || 0) > (Number(best.at) || 0)) best = m;
+  }
+  return best;
 }
 // Resolver check (round15 B3): was this site removed after
 // the intent started? A tombstone newer than the intent

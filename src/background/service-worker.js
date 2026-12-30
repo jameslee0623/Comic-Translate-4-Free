@@ -3,7 +3,7 @@
 // the offscreen document; pure-JS stages (blocks, mask) run here.
 import { MSG, STORE_URLS, FEEDBACK_URL } from '../shared/contracts.js';
 import { BUILD, COMMIT } from '../shared/version.js';
-import { MODEL_GROUPS, getModelStatus, getModelDownloadState, deleteModelGroup, computeModelFingerprint, verifyDownloadedModelFiles, isModelDownloadStoppedError } from '../shared/model-specs.js';
+import { MODEL_GROUPS, getModelStatus, getModelDownloadState, deleteModelGroup, computeModelFingerprint, verifyDownloadedModelFiles, isModelDownloadStoppedError, modelFileDeleteTombstoneAt } from '../shared/model-specs.js';
 import { getSettings, updateSettingsField } from '../shared/settings.js';
 import { canAutoOrPre, addProUsageForImages, recordPendingProUsage, anyProFeatureOn, proIsActive, proCheckDue, validateProLicense, DODO_CHECKOUT_URL, dateStr, PRO_FREE_DAILY_LIMIT } from '../shared/pro.js';
 import { recordBenchRun } from '../shared/bench.js';
@@ -2439,7 +2439,15 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
       // popup Translate to the grid behind the open preview.
       if (liveId) { if (liveId !== 'open') expectedDriveId = liveId; drivePreviewRun = true; }
     }
-    const viewerFrame = (!opts.drivePre && isDriveTab && typeof driveViewerFrameFor === 'function') ? driveViewerFrameFor(tabId, expectedDriveId || claimPic) : null;
+    let viewerFrame = (!opts.drivePre && isDriveTab && typeof driveViewerFrameFor === 'function') ? driveViewerFrameFor(tabId, expectedDriveId || claimPic) : null;
+    // Round16 A: never-registered viewer (small token
+    // preview below the claim floor) — discover it by
+    // broadcast before giving up on the preview inventory.
+    if (viewerFrame == null && drivePreviewRun && !opts.drivePre &&
+        typeof discoverDriveViewerFrame === 'function') {
+      viewerFrame = await discoverDriveViewerFrame(
+        tabId, expectedDriveId || claimPic).catch(() => null);
+    }
     let r = viewerFrame != null ? await withTimeout(chrome.tabs.sendMessage(tabId, { type: 'ct/list-images', viewerOnly: true, minImageSize: minSize }, { frameId: viewerFrame }), DATA_TIMEOUT_MS, 'list-images').catch(()=>null) : null;
     // Round14 A1: an EMPTY inventory is not a bad viewer when
     // the reply still proves the current main picture
@@ -2469,7 +2477,19 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
       (expectedDriveId && r.viewerPicId && r.viewerPicId !== expectedDriveId) ||
       (!r.images.length && !viewerEmptyProof));
     if (viewerBad) {
-      if (typeof forgetDriveViewer === 'function') forgetDriveViewer(tabId, viewerFrame);
+      // Round16 A: an auto run refusing a proven small
+      // main (empty inventory, viewerMainSmall) must not
+      // forget the frame — the claim floor means nothing
+      // re-registers it, and the manual run that could
+      // serve it then found no viewer.
+      const viewerSmallProven = !!(r && r.ok === true &&
+        Array.isArray(r.images) && !r.images.length &&
+        r.viewerVisible !== false && r.viewerMainSrc &&
+        r.viewerMainSmall);
+      if (!viewerSmallProven &&
+          typeof forgetDriveViewer === 'function') {
+        forgetDriveViewer(tabId, viewerFrame);
+      }
       r = null;
     }
     if (viewerFrame != null && r && Array.isArray(r.images)) r.images.forEach(im => { im.frameId = viewerFrame; });
@@ -4151,6 +4171,12 @@ const modelDownloadInflight = new Map(); // fileId -> { startedAt, lastProgressA
 // attempt; their handlers are gone with the old lifetime, so nothing
 // compares against them.
 let modelDownloadAttemptSeq = 0;
+// Round16 C3: attempt ids are lifetime-unique, not a bare
+// counter restarting at 1 every SW lifetime — a zombie
+// announce from the previous lifetime collided with the
+// new lifetime's same-numbered attempt and read as latest.
+const modelDownloadLifetimeId = Date.now().toString(36) + '-' +
+  Math.random().toString(36).slice(2, 10);
 // Attempts whose host call is still unsettled in THIS worker lifetime
 // (fileId -> { attempt, startedAt }). downloadFileToIdb waits out a
 // 429/5xx INSIDE the call — 3 to 5 minutes per wait, up to two waits
@@ -4811,6 +4837,11 @@ function triggerModelDownload(fileId, wantDeleteGen) {
   // The watchdog alarm lives as long as any download is outstanding, so
   // a download that dies later still gets retried (2.3.2).
   ensureModelWatchdog();
+  // Round16 C4: check the want generation BEFORE queueing
+  // behind the startup restore — a want predating a delete
+  // must not enter any queue (the deferred re-call rechecks).
+  if (wantDeleteGen !== undefined &&
+      wantDeleteGen !== modelDeleteGenFor(fileId)) return null;
   // Startup restore still reading (SW-B M9): the persisted mark of a
   // download running from the last lifetime is not in memory yet, so
   // deciding now could duplicate-start it. Defer the decision until
@@ -4840,14 +4871,14 @@ function triggerModelDownload(fileId, wantDeleteGen) {
   // per-file retry and a delete + re-download both come through here.)
   modelDownloadCompleted.delete(fileId);
   // 2.4.41 M3-F1b: stamp this attempt's identity on the mark (see above).
-  const attempt = ++modelDownloadAttemptSeq;
+  const attempt = modelDownloadLifetimeId + '-' + (++modelDownloadAttemptSeq);
   modelDownloadLatestAttempt.set(fileId, attempt);
   const deleteGenAtTrigger = modelDeleteGenFor(fileId);
   modelDownloadInflight.set(fileId, { startedAt: Date.now(), attempt });
   modelDownloadLiveAttempts.set(fileId, { attempt, startedAt: Date.now() });
   persistModelDownloadInflight();
   const p = ensureMlHost().then(
-    () => {
+    async () => {
       // Silence clock starts when the host call actually begins, not
       // at trigger: ensureMlHost can burn its full 60s start budget
       // before ML_DOWNLOAD is even sent, and counting that against
@@ -4870,7 +4901,19 @@ function triggerModelDownload(fileId, wantDeleteGen) {
       if (modelDeleteGenFor(fileId) !== deleteGenAtTrigger) {
         throw new Error('download cancelled: ' + fileId + ' was deleted during download');
       }
-      return callMl({ type: MSG.ML_DOWNLOAD, fileId, attemptId: attempt });
+      // Round16 C2: pass the trigger-time tombstone + gen
+      // to the host. A low-memory host queues the download
+      // behind another file; a delete landing while queued
+      // must abort it at dequeue, not resurrect the model
+      // with a fresh attempt stamp. The host rechecks the
+      // tombstone in downloadFileToIdb at start.
+      const wantTombstoneAt = (typeof modelFileDeleteTombstoneAt === 'function')
+        ? await modelFileDeleteTombstoneAt(fileId).catch(() => null) : null;
+      if (modelDeleteGenFor(fileId) !== deleteGenAtTrigger) {
+        throw new Error('download cancelled: ' + fileId + ' was deleted during download');
+      }
+      return callMl({ type: MSG.ML_DOWNLOAD, fileId, attemptId: attempt,
+        wantTombstoneAt, deleteGen: deleteGenAtTrigger });
     },
     (e) => {
       // 2.4.41 M3-F1b: only clear the mark when it is still this
@@ -4968,6 +5011,11 @@ async function includeDistilModels() {
 // with a fresh mark is skipped. A file the watchdog gave up on, or one
 // with a permanent failure (404), is skipped too.
 async function downloadAllMissingModels(source, groupIds, includeDistil, includeInpaint) {
+  // Round16 C4: capture delete generations at ENTRY, before
+  // any await — capturing after the stopped/distil awaits
+  // let a delete landing during them read as the want.
+  const wantGenAtDownloadAll = new Map(MODEL_GROUPS.map(g =>
+    [g.id, modelGroupDeleteGen.get(g.id) || 0]));
   await loadModelDownloadStopped();
   if (modelDownloadStopped) {
     if (source === 'manual' || source === 'distil-enabled') {
@@ -4985,8 +5033,6 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
   // flag must not flip mid-run. Callers outside a run (install,
   // watchdog, Settings) pass nothing and read it fresh, as before.
   const useDistil = (typeof includeDistil === 'boolean') ? includeDistil : await includeDistilModels();
-  const wantGenAtDownloadAll = new Map(MODEL_GROUPS.map(g =>
-    [g.id, modelGroupDeleteGen.get(g.id) || 0]));
   try { state = await getModelDownloadState({ includeDistil: useDistil, includeInpaint , onlyGroups: groupIds }); } catch { return { started: [], skippedGaveUp: [], stopped: false }; }
   // 2.4.31 (R5): a caller may scope the download to specific groups
   // (the per-file Download button in Settings) — only files in those
@@ -5005,6 +5051,9 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
   const skippedGaveUp = []; // { id, reason } — files the give-up still blocks
   let gaveUpChanged = false;
   for (const f of missing) {
+    // Round16 C4: delete after entry — neither trigger nor
+    // clear give-ups for this file.
+    if (wantDeleteGens.get(f.id) !== modelDeleteGenFor(f.id)) continue;
     // 2.4.41 (round 6, re-audit R5-1): whether the retry treatment
     // (the give-up clear below, the count/stamp reset at the trigger)
     // applies to this file. 'manual' (Settings "Download all") retries
@@ -5114,6 +5163,11 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
 // Wait until all models are downloaded, showing progress in the pill.
 // Throws if the wait is cancelled, stalls, or hits the overall cap.
 async function waitForModels(runId, includeDistil, includeInpaint, onlyGroups) {
+  // Round16 C4: want generations captured at wait entry;
+  // a delete during the wait must not be re-triggered by a
+  // later poll capturing the post-delete generation.
+  const wantGenAtWait = new Map(MODEL_GROUPS.map(g =>
+    [g.id, modelGroupDeleteGen.get(g.id) || 0]));
   // 2.4.31 (R6): the Distil flag is snapshotted ONCE for the whole run
   // — the caller (runPipeline) passes its run-start snapshot in, so the
   // download-all below, this wait loop, and the post-wait re-check all
@@ -5136,8 +5190,7 @@ async function waitForModels(runId, includeDistil, includeInpaint, onlyGroups) {
   for (;;) {
     if (isCancelled(runId)) throw Object.assign(new Error('cancelled'), { cancelled: true });
     let state;
-    const wantGenAtState = new Map(MODEL_GROUPS.map(g =>
-      [g.id, modelGroupDeleteGen.get(g.id) || 0]));
+    const wantGenAtState = wantGenAtWait;
     try { state = await getModelDownloadState({ includeDistil: useDistil, includeInpaint , onlyGroups }); } catch (e) {
       throw new Error('could not check downloaded models: ' + String((e && e.message) || e).slice(0, 100));
     }
@@ -5342,6 +5395,9 @@ function clearModelWatchdog() {
   } catch {}
 }
 async function modelWatchdogTick() {
+  // Round16 C4: entry capture, before any await.
+  const wantGenAtTick = new Map(MODEL_GROUPS.map(g =>
+    [g.id, modelGroupDeleteGen.get(g.id) || 0]));
   await loadModelDownloadStopped();
   if (modelDownloadStopped) { clearModelWatchdog(); return; }
   // A foreground run's wait loop owns restarts while it is active.
@@ -5353,8 +5409,7 @@ async function modelWatchdogTick() {
     if (r.tabId !== null && r.tabId !== undefined && !r.cancelled && !isRunStale(r)) return;
   }
   let state;
-  const wantGenAtState = new Map(MODEL_GROUPS.map(g =>
-    [g.id, modelGroupDeleteGen.get(g.id) || 0]));
+  const wantGenAtState = wantGenAtTick;
   try { state = await getModelDownloadState({ includeDistil: await includeDistilModels() }); } catch { return; }
   // 2.4.41 M3-F1(b): the done-file sweep runs BEFORE the early return
   // below, for the same reason as in waitForModels — when the last
@@ -6725,6 +6780,33 @@ function forgetDriveViewer(tabId, frameId) {
     const cur = (typeof rec === 'number') ? rec : (rec && rec.frameId);
     if (frameId == null || cur === frameId) driveViewerFrames.delete(tabId);
   } catch {}
+}
+// Round16 A (branch parity): broadcast discovery for a
+// viewer frame that never registered — a small token
+// preview is below the claim floor, so no claim ever named
+// its frame, and a manual Translate threw not-ready over
+// the open preview. Only the viewer iframe answers
+// ct/drive-viewer-live; it re-registers via
+// ct/drive-viewer-here (sender.frameId). A proven-closed
+// or different-picture viewer is never targeted.
+async function discoverDriveViewerFrame(tabId, expected) {
+  let r = null;
+  try {
+    r = await withTimeout(chrome.tabs.sendMessage(tabId,
+      { type: 'ct/drive-viewer-live' }), MSG_TIMEOUT_MS, 'drive viewer live');
+  } catch { return null; }
+  if (!r || r.ok !== true || r.open === false) return null;
+  const expId = drivePicId(expected || '') ||
+    (/^[A-Za-z0-9_-]{10,}$/.test(String(expected || '')) ? String(expected) : '');
+  if (expId && r.picId && r.picId !== expId) return null;
+  // The here registration races this reply on another
+  // channel; wait briefly for the frame record to land.
+  for (let i = 0; i < 10; i++) {
+    const frame = driveViewerFrameFor(tabId, expected);
+    if (frame != null) return frame;
+    await new Promise(res => setTimeout(res, 50));
+  }
+  return driveViewerFrameFor(tabId, expected);
 }
 // Preview-live proof: ask the viewer frame itself (or the top frame
 // about its viewer iframe), targeted by frameId — never stale
@@ -12899,6 +12981,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // trigger as a fired one. The decision resolves at the gates (fast);
   // the run itself continues in the background and is NOT awaited here.
   // Return true to keep the channel open for the ack.
+  if (msg && msg.type === 'ct/drive-viewer-here') {
+    // Round16 A (branch parity): viewer iframe registering
+    // after broadcast discovery / worker restart —
+    // sender.frameId is the proof.
+    try {
+      const tab = sender && sender.tab;
+      if (tab && tab.id != null && sender.frameId != null) {
+        const prev = driveViewerFrames.get(tab.id);
+        const prevPicId = (prev && typeof prev === 'object' &&
+          prev.frameId === sender.frameId) ? (prev.picId || '') : '';
+        driveViewerFrames.set(tab.id, { frameId: sender.frameId,
+          picId: msg.picId ? String(msg.picId) : prevPicId, at: Date.now() });
+        if (msg.picId) lastDriveFileId.set(tab.id, String(msg.picId));
+      }
+    } catch {}
+    return false;
+  }
   if (msg && msg.type === MSG.AUTO_START) {
     try {
       const tab = sender && sender.tab;
@@ -13366,13 +13465,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           // 2.4.30 (A-D8): a per-file retry is the user's deliberate
           // choice for that one file, so it clears the watchdog give-up
           // (permanent or not) and its recorded error before triggering.
+          // Round16 C4: capture at case entry, before the
+          // stopped-flag await — a delete landing during it
+          // wins over this tap.
+          const wantDeleteGenAtTap = msg.fileId
+            ? modelDeleteGenFor(msg.fileId) : undefined;
           await setModelDownloadStopped(false); // explicit per-file Download = Resume
           if (msg.fileId) {
             modelDownloadGaveUp.delete(msg.fileId);
             modelDownloadErrors.delete(msg.fileId);
             persistModelDownloadGaveUp();
           }
-          const p = triggerModelDownload(msg.fileId);
+          const p = triggerModelDownload(msg.fileId, wantDeleteGenAtTap);
           // 2.4.41 (round 5, re-audit R4-2): same fresh-attempt reset as
           // the manual branch — the watchdog count and progress stamp go
           // too, or a retried file at 3 restarts gives up at once on its

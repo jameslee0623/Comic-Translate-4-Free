@@ -375,6 +375,9 @@ const deletedKey = (fileId) => 'ct-deleted~' + fileId;
 // attempt indistinguishable from the zombie's own.
 const manifestOrderingOf = (rec) => rec
   ? (Number(rec.attemptAt) || Number(rec.downloadedAt) || 0) : 0;
+export async function modelFileDeleteTombstoneAt(fileId) {
+  try { return await deletedAt(await openDb(), fileId); } catch { return null; }
+}
 async function deletedAt(db, fileId) {
   const rec = await idbGet(db, deletedKey(fileId)).catch(() => null);
   return rec && Number.isFinite(rec.at) ? rec.at : 0;
@@ -547,6 +550,31 @@ function idbConditionalFile(db, fileId, decide) {
     tx.onerror = () => reject(tx.error);
     tx.onabort = () => reject(tx.error ||
       new DOMException('storage write aborted', 'AbortError'));
+  });
+}
+
+// Round16 C1: verified-sha stamp for load paths
+// (offscreen modelBuffer, ml-bench-worker). The stamp is a
+// manifest write: an unconditional put of the snapshot the
+// loader read before hashing resurrects a manifest the
+// user deleted during the hash, or overwrites a fresh
+// re-download's manifest with the stale snapshot. Route
+// it through the conditional transaction: stamp only the
+// manifest still in place (same attempt/download stamps),
+// and never past a newer delete tombstone.
+export async function stampVerifiedSha256(db, fileId, snapshot, sha256) {
+  if (!db || !fileId || !snapshot || !sha256) return false;
+  return idbConditionalFile(db, fileId, ({ manifest, tombstone }) => {
+    if (!manifest) return { result: false };
+    if ((Number(tombstone && tombstone.at) || 0) >
+        manifestOrderingOf(manifest)) return { result: false };
+    if (manifest.attempt !== snapshot.attempt ||
+        (Number(manifest.attemptAt) || 0) !== (Number(snapshot.attemptAt) || 0) ||
+        (Number(manifest.downloadedAt) || 0) !== (Number(snapshot.downloadedAt) || 0) ||
+        manifest.bytes !== snapshot.bytes ||
+        manifest.chunks !== snapshot.chunks) return { result: false };
+    if (manifest.verifiedSha256 === sha256) return { result: false };
+    return { puts: [{ ...manifest, verifiedSha256: sha256 }], result: true };
   });
 }
 
@@ -870,7 +898,7 @@ export async function verifyBufferHash(buffer, expectedHash) {
 // pinned SHA-256 (spec.sha256) is verified against the reassembled
 // bytes before the manifest is written. The SW-level unbounded retries
 // are NOT touched here — they are a follow-up (see the audit fix report).
-export async function downloadFileToIdb(fileId, url, onProgress, signal) {
+export async function downloadFileToIdb(fileId, url, onProgress, signal, opts) {
   const spec = ALL_FILES.find(f => f.id === fileId);
   // L16: an unknown fileId has no spec — no expected size, no pinned
   // hash — so every size/integrity check below would silently skip and
@@ -882,6 +910,16 @@ export async function downloadFileToIdb(fileId, url, onProgress, signal) {
   // it changes before we write the manifest, the user deleted this
   // model mid-download and finishing would resurrect it.
   const deleteStampAtStart = await deletedAt(db, fileId);
+  // Round16 C2: a want queued in the ML host before a
+  // delete must not start after it. The trigger passes the
+  // tombstone stamp it saw; a different stamp at dequeue
+  // (delete landed while queued) aborts before any attempt
+  // stamp/chunk write can resurrect the model.
+  if (opts && opts.wantTombstoneAt !== undefined &&
+      opts.wantTombstoneAt !== null &&
+      Number(opts.wantTombstoneAt) !== deleteStampAtStart) {
+    throw new Error(`download cancelled: ${fileId} was deleted during download`);
+  }
   // Round12 C1: attempt ownership. A zombie attempt (ML host
   // silence/restart left it running) can wake after the user
   // deleted the model AND a fresh re-download started or even

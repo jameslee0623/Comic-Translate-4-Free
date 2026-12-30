@@ -85,9 +85,19 @@
     try {
       const u = new URL(String(url || ''), location.href);
       const tracking = /^(utm_.*|fbclid|gclid|dclid|gbraid|wbraid|msclkid|yclid|twclid|igshid|mc_cid|mc_eid|_ga|_gl|spm|scm)$/i;
+      // Round16 D7: volatile cache/session params churn on
+      // every reload/appendState (jQuery _, ts/timestamp,
+      // cb/cachebuster, rand/random, nocache, session ids)
+      // and reset the partial episode each time. Strip those
+      // shapes; identity params (id, chapter, page, ep...)
+      // are untouched — the shape needs a separator or the
+      // whole key, so 'id'/'chapter' never match.
+      const volatile = /^(_|_t|ts|timestamp|time|cb|cache|cachebuster|cache_buster|rand|random|rnd|nocache|no_cache|no-cache|session|sessionid|session_id|session-id|sid|sess|phpsessid|jsessionid|nonce|salt)$/i;
+      const volatileShape = /(^|[_-])(ts|timestamp|cb|rand|random|rnd|nocache|session|sessionid|sess|nonce)([_-]|$)/i;
       const pairs = [];
       for (const [k, v] of u.searchParams) {
-        if (!tracking.test(k)) pairs.push(k + '=' + v);
+        if (!tracking.test(k) && !volatile.test(k) &&
+            !volatileShape.test(k)) pairs.push(k + '=' + v);
       }
       pairs.sort();
       const h = u.hash.slice(1);
@@ -695,6 +705,14 @@
       // record for the partial result. The flag stays until a
       // non-partial force-load clears it, so a live-own/dedupe skip
       // (partial run still finishing) retries on the next return.
+      // Round16 D1 (branch parity): partial pending but
+      // unacked (refire answered dedupe/live-own, latch
+      // re-armed) — restart the poll so the re-fire
+      // outlives the live run; the poll extension below
+      // keeps it alive while the partial is pending.
+      if (ctPartialForceLoadPending && !autoStartAcked && !ctContextDead) {
+        startAutoStartPoll();
+      }
       if (ctPartialForceLoadPending && autoStartAcked && !ctContextDead) {
         autoStartAcked = false;
         autoStartInFlight = false;
@@ -792,7 +810,13 @@
         if (autoStartAcked) { clearInterval(iv); return; }
         if (ctContextDead || autoStartPollTerminal) { clearInterval(iv); return; }
         checks++;
-        if (checks > POLL_MAX) { clearInterval(iv); return; }
+        // Round16 D1 (branch parity): while a partial
+        // force-load is pending, keep the 30s-spaced
+        // re-asks past POLL_MAX — a 120s poll died before
+        // a long live run finished and the partial tail
+        // was lost. Hard cap bounds it.
+        if (checks > POLL_MAX && !ctPartialForceLoadPending) { clearInterval(iv); return; }
+        if (checks > POLL_MAX * 30) { clearInterval(iv); return; }
         // Soft skip pending: the storage listener + slow timer own
         // the re-trigger. Poll re-asks at 30s spacing would only
         // log the same skip line; the poll still spends its bounded
@@ -2360,10 +2384,18 @@
   function imgAncestorDisplayNone(im) {
     try {
       if (typeof getComputedStyle !== 'function') return false;
+      // Round16 D6: walk to the root, crossing shadow
+      // hosts — the depth-20 cap missed a display:none
+      // wrapper deeper than 20 levels (nested reader
+      // markup), counting hidden declared-size pictures
+      // as eligible work. Seen-set guards a shadow cycle.
       let el = im && im.parentElement;
-      for (let depth = 0; el && depth < 20; depth++) {
+      const seen = new Set();
+      while (el && !seen.has(el)) {
+        seen.add(el);
         if (getComputedStyle(el).display === 'none') return true;
-        el = el.parentElement || (el.getRootNode && el.getRootNode().host);
+        el = el.parentElement ||
+          (el.getRootNode && el.getRootNode().host) || null;
       }
       return false;
     } catch { return false; }
@@ -2570,6 +2602,11 @@
     // a measured value. Verify against slow lazy-load sites, or drive it
     // off observed events (own observer entry + a frame) instead.
     const STEP_WAIT_MS = 60; // let the lazy-load observer fire after each scroll step
+    // Round16 D4: bottom proof needs height stable across
+    // 10 step waits (600ms), not one 60ms check — a lazy
+    // append landing after 60ms grew the page past a
+    // 'done' scroll and its tail was never scanned.
+    const BOTTOM_STABLE_CHECKS = 10;
     const MAX_STEPS = 200; // taller than this is effectively infinite scroll
     const vh = Math.max(1, window.innerHeight || 800);
     // Round11 D1: a scroll truncated by the step/budget cap used
@@ -2582,6 +2619,14 @@
     if (!resume) forceLoadResume = null;
     let resumeWindowY = resume ? (resume.windowY || 0) : 0;
     let resumeWindowDone = !!(resume && resume.windowDone);
+    // Round16 D3/D4: a saved resume with unscanned tail
+    // (window/container not done, or height grown past the
+    // done height) must scroll even when the current DOM
+    // needs no scroll — tail pictures may not be in the
+    // DOM yet, so needsScroll alone abandoned them and
+    // cleared the resume.
+    const hadResume = !!resume;
+    let windowDoneHeight = (resume && resume.windowDoneHeight) || 0;
     const resumeContainers = resume && Array.isArray(resume.containers)
       ? resume.containers : [];
     // Polling helper: the loops below wait on a SET of pictures settling
@@ -2752,7 +2797,16 @@
         }
         if (im.loading === 'lazy') {
           try { im.loading = 'eager'; } catch {}
-          directTriggered++; triggered.add(im);
+          directTriggered++;
+          // Round16 D2: eager-only on a placeholder/empty
+          // src triggers nothing the scroll observer would
+          // not still need to do — marking it triggered
+          // excluded it from needsScroll and the picture
+          // never loaded (partial stayed false). Only a
+          // real live src counts as triggered here; a
+          // src/srcset swap below marks its own trigger.
+          const liveNow = im.currentSrc || im.src || '';
+          if (liveNow && !isPlaceholderUrl(liveNow)) triggered.add(im);
         }
         // A placeholder src with a real URL in a data attribute: point src
         // at the real URL so the browser fetches it now.
@@ -2844,16 +2898,23 @@
     const needsScroll = () => {
       invalidateImageCache(); // fresh scan, same reason as countPending
       for (const im of allImages()) {
-        if (!im.isConnected || triggered.has(im)) continue;
+        if (!im.isConnected) continue;
+        // Round16 D2: a triggered picture still showing a
+        // placeholder keeps needsScroll (and partial) —
+        // the direct trigger did not load it, the scroll
+        // observer is still the only path.
+        if (triggered.has(im) && !placeholderNeedsScroll(im)) continue;
         if (scrollWorkPic(im)) return true;
       }
       return false;
     };
+    const resumeHasTail = () => hadResume && (!resumeWindowDone ||
+      resumeContainers.some(e => e && e.el && e.el.isConnected && !e.done));
     let containersScrolled = 0;
     // Hidden tab: no scroll-through (it would fight the user on return
     // and observers may not fire) — direct triggers only, partial result.
-    const hiddenPartial = typeof document !== 'undefined' && document.hidden && needsScroll();
-    if (needsScroll() && !hiddenPartial) {
+    const hiddenPartial = typeof document !== 'undefined' && document.hidden && (needsScroll() || resumeHasTail());
+    if ((needsScroll() || resumeHasTail()) && !hiddenPartial) {
       scrolled = true;
       // The user may scroll during the scroll-through (it is visible
       // motion on their page). Their position wins: if scrollY is
@@ -2870,7 +2931,7 @@
       // would yank them back just the same.
       const restoreY = window.scrollY || 0, restoreX = window.scrollX || 0;
       try {
-        let lastH = 0;
+        let lastH = 0, bottomStable = 0;
         for (;;) {
           if (resumeWindowDone) break;
           if (lastSetY !== null && Math.abs((window.scrollY || 0) - lastSetY) > 2) {
@@ -2890,9 +2951,16 @@
           steps++;
           await sleep(STEP_WAIT_MS);
           const h2 = pageHeight();
-          // At the bottom and nothing new appeared: done scrolling.
-          if (y >= maxY && h2 <= lastH) { resumeWindowDone = true; break; }
-          lastH = Math.max(lastH, h2);
+          // Round16 D4: at the bottom, done only after the
+          // height stays stable across BOTTOM_STABLE_CHECKS
+          // step waits; growth resets the count and the
+          // scroll continues into the new tail.
+          if (y >= maxY) {
+            if (h2 > lastH) { bottomStable = 0; lastH = h2; }
+            else if (++bottomStable >= BOTTOM_STABLE_CHECKS) {
+              resumeWindowDone = true; windowDoneHeight = h2; break;
+            }
+          } else { bottomStable = 0; lastH = Math.max(lastH, h2); }
           if (steps >= MAX_STEPS || Date.now() - t0 >= BUDGET_MS) {
             scrollTruncated = true; resumeWindowY = y + vh; break;
           }
@@ -2908,16 +2976,21 @@
       // scrollable ancestor of a still-untriggered picture through
       // its own height (same step budget, same user-wins rule per
       // container), then restore it.
-      if (!userScrolled && needsScroll() &&
+      if (!userScrolled && (needsScroll() || resumeHasTail()) &&
           (steps >= MAX_STEPS || Date.now() - t0 >= BUDGET_MS)) {
         // Cap spent on the window: containers resume next refire.
         scrollTruncated = true;
       }
-      if (!userScrolled && needsScroll() && steps < MAX_STEPS && Date.now() - t0 < BUDGET_MS) {
+      if (!userScrolled && (needsScroll() || resumeHasTail()) && steps < MAX_STEPS && Date.now() - t0 < BUDGET_MS) {
         const containers = new Set();
+        // Round16 D3: resume containers with unscanned tail
+        // scroll even when no current picture needs it.
+        for (const e of resumeContainers) {
+          if (e && e.el && e.el.isConnected && !e.done) containers.add(e.el);
+        }
         try {
           for (const im of allImages()) {
-            if (!im.isConnected || triggered.has(im) || !scrollWorkPic(im)) continue;
+            if (!im.isConnected || (triggered.has(im) && !placeholderNeedsScroll(im)) || !scrollWorkPic(im)) continue;
             let el = im.parentElement;
             while (el) {
               try {
@@ -2932,7 +3005,7 @@
         } catch {}
         for (const box of containers) {
           if (steps >= MAX_STEPS || Date.now() - t0 >= BUDGET_MS) { scrollTruncated = true; break; }
-          if (!needsScroll()) break;
+          if (!needsScroll() && !resumeHasTail()) break;
           let boxResume = resumeContainers.find(e => e && e.el === box);
           if (boxResume && boxResume.done) continue;
           if (!boxResume) { boxResume = { el: box, y: 0, done: false }; resumeContainers.push(boxResume); }
@@ -2942,7 +3015,7 @@
           let boxLastSet = null, boxUserMoved = false;
           containersScrolled++;
           try {
-            let boxSteps = 0, lastBoxH = 0;
+            let boxSteps = 0, lastBoxH = 0, boxBottomStable = 0;
             for (;;) {
               if (boxLastSet !== null && Math.abs((box.scrollTop || 0) - boxLastSet) > 2) {
                 // User wins, but the container scan is incomplete:
@@ -2962,8 +3035,14 @@
               steps++;
               await sleep(STEP_WAIT_MS);
               const h2 = box.scrollHeight || 0;
-              if (y >= maxY && h2 <= lastBoxH) { boxResume.done = true; boxResume.y = y; break; }
-              lastBoxH = Math.max(lastBoxH, h2);
+              // Round16 D4: same stable-bottom proof as window.
+              if (y >= maxY) {
+                if (h2 > lastBoxH) { boxBottomStable = 0; lastBoxH = h2; }
+                else if (++boxBottomStable >= BOTTOM_STABLE_CHECKS) {
+                  boxResume.done = true; boxResume.y = y;
+                  boxResume.doneHeight = h2; break;
+                }
+              } else { boxBottomStable = 0; lastBoxH = Math.max(lastBoxH, h2); }
               if (steps >= MAX_STEPS || Date.now() - t0 >= BUDGET_MS) {
                 scrollTruncated = true; boxResume.y = y + boxVh; break;
               }
@@ -3048,8 +3127,15 @@
         if (!displayedEligible && !declaredEligible) continue;
         const identity = translated ? im.dataset.ctOriginal
           : (realSrc(im) || live || '');
-        const key = identity ? 'src:' + identity
-          : 'el:' + (im.dataset.ctUid || seen.size);
+        // Round16 D5: key by dedupeKey(identity) — signed /
+        // size variants of one picture are one identity,
+        // raw-URL keying counted each variant and churn
+        // reset the refire cap. A shared placeholder URL is
+        // not an identity: placeholder elements count per
+        // element uid, or N placeholders read as one.
+        const key = identity && !isPlaceholderUrl(identity)
+          ? 'src:' + dedupeKey(identity)
+          : 'el:' + ensureImgUid(im);
         const isLoaded = translated || !!(im.complete && im.naturalWidth &&
           live && !isPlaceholderUrl(live) && !stamped);
         seen.set(key, !!(seen.get(key) || isLoaded));
@@ -3057,15 +3143,37 @@
       total = seen.size;
       for (const v of seen.values()) if (v) loaded++;
     }
+    // Round16 D3/D4: height grown past the done height by
+    // more than a viewport since the bottom proof = new
+    // unscanned tail (append landed during the waits or
+    // between refires): keep a resume into it and stay
+    // partial instead of declaring the page exhausted.
+    let heightGrewTail = false;
+    if (windowDoneHeight && pageHeight() > windowDoneHeight + vh) {
+      heightGrewTail = true;
+      resumeWindowDone = false;
+      resumeWindowY = Math.max(0, windowDoneHeight - vh);
+      windowDoneHeight = 0;
+    }
+    for (const e of resumeContainers) {
+      if (e && e.done && e.doneHeight && e.el && e.el.isConnected &&
+          (e.el.scrollHeight || 0) > e.doneHeight + Math.max(1, e.el.clientHeight || vh)) {
+        heightGrewTail = true;
+        e.done = false;
+        e.y = Math.max(0, e.doneHeight - Math.max(1, e.el.clientHeight || vh));
+        e.doneHeight = 0;
+      }
+    }
+    const tailLeft = heightGrewTail || resumeHasTail();
     // Round11 D1: keep offsets only while a truncated/aborted
     // scroll still has tail to reach; a completed scroll (or no
     // scroll needed) clears them. Hidden partial keeps them.
-    if (scrollTruncated || scrollAborted) {
+    if (scrollTruncated || scrollAborted || tailLeft) {
       forceLoadResume = { href: ctPageKey(), windowY: resumeWindowY,
-        windowDone: resumeWindowDone,
+        windowDone: resumeWindowDone, windowDoneHeight,
         containers: resumeContainers.filter(e => e && e.el && e.el.isConnected) };
     } else if (!hiddenPartial) forceLoadResume = null;
-    return { loaded, total, ms: Date.now() - t0, steps, directTriggered, scrolled, containersScrolled, filterSkipped, partial: !!(hiddenPartial || scrollAborted || scrollTruncated || countPending() > 0 || needsScroll()) };
+    return { loaded, total, ms: Date.now() - t0, steps, directTriggered, scrolled, containersScrolled, filterSkipped, partial: !!(hiddenPartial || scrollAborted || scrollTruncated || tailLeft || countPending() > 0 || needsScroll()) };
   }
 
   // Diagnostic for the last inventory, read by the ct/list-images handler.
@@ -5590,6 +5698,20 @@
           sendResponse({ ok: true, id: m ? m[1] : '', viewer: false, open: false, visible: document.visibilityState === 'visible' });
         }
       }
+      return false;
+    }
+    if (msg.type === 'ct/drive-viewer-live') {
+      // Round16 A (branch parity): broadcast discovery —
+      // only the viewer iframe answers, and it re-registers
+      // its frame (sender.frameId) with the worker. A small
+      // token preview never claims (claim floor), so its
+      // frame was never registered and a manual Translate
+      // could not inventory it.
+      if (!isViewerFrame) return false;
+      const idm = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(location.href)) || /[?&]id=([A-Za-z0-9_-]{10,})/.exec(location.href);
+      const picId = idm ? idm[1] : '';
+      try { chrome.runtime.sendMessage({ type: 'ct/drive-viewer-here', picId }, () => { void chrome.runtime.lastError; }); } catch {}
+      sendResponse({ ok: true, picId, open: window.innerWidth > 0 && window.innerHeight > 0 });
       return false;
     }
     if (msg.type === 'ct/drive-next-picture') {
