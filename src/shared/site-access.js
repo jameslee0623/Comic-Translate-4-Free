@@ -827,7 +827,7 @@ export function createProgressMarkers({ identityKey, maxPages = 20, maxEntriesPe
       }
       let oldestId = null, oldestSeq = Infinity;
       for (const [eid, e] of page) {
-        if (e.identity === id && (e.kind === 'failed' || e.kind === 'noText') && e.seq < oldestSeq) { oldestSeq = e.seq; oldestId = eid; }
+        if (e.identity === id && (e.kind === 'failed' || e.kind === 'noText' || e.kind === 'partial') && e.seq < oldestSeq) { oldestSeq = e.seq; oldestId = eid; }
       }
       if (oldestId != null) page.delete(oldestId);
     },
@@ -845,10 +845,13 @@ export function createProgressMarkers({ identityKey, maxPages = 20, maxEntriesPe
         for (const e of page.values()) if (e.kind === 'failed') return true;
         return false;
       }
-      const untranslated = images.filter((im) => im && !im.translated);
-      if (!untranslated.length) return false;
-      for (const a of assignMarkers(pageKey, untranslated).values()) {
-        if (a.kind === 'failed') return true;
+      // A partial picture rendered its finished bubbles, so the
+      // inventory calls it translated — its marker still blocks
+      // the done record until a retry finishes every bubble.
+      const assigned = assignMarkers(pageKey, images.filter(Boolean));
+      for (const [im, a] of assigned) {
+        if (a.kind === 'partial') return true;
+        if (a.kind === 'failed' && im && !im.translated) return true;
       }
       return false;
     },
@@ -897,6 +900,11 @@ export function pickRunImages(eligible, { cap, manual, markerKind, markerSeq }) 
   }]));
   const tier = (im) => {
     const kind = info.get(im).kind;
+    // Partial translation (some bubbles failed, finished ones
+    // rendered): still work, even though the inventory stamps it
+    // translated — a refire must re-pick it ahead of finished
+    // pictures, or the failed bubbles stay blank forever.
+    if (kind === 'partial') return manual ? 1 : 0;
     if (im.translated) return manual ? 2 : 5;
     if (!kind || kind === 'done' || kind === 'cacheMiss') return 0; // cacheMiss: rotation only, still work
     if (kind === 'failed' && manual) return 1;
@@ -945,6 +953,23 @@ export function pickRunImages(eligible, { cap, manual, markerKind, markerSeq }) 
 export function overCapContinuationWanted(result) {
   return !!(result && result.ok && !result.cancelled &&
     Number(result.overCap) > 0 && Number(result.progress) > 0);
+}
+// Lazy-tail continuation (James, myreadingmanga 2026-12-30): a
+// page run that ended partial with pictures still loading (or a
+// partial force-load, or an over-cap tail) continues in the same
+// visit ONLY when this batch made real progress — at least one
+// picture newly done (previously untranslated) or newly settled
+// (no-text/failed marker). A batch settling nothing new would
+// re-run the same head forever, so it stops and the result stays
+// a true partial. Blocked-big alone (failed/hidden, nothing still
+// loading) never continues: a hidden picture cannot load by
+// re-running, and a failed one is named in the footer instead.
+export function lazyContinuationWanted(result) {
+  return !!(result && result.ok && !result.cancelled && result.partial &&
+    Number(result.progress) > 0 &&
+    (Number(result.overCap) > 0 || Number(result.unresolved) > 0 ||
+     Number(result.translationPartial) > 0 ||
+     result.forceLoadPartial));
 }
 
 /**

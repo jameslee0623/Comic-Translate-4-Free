@@ -35,7 +35,8 @@ self.onmessage = async (e) => {
     };
     const translated = await translateBlocks(blocks, settings, onProgress, ctrl.signal, DEADLINE_MS);
     clearTimeout(deadlineId);
-    self.postMessage({ ok: true, translated, backendUsed: blocks[0]?.backendUsed });
+    self.postMessage({ ok: true, translated, backendUsed: blocks[0]?.backendUsed,
+      partialBadIndices: Array.isArray(translated.partialBadIndices) ? translated.partialBadIndices : [] });
   } catch (err) {
     clearTimeout(deadlineId);
     // Prefer the real error: translateBlocks already produces a specific
