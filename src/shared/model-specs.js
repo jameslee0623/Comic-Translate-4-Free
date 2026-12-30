@@ -312,6 +312,36 @@ export function waitTombstoneRewaitWanted({ group, errorReason, gaveUpReason, in
   return tombstone(errorReason) || tombstone(gaveUpReason);
 }
 
+// 13. Round-7 HIGH C3: a Hayai restart queued as 'required'
+//     (Korean selected / run under Korean, blocked behind a
+//     delete) is only still wanted while Hayai is required —
+//     explicit Korean or auto. Switching to ja/en/zh before the
+//     restart lands (settle hook, watchdog, or the delete
+//     aftermath) must drop it, exactly like the Baberu
+//     required queue drops under Korean and the inpaint
+//     required queue drops under skip-inpaint. A manual /
+//     manual-retry want restarts regardless of source.
+export function hayaiQueuedRestartWanted({ kind, sourceLang } = {}) {
+  if (kind === 'manual' || kind === 'manual-retry') return true;
+  return sourceLang === 'ko' || sourceLang === 'auto';
+}
+// 14. Round-7 HIGH C5 (Baberu round-6 C3 twin): a download
+//     trigger delayed in ensureMlHost while its group was
+//     deleted must not start after the delete when the group
+//     is no longer required (Baberu under explicit Korean,
+//     inpaint under skip-inpaint) — starting snapshots the
+//     post-delete tombstone and resurrects the deleted model,
+//     and the delete aftermath does not re-download a
+//     not-required group, so nothing undoes it. Still-required
+//     proceeds: it IS the aftermath re-download. Detector is
+//     always required; Hayai has its opt-out gate instead.
+export function deletedDuringEnsureAbort({ group, genChanged, deleteInProgress, includeBaberu, includeInpaint } = {}) {
+  if (!genChanged && !deleteInProgress) return false;
+  if (group === 'ocr-baberu') return includeBaberu === false;
+  if (group === 'inpaint') return includeInpaint === false;
+  return false;
+}
+
 // Baberu character vocab, bundled (JSON array; id>=4 -> charset[id-4]).
 // From genshiai-daichi/baberu-ocr tokenizer/vocab.json.
 export const BABERU_VOCAB_ASSET = 'src/offscreen/ml/dicts/baberu-vocab.json';

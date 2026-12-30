@@ -46,7 +46,7 @@ check('2: auto/ja/en/zh delete sticks (no auto re-download)',
   !hayaiDeleteAutoRestart('auto') && !hayaiDeleteAutoRestart('ja') &&
   !hayaiDeleteAutoRestart('en') && !hayaiDeleteAutoRestart('zh-CN'));
 check('2: DELETE_MODEL re-downloads after delete when ko',
-  /hayaiDeleteAutoRestart\(settingsNow\.sourceLang\)[\s\S]{0,300}downloadAllMissingModels\('korean-selected', \['ocr-hayai'\]\)/.test(sw));
+  /hayaiDeleteAutoRestart\(settingsNow\.sourceLang\)[\s\S]{0,600}downloadAllMissingModels\('korean-selected', \['ocr-hayai'\]\)/.test(sw));
 check('2: GET_MODELS self-heals ko+deleted, guarded vs delete-in-progress',
   /hayaiDeleteAutoRestart\(opt\.sourceLang\) && !modelDeleteInProgress\.has\('ocr-hayai'\)/.test(sw));
 

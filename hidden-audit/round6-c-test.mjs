@@ -15,6 +15,7 @@ import {
   requiredModelHealWanted, requiredTombstoneClearable,
   requiredRestartWanted, waitTombstoneRewaitWanted,
   queuedRestartSettleWanted, hayaiManualRestartWanted, hayaiWaitGiveUpAction,
+  hayaiQueuedRestartWanted, deletedDuringEnsureAbort,
 } from '../src/shared/model-specs.js';
 
 let failures = 0;
@@ -174,6 +175,7 @@ function makeApi(S) {
   const api = new Function('S', 'chrome', 'sleep',
     'hayaiManualRestartWanted', 'requiredTombstoneClearable', 'requiredRestartWanted',
     'manualGroupDownloadRetry', 'queuedRestartSettleWanted', 'waitTombstoneRewaitWanted',
+    'hayaiQueuedRestartWanted', 'deletedDuringEnsureAbort',
     'hayaiDeleteAutoRestart', 'hayaiWaitGiveUpAction',
     preamble + code + `
     return { downloadAllMissingModels, waitForModels, modelWatchdogTick,
@@ -187,6 +189,7 @@ function makeApi(S) {
     hayaiManualRestartWanted, requiredTombstoneClearable, requiredRestartWanted,
     (o) => o.source === 'manual' && Array.isArray(o.groupIds) && o.groupIds.includes(o.group),
     queuedRestartSettleWanted, waitTombstoneRewaitWanted,
+    hayaiQueuedRestartWanted, deletedDuringEnsureAbort,
     (lang) => lang === 'ko', hayaiWaitGiveUpAction);
   return api;
 }

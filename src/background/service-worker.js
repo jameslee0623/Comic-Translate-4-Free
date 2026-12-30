@@ -3,7 +3,7 @@
 // the offscreen document; pure-JS stages (blocks, mask) run here.
 import { MSG, STORE_URLS, FEEDBACK_URL } from '../shared/contracts.js';
 import { BUILD, COMMIT } from '../shared/version.js';
-import { MODEL_GROUPS, getModelStatus, getModelDownloadState, deleteModelGroup, computeModelFingerprint, verifyDownloadedModelFiles, hayaiWaitGiveUpAction, hayaiDeleteAutoRestart, hayaiManualRestartWanted, hayaiOcrDeleteRecovery, sourceSelectDownloadSource, requiredModelHealWanted, requiredTombstoneClearable, requiredRestartWanted, baberuOcrDeleteRecovery, manualGroupDownloadRetry, queuedRestartSettleWanted, waitTombstoneRewaitWanted } from '../shared/model-specs.js';
+import { MODEL_GROUPS, getModelStatus, getModelDownloadState, deleteModelGroup, computeModelFingerprint, verifyDownloadedModelFiles, hayaiWaitGiveUpAction, hayaiDeleteAutoRestart, hayaiManualRestartWanted, hayaiOcrDeleteRecovery, sourceSelectDownloadSource, requiredModelHealWanted, requiredTombstoneClearable, requiredRestartWanted, baberuOcrDeleteRecovery, manualGroupDownloadRetry, queuedRestartSettleWanted, waitTombstoneRewaitWanted, hayaiQueuedRestartWanted, deletedDuringEnsureAbort } from '../shared/model-specs.js';
 import { getSettings, updateSettingsField } from '../shared/settings.js';
 import { canAutoOrPre, addProUsageForImages, recordPendingProUsage, flushPendingProUsage, anyProFeatureOn, proIsActive, proCheckDue, validateProLicense, DODO_CHECKOUT_URL, dateStr, PRO_FREE_DAILY_LIMIT } from '../shared/pro.js';
 import { recordBenchRun } from '../shared/bench.js';
@@ -4188,7 +4188,12 @@ async function restoreModelDownloadInflight() {
     // Only restore marks for files still missing — a completed file's
     // stale mark must not linger.
     let state = null;
-    try { state = await getModelDownloadState(); } catch { /* restore without the filter */ }
+    // Round-7 HIGH C1: include the optional groups — the default
+    // gate excludes Hayai/Distil, so their persisted marks read
+    // as "not missing" and were dropped on every SW restart
+    // (give-up forgotten -> watchdog retry loop; inflight
+    // forgotten -> duplicate download).
+    try { state = await getModelDownloadState({ includeHayai: true, includeDistil: true }); } catch { /* restore without the filter */ }
     const missing = new Set(((state && state.missing) || []).map(f => f.id));
     for (const [id, startedAt] of Object.entries(rec)) {
       if (state && !missing.has(id)) continue;
@@ -4233,7 +4238,12 @@ async function restoreModelDownloadGaveUp() {
     const saved = await chrome.storage.local.get(MODEL_DL_GAVEUP_KEY);
     const rec = (saved && saved[MODEL_DL_GAVEUP_KEY]) || {};
     let state = null;
-    try { state = await getModelDownloadState(); } catch { /* restore without the filter */ }
+    // Round-7 HIGH C1: include the optional groups — the default
+    // gate excludes Hayai/Distil, so their persisted marks read
+    // as "not missing" and were dropped on every SW restart
+    // (give-up forgotten -> watchdog retry loop; inflight
+    // forgotten -> duplicate download).
+    try { state = await getModelDownloadState({ includeHayai: true, includeDistil: true }); } catch { /* restore without the filter */ }
     const missing = new Set(((state && state.missing) || []).map(f => f.id));
     const now = Date.now();
     for (const [id, v] of Object.entries(rec)) {
@@ -4341,12 +4351,18 @@ function triggerModelDownload(fileId) {
   }
   // 2.4.41 M3-F1b: stamp this attempt's identity on the mark (see above).
   const attempt = ++modelDownloadAttemptSeq;
-  // Round-6 HIGH C3: Baberu has no delete opt-out to re-read
-  // after ensureMlHost (the Hayai gate below) — capture the
-  // delete generation so a delete landing during the host
-  // start is visible at the host-call gate.
-  const baberuGenAtTrigger = String(fileId || '').startsWith('ocr-baberu-') &&
-    typeof baberuDeleteGeneration !== 'undefined' ? baberuDeleteGeneration : null;
+  // Round-6 HIGH C3 / round-7 HIGH C5: Baberu and inpaint have
+  // no delete opt-out to re-read after ensureMlHost (the Hayai
+  // gate below) — capture the delete generation so a delete
+  // landing during the host start is visible at the host-call
+  // gate.
+  const ensureGateGroup = String(fileId || '').startsWith('ocr-baberu-') ? 'ocr-baberu'
+    : fileId === 'inpaint' ? 'inpaint' : null;
+  const genAtTrigger = ensureGateGroup === 'ocr-baberu' &&
+      typeof baberuDeleteGeneration !== 'undefined' ? baberuDeleteGeneration
+    : ensureGateGroup === 'inpaint' &&
+      typeof inpaintDeleteGeneration !== 'undefined' ? inpaintDeleteGeneration
+    : null;
   // A fresh attempt is not the delete-doomed one (C2 proof map).
   if (typeof modelDeleteDoomedAttempts !== 'undefined') modelDeleteDoomedAttempts.delete(fileId);
   modelDownloadInflight.set(fileId, { startedAt: Date.now(), attempt });
@@ -4357,19 +4373,32 @@ function triggerModelDownload(fileId) {
       if (String(fileId || '').startsWith('ocr-hayai-') && await hayaiDeletedOptOut()) {
         throw new Error('download cancelled: Korean OCR was deleted');
       }
-      // Round-6 HIGH C3: Baberu deleted while ensureMlHost was
-      // starting, under explicit Korean (Baberu not required,
-      // delete aftermath does not re-download): starting now
+      // Round-6 HIGH C3 / round-7 HIGH C5: Baberu (explicit
+      // Korean) or inpaint (skip-inpaint on) deleted while
+      // ensureMlHost was starting — not required, so the delete
+      // aftermath does not re-download it: starting now
       // snapshots the post-delete tombstone and resurrects the
       // deleted model. Abort on the tombstone instead; a queued
       // manual want after the delete still restarts via the
-      // settle hook. Still-required Baberu proceeds — it IS
-      // the aftermath re-download.
-      if (baberuGenAtTrigger !== null &&
-          (baberuDeleteGeneration !== baberuGenAtTrigger ||
-           (typeof modelDeleteInProgress !== 'undefined' && modelDeleteInProgress.has('ocr-baberu'))) &&
-          (await includeOptionalModels().catch(() => ({}))).includeBaberu === false) {
-        throw new Error('download cancelled: ' + fileId + ' was deleted during download');
+      // settle hook. Still-required proceeds — it IS the
+      // aftermath re-download.
+      if (genAtTrigger !== null) {
+        const genNow = ensureGateGroup === 'ocr-baberu' ? baberuDeleteGeneration
+          : inpaintDeleteGeneration;
+        const genChanged = genNow !== genAtTrigger;
+        const deleteInProgress = typeof modelDeleteInProgress !== 'undefined' &&
+          modelDeleteInProgress.has(ensureGateGroup);
+        const optNow = (genChanged || deleteInProgress)
+          ? await includeOptionalModels().catch(() => ({})) : {};
+        if (deletedDuringEnsureAbort({
+          group: ensureGateGroup,
+          genChanged,
+          deleteInProgress,
+          includeBaberu: optNow.includeBaberu,
+          includeInpaint: optNow.includeInpaint,
+        })) {
+          throw new Error('download cancelled: ' + fileId + ' was deleted during download');
+        }
       }
       // Silence clock starts when the host call actually begins, not
       // at trigger: ensureMlHost can burn its full 60s start budget
@@ -4708,6 +4737,17 @@ async function maybeRestartPendingHayai(fileId) {
     const optNow = await includeOptionalModels().catch(() => ({}));
     if (optNow.includeInpaint === false) { dropQueuedRestart(fileId); return; }
   }
+  if (group === 'ocr-hayai' && queueKind === 'required') {
+    // Round-7 HIGH C3: required-only Hayai queue (Korean
+    // selected / run under Korean): source moved to ja/en/zh
+    // since the want means Hayai is no longer required — do
+    // not resurrect it. Manual/manual-retry restarts anyway.
+    const sNow = await getSettings().catch(() => ({}));
+    if (!hayaiQueuedRestartWanted({ kind: queueKind, sourceLang: sNow.sourceLang })) {
+      dropQueuedRestart(fileId);
+      return;
+    }
+  }
   const hs = await getModelDownloadState({ includeHayai: true, includeDistil: true, onlyGroups: [group] }).catch(() => null);
   if (!hs) return; // unreadable now: keep the queue for the watchdog
   if (!hs.missing.some(f => f.id === fileId)) {
@@ -4834,11 +4874,25 @@ async function deleteModelGroupAndRestart(groupId) {
       // doomed attempt re-recorded after the delete's clear).
       // 'korean-selected' lost the permanent-clear.
       await downloadAllMissingModels('manual', ['ocr-hayai']).catch(() => {});
-    } else if (hayaiDeleteAutoRestart(settingsNow.sourceLang) || queued.length) {
+    } else if (hayaiDeleteAutoRestart(settingsNow.sourceLang) ||
+        queued.some(id => hayaiQueuedRestartWanted({
+          kind: hayaiManualRestartKind.get(id), sourceLang: settingsNow.sourceLang }))) {
       diagPush('Korean OCR deleted while Korean selected — downloading it again.');
       // Awaited only for the trigger bookkeeping (started /
       // queued behind a doomed live attempt), not the bytes.
       await downloadAllMissingModels('korean-selected', ['ocr-hayai']).catch(() => {});
+    } else if (queued.length) {
+      // Round-7 HIGH C3: required-only queue, source since moved
+      // to ja/en/zh — the aftermath must not resurrect Hayai
+      // (or clear its delete opt-out via 'korean-selected').
+      // Drop exactly the snapshotted entries; a want queued
+      // after this snapshot is a newer explicit want.
+      for (const id of queued) {
+        if (!hayaiQueuedRestartWanted({
+          kind: hayaiManualRestartKind.get(id), sourceLang: settingsNow.sourceLang })) {
+          dropQueuedRestart(id);
+        }
+      }
     }
   } else if (groupId === 'ocr-baberu') {
     // Round-4 HIGH C: Baberu has no delete opt-out — while it is
@@ -7765,6 +7819,23 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
         if (!partialEntry) { try { tier1Key = await buildCacheKeyTier1(rgba, w, h, settings); } catch {} }
       }
     }
+    // Round-7 HIGH C4 (pre twin): detector/inpaint deleted
+    // after the wait above — re-wait + retry the current
+    // picture once, like foreground detect/inpaint and the
+    // pre OCR recovery below.
+    const preGroupMissing = async (group) => {
+      const gs = await getModelDownloadState({ onlyGroups: [group] }).catch(() => null);
+      return !!(gs && gs.missing.length);
+    };
+    const preRewait = async (onlyGroups) => {
+      const waited = await waitForModels(runId, !!settings.ocrDistilTest && settings.sourceLang === 'ja', preUseHayai, onlyGroups,
+        { sourceLang: settings.sourceLang, includeInpaint: !settings.bypassInpaint, includeBaberu: !(settings.sourceLang === 'ko' && preUseHayai) });
+      if (!onlyGroups && waited && typeof waited.useHayai === 'boolean' && waited.useHayai !== preUseHayai) {
+        preUseHayai = waited.useHayai;
+        setCacheOcrEngine(settings, preUseHayai);
+        try { tier1Key = await buildCacheKeyTier1(rgba, w, h, settings); } catch {}
+      }
+    };
     // ---- detection (+ tall-image slicing). Skipped on partial resume.
     let blocks = null;
     let effSettings = settings;
@@ -7776,6 +7847,7 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
       for (const b of blocks) if (!b.source_lang) b.source_lang = effSettings.sourceLang;
     } else {
     let detections;
+    const callPreDetect = async () => {
     if (h / w > 3.5) {
       detections = await detectSliced(rgba, w, h, settings.detectionThreshold, runId, pxKeys);
     } else {
@@ -7784,6 +7856,16 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
       await pixelPut(pxKey, rgba.buffer);
       const r = await callMlChecked(runId, { type: MSG.ML_DETECT, key: pxKey, width: w, height: h, threshold: settings.detectionThreshold, runId });
       detections = r.boxes;
+    }
+    };
+    try {
+      await callPreDetect();
+    } catch (e) {
+      if (e && e.cancelled) throw e;
+      if (!(await preGroupMissing('detector'))) throw e;
+      diagPush('Pre-translate: detector deleted during detection — re-downloading for this picture.');
+      await preRewait(undefined);
+      await callPreDetect();
     }
     checkCancelled(runId);
     preEmit('detect', {
@@ -7955,6 +8037,11 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
         if (tier1Key) stageSaved.inpaint = await writeInpaintCache(tier1Key, w, h, finalDataUrl, blocks, effSettings, settings, sourceTabId, 'replace');
         return { inpainted, finalDataUrl };
       }
+      // Deleted after OCR: re-wait before mask/inpaint (C4).
+      if (await preGroupMissing('inpaint')) {
+        diagPush('Pre-translate: inpaint model deleted — re-downloading for this picture.');
+        await preRewait(['inpaint']);
+      }
       const pageGray = toGrayU8(rgba, w, h);
       const { mask: fullMask, entries } = generateMask(rgba, w, h, pageGray, blocks, 5);
       preEmit('mask', {
@@ -7986,6 +8073,7 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
         const wirePatches = patches.map(({ id, key, maskKey, width, height }) => ({ id, key, maskKey, width, height }));
         let r;
         let gpuDowngraded = false;
+        const callPreInpaintMl = async () => {
         if (directHandlers() && !gpuDowngraded && gpuInpaintAllowed() && typeof navigator !== 'undefined' && navigator.gpu) {
           try {
             r = await runGpuInpaint({
@@ -7996,6 +8084,7 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
             });
           } catch (e) {
             checkCancelled(runId);
+            if (await preGroupMissing('inpaint')) throw e; // delete, not GPU failure
             gpuDowngraded = true;
             if (e && e.gpuSkipped) {
               // Worker start/import failure or queued-job skip (2026-12-14
@@ -8017,6 +8106,7 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
             });
           } catch (e) {
             checkCancelled(runId);
+            if (await preGroupMissing('inpaint')) throw e; // delete, not GPU failure
             if (e && e.gpuSkipped) {
               diagPush('Pre-translate: Inpaint skipped GPU (' + String((e && e.message) || e).slice(0, 80) + '), using WASM.');
               r = await callMlChecked(runId, { type: MSG.ML_INPAINT, runId, patches: wirePatches });
@@ -8032,6 +8122,17 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
             type: MSG.ML_INPAINT, runId,
             patches: wirePatches,
           });
+        }
+        };
+        try {
+          await callPreInpaintMl();
+        } catch (e) {
+          // Delete during inpaint load: re-wait, retry once.
+          if (e && e.cancelled) throw e;
+          if (!(await preGroupMissing('inpaint'))) throw e;
+          diagPush('Pre-translate: inpaint model deleted during inpaint — re-downloading for this picture.');
+          await preRewait(['inpaint']);
+          await callPreInpaintMl();
         }
         for (const res of r.results) {
           const p = patches[res.id];
@@ -8548,7 +8649,26 @@ async function runPipeline(tabId, opts = {}) {
         }
       }
       if (onlyInpaint ? (modelsReady || inpaintReady) : modelsReady) return;
-      if (onlyInpaint ? inpaintError : modelsError) throw (onlyInpaint ? inpaintError : modelsError);
+      // Round-7 HIGH C2: a sticky wait error must not fail every
+      // later picture forever — the download can finish after
+      // the wait gave up (watchdog / manual Download / another
+      // run). Presence of ALL required groups clears the sticky
+      // error and falls through to the wait below, which
+      // re-validates and stamps ready; still missing keeps the
+      // fast sticky throw (no re-wait per picture).
+      const stickyError = onlyInpaint ? inpaintError : modelsError;
+      if (stickyError) {
+        const ps = await getModelDownloadState({
+          includeDistil: runUseDistil, includeHayai: runUseHayai,
+          includeInpaint: !settings.bypassInpaint,
+          includeBaberu: !(settings.sourceLang === 'ko' && runUseHayai),
+          onlyGroups: onlyInpaint ? ['inpaint'] : undefined,
+        }).catch(() => null);
+        if (!ps || ps.missing.length) throw stickyError;
+        diagPush('Models finished downloading after the earlier wait failed — recovering for the current picture.');
+        if (onlyInpaint) inpaintError = null;
+        else { modelsError = null; inpaintError = null; }
+      }
       try {
         // 2.2.19: the wait is the gate for EVERY run — manual Translate,
         // right-click Send, auto, resume. No ML call runs before it, so
@@ -9406,6 +9526,7 @@ async function runPipeline(tabId, opts = {}) {
       imgSetProgress('detect', 0.1);
       t0 = performance.now();
       let detections, detectInputMean = null;
+      const callDetect = async () => {
       if (h / w > 3.5) {
         // 2.4.32 (T1-2): per-slice tick — the sliced loop is the only
         // multi-call detect path, and without a tick a tall strip goes
@@ -9436,6 +9557,24 @@ async function runPipeline(tabId, opts = {}) {
             `although the capture looked fine (mean ${capMean.toFixed(3)}) — pixel data was lost ` +
             `between capture and detection. Reload the page and try again.`);
         }
+      }
+      };
+      try {
+        await callDetect();
+      } catch (e) {
+        // Round-7 HIGH C4 (detector twin): detector deleted
+        // after ensureModels, during detect load — re-enter
+        // the wait (delete aftermath re-downloads it) and
+        // retry the CURRENT picture once, never the generic
+        // missing-model error. Present detector = genuine
+        // failure, original error stands.
+        if (e && e.cancelled) throw e;
+        const ds = await getModelDownloadState({ onlyGroups: ['detector'] }).catch(() => null);
+        if (!ds || !ds.missing.length) throw e;
+        diagPush('Detector deleted during detection — re-downloading for this picture.');
+        modelsReady = false; modelsError = null;
+        await ensureModels();
+        await callDetect();
       }
       // Stage time is wall-clock from stage start (t0, set when the stage
       // received the captured pixels) to when the detections are ready.
@@ -9761,6 +9900,12 @@ async function runPipeline(tabId, opts = {}) {
           const finalDataUrl = await saveInpaintStage(inpainted);
           return { inpainted, finalDataUrl, inpaintMs: 0, maskMs, totalInpaintMs: 0 };
         }
+        // Round-7 HIGH C4: inpaint deleted after OCR (during
+        // translate/mask) — re-check before the ML call so the
+        // CURRENT picture re-waits for the delete aftermath's
+        // re-download instead of failing on deleted bytes.
+        // Ready + no delete since = returns at once.
+        await ensureModels(true);
         parProgress('inpaint', 0);
         const t0i = performance.now();
         // DIAG (2.0.5): phase split of the inpaint stage, so one Mac run
@@ -9821,6 +9966,11 @@ async function runPipeline(tabId, opts = {}) {
           // If WebGPU is not exposed, one line explains why GPU was
           // skipped, so a missing navigator.gpu is visible, not silent.
           const callT0 = performance.now();
+          const inpaintMissingNow = async () => {
+            const is = await getModelDownloadState({ onlyGroups: ['inpaint'] }).catch(() => null);
+            return !!(is && is.missing.length);
+          };
+          const callInpaintMl = async () => {
           if (directHandlers() && !gpuDowngradedThisRun && !(typeof navigator !== 'undefined' && navigator.gpu)) {
           }
           if (directHandlers() && !gpuDowngradedThisRun && gpuInpaintAllowed() && typeof navigator !== 'undefined' && navigator.gpu) {
@@ -9843,6 +9993,9 @@ async function runPipeline(tabId, opts = {}) {
               inpaintPath = 'gpu';
             } catch (e) {
               checkCancelled(runId);
+              // Deleted during GPU load is not a GPU failure:
+              // no downgrade/dead-mark — outer retry re-waits.
+              if (await inpaintMissingNow()) throw e;
               gpuDowngradedThisRun = true;
               if (e && e.gpuSkipped) {
                 // Worker start/import failure or queued-job skip
@@ -9885,6 +10038,7 @@ async function runPipeline(tabId, opts = {}) {
               inpaintPath = 'gpu';
             } catch (e) {
               checkCancelled(runId);
+              if (await inpaintMissingNow()) throw e; // delete, not GPU failure (above)
               if (e && e.gpuSkipped) {
                 inpaintPath = 'gpu-skipped-wasm';
                 diagPush('  Inpaint skipped GPU (' + String((e && e.message) || e).slice(0, 80) + '), using WASM.');
@@ -9910,6 +10064,22 @@ async function runPipeline(tabId, opts = {}) {
               type: MSG.ML_INPAINT, runId,
               patches: wirePatches,
             }));
+          }
+          };
+          try {
+            await callInpaintMl();
+          } catch (e) {
+            // Round-7 HIGH C4: delete landing after the ensure
+            // above, during inpaint load — re-wait and retry
+            // the CURRENT picture once. Present = genuine
+            // failure, original error stands.
+            if (e && e.cancelled) throw e;
+            if (!(await inpaintMissingNow())) throw e;
+            diagPush('Inpaint model deleted during inpaint — re-downloading for this picture.');
+            modelsReady = false; modelsError = null;
+            inpaintReady = false; inpaintError = null;
+            await ensureModels(true);
+            await callInpaintMl();
           }
           inpaintMs = r.ms;
           callMs = Math.round(performance.now() - callT0);
