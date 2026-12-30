@@ -102,7 +102,7 @@ check('A5 force-load single-flight wrapper',
 
 // B2
 check('B2 Tier1 render-only quota debt awaited',
-  sw.includes('await onWorkDone(); }\n    return renderRes;') &&
+  sw.includes('await onWorkDone(); }\n    return { ...renderRes,') &&
   !/[^t] onWorkDone\(\);/.test(sw.slice(sw.indexOf('async function renderFromTier1'),
     sw.indexOf('async function renderFromTier1') + 5200)));
 

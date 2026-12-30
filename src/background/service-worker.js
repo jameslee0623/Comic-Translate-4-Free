@@ -23,7 +23,7 @@ import {
   pageCacheGet, pageCachePut,
   pageCacheStats, clearPageCache,
 } from '../shared/page-cache.js';
-import { baseDomain, displayHost, hostOf, isPrivateHost, isSameHost, isCrossHostPrivateHost, isSiteAllowed, isPublicSuffix, siteGrantOrigins, pictureHostGrantOrigins, originAccessPatterns, recordGrantOwners, initGrantStoreOwner, reconcilePendingSiteGrant, recordMissingHosts, clearMissingHostsForSite, overCapContinuationWanted, displayedPictureEligible, pickRunImages, createProgressMarkers, parseSchemeHostEntry, mergeSchemeHostEntries, writePendingSiteGrant, clearPendingSiteGrant, stopPendingSiteGrantHeartbeat, siteRemovedAfterIntent, revokeGrantedAfterRemove, awaitPendingSiteGrantWrite } from '../shared/site-access.js';
+import { baseDomain, displayHost, hostOf, isPrivateHost, isSameHost, isCrossHostPrivateHost, isSiteAllowed, isPublicSuffix, siteGrantOrigins, pictureHostGrantOrigins, originAccessPatterns, recordGrantOwners, initGrantStoreOwner, reconcilePendingSiteGrant, recordMissingHosts, clearMissingHostsForSite, overCapContinuationWanted, lazyContinuationWanted, displayedPictureEligible, pickRunImages, createProgressMarkers, parseSchemeHostEntry, mergeSchemeHostEntries, writePendingSiteGrant, clearPendingSiteGrant, stopPendingSiteGrantHeartbeat, siteRemovedAfterIntent, revokeGrantedAfterRemove, awaitPendingSiteGrantWrite } from '../shared/site-access.js';
 import { urlShape, applyPattern, patternNumber, observeRules, observeLinkRules, observePicLinkRules, activeRuleFor, activeLinkTexts, activePicLinkRule, noteLearnResult } from '../shared/next-page-learn.js';
 
 // Skip-inpaint is a Debug setting now (settings.bypassInpaint), not a
@@ -3831,6 +3831,7 @@ async function renderFromTier1(tabId, runId, tier1Entry, tier1Key, settings, tim
     clearTimeout(tier1TimeoutId);
   }
   blocks.forEach((b, i) => { b.translation = translated[i]; });
+  const partialBad = blocks.filter(b => b && b.partialTranslation).length;
   const translateMs = Math.round(performance.now() - t0);
   timings.translate = translateMs;
   // Store Tier-2 entry for next time — BEFORE the cancel check and
@@ -3849,7 +3850,7 @@ async function renderFromTier1(tabId, runId, tier1Entry, tier1Key, settings, tim
     else {
       // 2.3.6: never store an all-empty tier-2 entry — it would count
       // as a hit (an empty array is truthy) and re-render the original.
-      if (Array.isArray(translated) && translated.some(t => typeof t === 'string' && t.trim())) {
+      if (!partialBad && Array.isArray(translated) && translated.some(t => typeof t === 'string' && t.trim())) {
         // Key by the backend that REALLY produced the text (blocks carry
         // backendUsed from translateBlocks), like writePageCache: keying
         // by the selected backend cached failover output under it, to be
@@ -3880,8 +3881,8 @@ async function renderFromTier1(tabId, runId, tier1Entry, tier1Key, settings, tim
     // the worker could die before the debt persisted, so the
     // finished picture counted zero. (Tier-2-saved already
     // awaited above; the repeat call is the idempotent no-op.)
-    if (tier2Saved || (renderRes && renderRes.ok !== false)) { if (typeof onWorkDone === 'function') await onWorkDone(); }
-    return renderRes;
+    if (!partialBad && (tier2Saved || (renderRes && renderRes.ok !== false))) { if (typeof onWorkDone === 'function') await onWorkDone(); }
+    return { ...renderRes, ...(partialBad ? { partialTranslation: partialBad } : {}) };
   } catch (e) { if (tier2Saved && typeof onWorkDone === 'function') await onWorkDone(); throw e; }
 }
 
@@ -6644,7 +6645,7 @@ async function lookupPageCache(rgba, w, h, settings, tabId, tier) {
 // inpaint branch, overlapping the parallel translate branch.
 function blocksNoTranslations(blocks) {
   return blocks.map(b => {
-    const { translation, ...rest } = b;
+    const { translation, partialTranslation, ...rest } = b;
     return rest;
   });
 }
@@ -6700,6 +6701,13 @@ async function writeInpaintCache(tier1Key, w, h, finalDataUrl, blocks, effSettin
 async function writeTranslateCache(tier1Key, blocks, settings, tabId) {
   try {
     if (await isIncognitoTab(tabId)) return 'skipped';
+    // Partial translation (some bubbles failed): never store it as
+    // a finished Tier-2 — a later visit would serve blank bubbles
+    // as done and never retry them.
+    if ((blocks || []).some(b => b && b.partialTranslation)) {
+      diagPush('  Partial translation — not caching it as finished; the picture will retry.');
+      return 'skipped';
+    }
     const translations = (blocks || []).map(b => b.translation || '');
     if (!translations.some(t => t.trim())) return 'skipped';
     const actualBackend = blocks.find(b => b && b.backendUsed)?.backendUsed;
@@ -9029,6 +9037,10 @@ async function pretranslateTier1Only(job, tier1Entry, tier1Key, settings, imageU
   // 1 of the free 40 for no translation. Count only a real result,
   // and report not-done so the page stays retryable.
   const hasTranslation = Array.isArray(translated) && translated.some(t => typeof t === 'string' && t.trim());
+  if (blocks.some(b => b && b.partialTranslation)) {
+    diagPush('Pre-translate: partial translation — not caching/counting, foreground will retry: ' + imageUrl.slice(0, 80));
+    return false;
+  }
   let tier2Saved = !hasTranslation;
   try {
     // 2.3.6: never store an all-empty tier-2 entry — it would count as
@@ -9122,6 +9134,8 @@ async function runPipeline(tabId, opts = {}) {
   const doneCountEntries = [];
   let noTextImgs = 0; // pictures that finished with no detectable text (SW-B-4)
   let settledNew = 0; // pictures newly marked no-text/failed this run (continuation progress)
+  let translationPartialImgs = 0; // pictures rendered partial (some bubbles failed) this run
+  let doneUntranslated = 0; // pictures done this run that were untranslated at pick (continuation progress; a manual re-run of an already-translated picture is not progress toward a lazy tail)
   // 2.1.20: show the persisted bench trace at the top of this run's log,
   // so one paste shows the full bench history (trigger, start, saves)
   // even after a worker restart wiped the in-memory lines.
@@ -9352,7 +9366,7 @@ async function runPipeline(tabId, opts = {}) {
     // download) and the run's error were dropped, so a failing run showed
     // nothing at all. This send is best-effort: it fails silently when the
     // script is not injected yet, and the ping below still checks that.
-    if (!opts.drivePre) { try { const p = chrome.tabs.sendMessage(tabId, { type: MSG.RUN_STARTED, runId, ...(runPageUrl ? { pageUrl: runPageUrl } : {}) }); if (p && p.catch) p.catch(() => {}); } catch {} }
+    if (!opts.drivePre) { try { const p = chrome.tabs.sendMessage(tabId, { type: MSG.RUN_STARTED, runId, auto: !!opts.auto, ...(runPageUrl ? { pageUrl: runPageUrl } : {}) }); if (p && p.catch) p.catch(() => {}); } catch {} }
     // Auto-download (2.2.2): if the models are not here yet (install
     // download still going, or it never ran), fetch them now and wait,
     // showing progress in the pill, instead of failing the run.
@@ -9638,7 +9652,7 @@ async function runPipeline(tabId, opts = {}) {
     // page this run is the current one.
     let contentScriptReady = false;
     try {
-      await withTimeout(chrome.tabs.sendMessage(tabId, opts.drivePre ? { type: 'ct/get-url' } : { type: MSG.RUN_STARTED, runId, ...(runPageUrl ? { pageUrl: runPageUrl } : {}) }), MSG_TIMEOUT_MS, 'content script ping');
+      await withTimeout(chrome.tabs.sendMessage(tabId, opts.drivePre ? { type: 'ct/get-url' } : { type: MSG.RUN_STARTED, runId, auto: !!opts.auto, ...(runPageUrl ? { pageUrl: runPageUrl } : {}) }), MSG_TIMEOUT_MS, 'content script ping');
       contentScriptReady = true;
       // 2.4.30 (B3): the script is listening now — re-send the run's
       // current progress once, so the pill appears at once instead of
@@ -9665,7 +9679,7 @@ async function runPipeline(tabId, opts = {}) {
       // (2.1.60: the run-start marker clear now keeps markers on pictures
       // still showing a data URL, so no resume flag is needed here.)
       try {
-        await withTimeout(chrome.tabs.sendMessage(tabId, opts.drivePre ? { type: 'ct/get-url' } : { type: MSG.RUN_STARTED, runId, ...(runPageUrl ? { pageUrl: runPageUrl } : {}) }), MSG_TIMEOUT_MS, 'content script ping');
+        await withTimeout(chrome.tabs.sendMessage(tabId, opts.drivePre ? { type: 'ct/get-url' } : { type: MSG.RUN_STARTED, runId, auto: !!opts.auto, ...(runPageUrl ? { pageUrl: runPageUrl } : {}) }), MSG_TIMEOUT_MS, 'content script ping');
         // 2.4.30 (B3): same re-send as the ping path above — the script
         // was just injected, so it missed the run's early progress.
         if (currentRun && currentRun.runId === runId) {
@@ -9687,15 +9701,19 @@ async function runPipeline(tabId, opts = {}) {
     // first qualifying picture appears, translates pictures from a work
     // queue as they load (see refillPipelineQueue, called from the
     // per-image loop), and ends when force-load has settled AND the queue
-    // is empty AND a final poll finds nothing new. Manual runs do not
-    // force-load at all and are untouched by everything below.
-    const isPipelined = !!(opts.auto && !manualSrc);
+    // is empty AND a final poll finds nothing new. Manual PAGE runs
+    // pipeline the same way (James, myreadingmanga 2026-12-30: a
+    // manual Translate inventoried only the 3 loaded pictures, the
+    // 27 lazy ones were never force-loaded, and the run ended
+    // "done" after 2). A manual single picture (manualSrc) and
+    // Drive pre-translate never pipeline.
+    const isPipelined = !!(!manualSrc && !opts.drivePre); // cache-only too: lazy pictures must load to cache-pop
     // Cache-only auto force-loads too: a pre-cached lazy picture
     // never enters inventory until loaded, so skipping force-load
     // meant cached pictures never popped at the free limit. The
     // serve itself is cache-only (miss = quiet noText, no count).
     let forceLoadSettled = false;
-    // Queue state for the pipelined auto run (null on the manual path).
+    // Queue state for the pipelined page run.
     // pickedCount counts every eligible picture ever picked (including
     // already-translated ones — the per-run cap is applied before that
     // skip, as getPipelineImages does); alreadyDone counts the
@@ -9706,10 +9724,13 @@ async function runPipeline(tabId, opts = {}) {
     let pipe = null;
     let refillPipelineQueue = null;
     if (isPipelined) {
-      pipe = { seen: new Set(), pickedCount: 0, skippedDetail: [], skippedSeen: new Set(), alreadyDone: 0, ignored: 0, lastProgress: 0, gatedCount: 0, lateMissingHosts: [], unresolved: null, blockedBig: null, inventoryMissing: null, settledFailedSkipped: 0, inventoryImages: null };
+      pipe = { seen: new Set(), pickedCount: 0, skippedDetail: [], skippedSeen: new Set(), alreadyDone: 0, ignored: 0, lastProgress: 0, gatedCount: 0, lateMissingHosts: [], unresolved: null, blockedBig: null, inventoryMissing: null, settledFailedSkipped: 0, inventoryImages: null,
+        // Manual page run re-translates already-translated pictures
+        // fresh (user tapped Translate); auto/resume drops them.
+        keepTranslated: !!(!opts.auto && !opts.resume) };
       pipeRef = pipe;
     }
-    if (opts.auto && !manualSrc) {
+    if (!manualSrc && !opts.drivePre) {
       // TODO: the 20s cap has no measured origin in the code — scroll time
       // grows with page length, so a very long chapter may always time out
       // here. Best-effort only (a timeout never blocks the run), so the
@@ -9805,9 +9826,15 @@ async function runPipeline(tabId, opts = {}) {
       // past the cap (they are not over-cap work). Deduped by
       // occurrence across polls, and against the picked list
       // below (a picked translated picture is the same showing).
+      // Manual keepTranslated: a translated picture IN the picked
+      // list is fresh work for the queue below, never already-done;
+      // only the unpicked translated tail counts done here.
+      const pickedKeys = new Set((r.images || []).map(im =>
+        (im.uid ? 'uid:' + im.uid + '|' : '') + 'src:' + (im.src || '')));
       for (const im of r.translatedImages || []) {
         const key = (im.uid ? 'uid:' + im.uid + '|' : '') + 'src:' + (im.src || '');
         if (pipe.seen.has(key)) continue;
+        if (pipe.keepTranslated && pickedKeys.has(key)) continue;
         pipe.seen.add(key);
         pipe.alreadyDone++;
         removeDetailFor(im, true);
@@ -9816,7 +9843,7 @@ async function runPipeline(tabId, opts = {}) {
         const key = (im.uid ? 'uid:' + im.uid + '|' : '') + 'src:' + (im.src || '');
         if (pipe.seen.has(key)) continue;
         pipe.seen.add(key);
-        if (im.translated) { pipe.alreadyDone++; continue; }
+        if (im.translated && !pipe.keepTranslated) { pipe.alreadyDone++; continue; }
         if (pipe.pickedCount >= MAX_IMAGES_PER_PAGE) {
           const d = { w: im.w || 0, h: im.h || 0, src: im.src || '', uid: im.uid || '', reason: `over ${MAX_IMAGES_PER_PAGE}-image per-run cap` };
           const k2 = detailKey(d);
@@ -9873,9 +9900,9 @@ async function runPipeline(tabId, opts = {}) {
     // refired and the tail stopped. Page inventory windows
     // (each capped inventory rotates) until a window holds work
     // or every window was seen — bounded by the window count
-    // derived from the eligible head, never an open loop. Auto
-    // only: a manual tap already rotates on the next tap.
-    if (opts.auto && !manualSrc) {
+    // derived from the eligible head, never an open loop.
+    // Pipelined page runs, manual included.
+    if (isPipelined) {
       const seenWindowOffsets = new Set();
       while ((inv.inventoryTailEligible || 0) > 0 && !(inv.workCount > 0)) {
         const off = inv.inventoryWindowOffset || 0;
@@ -9988,7 +10015,7 @@ async function runPipeline(tabId, opts = {}) {
             // 2.4.22 (SW-B-5): the normal success path pre-translates the
             // next page — this early return used to skip it entirely.
             triggerPretranslate(tabUrl);
-            result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], ...((forceLoadPartial || (Array.isArray(skippedDetail) && skippedDetail.some(d => !d.translated && String(d.reason || '').startsWith('over ')))) ? { partial: true } : {}), resumed: !!opts.resume, alreadyDone };
+            result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], ...((forceLoadPartial || (pipeRef && pipeRef.unresolved > 0) || (Array.isArray(skippedDetail) && skippedDetail.some(d => !d.translated && String(d.reason || '').startsWith('over ')))) ? { partial: true } : {}), unresolved: (pipeRef && pipeRef.unresolved) || 0, forceLoadPartial, progress: 0, resumed: !!opts.resume, alreadyDone };
             return result;
           }
           // Fresh pictures arrived while waiting — fall through to the
@@ -10028,7 +10055,7 @@ async function runPipeline(tabId, opts = {}) {
         if (settings.debugMode) await sendDiagLog(tabId, runId);
         // 2.4.22 (SW-B-5): same as the pipelined branch above.
         triggerPretranslate(tabUrl);
-        result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], ...((forceLoadPartial || (Array.isArray(skippedDetail) && skippedDetail.some(d => !d.translated && String(d.reason || '').startsWith('over ')))) ? { partial: true } : {}), resumed: !!opts.resume, alreadyDone };
+        result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], ...((forceLoadPartial || (pipeRef && pipeRef.unresolved > 0) || (Array.isArray(skippedDetail) && skippedDetail.some(d => !d.translated && String(d.reason || '').startsWith('over ')))) ? { partial: true } : {}), unresolved: (pipeRef && pipeRef.unresolved) || 0, forceLoadPartial, progress: 0, resumed: !!opts.resume, alreadyDone };
         return result;
       }
       }
@@ -10038,6 +10065,7 @@ async function runPipeline(tabId, opts = {}) {
     // counts from the queue state; otherwise the filtered list plus the
     // already-done count. Skipped (below-min / over-cap) pictures are not
     // listed here — the run-end footer names them.
+    if (pipe) alreadyDone = pipe.alreadyDone;
     runTotal = pipe ? pipe.pickedCount + pipe.alreadyDone : images.length + alreadyDone;
     runAlreadyDone = alreadyDone;
     // Manual page run: translated pictures past the cap count done
@@ -11184,7 +11212,7 @@ async function runPipeline(tabId, opts = {}) {
             }
             killTranslateWorker();
             translateEnd = performance.now();
-            if (e.data.ok) resolve({ translated: e.data.translated, backendUsed: e.data.backendUsed });
+            if (e.data.ok) resolve({ translated: e.data.translated, backendUsed: e.data.backendUsed, partialBadIndices: e.data.partialBadIndices || [] });
             else reject(new Error(e.data.error));
           };
           tWorker.onerror = (err) => {
@@ -11216,9 +11244,12 @@ async function runPipeline(tabId, opts = {}) {
           throw e;
         }
         try { if (tWorker) tWorker.terminate(); } catch { /* already terminated by onmessage */ }
+        const ffPartialBad = new Set(translated.partialBadIndices || []);
         blocks.forEach((b, i) => {
           b.translation = translated.translated[i];
           b.backendUsed = translated.backendUsed;
+          if (ffPartialBad.has(i)) b.partialTranslation = true;
+          else delete b.partialTranslation;
         });
         translated = translated.translated;
         const translateMs = cachedTranslations ? 0 : Math.round(translateEnd - t0t);
@@ -11284,10 +11315,14 @@ async function runPipeline(tabId, opts = {}) {
       if (!blocks.some(b => b && typeof b.translation === 'string' && b.translation.trim())) { diagPush('  No translation in this picture (all translations empty) — not rendered, not counted.'); return { ok: true, noText: true, emptyTranslation: true }; }
       imgSetProgress('render', 0.96);
       const finalDataUrl = inpaintOut.finalDataUrl || await rgbaToDataURL(inpainted, w, h, Math.max(w, h));
-      let cacheProven = stageSaved.inpaint === true && stageSaved.translate === true;
+      const partialBad = blocks.filter(b => b && b.partialTranslation).length;
+      let cacheProven = !partialBad && stageSaved.inpaint === true && stageSaved.translate === true;
       if (!cacheProven) {
-        cacheProven = (await withLivenessBeat(() => imgSetProgress('render', 0.96), () => writePageCache(rgba, w, h, finalDataUrl, blocks, effSettings, settings, tabId, mode,
-          { inpaint: stageSaved.inpaint !== true, translate: stageSaved.translate !== true }))) === true;
+        const need = { inpaint: stageSaved.inpaint !== true, translate: !partialBad && stageSaved.translate !== true };
+        if (need.inpaint || need.translate) {
+          cacheProven = (await withLivenessBeat(() => imgSetProgress('render', 0.96), () => writePageCache(rgba, w, h, finalDataUrl, blocks, effSettings, settings, tabId, mode,
+            need))) === true && !partialBad;
+        }
       }
       if (cacheProven) await noteWorkDone(); // debt persisted at cache proof (round9 B1)
       // Render: translated text composited onto the image.
@@ -11305,14 +11340,14 @@ async function runPipeline(tabId, opts = {}) {
       // The content script measures the render (canvas compose + text draw)
       // and returns it on the RENDER reply; the benchmark log needs it.
       if (!cacheProven && opts.drivePre) return { ok: false, cached: false, error: 'cache write not proven' };
-      if (!cacheProven) await noteWorkDone(); // render succeeded (sendRender throws on failure)
+      if (!cacheProven && !partialBad) await noteWorkDone(); // render succeeded (sendRender throws on failure)
       imgTimings.render = (renderRes && Number.isFinite(renderRes.renderMs)) ? Math.round(renderRes.renderMs) : 0;
       // 2.4.5 fix 2: total was set before the render, so the bench log's
       // total left render out while the panel breakdown included it.
       // Recompute the wall clock now that the render is done.
       imgTimings.total = Math.round(performance.now() - imgT0);
       // Fresh path done: report this image's backend for the final pill.
-      return { ok: true, quotaCounted: quotaEntryPushed, doneExtra: { backendLabel: BACKEND_SHORT_LABEL[blocks?.[0]?.backendUsed || settings.translationBackend] || settings.translationBackend } };
+      return { ok: true, quotaCounted: quotaEntryPushed, ...(partialBad ? { partialTranslation: partialBad } : {}), doneExtra: { backendLabel: BACKEND_SHORT_LABEL[blocks?.[0]?.backendUsed || settings.translationBackend] || settings.translationBackend } };
     }
     // Progress markers: a no-text/failed finish settles the picture
     // for ordering on this page this session (never quota, never a
@@ -11346,6 +11381,15 @@ async function runPipeline(tabId, opts = {}) {
       if (opts.drivePre) return;
       if (manualSrc) { clearPageProgress(tabId, tabUrl, img); return; }
       notePageProgress(tabId, tabUrl, img, 'done');
+    };
+    // Partial translation: finished bubbles rendered, failed ones
+    // blank. The 'partial' marker keeps the picture pickable on a
+    // refire (ahead of finished pictures) and blocks the done
+    // record until a retry completes it. A first partial marker
+    // is continuation progress; a repeat is not (no loop).
+    const markPartial = (img) => {
+      if (opts.drivePre || opts.cacheOnlyAuto) return;
+      if (notePageProgress(tabId, tabUrl, img, 'partial')) settledNew++;
     };
     for (const [imgIdx, img] of images.entries()) {
       // 2.4.22 (SW-B-3): a previous picture's branch failure must not
@@ -11408,11 +11452,12 @@ async function runPipeline(tabId, opts = {}) {
         // not a failure either — it just has no text.
         if (r && r.ok === false) { failedImgs.push('image ' + (imgIdx + 1) + ': ' + (r.error || 'translation failed')); markSettled(img, 'failed'); }
         else if (!r || !r.noText) {
-          markDone(img);
-          doneImgs.push(imgIdx + 1);
+          if (r && r.partialTranslation) { translationPartialImgs++; markPartial(img); }
+          else markDone(img);
+          doneImgs.push(imgIdx + 1); if (!img.translated) doneUntranslated++;
           if (img.src) {
             doneSrcs.push(img.src);
-            if ((!r || !r.cached) && !(r && r.quotaCounted)) pushDoneCountEntry(img);
+            if (!(r && r.partialTranslation) && (!r || !r.cached) && !(r && r.quotaCounted)) pushDoneCountEntry(img);
           }
         } else { noTextImgs++; markSettled(img, 'noText'); }
         if (r && r.doneExtra) lastDoneExtra = r.doneExtra;
@@ -11470,11 +11515,12 @@ async function runPipeline(tabId, opts = {}) {
             const r2 = await runOneImage(img, imgSetProgress, imgEmitDebug, imgTimings, imgPxKeys, imgT0, pre, imgIdx + 1);
             // No text: same as above — not translated, not counted.
             if (!r2 || !r2.noText) {
-              markDone(img);
-              doneImgs.push(imgIdx + 1);
+              if (r2 && r2.partialTranslation) { translationPartialImgs++; markPartial(img); }
+              else markDone(img);
+              doneImgs.push(imgIdx + 1); if (!img.translated) doneUntranslated++;
               if (img.src) {
                 doneSrcs.push(img.src);
-                if ((!r2 || !r2.cached) && !(r2 && r2.quotaCounted)) pushDoneCountEntry(img);
+                if (!(r2 && r2.partialTranslation) && (!r2 || !r2.cached) && !(r2 && r2.quotaCounted)) pushDoneCountEntry(img);
               }
             } else { noTextImgs++; markSettled(img, 'noText'); }
             if (r2 && r2.doneExtra) lastDoneExtra = r2.doneExtra;
@@ -11534,6 +11580,11 @@ async function runPipeline(tabId, opts = {}) {
     // run (re-audit M1). The catch counts an ordinary cancel's
     // finished pictures; a swept run counts none (above).
     checkCancelled(runId);
+    // Lazy tail still loading / blocked at the final poll: the run
+    // is partial, never a false "done" (myreadingmanga: 27 big
+    // pictures not loaded yet, run ended done after 2).
+    const unresolvedTail = (pipeRef && typeof pipeRef.unresolved === 'number') ? pipeRef.unresolved : 0;
+    const blockedTail = (pipeRef && typeof pipeRef.blockedBig === 'number') ? pipeRef.blockedBig : 0;
     if (!doneImgs.length) {
       // Work-done quota entries exist even with zero done pictures
       // (translation finished + cached, render then failed). The
@@ -11570,8 +11621,9 @@ async function runPipeline(tabId, opts = {}) {
         // dedupe window and the visible trigger never re-ran to find
         // the pictures force-load could not scroll to.
         result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], noText: true,
-          ...((forceLoadPartial || overCapTail) ? { partial: true } : {}),
-          ...(overCapTail ? { overCap: overCapTail, progress: settledNew } : {}),
+          ...((forceLoadPartial || overCapTail || unresolvedTail || blockedTail) ? { partial: true } : {}),
+          overCap: overCapTail, unresolved: unresolvedTail, blockedBig: blockedTail,
+          forceLoadPartial, progress: settledNew,
           ...(opts.resume ? { resumed: true, alreadyDone } : {}) };
         // Whole page checked and nothing left over the cap: known
         // done for switch/discovery, same proof as a translated
@@ -11585,7 +11637,7 @@ async function runPipeline(tabId, opts = {}) {
           notePretranslateDone(noTextDonePicId ? 'https://lh3.googleusercontent.com/u/0/d/' + noTextDonePicId : tabUrl);
         }
         // Continuation first: pre-translate waits for the tail.
-        if (!(opts.auto && overCapTail > 0 && settledNew > 0)) triggerPretranslate(tabUrl);
+        if (!lazyContinuationWanted(result)) triggerPretranslate(tabUrl);
         return result;
       }
       // All failed/no-text but the tail is still unmarked and this
@@ -11593,8 +11645,8 @@ async function runPipeline(tabId, opts = {}) {
       // error — auto continues to the tail in this visit, a manual
       // run reaches it on the next tap. The final batch (no tail)
       // still throws below, so real failures surface.
-      if (overCapTail > 0 && settledNew > 0 && !opts.drivePre) { // cache-only: settledNew = new cacheMiss rotation (round8 B1)
-        diagPush(`Over-cap tail: ${overCapTail} picture(s) past the ${MAX_IMAGES_PER_PAGE}-image cap — head settled (${settledNew} newly no-text/failed), tail is next.`);
+      if ((overCapTail > 0 || unresolvedTail > 0 || forceLoadPartial) && settledNew > 0 && !opts.drivePre) { // cache-only: settledNew = new cacheMiss rotation (round8 B1)
+        diagPush(`Lazy/over-cap tail: ${overCapTail} picture(s) past the ${MAX_IMAGES_PER_PAGE}-image cap, ${unresolvedTail} still loading — head settled (${settledNew} newly no-text/failed), tail is next.`);
         timings.total = Math.round(performance.now() - pipelineT0);
         setProgress(runId, 'done', 1, lastDoneExtra || { backendLabel: settings.translationBackend });
         try {
@@ -11605,9 +11657,31 @@ async function runPipeline(tabId, opts = {}) {
         } catch {}
         if (settings.debugMode) await sendDiagLog(tabId, runId);
         result = { runId, ok: true, images: 0, imageSrcs: [], failed: failedImgs, partial: true,
-          overCap: overCapTail, progress: settledNew,
+          overCap: overCapTail, unresolved: unresolvedTail, blockedBig: blockedTail,
+          forceLoadPartial, progress: settledNew,
           ...(opts.resume ? { resumed: true, alreadyDone } : {}) };
-        if (!opts.auto) triggerPretranslate(tabUrl);
+        if (!lazyContinuationWanted(result)) triggerPretranslate(tabUrl);
+        return result;
+      }
+      // Nothing settled this batch but pictures are still loading:
+      // true partial, not a terminal error and never false done.
+      // Zero progress = no worker continuation (loop guard); the
+      // content partial refire (auto) / next manual tap retries.
+      if ((unresolvedTail > 0 || forceLoadPartial) && !realFailed.length && !opts.drivePre) {
+        diagPush(`Run partial. 0 pictures done, ${unresolvedTail} still loading — force-load did not finish them this batch.`);
+        timings.total = Math.round(performance.now() - pipelineT0);
+        setProgress(runId, opts.cacheOnlyAuto ? 'idle' : 'done', opts.cacheOnlyAuto ? 0 : 1, lastDoneExtra || { backendLabel: settings.translationBackend });
+        try {
+          await withTimeout(chrome.tabs.sendMessage(tabId, {
+            type: 'ct/run-summary', runId, images: 0, failed: failedImgs, ignored,
+            ...(opts.resume ? { resumed: true, alreadyDone } : {}),
+          }), MSG_TIMEOUT_MS, 'run summary');
+        } catch {}
+        if (settings.debugMode) await sendDiagLog(tabId, runId);
+        result = { runId, ok: true, images: 0, imageSrcs: [], failed: failedImgs, partial: true,
+          overCap: overCapTail, unresolved: unresolvedTail, blockedBig: blockedTail,
+          forceLoadPartial, progress: settledNew,
+          ...(opts.resume ? { resumed: true, alreadyDone } : {}) };
         return result;
       }
       const err = new Error('no picture could be translated (' + failedImgs.join('; ').slice(0, 400) + ')');
@@ -11641,7 +11715,9 @@ async function runPipeline(tabId, opts = {}) {
       // Done counts the pictures translated in this run plus the ones that
       // were already translated (header total, so the two lines agree).
       const doneCount = doneImgs.length + runAlreadyDone;
-      diagPush(`Run done. ${doneCount} of ${runTotal} picture${runTotal === 1 ? '' : 's'} done${missed.length ? ', ' + missed.length + ' missed' : ''}.`);
+      const tailPartial = unresolvedTail > 0 || blockedTail > 0 || forceLoadPartial || translationPartialImgs > 0;
+      diagPush(`Run ${tailPartial ? 'partial' : 'done'}. ${doneCount} of ${runTotal} picture${runTotal === 1 ? '' : 's'} done${missed.length ? ', ' + missed.length + ' missed' : ''}${unresolvedTail ? ', ' + unresolvedTail + ' still loading' : ''}${translationPartialImgs ? ', ' + translationPartialImgs + ' partial translation (will retry)' : ''}.`);
+      if (blockedTail) diagPush(`  ${blockedTail} big picture(s) could not load (failed/hidden) — not counted done.`);
       const pfDelta = (typeof diagProgressFails !== 'undefined' ? diagProgressFails : 0) - diagProgressFailsAtStart;
       if (pfDelta > 0) diagPush('  (' + pfDelta + ' progress update(s) could not be delivered to the page.)');
       for (const m of missed) diagPush(`  Missed ${m.idx ? '#' + m.idx + ' ' : ''}${m.w}x${m.h} ${hostOf(m.src) || '?'} — ${m.reason}`);
@@ -11667,11 +11743,16 @@ async function runPipeline(tabId, opts = {}) {
     // overCapContinuationWanted.
     const overCapCount = ((pipeRef && Array.isArray(pipeRef.skippedDetail)) ? pipeRef.skippedDetail : (Array.isArray(skippedDetail) ? skippedDetail : []))
       .filter(d => !d.translated && String(d.reason || '').startsWith('over ')).length;
-    const continuationPlanned = !!(opts.auto && !manualSrc && !opts.drivePre &&
-      overCapCount > 0 && (doneImgs.length + settledNew) > 0);
+    const continuationPlanned = !!(!manualSrc && !opts.drivePre &&
+      lazyContinuationWanted({ ok: true, partial: true, overCap: overCapCount,
+        unresolved: unresolvedTail, forceLoadPartial,
+        translationPartial: translationPartialImgs,
+        progress: doneUntranslated + settledNew }));
     result = { runId, ok: true, images: doneImgs.length, imageSrcs: doneSrcs, failed: failedImgs,
-      ...((forceLoadPartial || overCapCount) ? { partial: true } : {}),
-      ...(overCapCount ? { overCap: overCapCount, progress: doneImgs.length + settledNew } : {}),
+      ...((forceLoadPartial || overCapCount || unresolvedTail || blockedTail || translationPartialImgs) ? { partial: true } : {}),
+      overCap: overCapCount, unresolved: unresolvedTail, blockedBig: blockedTail,
+      translationPartial: translationPartialImgs,
+      forceLoadPartial, progress: doneUntranslated + settledNew,
       ...(opts.resume ? { resumed: true, alreadyDone } : {}) };
     // Known-done for switch/discovery decisions: a later switch
     // back to this page/picture cache-pops and must not cancel a
@@ -11688,6 +11769,7 @@ async function runPipeline(tabId, opts = {}) {
     // the done record. A failed marker left from an earlier batch
     // on this page does — that picture is still untranslated.
     if (!opts.drivePre && !opts.cacheOnlyAuto && !forceLoadPartial &&
+        !unresolvedTail && !blockedTail && !translationPartialImgs &&
         !failedImgs.length && !missedDetail.length && !overCapSkipped &&
         !pageHasFailedMarker(tabId, tabUrl, failedMarkerScope(donePicId, pipeRef ? pipeRef.inventoryImages : invInventoryImages, manualSrc, opts.uid)) &&
         doneProof) {
@@ -11695,7 +11777,7 @@ async function runPipeline(tabId, opts = {}) {
     }
     await countFinishedQuota(); // count BEFORE pre gate reads quota
     if (continuationPlanned) {
-      diagPush(`Over-cap tail: ${overCapCount} picture(s) past the ${MAX_IMAGES_PER_PAGE}-image cap — continuing on this page before pre-translate.`);
+      diagPush(`Lazy/over-cap tail: ${overCapCount} picture(s) past the ${MAX_IMAGES_PER_PAGE}-image cap, ${unresolvedTail} still loading — continuing on this page before pre-translate.`);
     } else triggerPretranslate(tabUrl);
     if (settings.debugMode) await sendDiagLog(tabId, runId);
   } catch (e) {
@@ -12527,10 +12609,38 @@ function findLiveRunOnTab(tabId, label) {
 // overCapContinuationWanted: only a batch that newly settled a
 // picture refires; settled head pictures are skipped by the pick.
 async function maybeContinueOverCap(tabId, result) {
-  if (!overCapContinuationWanted(result)) return;
+  if (!lazyContinuationWanted(result)) return;
   const tab = await chrome.tabs.get(tabId).catch(() => null);
   if (!tab) return;
   await maybeAutoStart(tabId, tab, 'overcap-continuation', false);
+}
+// Manual page continuation: same lazy-tail guard as auto, but the
+// next batch is a manual run (auto may be off — the user tapped
+// Translate for THIS page). Stops on zero progress, a newer manual
+// start, a cancelled/failed batch, or a page flip away from the
+// page the user acted on.
+async function runManualPageWithContinuation(tabId, manualPageUrl, manualGen) {
+  let result = await runPipeline(tabId, { manualPageUrl }).catch(() => null);
+  while (lazyContinuationWanted(result) &&
+         manualGen === manualStartGeneration) {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab) break;
+    if (manualPageUrl && tab.url &&
+        navIdentityOf(tab.url) !== navIdentityOf(manualPageUrl)) {
+      diagPush('Manual lazy continuation stopped — page changed.');
+      break;
+    }
+    const liveId = findLiveRunOnTab(tabId, manualPageUrl.slice(0, 120));
+    if (liveId) {
+      diagPush('Manual lazy continuation stopped — another run owns this tab.');
+      break;
+    }
+    diagPush('Manual lazy continuation: ' + (result.unresolved || 0) +
+      ' picture(s) still loading, ' + (result.overCap || 0) +
+      ' over cap — continuing this page.');
+    result = await runPipeline(tabId, { manualPageUrl }).catch(() => null);
+  }
+  return result;
 }
 async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending = false) {
   // 2.4.35 (T1-3): claim BEFORE the first await (see the map comment
@@ -13116,7 +13226,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
         if (r.partial) { const cur = autoFired.get(tabId); if (cur && cur.url === url) autoFired.delete(tabId); }
         // Over-cap tail with progress: continue this page now, in
         // the same visit, through the queue gates.
-        if (overCapContinuationWanted(r)) {
+        if (lazyContinuationWanted(r)) {
           maybeContinueOverCap(tabId, r).catch((e) =>
             diagPush('Over-cap continuation failed: ' + String((e && e.message) || e).slice(0, 120)));
         }
@@ -14289,7 +14399,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             const manualGen = ++manualStartGeneration;
             if (foregroundRunState(tabId).other) await cancelRunsForOtherTabs(tabId);
             await cancelRunsForTab(tabId);
-            if (manualGen === manualStartGeneration) runPipeline(tabId, { manualPageUrl: (sender.tab && sender.tab.url) || '' }).catch(() => {});
+            if (manualGen === manualStartGeneration) runManualPageWithContinuation(tabId, (sender.tab && sender.tab.url) || '', manualGen).catch(() => {});
           }
         }
       }
@@ -14366,7 +14476,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               await cancelRunsForOtherTabs(tab.id);
             }
             await cancelRunsForTab(tab.id);
-            if (manualGen === manualStartGeneration) runPipeline(tab.id, { manualPageUrl: tab.url || '' }).catch(() => {});
+            if (manualGen === manualStartGeneration) runManualPageWithContinuation(tab.id, tab.url || '', manualGen).catch(() => {});
             sendResponse({ ok: true });
           }
           break;
@@ -15031,7 +15141,7 @@ async function recoverOrphanedRuns() {
                   // the pre-flag behaviour.
                   runPipeline(rec.tabId, { resume: true, resumeCount: resumes, auto: rec.auto !== false, cacheOnlyAuto: cacheOnlyResume, srcUrl: rec.srcUrl || undefined, uid: rec.uid || undefined, manualPageUrl: rec.url || '', pageUrl: isDriveRec ? (rec.pageUrl || rec.url) : ((typeof navIdentityOf === 'function') ? navIdentityOf(rec.pageUrl || rec.url) : (rec.pageUrl || rec.url)) })
                     .then((r) => {
-                      if (overCapContinuationWanted(r)) {
+                      if (lazyContinuationWanted(r)) {
                         const cur3 = (typeof autoFired !== 'undefined') ? autoFired.get(rec.tabId) : null;
                         if (cur3 && cur3.url === recIdentity) autoFired.delete(rec.tabId);
                         maybeContinueOverCap(rec.tabId, r).catch(() => {});

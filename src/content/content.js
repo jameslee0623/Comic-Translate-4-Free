@@ -138,6 +138,10 @@
   }
   let ctLastRunOutcomeAt = 0;
   let ctLatestRunActive = false;
+  // Latest run was auto (true) or manual (false); unknown = true.
+  // A manual partial must not content-refire an AUTO run (quota +
+  // double-run race) — the worker manual continuation owns its tail.
+  let ctLatestRunAuto = true;
   // User minimum picture size, cached for the Drive viewer claim /
   // main proof floors (round11 A1/A3): a filmstrip thumbnail below
   // the main-sized floor must never claim or prove the preview.
@@ -812,6 +816,7 @@
       // (dedupe/live-own skip re-armed the latch and the
       // poll may have capped out) — restart poll + fire.
       if (!ctPartialForceLoadPending || ctContextDead) return;
+      if (ctLatestRunAuto === false) return; // manual tail: worker continuation owns it
       if (document.visibilityState !== 'visible') return;
       if (ctPartialRefireCount >= 3) return;
       ctPartialRefireCount++;
@@ -2592,7 +2597,20 @@
     // scroll loops fighting over the viewport.
     if (forceLoadInflight) return forceLoadInflight;
     forceLoadInflight = forceLoadAllImagesInner()
-      .then((r) => { notePartialProgress(r); return r; })
+      .then((r) => {
+        notePartialProgress(r);
+        // Force-load settling AFTER the run's terminal progress
+        // (worker 20s race settled first, content still scrolling):
+        // the terminal handler already ran with no partial pending,
+        // so nothing ever re-fired and the lazy tail stayed
+        // untranslated. Re-fire here; the refire cap/progress
+        // guard and the worker gates bound it.
+        if (r && r.partial && ctPartialRefire && !ctLatestRunActive &&
+            (ctLastRunOutcome === 'done' || ctLastRunOutcome === 'idle')) {
+          try { ctPartialRefire(); } catch {}
+        }
+        return r;
+      })
       .finally(() => { forceLoadInflight = null; });
     return forceLoadInflight;
   }
@@ -2930,11 +2948,12 @@
       invalidateImageCache(); // fresh scan, same reason as countPending
       for (const im of allImages()) {
         if (!im.isConnected) continue;
-        // Round16 D2: a triggered picture still showing a
-        // placeholder keeps needsScroll (and partial) —
-        // the direct trigger did not load it, the scroll
-        // observer is still the only path.
-        if (triggered.has(im) && !placeholderNeedsScroll(im)) continue;
+        // A triggered picture still incomplete after the direct
+        // wait keeps needsScroll (and partial): eager/data-src
+        // alone did not load it (JS-observer lazy page —
+        // myreadingmanga, 27 pictures never loaded), so the
+        // scroll-through is still a path that can load it.
+        // scrollWorkPic gates tiny/hidden/translated out.
         if (scrollWorkPic(im)) return true;
       }
       return false;
@@ -3031,7 +3050,7 @@
         }
         try {
           for (const im of allImages()) {
-            if (!im.isConnected || (triggered.has(im) && !placeholderNeedsScroll(im)) || !scrollWorkPic(im)) continue;
+            if (!im.isConnected || !scrollWorkPic(im)) continue;
             let el = im.parentElement;
             while (el) {
               try {
@@ -5883,6 +5902,7 @@
       ctLastRunOutcome = null;
       ctLastRunOutcomeAt = 0;
       ctLatestRunActive = true;
+      ctLatestRunAuto = msg.auto !== false;
       // Remember which page this run belongs to, as origin+path
       // (pageIdentity — query/hash changes are the same page, same
       // convention as the ctPage marker). Prefer the worker's pageUrl

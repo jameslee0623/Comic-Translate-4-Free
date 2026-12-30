@@ -464,22 +464,42 @@ function partialSalvage(out, texts, badIndices, targetLang, diag) {
     if (diag) diag.rejectReason = 'no bad bubbles marked';
     return null;
   }
-  if (badIndices.length >= texts.length) {
-    if (diag) diag.rejectReason = `all ${texts.length} bubble(s) bad, nothing good to keep`;
-    return null;
-  }
+  // Expand, never reject outright (James baramangaonline 06-04,
+  // 2026-12-30): the kept bubbles can fail the guard on their own
+  // (batch variant sum: #10 Simplified among otherwise good
+  // bubbles) — move those carriers into the bad set and re-check
+  // the rest, instead of discarding every good bubble and redoing
+  // (then losing) the whole picture. Each pass moves at least one
+  // index, so this ends; salvage is refused only when nothing
+  // good remains.
   const badSet = new Set(badIndices);
-  const keptOut = [], keptTexts = [], keptIndices = [];
-  texts.forEach((t, i) => { if (!badSet.has(i)) { keptOut.push(out[i]); keptTexts.push(t); keptIndices.push(i); } });
-  const keptHit = checkSourceLanguageOutput(keptOut, keptTexts, targetLang);
-  if (keptHit && keptHit.bad >= 0) {
-    if (diag) diag.rejectReason = `kept bubbles fail the guard on their own (#${keptIndices[keptHit.bad] + 1} ${keptHit.why})`;
-    return null;
+  for (;;) {
+    if (badSet.size >= texts.length) {
+      if (diag) diag.rejectReason = `all ${texts.length} bubble(s) bad, nothing good to keep`;
+      return null;
+    }
+    const keptOut = [], keptTexts = [], keptIndices = [];
+    texts.forEach((t, i) => { if (!badSet.has(i)) { keptOut.push(out[i]); keptTexts.push(t); keptIndices.push(i); } });
+    const keptHit = checkSourceLanguageOutput(keptOut, keptTexts, targetLang);
+    if (!keptHit || keptHit.bad < 0) {
+      return {
+        results: texts.map((t, i) => (badSet.has(i) ? t : out[i])),
+        badIndices: [...badSet].sort((a, b) => a - b),
+      };
+    }
+    const carriers = (keptHit.badIndices && keptHit.badIndices.length)
+      ? keptHit.badIndices : [keptHit.bad];
+    let moved = 0;
+    for (const k of carriers) {
+      const at = keptIndices[k];
+      if (at != null && !badSet.has(at)) { badSet.add(at); moved++; }
+    }
+    if (!moved) {
+      if (diag) diag.rejectReason = `kept bubbles fail the guard on their own (#${keptIndices[keptHit.bad] + 1} ${keptHit.why})`;
+      return null;
+    }
+    if (diag) diag.expanded = (diag.expanded || 0) + moved;
   }
-  return {
-    results: texts.map((t, i) => (badSet.has(i) ? t : out[i])),
-    badIndices: [...badIndices].sort((a, b) => a - b),
-  };
 }
 function applySourceLanguageGuard(out, texts, settings, backend) {
   const hit = checkSourceLanguageOutput(out, texts, settings.targetLang);
@@ -529,7 +549,10 @@ function applySourceLanguageGuard(out, texts, settings, backend) {
   // Salvageable good entries (L2): failover redoes only the bad ones.
   const salvageDiag = {};
   const partial = partialSalvage(out, texts, hit.badIndices, settings.targetLang, salvageDiag);
-  if (partial) err.partial = partial;
+  if (partial) {
+    err.partial = partial;
+    if (salvageDiag.expanded) tlog(`  Salvage kept ${texts.length - partial.badIndices.length} good bubble(s); ${salvageDiag.expanded} more bad bubble(s) joined the redo set.`);
+  }
   else tlog(`  Salvage rejected (${salvageDiag.rejectReason || 'unknown'}) — failover redoes the whole batch.`);
   throw err;
 }
@@ -966,6 +989,18 @@ const GOOGLE_PER_BUBBLE_MS = 15000;
 async function googlePerText(texts, src, dst, signal, deadlineAt) {
   const out = new Array(texts.length);
   const tooLong = [];
+  // Per-bubble isolation (James baramangaonline 06-04, 2026-12-30):
+  // one bubble timing out / failing must not skip the rest of the
+  // picture. Collect the failed indices and keep translating the
+  // remaining bubbles inside the same overall deadline; the throw
+  // at the end carries every finished bubble as partial salvage,
+  // so failover (or the partial render) redoes/renders around
+  // only the bad ones. Backend-wide failures (rate limit,
+  // forbidden, CORS) stop the walk instead: hammering a limited
+  // endpoint bubble by bubble only deepens the limit, and the
+  // un-tried tail joins the bad set for failover.
+  const failed = [];
+  let firstErr = null;
   for (let i = 0; i < texts.length; i++) {
     const bubbleDeadlineAt = deadlineAt == null ? null : Math.min(deadlineAt, Date.now() + GOOGLE_PER_BUBBLE_MS);
     try {
@@ -978,23 +1013,21 @@ async function googlePerText(texts, src, dst, signal, deadlineAt) {
         out[i] = texts[i]; // placeholder, overwritten by failover
         continue;
       }
-      // Late failure (L3): attach the finished prefix so failover
-      // redoes only this bubble onward instead of the whole page.
-      // Cancelled runs salvage nothing — the user left.
-      if (!(e && e.cancelled) && !(signal && signal.aborted)) {
-        const badIndices = [...tooLong];
-        for (let k = i; k < texts.length; k++) badIndices.push(k);
-        e.partial = {
-          results: texts.map((t, k) => (k < i && !tooLong.includes(k) ? out[k] : t)),
-          badIndices,
-        };
+      if ((e && e.cancelled) || (signal && signal.aborted)) throw e;
+      failed.push(i);
+      out[i] = texts[i]; // placeholder, overwritten by failover/partial
+      if (!firstErr) firstErr = e;
+      const msg = String((e && e.message) || e);
+      if (/HTTP 429|rate-limit|HTTP 403|forbidden|CORS|blocked by browser/i.test(msg)) {
+        for (let k = i + 1; k < texts.length; k++) { failed.push(k); out[k] = texts[k]; }
+        break;
       }
-      throw e;
     }
   }
-  if (tooLong.length) {
-    const err = new Error(`google translate: ${tooLong.length} text(s) too long for Google URL — failing over to a POST backend`);
-    err.partial = { results: out, badIndices: tooLong };
+  if (failed.length || tooLong.length) {
+    const badIndices = [...new Set([...tooLong, ...failed])].sort((a, b) => a - b);
+    const err = firstErr || new Error(`google translate: ${tooLong.length} text(s) too long for Google URL — failing over to a POST backend`);
+    err.partial = { results: out, badIndices };
     throw err;
   }
   return out;
@@ -1097,8 +1130,18 @@ function geminiNormalizeTranslations(list, expected) {
     throw new Error('Gemini reply has no translations array. Expected a JSON array of ' + expected + ' translated strings.');
   }
   if (typeof expected === 'number' && list.length !== expected) {
-    throw new Error('Gemini returned ' + list.length + ' translation(s) for ' + expected +
+    // Count mismatch earns the same one second chance as a guard
+    // failure (James baramangaonline 06-04, 2026-12-30: 10 for 11
+    // went straight to Google, which timed out, and the picture
+    // was skipped). The retry prompt names both counts; pairing
+    // is still refused — which bubble is missing is unknowable.
+    const err = new Error('Gemini returned ' + list.length + ' translation(s) for ' + expected +
       ' source line(s) — refusing to pair them, because shifted entries would paint the wrong text into the wrong bubble.');
+    err.guardFailure = true;
+    err.countMismatch = { got: list.length, expected };
+    err.guardWhy = `returned ${list.length} translation(s) for ${expected} source line(s)`;
+    err.guardBadCount = expected;
+    throw err;
   }
   return normalizeTranslationEntries(list, 'Gemini');
 }
@@ -1137,6 +1180,13 @@ const GEMINI_GUARD_RETRY_MIN_MS = 2000;
 // duplicated builder — and add a correction note AFTER the texts, the last
 // thing the model reads, naming what went wrong so the retry is not a
 // blind repeat.
+export function geminiCountRetryPrompt(texts, settings, mismatch) {
+  return geminiPrompt(texts, settings) +
+    `\nYour previous reply had ${mismatch.got} string(s) for ${mismatch.expected} text(s). ` +
+    `Reply with a JSON array of exactly ${mismatch.expected} translated strings, one per input text, in the same order. ` +
+    'Do not merge, split, drop, or add any string.';
+}
+
 export function geminiRetryPrompt(texts, settings, guardWhy) {
   const to = langName(settings.targetLang);
   return geminiPrompt(texts, settings) +
@@ -1377,12 +1427,15 @@ async function gemini(texts, settings, signal, deadlineAt, promptOverride = null
     // (James, 2026-11-26): ON, one guard failure earns a retry with a
     // correction note; OFF, no retry — and the guard itself is off then,
     // so a guard failure cannot reach here.
-    if (e && e.guardFailure && !guardRetried && dropUntranslated(settings)) {
+    if (e && e.guardFailure && !guardRetried && (dropUntranslated(settings) || e.countMismatch)) {
       const rem = remainingMs(deadlineAt);
       if (rem <= GEMINI_GUARD_RETRY_MIN_MS) {
         tlog(`  Gemini returned untranslated text (${e.guardWhy}) but only ${Math.max(0, Math.round(rem))}ms remain — failing over instead of retrying.`);
         throw e;
       }
+      const retryPromptFor = (useTexts) => e.countMismatch
+        ? geminiCountRetryPrompt(useTexts, settings, e.countMismatch)
+        : geminiRetryPrompt(useTexts, settings, e.guardWhy);
       // Bad-boxes-only second chance (James, 2026-12-17): a per-entry
       // guard failure with some good bubbles retries ONLY the bad
       // source texts — output tokens (the latency) drop to the bad
@@ -1395,15 +1448,15 @@ async function gemini(texts, settings, signal, deadlineAt, promptOverride = null
         e.guardOut.length === texts.length &&
         badIdx.length > 0 && badIdx.length < texts.length;
       if (!badOnly) {
-        tlog(`  Gemini returned untranslated text (${e.guardWhy}) — second chance: retrying once with a correction.`);
-        return gemini(texts, settings, signal, deadlineAt, geminiRetryPrompt(texts, settings, e.guardWhy), true);
+        tlog(`  Gemini ${e.countMismatch ? 'count mismatch' : 'returned untranslated text'} (${e.guardWhy}) — second chance: retrying once with a correction.`);
+        return gemini(texts, settings, signal, deadlineAt, retryPromptFor(texts), true);
       }
       tlog(`  Gemini returned untranslated text (${e.guardWhy}) — second chance: retrying ${badIdx.length} bad bubble(s) only.`);
       const badTexts = badIdx.map(i => texts[i]);
       let retryOut;
       try {
         retryOut = await gemini(badTexts, settings, signal, deadlineAt,
-          geminiRetryPrompt(badTexts, settings, e.guardWhy), true);
+          retryPromptFor(badTexts), true);
       } catch (e2) {
         // Cancellation is not a retry failure to salvage around.
         if ((signal && signal.aborted) || (e2 && e2.cancelled)) throw e2;
@@ -1940,8 +1993,10 @@ function lmNormalizeTranslations(data, expected) {
     throw new Error('LM Studio reply has no translations array. Expected a JSON array of ' + expected + ' translated strings.');
   }
   if (typeof expected === 'number' && list.length !== expected) {
-    throw new Error('LM Studio returned ' + list.length + ' translation(s) for ' + expected +
+    const err = new Error('LM Studio returned ' + list.length + ' translation(s) for ' + expected +
       ' source line(s) — refusing to pair them, because shifted entries would paint the wrong text into the wrong bubble.');
+    err.countMismatch = { got: list.length, expected };
+    throw err;
   }
   return normalizeTranslationEntries(list, 'LM Studio');
 }
@@ -2139,6 +2194,24 @@ export async function translateBlocks(blocks, settings, onProgress, signal, dead
   // batched requests and keep the 15s cap (primaryDeadlineAt).
   const primaryGoogleDeadlineAt = startDateMs + deadlineMs;
   const primaryDeadline = (backend === 'google' || backend === 'local-llm') ? primaryGoogleDeadlineAt : primaryDeadlineAt;
+  // Best partial salvage seen across primary + failover (fewest
+  // bad bubbles, kept entries guard-checked standalone). When
+  // every backend fails but some bubbles finished, the picture
+  // renders those bubbles and stays partial for a later retry
+  // instead of being skipped whole (James baramangaonline 06-04,
+  // 2026-12-30). Bad slots render blank with drop-untranslated
+  // ON (source text only when the user turned it OFF).
+  let partialCandidate = null;
+  const considerPartial = (partial, backendName) => {
+    if (!partial || !Array.isArray(partial.results) || !Array.isArray(partial.badIndices)) return;
+    if (partial.results.length !== texts.length || !partial.badIndices.length) return;
+    const checked = partialSalvage(partial.results, texts, partial.badIndices, settings.targetLang, {});
+    if (!checked) return;
+    if (!partialCandidate || checked.badIndices.length < partialCandidate.badIndices.length) {
+      partialCandidate = { ...checked, backend: backendName };
+    }
+  };
+  let partialBadTexts = null;
   try {
     results = await runBackend(backend, primaryLmCap, signal, primaryDeadline);
   } catch (e) {
@@ -2151,6 +2224,7 @@ export async function translateBlocks(blocks, settings, onProgress, signal, dead
     // failure instead of stopping quietly.
     if (isUserCancelled?.()) throw Object.assign(new Error('cancelled'), { cancelled: true });
     lastErr = e;
+    considerPartial(e && e.partial, backend);
     // Keep the primary error: the combined throw at the end reports both
     // the primary and the fallback failure instead of overwriting it.
     const primaryErr = e;
@@ -2289,6 +2363,7 @@ export async function translateBlocks(blocks, settings, onProgress, signal, dead
           throw Object.assign(new Error('cancelled'), { cancelled: true });
         }
         failoverAttempted = true;
+        let attemptPartial = null;
         try {
           // Skip LM Studio failover if it was the failing backend (avoid loop).
           // Skip backends that need config we don't have.
@@ -2322,6 +2397,7 @@ export async function translateBlocks(blocks, settings, onProgress, signal, dead
           // once more so no combination of kept + subset entries can
           // paint wrong-language text the parts checks missed.
           const partial = primaryErr && primaryErr.partial;
+          attemptPartial = partial || null;
           if (partial) {
             const subsetTexts = partial.badIndices.map(i => texts[i]);
             tlog(`  Keeping ${texts.length - subsetTexts.length} finished bubble(s); ${fb === 'google' ? 'Google' : fb === 'gemini' ? 'Gemini' : 'LM Studio'} redoes only the other ${subsetTexts.length}.`);
@@ -2343,6 +2419,28 @@ export async function translateBlocks(blocks, settings, onProgress, signal, dead
         } catch (fe) {
           if (isUserCancelled?.()) { clearFailoverTimers(); throw Object.assign(new Error('cancelled'), { cancelled: true }); }
           lastErr = fe;
+          // A subset failover's partial is in subset space: merge
+          // its finished bubbles into the primary partial and map
+          // its bad indices back to full-picture space, so the
+          // partial render keeps every bubble any backend finished.
+          if (fe && fe.partial && Array.isArray(fe.partial.results) &&
+              fe.partial.results.length === texts.length) {
+            // Full-space partial (merged-batch guard throw): use as-is.
+            considerPartial(fe.partial, fb);
+          } else if (attemptPartial && fe && fe.partial && Array.isArray(fe.partial.results)) {
+            const subsetBad = new Set(fe.partial.badIndices || []);
+            const merged = attemptPartial.results.slice();
+            fe.partial.results.forEach((v, k) => {
+              const at = attemptPartial.badIndices[k];
+              if (at != null && !subsetBad.has(k)) merged[at] = v;
+            });
+            considerPartial({
+              results: merged,
+              badIndices: [...subsetBad].map(k => attemptPartial.badIndices[k]).filter(v => v != null),
+            }, fb);
+          } else {
+            considerPartial(fe && fe.partial, fb);
+          }
         }
       }
       clearFailoverTimers();
@@ -2378,15 +2476,22 @@ export async function translateBlocks(blocks, settings, onProgress, signal, dead
         lastErr.message = `${lastErr.message} — failover goes to Google only`;
       }
     }
-    // Partial page, every backend failed (L3/L4): with "Drop
-    // untranslated text" OFF the user explicitly chose to keep
-    // untranslated text, so render the finished bubbles and keep the
-    // source in the rest instead of failing the whole page. With the
-    // switch ON (default) the page still fails — source-filled
-    // bubbles would render AND be page-cached as a translation.
-    if (lastErr && primaryErr.partial && !dropUntranslated(settings) && !isUserCancelled?.()) {
-      results = primaryErr.partial.results.slice();
-      tlog(`  All backends failed for ${primaryErr.partial.badIndices.length} bubble(s) — keeping the source text there (drop-untranslated is off).`);
+    // Partial picture, every backend failed: render the finished
+    // bubbles instead of skipping the whole picture (James
+    // baramangaonline 06-04, 2026-12-30 — Gemini count mismatch,
+    // Google timeout, picture 5 never rendered). Bad bubbles stay
+    // blank with drop-untranslated ON (source text only when the
+    // user turned it OFF, their explicit choice). The caller
+    // marks the picture partial: no Tier-2 cache, no quota, and a
+    // bounded refire retries it — so blank/source bubbles are
+    // never cached or counted as a finished translation.
+    if (lastErr && partialCandidate && !isUserCancelled?.()) {
+      const badSet = new Set(partialCandidate.badIndices);
+      results = partialCandidate.results.map((t, i) =>
+        badSet.has(i) ? (dropUntranslated(settings) ? '' : texts[i]) : t);
+      partialBadTexts = partialCandidate.badIndices;
+      backendUsed = partialCandidate.backend || backend;
+      tlog(`  Partial translation: ${texts.length - partialBadTexts.length} of ${texts.length} bubble(s) done, ${partialBadTexts.length} failed — rendering finished bubbles, picture stays partial and will retry.`);
       lastErr = null;
     }
     if (lastErr) throw lastErr;
@@ -2396,8 +2501,16 @@ export async function translateBlocks(blocks, settings, onProgress, signal, dead
     throw new Error(`translation returned ${Array.isArray(results) ? results.length : 'no'} result(s) for ${texts.length} source line(s) — refusing to pair them`);
   }
   results.forEach((t, k) => { translated[idx[k]] = t; });
-  // Record which backend produced the translation (surfaced in debug rows).
-  blocks.forEach(b => { b.backendUsed = backendUsed; });
+  // Record which backend produced the translation (surfaced in debug rows),
+  // and mark partial bubbles so callers never cache/count the picture
+  // as finished (cleared on a full success over the same blocks).
+  const partialBlockIdx = new Set((partialBadTexts || []).map(k => idx[k]));
+  blocks.forEach((b, i) => {
+    b.backendUsed = backendUsed;
+    if (partialBlockIdx.has(i)) b.partialTranslation = true;
+    else delete b.partialTranslation;
+  });
+  translated.partialBadIndices = [...partialBlockIdx].sort((a, b) => a - b);
   onProgress && onProgress();
   return translated;
 }
