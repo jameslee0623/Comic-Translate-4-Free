@@ -469,14 +469,18 @@ function collectPageHostsInFrame() {
       try {
         for (const attr of el.attributes || []) {
           const n = attr.name.toLowerCase(), v = attr.value;
-          if (n === 'srcset' || n.endsWith('srcset')) addSrcset(v);
+          // Picture-bearing sources only: an Allow must never ask
+          // for unrelated hosts from links/meta/scripts/iframes.
+          const tag = (el.tagName || '').toLowerCase();
+          if ((tag === 'img' || tag === 'source') && (n === 'srcset' || n.endsWith('srcset'))) addSrcset(v);
           else if (n === 'style') addCss(v);
-          else if (n === 'src' || n === 'poster' || n === 'href' || n === 'data' || n.startsWith('data-')) addUrl(v);
-          else if (n === 'content' && /^(meta)$/i.test(el.tagName || '')) addUrl(v);
+          else if ((tag === 'img' || tag === 'source' || tag === 'input') &&
+              ['src','data-src','data-original','data-lazy-src','data-lazy','data-url'].includes(n)) addUrl(v);
+          else if (tag === 'video' && n === 'poster') addUrl(v);
         }
         if (el.currentSrc) addUrl(el.currentSrc);
         if (el.poster) addUrl(el.poster);
-        try { const cs = getComputedStyle(el); addCss(cs.backgroundImage); addCss(cs.background); } catch {}
+        try { const cs = getComputedStyle(el); addCss(cs.backgroundImage); } catch {}
         if (el.shadowRoot) scan(el.shadowRoot, depth + 1);
       } catch {}
     }

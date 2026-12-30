@@ -345,6 +345,14 @@
               autoStartPollTerminal = true;
               autoStartSoftSkip = null;
               clearAutoStartSlowTimer();
+            } else if (resp && resp.ok && resp.cacheOnly) {
+              // Cache-only at free limit: keep limit soft-skip armed
+              // for midnight/Pro refire, never ack forever.
+              autoStartAcked = false;
+              autoStartInFlight = false;
+              autoStartFiredReason = null;
+              autoStartSoftSkip = 'limit';
+              scheduleAutoStartSlowRecheck();
             } else if (resp && resp.ok) {
               autoStartAcked = true;
               autoStartInFlight = false;
@@ -371,8 +379,8 @@
                 autoStartSoftSkip = resp.reason;
                 scheduleAutoStartSlowRecheck();
               } else if (resp.reason === 'dedupe' || resp.reason === 'live-own') {
-                autoStartSoftSkip = null;
-                clearAutoStartSlowTimer();
+                if (autoStartSoftSkip === 'limit') scheduleAutoStartSlowRecheck();
+                else { autoStartSoftSkip = null; clearAutoStartSlowTimer(); }
               } else if (autoStartSoftSkip) {
                 scheduleAutoStartSlowRecheck();
               }
@@ -1249,14 +1257,16 @@
         try {
           for (const attr of el.attributes || []) {
             const n = attr.name.toLowerCase(), v = attr.value;
-            if (n === 'srcset' || n.endsWith('srcset')) addSrcset(v);
+            // Picture-bearing sources only: Allow never asks unrelated hosts.
+            const tag = (el.tagName || '').toLowerCase();
+            if ((tag === 'img' || tag === 'source') && (n === 'srcset' || n.endsWith('srcset'))) addSrcset(v);
             else if (n === 'style') addCss(v);
-            else if (n === 'src' || n === 'poster' || n === 'href' || n === 'data' || n.startsWith('data-')) addUrl(v);
-            else if (n === 'content' && /^(meta)$/i.test(el.tagName || '')) addUrl(v);
+            else if ((tag === 'img' || tag === 'source' || tag === 'input') && ['src','data-src','data-original','data-lazy-src','data-lazy','data-url'].includes(n)) addUrl(v);
+            else if (tag === 'video' && n === 'poster') addUrl(v);
           }
           if (el.currentSrc) addUrl(el.currentSrc);
           if (el.poster) addUrl(el.poster);
-          try { const cs = getComputedStyle(el); addCss(cs.backgroundImage); addCss(cs.background); } catch {}
+          try { const cs = getComputedStyle(el); addCss(cs.backgroundImage); } catch {}
           if (el.shadowRoot) scan(el.shadowRoot, depth + 1);
         } catch {}
       }
@@ -1902,7 +1912,7 @@
       for (const im of allImages()) if (im.isConnected && !im.complete && !skipForceLoad(im)) n++;
       return n;
     };
-    let steps = 0, directTriggered = 0, scrolled = false, scrollAborted = false;
+    let steps = 0, directTriggered = 0, scrolled = false, scrollAborted = false, scrollTruncated = false;
     // Which pictures the direct phase actually triggered. A picture
     // still loading after the direct wait that WAS triggered is just
     // slow (or broken) — the scroll cannot help it. Only a picture
@@ -2009,7 +2019,7 @@
           // At the bottom and nothing new appeared: done scrolling.
           if (y >= maxY && h2 <= lastH) break;
           lastH = Math.max(lastH, h2);
-          if (steps >= MAX_STEPS || Date.now() - t0 >= BUDGET_MS) break;
+          if (steps >= MAX_STEPS || Date.now() - t0 >= BUDGET_MS) { scrollTruncated = true; break; }
         }
       } finally {
         if (!userScrolled && Math.abs((window.scrollY || 0) - (lastSetY == null ? restoreY : lastSetY)) <= 2) {
@@ -2040,7 +2050,7 @@
           }
         } catch {}
         for (const box of containers) {
-          if (steps >= MAX_STEPS || Date.now() - t0 >= BUDGET_MS) break;
+          if (steps >= MAX_STEPS || Date.now() - t0 >= BUDGET_MS) { scrollTruncated = true; break; }
           if (!needsScroll()) break;
           const boxStartY = box.scrollTop || 0, boxStartX = box.scrollLeft || 0;
           const boxVh = Math.max(1, box.clientHeight || vh);
@@ -2063,7 +2073,7 @@
               const h2 = box.scrollHeight || 0;
               if (y >= maxY && h2 <= lastBoxH) break;
               lastBoxH = Math.max(lastBoxH, h2);
-              if (steps >= MAX_STEPS || Date.now() - t0 >= BUDGET_MS) break;
+              if (steps >= MAX_STEPS || Date.now() - t0 >= BUDGET_MS) { scrollTruncated = true; break; }
             }
           } finally {
             if (!boxUserMoved) {
@@ -2098,7 +2108,7 @@
       total++;
       if (im.complete && im.naturalWidth) loaded++;
     }
-    return { loaded, total, ms: Date.now() - t0, steps, directTriggered, scrolled, containersScrolled, filterSkipped, partial: !!(hiddenPartial || scrollAborted || countPending() > 0 || needsScroll()) };
+    return { loaded, total, ms: Date.now() - t0, steps, directTriggered, scrolled, containersScrolled, filterSkipped, partial: !!(hiddenPartial || scrollAborted || scrollTruncated || countPending() > 0 || needsScroll()) };
   }
 
   // Diagnostic for the last inventory, read by the ct/list-images handler.
@@ -2342,7 +2352,20 @@
     // the diag instead of silently dropping the tail.
     const INVENTORY_CAP = 1000;
     const inventoryCapped = deduped.length > INVENTORY_CAP;
-    const listed = inventoryCapped ? deduped.slice(0, INVENTORY_CAP) : deduped;
+    // Untranslated first when capped, so a >1000 page progresses
+    // instead of re-listing the translated front forever; any
+    // untranslated tail past the cap blocks the done record.
+    const listed = inventoryCapped
+      ? [...deduped].sort((a, b) =>
+          (wasTranslatedEl(a, realSrc(a), a.dataset.ctOriginal) ? 1 : 0) -
+          (wasTranslatedEl(b, realSrc(b), b.dataset.ctOriginal) ? 1 : 0)).slice(0, INVENTORY_CAP)
+      : deduped;
+    if (inventoryCapped) {
+      const tailUntranslated = deduped.filter(im =>
+        !wasTranslatedEl(im, realSrc(im), im.dataset.ctOriginal)).length -
+        listed.filter(im => !wasTranslatedEl(im, realSrc(im), im.dataset.ctOriginal)).length;
+      if (tailUntranslated > 0) lastInventoryBlockedBig += tailUntranslated;
+    }
     if (diagLeftOut >= 0) {
       const why = diagWhy.slice();
       if (dupSkipped) why.push(dupSkipped + ' duplicate cop' + (dupSkipped === 1 ? 'y' : 'ies') + ' skipped');

@@ -10476,7 +10476,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
       const claimPicId = drivePicId(drivePicFromClaimUrl(claimUrl));
       const live = liveId ? runs.get(liveId) : null;
       const livePicId = live ? (live.picId || drivePicId(drivePicFromClaimUrl(live.pageUrl || '')) || drivePicId(live.pageUrl || '')) : '';
-      if (!claimPicId || !livePicId || claimPicId === livePicId) return null;
+      if (!claimPicId || (livePicId && claimPicId === livePicId)) return null; // unknown live id (manual run): queue, drain re-proves
       if (typeof queueDriveSwitchPending === 'function') queueDriveSwitchPending(tabId, source, claimUrl, claimPicId);
       else driveSwitchPending.set(tabId, { source, claimUrl, picId: claimPicId, at: Date.now() });
       diagPush('Auto-translate queued — a run for a different Drive picture is going.');
@@ -10926,7 +10926,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
         // pictures count, manual never does, cache serves do not
         // recount, a partial run counts what finished), so nothing to
         // add here.
-        if (cacheOnlyAuto && r.ok && !r.images) {
+        if (cacheOnlyAuto) {
           const cur = autoFired.get(tabId);
           if (cur && cur.url === url) autoFired.delete(tabId);
         }
@@ -10951,7 +10951,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
         const cur = autoFired.get(tabId);
         if (cur && cur.url === url) autoFired.delete(tabId);
       });
-      return { started: true };
+      return { started: true, cacheOnly: cacheOnlyAuto };
     } catch (e) {
       console.warn('[ct] auto-translate error:', String((e && e.message) || e).slice(0, 120));
       diagPush('Auto-translate failed: ' + String((e && e.message) || e).slice(0, 120));
@@ -11701,7 +11701,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         // the content-script side; this shows the worker side.
         try { diagPush('Auto-start message received (' + (reason || 'content') + '): ' + (liveUrl || '').slice(0, 120)); } catch {}
         maybeAutoStart(tab.id, liveTab, reason ? 'content:' + reason : 'content', false).then((d) => {
-          if (d && d.started) { try { sendResponse({ ok: true }); } catch {} }
+          if (d && d.started) { try { sendResponse({ ok: true, cacheOnly: !!d.cacheOnly }); } catch {} }
           else { try { sendResponse({ ok: false, skipped: true, reason: (d && d.skipped) || 'unknown' }); } catch {} }
         }).catch(() => { try { sendResponse({ ok: false }); } catch {} });
       } else {
