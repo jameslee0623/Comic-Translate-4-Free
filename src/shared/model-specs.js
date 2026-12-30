@@ -214,12 +214,54 @@ export function baberuTombstoneClearable({ group, reason, source, includeBaberu,
 //    the tombstone. Manual queues even under explicit Korean
 //    (explicit download); required-source queues only while
 //    Baberu is actually required.
-export function baberuRestartWanted({ group, source, includeBaberu, blocked } = {}) {
-  if (group !== 'ocr-baberu' || !blocked) return false;
+//    Round-5 HIGH C2: deleteDoomed proof is REQUIRED. A want
+//    blocked behind a NORMAL live attempt must not queue — the
+//    running attempt is the download, and the queue's settle
+//    restart cleared its error/give-up, so a permanent failure
+//    (404) auto-restarted once with the give-up wiped. Proof is
+//    the delete itself (in flight/queued), a live attempt the
+//    delete stamped doomed, or a recorded delete tombstone.
+export function baberuRestartWanted({ group, source, includeBaberu, blocked, deleteDoomed } = {}) {
+  if (group !== 'ocr-baberu' || !blocked || !deleteDoomed) return false;
   if (source === 'manual') return true;
   return includeBaberu !== false &&
     (source === 'source-selected' || source === 'korean-selected' ||
      source === 'models-heal');
+}
+// 9. Round-5 HIGH C1: Baberu deleted mid-run (the Hayai twin,
+//    4). While Baberu is required for the run (every source
+//    except explicit Korean with Hayai), a missing Baberu at
+//    OCR time re-enters the model wait for the CURRENT picture
+//    (the delete aftermath / heal re-downloads it) instead of
+//    failing this and every later picture on the generic
+//    missing-model error behind a cached modelsReady flag.
+export function baberuOcrDeleteRecovery({ includeBaberu, missing } = {}) {
+  return includeBaberu !== false && !!missing;
+}
+// 10. Round-5 HIGH C4: the Settings group Download button is a
+//     deliberate retry for that group — it clears even a
+//     PERMANENT give-up (404 / SHA-twice / quota), like the
+//     per-file DOWNLOAD_MODEL retry always did. Without it the
+//     button was a no-op for exactly the files showing
+//     "download failed — tap to retry", and no UI retry existed.
+//     Scoped manual only: an unscoped/internal manual call and
+//     every automatic source keep the permanent give-up.
+export function manualGroupDownloadRetry({ source, group, groupIds } = {}) {
+  return source === 'manual' && Array.isArray(groupIds) &&
+    groupIds.includes(group);
+}
+// 11. Round-5 HIGH C2, settle side: a queued restart may clear
+//     only the delete tombstone it queued behind. If the doomed
+//     attempt settled on a genuine failure instead (permanent
+//     404, network, transient), that error/give-up stands and
+//     the queue drops — clearing it auto-restarted a permanent
+//     failure and wiped its give-up. No recorded error/give-up
+//     (delete finished, attempt settled clean) restarts.
+export function queuedRestartSettleWanted({ errorReason, gaveUpReason } = {}) {
+  const tombstone = (r) => !r ||
+    String(r).includes('deleted during download') ||
+    String(r).includes('Korean OCR was deleted');
+  return tombstone(errorReason) && tombstone(gaveUpReason);
 }
 
 // Baberu character vocab, bundled (JSON array; id>=4 -> charset[id-4]).

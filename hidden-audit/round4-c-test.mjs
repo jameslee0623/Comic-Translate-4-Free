@@ -13,7 +13,8 @@ import { readFileSync } from 'node:fs';
 import {
   baberuTombstoneClearable, baberuRestartWanted,
   requiredBaberuHealWanted, hayaiManualRestartWanted,
-  hayaiDeleteAutoRestart,
+  hayaiDeleteAutoRestart, manualGroupDownloadRetry,
+  queuedRestartSettleWanted,
 } from '../src/shared/model-specs.js';
 
 let failures = 0;
@@ -55,10 +56,10 @@ check('tombstone NOT clearable: other group',
   baberuTombstoneClearable({ group: 'inpaint', reason: TOMB, source: 'manual', includeBaberu: true }) === false);
 
 check('restart wanted: manual blocked queues (even Korean)',
-  baberuRestartWanted({ group: 'ocr-baberu', source: 'manual', includeBaberu: false, blocked: true }) === true);
+  baberuRestartWanted({ group: 'ocr-baberu', source: 'manual', includeBaberu: false, blocked: true, deleteDoomed: true }) === true);
 check('restart wanted: source-selected/heal blocked queues while required',
-  baberuRestartWanted({ group: 'ocr-baberu', source: 'source-selected', includeBaberu: true, blocked: true }) === true &&
-  baberuRestartWanted({ group: 'ocr-baberu', source: 'models-heal', includeBaberu: true, blocked: true }) === true);
+  baberuRestartWanted({ group: 'ocr-baberu', source: 'source-selected', includeBaberu: true, blocked: true, deleteDoomed: true }) === true &&
+  baberuRestartWanted({ group: 'ocr-baberu', source: 'models-heal', includeBaberu: true, blocked: true, deleteDoomed: true }) === true);
 check('restart wanted: automatic / not-required / unblocked never queues',
   baberuRestartWanted({ group: 'ocr-baberu', source: 'run', includeBaberu: true, blocked: true }) === false &&
   baberuRestartWanted({ group: 'ocr-baberu', source: 'models-heal', includeBaberu: false, blocked: true }) === false &&
@@ -162,14 +163,17 @@ function makeApi(S) {
   `;
   return new Function('chrome', 'S', 'hayaiManualRestartWanted',
     'hayaiDeleteAutoRestart', 'baberuTombstoneClearable', 'baberuRestartWanted',
+    'manualGroupDownloadRetry', 'queuedRestartSettleWanted',
     preamble + code + `
     return { downloadAllMissingModels, maybeRestartPendingHayai,
       queueHayaiManualRestart, enqueueModelDelete,
       modelDeleteGuardAdd, modelDeleteGuardRelease, modelRestartDecision,
       modelDeleteInProgress, hayaiManualRestartPending, hayaiManualRestartKind,
-      modelDownloadErrors, modelDownloadGaveUp, modelDownloadInflight };`)(
+      modelDownloadErrors, modelDownloadGaveUp, modelDownloadInflight,
+      modelDeleteDoomedAttempts };`)(
     chrome, S, hayaiManualRestartWanted, hayaiDeleteAutoRestart,
-    baberuTombstoneClearable, baberuRestartWanted);
+    baberuTombstoneClearable, baberuRestartWanted,
+    manualGroupDownloadRetry, queuedRestartSettleWanted);
 }
 const freshState = (over = {}) => ({
   sourceLang: 'ja', hayaiDeleted: false, missing: [F],
@@ -208,6 +212,7 @@ for (const [source, lang, gate] of [
   const api = makeApi(S);
   S.live.add(F);
   api.modelDownloadInflight.set(F, { startedAt: Date.now() });
+  api.modelDeleteDoomedAttempts.set(F, 0); // delete stamped this attempt doomed (round-5 C2 proof)
   const r = await api.downloadAllMissingModels('source-selected', ['ocr-baberu'], false, false, gateJa);
   check('blocked source-selected: queued required restart, no duplicate start',
     !r.started.length && api.hayaiManualRestartPending.has(F) &&

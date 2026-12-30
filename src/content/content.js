@@ -1586,6 +1586,34 @@
     return bestWUrl || bestXUrl;
   }
 
+  // Round-5 HIGH D: <picture><source> values for this <img>, like
+  // the grant collector scans them (src / data-src lazy values,
+  // srcset / data-srcset best candidates). A site reusing a
+  // translated element by swapping ONLY the <source> left every
+  // <img> attribute poisoned/same, so inventory reported the old
+  // translated picture and the new one never ran.
+  function pictureSourceVals(im) {
+    const lazy = [], setBest = [];
+    try {
+      const pic = im && im.parentElement;
+      if (pic && (pic.tagName || '').toLowerCase() === 'picture' && pic.querySelectorAll) {
+        for (const src of pic.querySelectorAll('source')) {
+          for (const n of ['src', 'data-src']) {
+            try { const v = src.getAttribute && src.getAttribute(n); if (v) lazy.push(v); } catch {}
+          }
+          for (const n of ['srcset', 'data-srcset']) {
+            try {
+              const b = (typeof srcsetBestUrl === 'function' && src.getAttribute)
+                ? srcsetBestUrl(src.getAttribute(n)) : '';
+              if (b) setBest.push(b);
+            } catch {}
+          }
+        }
+      }
+    } catch {}
+    return { lazy, setBest };
+  }
+
   // Lazy-load fallback: if the <img> src is a placeholder, try data-src /
   // data-original / data-lazy-src for the real URL. Falls back to `cur`
   // (even a placeholder) when no data-src is present — better than ''.
@@ -1637,8 +1665,9 @@
     // Every lazy attribute the collector/force-load read —
     // data-lazy / data-url included (missing them resolved to the
     // shared sprite placeholder for every picture).
+    const picVals = pictureSourceVals(im);
     const dsVals = [im.dataset.src, im.dataset.original, im.dataset.lazySrc,
-      im.dataset.lazy, im.dataset.url];
+      im.dataset.lazy, im.dataset.url, ...picVals.lazy];
     // A placeholder-valued lazy attribute never beats a real one
     // in another attribute (data-src=sprite, data-url=page): the
     // shared placeholder is not this picture. It remains the
@@ -1671,9 +1700,31 @@
       // a translated element's poisoned data-srcset never wins
       // over the marker below.
       const bestOf = (typeof srcsetBestUrl === 'function') ? srcsetBestUrl : () => '';
-      const fromSrcset = bestOf(im.dataset.srcset) ||
-        bestOf(im.getAttribute('data-srcset')) ||
-        bestOf(im.srcset);
+      const setVals = [bestOf(im.dataset.srcset),
+        bestOf(im.getAttribute('data-srcset')),
+        bestOf(im.srcset), ...picVals.setBest]
+        .filter(v => v && !isPlaceholderUrl(v));
+      let fromSrcset = setVals[0];
+      if (im.dataset.ctOriginal) {
+        const origId = imageIdentity(im.dataset.ctOriginal);
+        const picSet = picVals.setBest.filter(v => v && !isPlaceholderUrl(v));
+        const picMatch = picSet.find(v => imageIdentity(abs(v)) === origId);
+        if (picSet.length && !picMatch) {
+          // Picture-source-only swap: no source candidate is the
+          // marker picture, so the source names the new picture
+          // and wins over a same-identity img leftover.
+          fromSrcset = picSet[0];
+        } else if (picMatch) {
+          // Multi-format <picture>: variants legitimately differ;
+          // the marker-matching candidate is this picture.
+          fromSrcset = picMatch;
+        } else if (setVals.length > 1) {
+          // Same reuse rule as lazy values above: a candidate
+          // whose identity differs from the marker was set after
+          // render and wins over a same-identity leftover.
+          fromSrcset = setVals.find(v => imageIdentity(abs(v)) !== origId) || fromSrcset;
+        }
+      }
       if (fromSrcset) lazy = fromSrcset;
     }
     if (lazy === undefined) {
@@ -1714,7 +1765,9 @@
     try {
       const origId = orig ? imageIdentity(orig) : '';
       const ds = im.dataset || {};
-      const vals = [ds.src, ds.original, ds.lazySrc, ds.lazy, ds.url];
+      const picVals = pictureSourceVals(im);
+      const vals = [ds.src, ds.original, ds.lazySrc, ds.lazy, ds.url,
+        ...picVals.lazy];
       if (im.getAttribute) {
         for (const n of ['src', 'data-src', 'data-original', 'data-lazy-src', 'data-lazy', 'data-url']) {
           try { vals.push(im.getAttribute(n)); } catch {}
@@ -1731,6 +1784,14 @@
         : '';
       if (best && !isPlaceholderUrl(best) &&
           (!origId || imageIdentity(best) !== origId)) return true;
+      // Picture-source candidates (round-5 HIGH D): stale when
+      // none of them is the marker picture — a multi-format
+      // <picture> legitimately lists variants, one of which is
+      // the marker; a source-only swap to a new picture lists
+      // only the new identity.
+      const picSet = picVals.setBest.filter(b => b && !isPlaceholderUrl(b));
+      if (picSet.length &&
+          (!origId || !picSet.some(b => imageIdentity(b) === origId))) return true;
       return false;
     } catch { return false; }
   }
@@ -1749,6 +1810,9 @@
     return !!orig && /^data:/i.test(live) && live.length <= 4096;
   }
   function elementIdentitySrc(im) {
+    // Live real URL wins; otherwise realSrc resolves lazy /
+    // picture-source / marker identity (round-5 HIGH D: a
+    // source-only swap names the new picture here too).
     const live = im.currentSrc || im.src || '';
     if (live && !/^data:/i.test(live) && !isPlaceholderUrl(live)) return live;
     if (/^data:/i.test(live) && live.length>4096 && im.dataset.ctRendered!==dataStamp(live)) return live; // site canvas picture, not our render

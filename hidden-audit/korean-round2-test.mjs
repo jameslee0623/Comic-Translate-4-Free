@@ -86,7 +86,7 @@ check('4: Baberu run untouched',
   hayaiOcrDeleteRecovery({ sourceLang: 'ja', useHayai: false, missing: true }) === 'none');
 check('4: main run re-checks models before OCR + retries once on recovery',
   /Delete during detect\/blocks \(HIGH 4\)[\s\S]{0,400}await ensureModels\(\);/.test(sw) &&
-  /modelsReady = false;\s*\n\s*await ensureModels\(\);[\s\S]{0,300}r = await callOcr\(\);/.test(sw));
+  /modelsReady = false;[\s\S]{0,120}await ensureModels\(\);[\s\S]{0,300}r = await callOcr\(\);/.test(sw));
 check('4: pre-translate twin re-waits + retries once',
   /Delete during detect \(HIGH 4, pre twin\)/.test(sw) &&
   /await rewaitHayai\(\);\s*\n\s*r = await callPreOcr\(\);/.test(sw));
