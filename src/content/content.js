@@ -1279,9 +1279,13 @@
       const known = Math.max(nat,
         parseInt(attr(im, 'width') || '0', 10) || 0,
         parseInt(attr(im, 'height') || '0', 10) || 0);
-      // Displayed at inventory size and at/above the worker minimum:
-      // this picture can be translated.
-      if (w >= 120 && h >= 120 && Math.max(w, h) >= min) return true;
+      // Long dimension at/above the worker minimum: this picture can
+      // be translated — including a long-strip slice displayed
+      // 800x100 (one dimension under the old 120px floor). Thumbnails
+      // and icons stay out: both dimensions under the limit means the
+      // long dimension is too. Keep in sync with
+      // displayedPictureEligible in site-access.js.
+      if (w > 0 && h > 0 && Math.max(w, h) >= min) return true;
       const live = im.currentSrc || im.src || '';
       const lazyReal = attr(im, 'data-src') || attr(im, 'data-original') ||
         attr(im, 'data-lazy-src') || attr(im, 'data-lazy') ||
@@ -1289,12 +1293,11 @@
       const placeholder = !live || /^(data|blob):/i.test(live) ||
         /(placeholder|blank|spacer|transparent|1x1)/i.test(String(live).split(/[?#]/)[0]);
       if (w > 0 && h > 0) {
-        // Final displayed box below the gate (avatar, thumbnail, thin
-        // banner): not eligible, however big the file is. The one
-        // exception is a lazy placeholder whose width is already
-        // page-sized and whose height is not laid out yet.
-        return !!(placeholder && lazyReal && !nat &&
-          Math.max(w, h) >= min && Math.min(w, h) < 120);
+        // Final displayed box below the gate (avatar, thumbnail): not
+        // eligible, however big the file is. (A slice above the limit
+        // already returned true above, placeholder or not — its host
+        // must be in the one grant ask.)
+        return false;
       }
       // A dimension is unknown (not laid out / height auto before
       // load): a known-big picture, or a page-width picture still
@@ -1691,11 +1694,16 @@
     } catch { return String(url || '').split('#')[0].split('?')[0]; }
   }
 
-  function findMainImage() {
+  function findMainImage(minSize) {
+    const min = Math.min(4000, Math.max(100, Number(minSize) || 460));
     const imgs = allImages().filter(im => {
       if (!im.isConnected || !im.complete || !im.naturalWidth) return false;
       const r = im.getBoundingClientRect();
-      return r.width >= 120 && r.height >= 120;
+      // Inventory listing floor: 120x120, or a slice whose long
+      // dimension reaches the limit (800x100) — a page of slices
+      // has a main picture too.
+      return (r.width >= 120 && r.height >= 120) ||
+        (r.width > 0 && r.height > 0 && Math.max(r.width, r.height) >= min);
     });
     if (!imgs.length) { mainImgEl = null; return null; }
     // Displayed size is what the user sees — the minimum-size gate uses it,
@@ -2257,7 +2265,14 @@
     } catch {}
     return parts.join('; ');
   }
-  function collectPageImages() {
+  function collectPageImages(minSize) {
+    const min = Math.min(4000, Math.max(100, Number(minSize) || 460));
+    // Listing floor (inventoryListedSize twin in site-access.js):
+    // 120x120 as before, plus any slice whose long dimension
+    // reaches the limit — every picture above the size limit lists,
+    // however thin the other dimension is.
+    const listedSize = (w, h) => (w >= 120 && h >= 120) ||
+      (w > 0 && h > 0 && Math.max(w, h) >= min);
     const all = allImages();
     let diagLeftOut = 0, diagWhy = [], bigSrcsCapped = false;
     // Diagnostic — best-effort only. It must NEVER break the inventory:
@@ -2289,24 +2304,27 @@
         // slides are the same picture as the active slide, so the
         // same-src dedupe below removes the duplicate copies (and
         // their quota burn) without dropping unique hidden pictures.
-        const inList = !!(im.isConnected && im.complete && im.naturalWidth && r.width >= 120 && r.height >= 120);
+        const inList = !!(im.isConnected && im.complete && im.naturalWidth && listedSize(r.width, r.height));
         // Count reasons only for big pictures LEFT OUT of the list: the
         // diag reports why big pictures were left out, so tiny pictures
         // (e.g. a 16px icon) must not inflate the counts attached to it.
         // Unresolved = still loading AND could become usable once
-        // loaded: big, or displayed at inventory size (main parity,
-        // round 6). A loaded picture displayed too thin (800x100
-        // banner) or display:none will never become usable by
-        // waiting, and a failed load (complete, no natural size)
-        // will not load either — counting those forever made a
-        // below-minimum page error instead of staying quiet.
-        // Failed/hidden big pictures count as blockedBig instead:
-        // quiet, but they block the worker's page-done record.
-        // Loaded icons are resolved — an icons-only page is proven
-        // picture-less.
+        // loaded: big, or displayed at inventory size (a loading
+        // 800x100 slice counts — it lists once loaded). A loaded
+        // display:none picture will never become usable by waiting, and a
+        // failed load (complete, no natural size) will not load
+        // either — counting those forever made a below-minimum
+        // page error instead of staying quiet. Failed/hidden big
+        // pictures count as blockedBig instead: quiet, but they
+        // block the worker's page-done record. Loaded icons are
+        // resolved — an icons-only page is proven picture-less.
         if (im.isConnected && !inList && !im.complete && (r.width > 0 || r.height > 0) &&
-            (isBig || (r.width >= 120 && r.height >= 120))) nUnresolved++;
-        if (im.isConnected && !inList && isBig &&
+            (isBig || listedSize(r.width, r.height))) nUnresolved++;
+        // Blocked-big also covers an eligible slice that failed to
+        // load with no width/height attributes to call it big
+        // (displayed 800x100, natural 0): it is above the limit and
+        // untranslated, so it must block the done record.
+        if (im.isConnected && !inList && (isBig || listedSize(r.width, r.height)) &&
             ((r.width === 0 && r.height === 0) || (im.complete && !im.naturalWidth))) nBlockedBig++;
         if (isBig && !inList) {
           if (!im.isConnected) reasons.notConn++;
@@ -2359,7 +2377,7 @@
       if (!im.isConnected || !im.complete || !im.naturalWidth) return false;
       { const lv = im.currentSrc || im.src || ''; if (/^data:/i.test(lv) && !validOriginal(im) && im.dataset.ctRendered === dataStamp(lv)) return false; }
       const r = im.getBoundingClientRect();
-      return r.width >= 120 && r.height >= 120;
+      return listedSize(r.width, r.height);
     });
     imgs.sort((a, b) => {
       const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
@@ -4240,7 +4258,7 @@
     }
     if (msg.type === 'ct/find-image') {
       if (window.top !== window.self && !isDriveViewerFrame()) return false;
-      try { const image = findMainImage(); if (image || window.top === window.self) sendResponse({ ok: true, image }); }
+      try { const image = findMainImage(msg.minImageSize); if (image || window.top === window.self) sendResponse({ ok: true, image }); }
       catch (e) { if (window.top === window.self) sendResponse({ ok: false, error: String((e && e.message) || e) }); }
       return false;
     }
@@ -4420,7 +4438,7 @@
       // the grid (or the wanted preview picture).
       if (isDriveViewerFrame() && msg.wantPicId && driveViewerPicId() !== msg.wantPicId) return false;
       // Multi-pic inventory: every qualifying picture, top to bottom.
-      try { const images = collectPageImages(); sendResponse({ ok: true, images, total: allImages().length, unresolved: lastInventoryUnresolved, blockedBig: lastInventoryBlockedBig, diag: lastInventoryDiag, bigSrcs: lastBigSrcs, bigHosts: lastBigHosts }); }
+      try { const images = collectPageImages(msg.minImageSize); sendResponse({ ok: true, images, total: allImages().length, unresolved: lastInventoryUnresolved, blockedBig: lastInventoryBlockedBig, diag: lastInventoryDiag, bigSrcs: lastBigSrcs, bigHosts: lastBigHosts }); }
       catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
       return false;
     }

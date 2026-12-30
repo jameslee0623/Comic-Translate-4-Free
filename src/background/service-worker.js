@@ -23,7 +23,7 @@ import {
   pageCacheGet, pageCachePut,
   pageCacheStats, clearPageCache,
 } from '../shared/page-cache.js';
-import { baseDomain, displayHost, hostOf, isSiteAllowed, isPublicSuffix, siteGrantOrigins, pictureHostGrantOrigins, originAccessPatterns, recordGrantOwners, MISSING_HOSTS_KEY, addMissingHosts, clearMissingHosts, overCapContinuationWanted } from '../shared/site-access.js';
+import { baseDomain, displayHost, hostOf, isSiteAllowed, isPublicSuffix, siteGrantOrigins, pictureHostGrantOrigins, originAccessPatterns, recordGrantOwners, MISSING_HOSTS_KEY, addMissingHosts, clearMissingHosts, overCapContinuationWanted, displayedPictureEligible, pickRunImages } from '../shared/site-access.js';
 import { urlShape, applyPattern, patternNumber, observeRules, observeLinkRules, observePicLinkRules, activeRuleFor, activeLinkTexts, activePicLinkRule, noteLearnResult } from '../shared/next-page-learn.js';
 
 // Skip-inpaint is a Debug setting now (settings.bypassInpaint), not a
@@ -1719,6 +1719,65 @@ async function fetchImagePixels(url, referrer, opts = {}) {
 // Multi-pic: at most this many pictures per run (James's old design used 50).
 const MAX_IMAGES_PER_PAGE = 50;
 
+// Session/page progress markers (long page, James): a picture that
+// finished as no-text or failed is done FOR ORDERING on this page
+// this session — not quota, not a cached translation, not
+// permanently done. Without it, a head of >= 50 no-text/failed
+// pictures (uncached, still untranslated) filled every run's cap
+// and the tail was unreachable forever. pickRunImages skips settled
+// pictures while unmarked ones remain, so continuation/manual
+// batches reach the tail; a manual run retries failed pictures
+// after the tail, and a settings change (backend/language/OCR/
+// minimum) or a worker restart clears the markers, so a failed
+// picture is retried on a later visit. Key: tab + page identity ->
+// picture identity -> 'noText' | 'failed'. Bounded like the other
+// session records: 20 pages, 100 batches of pictures per page.
+const pageProgressMarkers = new Map();
+function progressMarkerPageKey(tabId, tabUrl) {
+  const page = (typeof navIdentityOf === 'function') ? navIdentityOf(tabUrl || '') : String(tabUrl || '');
+  return tabId + '|' + page;
+}
+function progressMarkerPicKey(img) {
+  const src = (img && img.src) || '';
+  // data: payload is the identity but far too big to key on; the
+  // element uid is stable for the visit, which is the marker scope.
+  if (/^data:/i.test(src)) return img && img.uid ? 'uid:' + img.uid : '';
+  return src ? picIdentityKey(src) : '';
+}
+function progressMarkerKind(tabId, tabUrl, img) {
+  const page = pageProgressMarkers.get(progressMarkerPageKey(tabId, tabUrl));
+  const key = progressMarkerPicKey(img);
+  return (page && key && page.get(key)) || null;
+}
+// Returns true when this picture newly settled (no marker before) —
+// that is the continuation progress signal.
+function notePageProgress(tabId, tabUrl, img, kind) {
+  const key = progressMarkerPicKey(img);
+  if (!key || tabId == null || !tabUrl) return false;
+  const pageKey = progressMarkerPageKey(tabId, tabUrl);
+  let page = pageProgressMarkers.get(pageKey);
+  if (!page) {
+    page = new Map();
+    pageProgressMarkers.set(pageKey, page);
+    while (pageProgressMarkers.size > 20) pageProgressMarkers.delete(pageProgressMarkers.keys().next().value);
+  }
+  const isNew = !page.has(key);
+  page.set(key, kind);
+  while (page.size > 100 * MAX_IMAGES_PER_PAGE) page.delete(page.keys().next().value);
+  return isNew;
+}
+function clearPageProgress(tabId, tabUrl, img) {
+  const page = pageProgressMarkers.get(progressMarkerPageKey(tabId, tabUrl));
+  const key = progressMarkerPicKey(img);
+  if (page && key) page.delete(key);
+}
+function pageHasFailedMarker(tabId, tabUrl) {
+  const page = pageProgressMarkers.get(progressMarkerPageKey(tabId, tabUrl));
+  if (!page) return false;
+  for (const kind of page.values()) if (kind === 'failed') return true;
+  return false;
+}
+
 // Inventory: every picture on the page worth translating, top to bottom.
 // Manual send (right-click): this exact image, bypassing the minimum size.
 // Otherwise the page's own inventory (ct/list-images), filtered by the
@@ -1838,7 +1897,7 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
     let r = null;
     if (viewerFrame != null) {
       r = await withTimeout(chrome.tabs.sendMessage(tabId,
-        { type: 'ct/list-images', wantPicId }, { frameId: viewerFrame }),
+        { type: 'ct/list-images', wantPicId, minImageSize: minSize }, { frameId: viewerFrame }),
         DATA_TIMEOUT_MS, 'list-images').catch(() => null);
       if (r && r.ok === true && Array.isArray(r.images) && r.images.length) inventoryFrame = viewerFrame;
       else r = null;
@@ -1846,7 +1905,7 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
     if (!r && !drivePreviewRun) {
       inventoryFrame = 0;
       r = await withTimeout(chrome.tabs.sendMessage(tabId,
-        { type: 'ct/list-images', wantPicId }, { frameId: 0 }),
+        { type: 'ct/list-images', wantPicId, minImageSize: minSize }, { frameId: 0 }),
         DATA_TIMEOUT_MS, 'list-images');
     }
     list = r?.images || [];
@@ -1966,7 +2025,7 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
     seenInv.add(key);
     return true;
   });
-  const eligible = dedupedList.filter(im => Math.max(im.w || 0, im.h || 0) >= minSize);
+  const eligible = dedupedList.filter(im => displayedPictureEligible(im.w || 0, im.h || 0, minSize));
   const skipped = [];
   // Per-picture skip detail (not just the aggregate count): the run-end
   // accounting lists EVERY picture not translated, with its size, host and
@@ -1975,13 +2034,20 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
   // pushed out of the log buffer.
   const skippedDetail = [];
   for (const im of dedupedList) {
-    if (Math.max(im.w || 0, im.h || 0) < minSize) skippedDetail.push({ w: im.w || 0, h: im.h || 0, src: im.src || '', reason: `below min size ${minSize}px` });
+    if (!displayedPictureEligible(im.w || 0, im.h || 0, minSize)) skippedDetail.push({ w: im.w || 0, h: im.h || 0, src: im.src || '', reason: `below min size ${minSize}px` });
   }
   if (dedupedList.length - eligible.length) skipped.push(`${dedupedList.length - eligible.length} below the minimum image size of ${minSize}px (change it in Settings)`);
-  const eligibleOrdered = [...eligible].sort((a, b) => (a.translated ? 1 : 0) - (b.translated ? 1 : 0));
-  const picked = eligibleOrdered.slice(0, MAX_IMAGES_PER_PAGE);
-  for (const im of eligibleOrdered.slice(MAX_IMAGES_PER_PAGE)) skippedDetail.push({ w: im.w || 0, h: im.h || 0, src: im.src || '', translated: !!im.translated, reason: `over ${MAX_IMAGES_PER_PAGE}-image per-run cap` });
-  if (eligible.length - picked.length) skipped.push(`${eligible.length - picked.length} over the ${MAX_IMAGES_PER_PAGE}-image per-run cap`);
+  // Unmarked untranslated first, settled (no-text/failed marker)
+  // pictures never block the tail — see pickRunImages. A manual
+  // page run retries failed pictures after the unmarked tail.
+  const pick = pickRunImages(eligible, {
+    cap: MAX_IMAGES_PER_PAGE,
+    manual: !opts.auto,
+    markerKind: (im) => progressMarkerKind(tabId, tabUrl, im),
+  });
+  const picked = pick.picked;
+  for (const im of pick.overCapList) skippedDetail.push({ w: im.w || 0, h: im.h || 0, src: im.src || '', translated: !!im.translated, reason: `over ${MAX_IMAGES_PER_PAGE}-image per-run cap` });
+  if (pick.overCapList.length) skipped.push(`${pick.overCapList.length} over the ${MAX_IMAGES_PER_PAGE}-image per-run cap`);
   if (!picked.length) {
     const err = new Error(`no usable pictures on this page (${skipped.join('; ')}).`);
     // All pictures known and below the minimum: proven, so an auto
@@ -1991,7 +2057,7 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
   }
   // Pictures the inventory never considered (icons, spacers, hidden or
   // still-loading <img>) — reported so untranslated ones are accounted for.
-  return { images: picked, skipped, skippedDetail, ignored: Math.max(0, total - list.length), inventoryHosts, inventoryMissing, inventoryTotal: total, unresolved, blockedBig };
+  return { images: picked, skipped, skippedDetail, ignored: Math.max(0, total - list.length), inventoryHosts, inventoryMissing, inventoryTotal: total, unresolved, blockedBig, settledSkipped: pick.settledSkipped, settledFailedSkipped: pick.settledFailedSkipped };
 }
 
 // One picture's pixels, loaded just before its stages run and released after.
@@ -5177,6 +5243,15 @@ function maybeClearPretranslateBackoff(newValue, oldValue) { if (newValue && old
     pretranslateSoftFails.clear();
     if (typeof pretranslateDoneUrls !== 'undefined') pretranslateDoneUrls.clear();
   }
+  // Progress markers are only proof under the settings that settled
+  // them: a backend/language/minimum change (above) or an OCR
+  // engine/threshold change can find text where none was found, and
+  // can fix a failure — clear them so those pictures run again.
+  if (typeof pageProgressMarkers !== 'undefined' &&
+      [...PRETRANSLATE_BACKOFF_RESET_KEYS, 'ocrDistilTest', 'detectionThreshold']
+        .some(k => nv[k] !== ov[k])) {
+    pageProgressMarkers.clear();
+  }
 }
 
 // Learned next-page rules (URL-only learning, part of pre-translate; no
@@ -7077,6 +7152,7 @@ async function runPipeline(tabId, opts = {}) {
   // that finished 5 pictures and then threw used to count 0.
   const doneCountEntries = [];
   let noTextImgs = 0; // pictures that finished with no detectable text (SW-B-4)
+  let settledNew = 0; // pictures newly marked no-text/failed this run (continuation progress)
   // 2.1.20: show the persisted bench trace at the top of this run's log,
   // so one paste shows the full bench history (trigger, start, saves)
   // even after a worker restart wiped the in-memory lines.
@@ -7485,7 +7561,7 @@ async function runPipeline(tabId, opts = {}) {
     let pipe = null;
     let refillPipelineQueue = null;
     if (isPipelined) {
-      pipe = { seen: new Set(), pickedCount: 0, skippedDetail: [], skippedSeen: new Set(), alreadyDone: 0, ignored: 0, lastProgress: 0, gatedCount: 0, pillSent: false, unresolved: null, blockedBig: null, inventoryMissing: null };
+      pipe = { seen: new Set(), pickedCount: 0, skippedDetail: [], skippedSeen: new Set(), alreadyDone: 0, ignored: 0, lastProgress: 0, gatedCount: 0, pillSent: false, unresolved: null, blockedBig: null, inventoryMissing: null, settledFailedSkipped: 0 };
       pipeRef = pipe;
     }
     if (opts.auto && !manualSrc) {
@@ -7557,6 +7633,7 @@ async function runPipeline(tabId, opts = {}) {
         }
       }
       if (typeof r.ignored === 'number') pipe.ignored = r.ignored;
+      if (typeof r.settledFailedSkipped === 'number') pipe.settledFailedSkipped = r.settledFailedSkipped;
       if (typeof r.unresolved === 'number') pipe.unresolved = r.unresolved;
       if (typeof r.blockedBig === 'number') pipe.blockedBig = r.blockedBig;
       if (Array.isArray(r.inventoryMissing)) { pipe.inventoryMissing = r.inventoryMissing; pipe.inventoryHostsChecked = new Set(r.inventoryHosts || []); }
@@ -7622,7 +7699,7 @@ async function runPipeline(tabId, opts = {}) {
       result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], noText: true, ...(forceLoadPartial ? { partial: true } : {}) };
       return result;
     }
-    let { images, skipped, skippedDetail, ignored, inventoryHosts, inventoryMissing, inventoryTotal, unresolved: inventoryUnresolved, blockedBig: inventoryBlockedBig } = inv;
+    let { images, skipped, skippedDetail, ignored, inventoryHosts, inventoryMissing, inventoryTotal, unresolved: inventoryUnresolved, blockedBig: inventoryBlockedBig, settledFailedSkipped: invSettledFailed } = inv;
     if (isPipelined) {
       // First batch through the queue state: already-translated pictures
       // are dropped here (counted in pipe.alreadyDone) instead of by the
@@ -7631,7 +7708,7 @@ async function runPipeline(tabId, opts = {}) {
       // is known. skippedDetail here IS pipe.skippedDetail (same array),
       // so later polls keep accumulating into it.
       const firstBatch = [];
-      takeNewPipelineImages({ images, skippedDetail, ignored, unresolved: inventoryUnresolved, blockedBig: inventoryBlockedBig, inventoryMissing, inventoryHosts }, firstBatch);
+      takeNewPipelineImages({ images, skippedDetail, ignored, unresolved: inventoryUnresolved, blockedBig: inventoryBlockedBig, inventoryMissing, inventoryHosts, settledFailedSkipped: invSettledFailed }, firstBatch);
       images = firstBatch;
       skipped = [];
       skippedDetail = pipe.skippedDetail;
@@ -7701,6 +7778,7 @@ async function runPipeline(tabId, opts = {}) {
             // permission, manual single picture never proves page.
             const donePicId = drivePicId(manualSrc || '') || drivePicId(drivePicFromClaimUrl(runPageUrl || ''));
             if (!opts.drivePre && !forceLoadPartial && pipe.alreadyDone > 0 &&
+                !pipe.settledFailedSkipped && !pageHasFailedMarker(tabId, tabUrl) &&
                 pipe.unresolved === 0 && pipe.blockedBig === 0 && pipe.inventoryMissing && !pipe.inventoryMissing.length &&
                 (donePicId || !manualSrc) &&
                 !pipe.skippedDetail.some(d => !d.translated && String(d.reason || '').startsWith('over '))) {
@@ -7739,6 +7817,7 @@ async function runPipeline(tabId, opts = {}) {
         diagPush(`All ${alreadyDone} picture${alreadyDone === 1 ? '' : 's'} already translated — nothing to do.`);
         const donePicId = drivePicId(manualSrc || '') || drivePicId(drivePicFromClaimUrl(runPageUrl || ''));
         if (!opts.drivePre && !forceLoadPartial && alreadyDone > 0 &&
+            !invSettledFailed && !pageHasFailedMarker(tabId, tabUrl) &&
             inventoryUnresolved === 0 && inventoryBlockedBig === 0 && inventoryMissing && !inventoryMissing.length &&
             (donePicId || !manualSrc) &&
             !(Array.isArray(skippedDetail) && skippedDetail.some(d => !d.translated && String(d.reason || '').startsWith('over ')))) {
@@ -8828,6 +8907,15 @@ async function runPipeline(tabId, opts = {}) {
       // Fresh path done: report this image's backend for the final pill.
       return { ok: true, quotaCounted: quotaEntryPushed, doneExtra: { backendLabel: BACKEND_SHORT_LABEL[blocks?.[0]?.backendUsed || settings.translationBackend] || settings.translationBackend } };
     }
+    // Progress markers: a no-text/failed finish settles the picture
+    // for ordering on this page this session (never quota, never a
+    // cached translation). Cache-only no-text is a cache MISS, not
+    // proof of no text — never marked. A single-picture manual send
+    // and Drive pre-translate have no page ordering to advance.
+    const markSettled = (img, kind) => {
+      if (manualSrc || opts.drivePre || opts.cacheOnlyAuto) return;
+      if (notePageProgress(tabId, tabUrl, img, kind)) settledNew++;
+    };
     for (const [imgIdx, img] of images.entries()) {
       // 2.4.22 (SW-B-3): a previous picture's branch failure must not
       // poison this picture — a stale branchError turned a later user
@@ -8878,14 +8966,15 @@ async function runPipeline(tabId, opts = {}) {
         // No text in this picture: nothing was translated, nothing was
         // cached, so it counts as neither translated nor quota. It is
         // not a failure either — it just has no text.
-        if (r && r.ok === false) { failedImgs.push('image ' + (imgIdx + 1) + ': ' + (r.error || 'translation failed')); }
+        if (r && r.ok === false) { failedImgs.push('image ' + (imgIdx + 1) + ': ' + (r.error || 'translation failed')); markSettled(img, 'failed'); }
         else if (!r || !r.noText) {
+          clearPageProgress(tabId, tabUrl, img);
           doneImgs.push(imgIdx + 1);
           if (img.src) {
             doneSrcs.push(img.src);
             if ((!r || !r.cached) && !(r && r.quotaCounted)) doneCountEntries.push({ key: quotaKeyFor(img), w: img.w, h: img.h, incognito: runIncognito });
           }
-        } else noTextImgs++;
+        } else { noTextImgs++; markSettled(img, 'noText'); }
         if (r && r.doneExtra) lastDoneExtra = r.doneExtra;
         // Benchmark log: one entry per finished full run (imgTimings.total
         // is only set on the full path — cache hits and no-text pictures
@@ -8941,12 +9030,13 @@ async function runPipeline(tabId, opts = {}) {
             const r2 = await runOneImage(img, imgSetProgress, imgEmitDebug, imgTimings, imgPxKeys, imgT0, pre, imgIdx + 1);
             // No text: same as above — not translated, not counted.
             if (!r2 || !r2.noText) {
+              clearPageProgress(tabId, tabUrl, img);
               doneImgs.push(imgIdx + 1);
               if (img.src) {
                 doneSrcs.push(img.src);
                 if ((!r2 || !r2.cached) && !(r2 && r2.quotaCounted)) doneCountEntries.push({ key: quotaKeyFor(img), w: img.w, h: img.h, incognito: runIncognito });
               }
-            } else noTextImgs++;
+            } else { noTextImgs++; markSettled(img, 'noText'); }
             if (r2 && r2.doneExtra) lastDoneExtra = r2.doneExtra;
             recovered = true;
           } catch (e2) {
@@ -8959,6 +9049,7 @@ async function runPipeline(tabId, opts = {}) {
         }
         if (!recovered) {
           if (e && e.fallbackUrl && !fallbackUrl) fallbackUrl = e.fallbackUrl;
+          markSettled(img, 'failed');
           failedImgs.push(`image ${imgIdx + 1} (${img.w}×${img.h}): ${String((e && e.message) || e).slice(0, 120)}`);
           missedDetail.push({ idx: imgIdx + 1, w: img.w || 0, h: img.h || 0, src: img.src || '', reason: String((e && e.message) || e).slice(0, 120) });
         }
@@ -9000,11 +9091,18 @@ async function runPipeline(tabId, opts = {}) {
     // finished pictures; a swept run counts none (above).
     checkCancelled(runId);
     if (!doneImgs.length) {
+      // Over-cap tail still unmarked: settled head pictures are
+      // marked now, so the next batch picks the tail. Progress is
+      // newly settled pictures — a no-text/failed head advances
+      // instead of blocking the tail forever.
+      const overCapTail = ((pipeRef && Array.isArray(pipeRef.skippedDetail)) ? pipeRef.skippedDetail : (Array.isArray(skippedDetail) ? skippedDetail : []))
+        .filter(d => !d.translated && String(d.reason || '').startsWith('over ')).length;
+      // Pipelined cumSkipped strings (below-min / over-cap counts)
+      // ride in failedImgs for the summary; they are not failures.
+      const realFailed = failedImgs.filter(f => !/over the \d+-image per-run cap|below the minimum image size/.test(String(f)));
       // 2.4.22 (SW-B-4): every picture finished as no-text — the page
       // simply has no text. Return ok with a note, not an error pill.
-      // (Only when nothing else failed: skipped/failed pictures still
-      // report as a failure with their reasons.)
-      if (noTextImgs > 0 && !failedImgs.length) {
+      if (noTextImgs > 0 && !realFailed.length) {
         diagPush(`No text found in any of the ${noTextImgs} picture${noTextImgs === 1 ? '' : 's'} — nothing to translate.`);
         timings.total = Math.round(performance.now() - pipelineT0);
         setProgress(runId, 'done', 1, lastDoneExtra || { backendLabel: settings.translationBackend });
@@ -9015,13 +9113,49 @@ async function runPipeline(tabId, opts = {}) {
           }), MSG_TIMEOUT_MS, 'run summary');
         } catch {}
         if (settings.debugMode) await sendDiagLog(tabId, runId);
-        const noTextOverCap = (Array.isArray(skippedDetail) ? skippedDetail : [])
-          .filter(d => !d.translated && String(d.reason || '').startsWith('over ')).length;
+        // forceLoadPartial rides along like every other ok return:
+        // without it a hidden-tab all-no-text run consumed the auto
+        // dedupe window and the visible trigger never re-ran to find
+        // the pictures force-load could not scroll to.
         result = { runId, ok: true, images: 0, imageSrcs: [], failed: [], noText: true,
-          ...((forceLoadPartial || noTextOverCap) ? { partial: true } : {}),
-          ...(noTextOverCap ? { overCap: noTextOverCap, progress: 0 } : {}),
+          ...((forceLoadPartial || overCapTail) ? { partial: true } : {}),
+          ...(overCapTail ? { overCap: overCapTail, progress: settledNew } : {}),
           ...(opts.resume ? { resumed: true, alreadyDone } : {}) };
-        triggerPretranslate(tabUrl);
+        // Whole page checked and nothing left over the cap: known
+        // done for switch/discovery, same proof as a translated
+        // finish. A cache-only miss is not proof (never marked).
+        const noTextDonePicId = drivePicId(manualSrc || '') || drivePicId(drivePicFromClaimUrl(runPageUrl || ''));
+        const noTextProof = noTextDonePicId || (!manualSrc &&
+          (pipeRef ? (pipeRef.unresolved === 0 && pipeRef.blockedBig === 0 && pipeRef.inventoryMissing && !pipeRef.inventoryMissing.length)
+                   : (inventoryUnresolved === 0 && inventoryBlockedBig === 0 && inventoryMissing && !inventoryMissing.length)));
+        if (!opts.drivePre && !opts.cacheOnlyAuto && !forceLoadPartial && !overCapTail &&
+            !pageHasFailedMarker(tabId, tabUrl) && noTextProof) {
+          notePretranslateDone(noTextDonePicId ? 'https://lh3.googleusercontent.com/u/0/d/' + noTextDonePicId : tabUrl);
+        }
+        // Continuation first: pre-translate waits for the tail.
+        if (!(opts.auto && overCapTail > 0 && settledNew > 0)) triggerPretranslate(tabUrl);
+        return result;
+      }
+      // All failed/no-text but the tail is still unmarked and this
+      // batch newly settled the head: partial, not a terminal
+      // error — auto continues to the tail in this visit, a manual
+      // run reaches it on the next tap. The final batch (no tail)
+      // still throws below, so real failures surface.
+      if (overCapTail > 0 && settledNew > 0 && !opts.drivePre && !opts.cacheOnlyAuto) {
+        diagPush(`Over-cap tail: ${overCapTail} picture(s) past the ${MAX_IMAGES_PER_PAGE}-image cap — head settled (${settledNew} newly no-text/failed), tail is next.`);
+        timings.total = Math.round(performance.now() - pipelineT0);
+        setProgress(runId, 'done', 1, lastDoneExtra || { backendLabel: settings.translationBackend });
+        try {
+          await withTimeout(chrome.tabs.sendMessage(tabId, {
+            type: 'ct/run-summary', runId, images: 0, failed: failedImgs, ignored,
+            ...(opts.resume ? { resumed: true, alreadyDone } : {}),
+          }), MSG_TIMEOUT_MS, 'run summary');
+        } catch {}
+        if (settings.debugMode) await sendDiagLog(tabId, runId);
+        result = { runId, ok: true, images: 0, imageSrcs: [], failed: failedImgs, partial: true,
+          overCap: overCapTail, progress: settledNew,
+          ...(opts.resume ? { resumed: true, alreadyDone } : {}) };
+        if (!opts.auto) triggerPretranslate(tabUrl);
         return result;
       }
       const err = new Error('no picture could be translated (' + failedImgs.join('; ').slice(0, 400) + ')');
@@ -9065,17 +9199,19 @@ async function runPipeline(tabId, opts = {}) {
     // Pre-translate the next page (best-effort, fire-and-forget — the job
     // handles its own errors and never touches this run's result).
     // Over-cap tail (>50 auto): this batch is partial, and with real
-    // progress the caller refires auto for the tail in the same visit
-    // (queue gates re-checked there) BEFORE pre-translate starts.
-    // No progress (no-text/failed head) never refires — see
+    // progress (translated or newly settled no-text/failed) the
+    // caller refires auto for the tail in the same visit (queue
+    // gates re-checked there) BEFORE pre-translate starts. Settled
+    // pictures are skipped by the next batch's pick, so the tail
+    // is reached; a batch settling nothing new never refires — see
     // overCapContinuationWanted.
     const overCapCount = ((pipeRef && Array.isArray(pipeRef.skippedDetail)) ? pipeRef.skippedDetail : (Array.isArray(skippedDetail) ? skippedDetail : []))
       .filter(d => !d.translated && String(d.reason || '').startsWith('over ')).length;
     const continuationPlanned = !!(opts.auto && !manualSrc && !opts.drivePre &&
-      overCapCount > 0 && doneImgs.length > 0);
+      overCapCount > 0 && (doneImgs.length + settledNew) > 0);
     result = { runId, ok: true, images: doneImgs.length, imageSrcs: doneSrcs, failed: failedImgs,
       ...((forceLoadPartial || overCapCount) ? { partial: true } : {}),
-      ...(overCapCount ? { overCap: overCapCount, progress: doneImgs.length } : {}),
+      ...(overCapCount ? { overCap: overCapCount, progress: doneImgs.length + settledNew } : {}),
       ...(opts.resume ? { resumed: true, alreadyDone } : {}) };
     // Known-done for switch/discovery decisions: a later switch
     // back to this page/picture cache-pops and must not cancel a
@@ -9088,8 +9224,12 @@ async function runPipeline(tabId, opts = {}) {
     const doneProof = donePicId || (!manualSrc &&
       (pipeRef ? (pipeRef.unresolved === 0 && pipeRef.blockedBig === 0 && pipeRef.inventoryMissing && !pipeRef.inventoryMissing.length)
                : (inventoryUnresolved === 0 && inventoryBlockedBig === 0 && inventoryMissing && !inventoryMissing.length)));
+    // No-text pictures are checked, not missed: they do not block
+    // the done record. A failed marker left from an earlier batch
+    // on this page does — that picture is still untranslated.
     if (!opts.drivePre && !opts.cacheOnlyAuto && !forceLoadPartial &&
-        !failedImgs.length && !missedDetail.length && !noTextImgs && !overCapSkipped &&
+        !failedImgs.length && !missedDetail.length && !overCapSkipped &&
+        !pageHasFailedMarker(tabId, tabUrl) &&
         doneProof) {
       notePretranslateDone(donePicId ? 'https://lh3.googleusercontent.com/u/0/d/' + donePicId : tabUrl);
     }
@@ -9917,7 +10057,8 @@ function findLiveRunOnTab(tabId, label) {
 // maybeAutoStart queue gates (active tab, one-tab, master/auto/host,
 // quota/cache-only, dedupe — the caller deleted the dedupe record for
 // the partial result). Progress guard lives in
-// overCapContinuationWanted: a no-text/failed head never loops.
+// overCapContinuationWanted: only a batch that newly settled a
+// picture refires; settled head pictures are skipped by the pick.
 async function maybeContinueOverCap(tabId, result) {
   if (!overCapContinuationWanted(result)) return;
   const tab = await chrome.tabs.get(tabId).catch(() => null);

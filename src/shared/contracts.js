@@ -61,9 +61,9 @@ export const MSG = {
   // SW/popup <-> content (tabs.sendMessage; content is a classic script
   // with no imports, so it uses these strings literally — this is the
   // source of truth for the string values, not a live import)
-  FIND_IMAGE: 'ct/find-image',           // {} -> {ok, image} | {ok:false, error} (popup -> content: the page's main picture)
+  FIND_IMAGE: 'ct/find-image',           // {minImageSize} -> {ok, image} | {ok:false, error} (popup -> content: the page's main picture)
   FIND_IMAGE_BY_SRC: 'ct/find-image-by-src', // {srcUrl} -> {ok, image} | {ok:false, error} (SW -> content: image info for a manual run)
-  LIST_IMAGES: 'ct/list-images',         // {} -> {ok, images, total, diag, bigSrcs} (SW -> content: multi-pic inventory, top to bottom)
+  LIST_IMAGES: 'ct/list-images',         // {minImageSize} -> {ok, images, total, diag, bigSrcs} (SW -> content: multi-pic inventory, top to bottom; slices above the limit list)
   LIST_IMAGE_HOSTS: 'ct/list-image-hosts', // {} -> {ok, hosts:[...]} (popup -> content: distinct hosts of every picture's real address)
   GET_IMAGE_PIXELS: 'ct/get-image-pixels', // {srcUrl} -> {ok, dataUrl, w, h} (SW -> content: decode an image to RGBA via the page)
   GET_IMAGE_PIXELS_BY_UID: 'ct/get-image-pixels-by-uid', // {uid} -> {ok, dataUrl, w, h} (SW -> content: same, addressed by the img's uid attribute)
