@@ -73,7 +73,7 @@ const siteAccess = await import(new URL('../src/shared/site-access.js', import.m
     sw.includes('await recordQuotaDebt([quotaEntryPre], settings)'));
   check('B1 pre backstop debt + same entry rides count',
     sw.includes('hasTranslation && cacheProvenPre && !quotaDebtPre') &&
-    sw.includes('countQuotaLogged([quotaEntryPre || { key: imageUrl, w, h }]'));
+    sw.includes('countQuotaLogged([quotaEntryPre || { key: imageUrl, w, h, incognito: true') ); // round12 B2 fail-closed fallback
   check('B1 pre Tier-1 debt before cancel/count, incognito from source tab',
     sw.includes('await recordQuotaDebt([quotaEntryPre1], settings)') &&
     sw.includes('countQuotaLogged([quotaEntryPre1]') &&

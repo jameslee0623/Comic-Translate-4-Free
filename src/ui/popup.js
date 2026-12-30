@@ -1,5 +1,5 @@
 // Popup: trigger runs, show progress, backend + language quick-switch, whitelist.
-import { siteGrantOrigins, originAccessPatterns, displayHost, hostOf, isSiteAllowed, sanitizeHost, originsToRevoke, recordGrantOwners, readGrantOwners, forgetGrantOwners, grantStatusOwnedBySite, MISSING_HOSTS_KEY, missingHostsForSite, clearMissingHosts, isCrossHostPrivateHost } from '../shared/site-access.js';
+import { siteGrantOrigins, originAccessPatterns, displayHost, hostOf, isSiteAllowed, sanitizeHost, recordGrantOwners, clearMissingHostsForSite, revokeRemovedOrigins, writePendingSiteGrant, clearPendingSiteGrant, reconcilePendingSiteGrant, grantStatusOwnedBySite, MISSING_HOSTS_KEY, missingHostsForSite, isCrossHostPrivateHost } from '../shared/site-access.js';
 import { NATIVE_LANGS as LANGS, TARGET_LANGS, getSettings, updateSettings as writeSettings } from '../shared/settings.js';
 import { PRO_FREE_DAILY_LIMIT, DODO_CHECKOUT_URL, getProUsageCount, proIsActive } from '../shared/pro.js';
 import { PROMO_CALENDAR, getActivePromo } from '../shared/promo.js';
@@ -20,6 +20,10 @@ for (const k of Object.keys(STAGE_LABEL)) {
 }
 
 let currentHost = null;
+// Round12 B1: markers written by THIS popup session's Allow
+// click are never reconciled here (their prompt may still be
+// open); only a previous session's marker is settled on open.
+const popupOpenedAt = Date.now();
 // Whitelist state as last rendered by refreshSite (null = not known
 // yet). The Translate handler reads it synchronously: a grant prompt
 // must never fire for a site that is not allowed (audit M11).
@@ -263,6 +267,19 @@ async function refreshStatus() {
 }
 
 async function refreshSettings() {
+  // Round12 B1: settle a previous popup session's pending
+  // Allow first (its popup may have died with the permission
+  // prompt): decline rolls the optimistic whitelist add back,
+  // grant records the provenance the dead popup never did.
+  // Age guard = this session's age, so a marker this session
+  // just wrote (prompt still open) is left alone. Settings
+  // are read after, so the site row shows the settled state.
+  try {
+    const settled = await reconcilePendingSiteGrant(Date.now() - popupOpenedAt + 1);
+    if (settled && settled.action === 'rolled-back') {
+      $('error').textContent = 'Access declined — site not allowed. Tap Allow again to grant this site and its picture hosts.';
+    }
+  } catch { /* background unreachable — next open retries */ }
   let settings;
   try {
     settings = await getSettings();
@@ -559,17 +576,49 @@ function collectPageHostsInFrame(minSize) {
   };
   const addSrcset = (raw) => { for (const u of srcsetUrls(raw)) addUrl(u); };
   // Picture identity for the translated-marker check below:
-  // origin + path + query, relative resolved. A placeholder lazy
-  // value names no picture (identity ''), but the marker itself may
-  // be a placeholder-NAMED real picture (stored only when big), so
-  // it is judged with allowPlaceholder.
+  // the STABLE identity (round12 D2), same normalization as
+  // content imageIdentity / SW picIdentityKey / pro
+  // proUsageKey — size/signature query params stripped,
+  // nhentai/hath/Drive file-id shapes merged. Full-query
+  // identity read a translated picture's size variant / rotated
+  // signed URL / i1->i2 host / Drive thumbnail shape as a NEW
+  // picture, so its host joined the grant ask for work already
+  // done. A placeholder lazy value names no picture (identity
+  // ''), but the marker itself may be a placeholder-NAMED real
+  // picture (stored only when big), so it is judged with
+  // allowPlaceholder. Self-contained: this collector is
+  // serialized into frames, so the sets live inside it.
   const picIdentity = (raw, allowPlaceholder) => {
     const s = String(raw || '').trim();
     if (!s || /^(data|blob|javascript|about):/i.test(s)) return '';
     if (!allowPlaceholder && isPlaceholderHostUrl(s)) return '';
     try {
       const u = new URL(s, location.href);
-      return /^https?:$/.test(u.protocol) ? u.origin + u.pathname + u.search : '';
+      if (!/^https?:$/.test(u.protocol)) return '';
+      const VOLATILE_Q = new Set(['w','h','width','height','size','quality','expires','signature','sig','policy','key-pair-id','auditcontext','utm_source','utm_medium','utm_campaign','awsaccesskeyid','googleaccessid','hdnea','hdntl','hdnts','__gda__','__token__','imwidth','imheight','imdensity','imformat','impolicy','ixlib','keystamp']);
+      const AZURE_SAS_Q = new Set(['sv','ss','srt','sp','se','st','spr','sr','si','sip','ses','sdd','skoid','sktid','skt','ske','sks','skv']);
+      const IMGIX_Q = new Set(['fit','auto','fm','format','dpr','ar','q','sat','bri','con','exp','gam','sharp','blur','px','palette','colors','cs','chromasub','dl','dpi','fill','fill-color','invert','nr','nrs','bg','s','usm','usmrad','vib','high','shad','lossless','min-w','min-h','max-w','max-h']);
+      const host = u.hostname.toLowerCase();
+      const azure = /(^|\.)(blob\.core\.windows\.net|azureedge\.net|azurefd\.net)$/.test(host) ||
+        (u.searchParams.has('sig') && u.searchParams.has('sv'));
+      const imgix = host.endsWith('.imgix.net') || u.searchParams.has('ixlib');
+      const signed = azure || imgix || [...u.searchParams.keys()].some(k => { const lk = k.toLowerCase(); return ['expires','signature','sig','policy','key-pair-id','hdnea','hdntl','hdnts','__token__','__gda__','awsaccesskeyid','googleaccessid'].includes(lk) || lk.startsWith('x-amz-') || lk.startsWith('x-goog-'); });
+      const kept = [...u.searchParams].filter(([k]) => { const lk = k.toLowerCase();
+        return !((lk === 'auth' || lk === 'token') && signed) && !VOLATILE_Q.has(lk) && !lk.startsWith('utm_') &&
+          !lk.startsWith('x-amz-') && !lk.startsWith('x-goog-') &&
+          !(azure && AZURE_SAS_Q.has(lk)) && !(imgix && IMGIX_Q.has(lk)); }).sort();
+      const stableQ = kept.length ? '?' + new URLSearchParams(kept).toString() : '';
+      let path = u.pathname;
+      let origin = u.origin;
+      if (/^i\d+\.nhentai\.net$/i.test(host)) return 'nhentai-cdn:' + path;
+      if (/(^|\.)hath\.network$/i.test(host)) return 'hath:/' + path.split('/').map(seg => seg.split(';').filter(part => !/^keystamp=/i.test(part)).join(';')).filter(Boolean).join('/') + stableQ;
+      if (/(^|\.)google(usercontent)?\.com$/i.test(host)) {
+        path = path.replace(/=[^/]*$/, '');
+        origin = origin.replace('lh3.google.com', 'lh3.googleusercontent.com');
+        const fid = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(path);
+        if (fid) return 'google-file:' + fid[1];
+      }
+      return origin + path + stableQ;
     } catch { return ''; }
   };
   const attr = (el, n) => {
@@ -726,7 +775,7 @@ async function hasOriginAccess(host, schemes) {
   }
   return true;
 }
-function requestSiteAccessNow(host) {
+function requestSiteAccessNow(host, onRequest) {
   // Allow this site = this site + its related picture hosts only
   // (James, 2026-12-30). cachedImageHosts are the picture hosts
   // discovered on this page; siteGrantOrigins adds related
@@ -736,17 +785,18 @@ function requestSiteAccessNow(host) {
   const requestedHosts = [...cachedImageHosts];
   const unique = siteGrantOrigins(host, requestedHosts);
   if (!unique.length) return Promise.resolve(false);
+  // Synchronous, before permissions.request: the Allow click
+  // persists its pending-grant marker here (round12 B1).
+  if (onRequest) { try { onRequest(unique, requestedHosts); } catch {} }
   if (chrome.permissions && chrome.permissions.request) {
     return chrome.permissions.request({ origins: unique }).catch(() => false)
       .then(async granted => {
         if (granted) {
           await recordGrantOwners(unique, 'site:' + host);
           // Granted hosts are no longer missing for this site.
-          try {
-            const got = await chrome.storage.local.get(MISSING_HOSTS_KEY);
-            await chrome.storage.local.set({ [MISSING_HOSTS_KEY]:
-              clearMissingHosts(got[MISSING_HOSTS_KEY], host, requestedHosts) });
-          } catch { /* stale record only re-offers a granted host */ }
+          // Serialized through the background grant store
+          // (round12 B3), never a direct storage rewrite here.
+          await clearMissingHostsForSite(host, requestedHosts).catch(() => {});
         }
         return granted;
       });
@@ -762,7 +812,6 @@ function requestSiteAccessNow(host) {
 async function revokeRemovedSiteOrigins(removed, remaining) {
   if (!removed.length || !chrome.permissions || !chrome.permissions.getAll) return;
   try {
-    const all = await chrome.permissions.getAll();
     // Provenance + never-revoke sets (reaudit UI-1): manifest
     // required patterns and the LM Studio grant are not site grants
     // even when their host matches a removed entry.
@@ -774,15 +823,13 @@ async function revokeRemovedSiteOrigins(removed, remaining) {
         lmPatterns = [`${u.protocol}//${u.hostname}/*`];
       }
     } catch { /* no LM URL configured */ }
-    const origins = originsToRevoke(all && all.origins, removed, remaining, {
-      owners: await readGrantOwners(),
+    // Decision + remove + forget as one serialized background
+    // op (round12 B3): a concurrent grant's owner record can
+    // no longer be lost between the read and the forget.
+    await revokeRemovedOrigins(removed, remaining, {
       manifestOrigins: (chrome.runtime.getManifest() || {}).host_permissions || [],
       protectedPatterns: lmPatterns,
     });
-    if (origins.length) {
-      await chrome.permissions.remove({ origins });
-      await forgetGrantOwners(origins);
-    }
   } catch (e) {
     $('error').textContent = ctMsg('site_revoke_failed') ||
       'Site removed, but revoking its browser access failed: ' + String((e && e.message) || e).slice(0, 100);
@@ -1033,7 +1080,14 @@ async function refreshSite(settings) {
     // add stands. A real prompt answered no rolls it back below.
     const canRequest = !!(chrome.permissions && chrome.permissions.request);
     if (granting && canRequest) {
-      try { req = requestSiteAccessNow(host); } catch { /* keep going */ }
+      // Round12 B1: persist the pending-grant marker with the
+      // optimistic add, synchronously before the prompt — if
+      // the prompt kills this popup, the next open / background
+      // start reconciles decline vs grant from the marker.
+      try {
+        req = requestSiteAccessNow(host, (origins, requestedHosts) =>
+          writePendingSiteGrant(host, origins, requestedHosts));
+      } catch { /* keep going */ }
     }
     Promise.resolve(req).catch(() => false).then(async granted => {
       // Re-read: the optimistic write above (or a Settings-page edit) may
@@ -1060,6 +1114,10 @@ async function refreshSite(settings) {
       // saved.
       try { await writeSettings({ siteWhitelist: next.siteWhitelist }); }
       catch (e) { $('error').textContent = 'Could not save settings: ' + String((e && e.message) || e).slice(0, 100); return; }
+      // The prompt answered in this popup: the pending marker
+      // is settled either way (grant kept / decline rolled back
+      // above), so no later reconcile may second-guess it.
+      if (granting && canRequest) await clearPendingSiteGrant(host).catch(() => {});
       // Disallowed: give the site's host permission back too (M10).
       if (removedEntries.length) await revokeRemovedSiteOrigins(removedEntries, next.siteWhitelist);
       refreshSite(next);

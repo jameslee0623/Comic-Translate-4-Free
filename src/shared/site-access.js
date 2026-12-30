@@ -1,4 +1,5 @@
 // Shared helpers for host-permission grants around the page's picture host.
+import { updateSettingsTransform } from './settings.js';
 //
 // Some sites serve every image from a per-visit random hostname (e.g.
 // example-site's Example@Home network: <random>.<random>.hath.network:25565, with
@@ -1288,9 +1289,29 @@ export function isSiteAllowed(host, list) {
 // legacy shapes below that are provable without a record).
 export const GRANT_OWNERS_KEY = 'ct-grant-owners';
 
-// Best-effort: a failed record only means the grant is treated as
-// legacy (kept) at revoke time — never block the grant itself.
-export async function recordGrantOwners(patterns, owner) {
+// Round12 B3: grant-provenance and missing-host records are
+// read-modify-write on shared storage keys, and their writers
+// live in different contexts (SW manual prompt + pill, popup,
+// options). Unserialized, concurrent grants sharing a CDN lost
+// an owner (later revoke broke the remaining site) and a
+// missing-host record/clear race lost a host from the one ask
+// or re-recorded a granted host. One owner serializes every
+// mutation: the background (initGrantStoreOwner at SW load)
+// runs them on a single queue; popup/options send the op to
+// the background and await it. A per-context chain alone
+// cannot order cross-context writes. If the background is
+// unreachable the caller falls back to its own queue (the old
+// behaviour) rather than dropping the record.
+let grantStoreOwner = false;
+let grantStoreChain = Promise.resolve();
+function queueGrantStore(fn) {
+  const w = grantStoreChain.then(() => fn());
+  grantStoreChain = w.catch(() => {});
+  return w;
+}
+const strList = (v) => (Array.isArray(v) ? v.filter(x => typeof x === 'string' && x) : []);
+
+async function recordGrantOwnersLocal(patterns, owner) {
   try {
     if (!Array.isArray(patterns) || !patterns.length || !owner) return;
     // Normalise a site owner to its base site (www.nhentai.net ->
@@ -1326,7 +1347,7 @@ export async function readGrantOwners() {
 
 // Drop records for patterns actually revoked, so a later re-grant of
 // the same shape starts with fresh provenance.
-export async function forgetGrantOwners(patterns) {
+async function forgetGrantOwnersLocal(patterns) {
   try {
     if (!Array.isArray(patterns) || !patterns.length) return;
     const map = await readGrantOwners();
@@ -1336,6 +1357,244 @@ export async function forgetGrantOwners(patterns) {
     }
     if (changed) await chrome.storage.local.set({ [GRANT_OWNERS_KEY]: map });
   } catch { /* stale records only make revoke keep the pattern */ }
+}
+
+async function recordMissingHostsLocal(ownerHost, hosts) {
+  try {
+    if (!ownerHost || !hosts || !hosts.length) return;
+    const got = await chrome.storage.local.get(MISSING_HOSTS_KEY);
+    await chrome.storage.local.set({ [MISSING_HOSTS_KEY]:
+      addMissingHosts(got[MISSING_HOSTS_KEY], ownerHost, hosts) });
+  } catch { /* recording must never break the run */ }
+}
+async function clearMissingHostsLocal(ownerHost, hosts) {
+  try {
+    if (!ownerHost) return;
+    const got = await chrome.storage.local.get(MISSING_HOSTS_KEY);
+    await chrome.storage.local.set({ [MISSING_HOSTS_KEY]:
+      clearMissingHosts(got[MISSING_HOSTS_KEY], ownerHost, hosts) });
+  } catch { /* stale record only re-offers a granted host */ }
+}
+
+// Revoke decision + remove + forget as ONE queued op (round12
+// B3): reading owners in the popup/options, then removing, then
+// forgetting left a window where a concurrent grant for a
+// remaining site recorded its owner and the forget deleted it
+// (or the remove took its pattern). Inside the queue the
+// record either lands first (revoke sees the owner and keeps
+// the pattern) or after (the grant request re-grants).
+async function revokeRemovedOriginsLocal(removed, remaining, manifestOrigins, protectedPatterns) {
+  if (!chrome.permissions || !chrome.permissions.getAll) return [];
+  const all = await chrome.permissions.getAll();
+  // Prune stale owners first (round12 B3): a site removed in an
+  // earlier revoke kept its owner record on a shared pattern,
+  // and that stale record then blocked revoking the pattern
+  // when the last remaining owner was removed — an orphan
+  // grant forever. Owners neither remaining nor being removed
+  // now are already gone; 'lmstudio' always stays.
+  const liveSites = new Set([...strList(remaining), ...strList(removed)]
+    .map(e => grantOwnerSite(e)).filter(Boolean));
+  const owners = await readGrantOwners();
+  let pruned = false;
+  for (const pat of Object.keys(owners)) {
+    const list = Array.isArray(owners[pat]) ? owners[pat] : [];
+    const kept = list.filter(o => o === 'lmstudio' ||
+      (typeof o === 'string' && o.startsWith('site:') &&
+        liveSites.has(grantOwnerSite(o.slice(5)))));
+    if (kept.length !== list.length) {
+      pruned = true;
+      if (kept.length) owners[pat] = kept; else delete owners[pat];
+    }
+  }
+  if (pruned) {
+    try { await chrome.storage.local.set({ [GRANT_OWNERS_KEY]: owners }); } catch {}
+  }
+  const origins = originsToRevoke(all && all.origins, removed, remaining, {
+    owners,
+    manifestOrigins: strList(manifestOrigins),
+    protectedPatterns: strList(protectedPatterns),
+  });
+  if (origins.length) {
+    await chrome.permissions.remove({ origins });
+    await forgetGrantOwnersLocal(origins);
+  }
+  return origins;
+}
+
+// --- Pending site grant (round12 B1) ---------------------------
+// The popup Allow click writes the whitelist optimistically
+// before the permission prompt, because the prompt can close
+// the popup and kill its context before the answer arrives.
+// Round11 rolled the add back on decline — but only in the
+// surviving popup's .then. A killed popup left the site
+// allowed despite the decline. So the click also persists a
+// pending-grant marker (host + requested origins); the next
+// popup open and background start reconcile it against the
+// actual permission: granted -> keep + record provenance the
+// dead popup never recorded; not granted -> remove ONLY that
+// marker host's optimistic entry. Ordinary Settings-typed
+// whitelist entries (no marker) are never pruned for lacking
+// a grant yet.
+export const PENDING_SITE_GRANT_KEY = 'ct-pending-site-grant';
+
+export function writePendingSiteGrant(host, origins, requestedHosts) {
+  // Synchronous initiation in the click turn, like the
+  // optimistic whitelist write; fire-and-forget.
+  try {
+    chrome.storage.local.set({ [PENDING_SITE_GRANT_KEY]: {
+      host: String(host || ''), origins: strList(origins),
+      requestedHosts: strList(requestedHosts), at: Date.now(),
+    } }).catch(() => {});
+  } catch { /* reconcile then simply has nothing to do */ }
+}
+
+// One requested origin satisfied? Lenient on scheme: Firefox
+// records a '*://host/*' grant scheme-specifically, so any
+// scheme shape of the same host pattern counts (same leniency
+// as hasOriginAccess in the popup).
+async function originPatternGranted(pattern) {
+  const m = /^([a-z*]+):\/\/(\*\.)?([^/]+)\//i.exec(String(pattern || ''));
+  if (!m) return false;
+  const hostPat = (m[2] || '') + m[3];
+  for (const sch of ['*', 'https', 'http']) {
+    try {
+      if (await chrome.permissions.contains({ origins: [`${sch}://${hostPat}/*`] })) return true;
+    } catch { /* try the next shape */ }
+  }
+  return false;
+}
+
+async function reconcilePendingSiteGrantLocal(minAgeMs) {
+  let marker = null;
+  try {
+    const got = await chrome.storage.local.get(PENDING_SITE_GRANT_KEY);
+    marker = got && got[PENDING_SITE_GRANT_KEY];
+  } catch { return { action: 'none' }; }
+  if (!marker || typeof marker !== 'object' || !marker.host) return { action: 'none' };
+  // A prompt may still be open (background wake during the
+  // click): only reconcile a marker old enough that the prompt
+  // must have ended. The popup passes 0 — reopening the popup
+  // means the prompt is over, and its own in-flight click is
+  // guarded by the marker timestamp there.
+  if (minAgeMs > 0 && Date.now() - (Number(marker.at) || 0) < minAgeMs) {
+    return { action: 'pending', host: marker.host };
+  }
+  const origins = strList(marker.origins);
+  let granted = origins.length > 0;
+  for (const pat of origins) {
+    if (!(await originPatternGranted(pat))) { granted = false; break; }
+  }
+  if (granted) {
+    // The popup died before recording provenance / clearing
+    // missing hosts; do it here, inside the queue.
+    await recordGrantOwnersLocal(origins, 'site:' + marker.host);
+    await clearMissingHostsLocal(marker.host, strList(marker.requestedHosts));
+  } else {
+    // Declined (or the grant never landed): roll back ONLY the
+    // optimistic entry for the marker host, computed from the
+    // fresh list inside the settings lock.
+    const hostLc = String(marker.host).toLowerCase();
+    await updateSettingsTransform((fresh) => {
+      const wl = Array.isArray(fresh.siteWhitelist) ? fresh.siteWhitelist : [];
+      const next = wl.filter(e => String(e).toLowerCase() !== hostLc);
+      return next.length === wl.length ? null : { siteWhitelist: next };
+    }).catch(() => {});
+  }
+  try { await chrome.storage.local.remove(PENDING_SITE_GRANT_KEY); } catch {}
+  return { action: granted ? 'granted' : 'rolled-back', host: marker.host };
+}
+
+async function clearPendingSiteGrantLocal(host) {
+  try {
+    const got = await chrome.storage.local.get(PENDING_SITE_GRANT_KEY);
+    const marker = got && got[PENDING_SITE_GRANT_KEY];
+    // Only the marker for THIS host: a newer click's marker for
+    // another site must survive an older resolve.
+    if (marker && marker.host === host) {
+      await chrome.storage.local.remove(PENDING_SITE_GRANT_KEY);
+    }
+  } catch { /* reconcile will settle it */ }
+}
+
+async function runGrantStoreOp(op, msg) {
+  switch (op) {
+    case 'record-owners': return recordGrantOwnersLocal(strList(msg.patterns), String(msg.owner || ''));
+    case 'forget-owners': return forgetGrantOwnersLocal(strList(msg.patterns));
+    case 'record-missing': return recordMissingHostsLocal(String(msg.ownerHost || ''), strList(msg.hosts));
+    case 'clear-missing': return clearMissingHostsLocal(String(msg.ownerHost || ''),
+      msg.hosts == null ? null : strList(msg.hosts));
+    case 'revoke-removed': return revokeRemovedOriginsLocal(
+      strList(msg.removed), strList(msg.remaining),
+      msg.manifestOrigins, msg.protectedPatterns);
+    case 'clear-pending': return clearPendingSiteGrantLocal(String(msg.host || ''));
+    case 'reconcile-pending': return reconcilePendingSiteGrantLocal(Number(msg.minAgeMs) || 0);
+    default: return null;
+  }
+}
+
+async function grantStoreOp(op, payload) {
+  if (grantStoreOwner) return queueGrantStore(() => runGrantStoreOp(op, payload));
+  try {
+    const r = await chrome.runtime.sendMessage({ type: 'ct/grant-store', op, ...payload });
+    if (r && r.ok) return r.result;
+    throw new Error((r && r.error) || 'grant-store unavailable');
+  } catch (e) {
+    // Background unreachable (update/teardown): local queue is
+    // the old behaviour — still ordered within this context.
+    // Revoke failures must surface to the caller, not retry
+    // silently into a second remove attempt with stale state;
+    // the ops are idempotent, so a local re-run is safe.
+    return queueGrantStore(() => runGrantStoreOp(op, payload));
+  }
+}
+
+// Background only: become the one serialization owner. The
+// message is extension-page only — a content script (sender
+// .tab set) can never drive grant-store mutations.
+export function initGrantStoreOwner() {
+  if (grantStoreOwner) return;
+  grantStoreOwner = true;
+  try {
+    chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+      if (!msg || msg.type !== 'ct/grant-store') return false;
+      if (sender && sender.tab) return false;
+      queueGrantStore(() => runGrantStoreOp(msg.op, msg)).then(
+        (result) => { try { sendResponse({ ok: true, result }); } catch {} },
+        (e) => { try { sendResponse({ ok: false, error: String((e && e.message) || e).slice(0, 160) }); } catch {} });
+      return true;
+    });
+  } catch { /* owner queue still serializes background writers */ }
+}
+
+// Best-effort: a failed record only means the grant is treated as
+// legacy (kept) at revoke time — never block the grant itself.
+export function recordGrantOwners(patterns, owner) {
+  return grantStoreOp('record-owners', { patterns: strList(patterns), owner: String(owner || '') });
+}
+export function forgetGrantOwners(patterns) {
+  return grantStoreOp('forget-owners', { patterns: strList(patterns) });
+}
+export function recordMissingHosts(ownerHost, hosts) {
+  return grantStoreOp('record-missing', { ownerHost: String(ownerHost || ''), hosts: strList(hosts) });
+}
+export function clearMissingHostsForSite(ownerHost, hosts) {
+  return grantStoreOp('clear-missing', {
+    ownerHost: String(ownerHost || ''),
+    hosts: hosts == null ? null : strList(hosts),
+  });
+}
+export function revokeRemovedOrigins(removed, remaining, opts = {}) {
+  return grantStoreOp('revoke-removed', {
+    removed: strList(removed), remaining: strList(remaining),
+    manifestOrigins: strList(opts.manifestOrigins),
+    protectedPatterns: strList(opts.protectedPatterns),
+  });
+}
+export function clearPendingSiteGrant(host) {
+  return grantStoreOp('clear-pending', { host: String(host || '') });
+}
+export function reconcilePendingSiteGrant(minAgeMs = 0) {
+  return grantStoreOp('reconcile-pending', { minAgeMs: Number(minAgeMs) || 0 });
 }
 
 /**

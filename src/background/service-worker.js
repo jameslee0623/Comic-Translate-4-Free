@@ -23,7 +23,7 @@ import {
   pageCacheGet, pageCachePut,
   pageCacheStats, clearPageCache,
 } from '../shared/page-cache.js';
-import { baseDomain, displayHost, fetchWithRedirectGuard, hasChromiumLocalNetworkGuard, hostOf, isPrivateHost, isSameHost, privateHostBlockedError, privateHostDnrRegexFilters, sameHostDnrAllowRegexFilter, privateBlockResourceTypeLists, isSiteAllowed, isPublicSuffix, siteGrantOrigins, pictureHostGrantOrigins, originAccessPatterns, recordGrantOwners, MISSING_HOSTS_KEY, addMissingHosts, clearMissingHosts, isCrossHostPrivateHost, overCapContinuationWanted, displayedPictureEligible, pickRunImages, createProgressMarkers, parseSchemeHostEntry, mergeSchemeHostEntries } from '../shared/site-access.js';
+import { baseDomain, displayHost, fetchWithRedirectGuard, hasChromiumLocalNetworkGuard, hostOf, isPrivateHost, isSameHost, privateHostBlockedError, privateHostDnrRegexFilters, sameHostDnrAllowRegexFilter, privateBlockResourceTypeLists, isSiteAllowed, isPublicSuffix, siteGrantOrigins, pictureHostGrantOrigins, originAccessPatterns, recordGrantOwners, initGrantStoreOwner, reconcilePendingSiteGrant, recordMissingHosts, clearMissingHostsForSite, isCrossHostPrivateHost, overCapContinuationWanted, displayedPictureEligible, pickRunImages, createProgressMarkers, parseSchemeHostEntry, mergeSchemeHostEntries } from '../shared/site-access.js';
 import { newOcrCheckpoint, validOcrCheckpoint, ocrCropState, markOcrAttempt, unmarkOcrAttempt, recordOcrResult, ocrCheckpointProgress, ocrResumeCap, ocrStrategyForAttempt, checkpointKeyFor, checkpointKeyMatches, ocrCheckpointFresh } from '../shared/ocr-checkpoint.js';
 import { urlShape, applyPattern, patternNumber, observeRules, observeLinkRules, observePicLinkRules, activeRuleFor, activeLinkTexts, activePicLinkRule, noteLearnResult } from '../shared/next-page-learn.js';
 
@@ -699,6 +699,21 @@ async function logDeviceLine() {
     diagPushOnce('Device: ' + where + ' - ' + (app || 'unknown browser'), 'Device: ').catch(() => {});
   } catch {}
 }
+// Round12 B3: the background is the one serialization owner
+// for grant-provenance / missing-host records (popup/options
+// send their mutations here). Register before anything can
+// grant or record.
+try { initGrantStoreOwner(); } catch {}
+// Round12 B1: settle a pending popup Allow whose popup died
+// with the permission prompt (decline rollback / grant
+// provenance). Age-guarded: a background wake during the click
+// must not roll back while the prompt is still open; the
+// popup reconciles immediately on its next open.
+try {
+  reconcilePendingSiteGrant(120000).then((r) => {
+    if (r && r.action === 'rolled-back') syncAutoStartRegistrations();
+  }).catch(() => {});
+} catch {}
 // Also refresh the auto-start registrations at background load, so a
 // restart picks up any grant made while the worker was down.
 try { syncAutoStartRegistrations(); } catch {}
@@ -7928,7 +7943,7 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
     checkCancelled(runId); // cancelled/superseded pre: debt above already landed
     let quotaCountedPre = false;
     if (hasTranslation && !cacheProvenPre) { diagPush('Pre-translate: cache write not proven, not counting quota: ' + imageUrl.slice(0, 80)); return false; }
-    if (hasTranslation && cacheProvenPre) { quotaCountedPre = (await countQuotaLogged([quotaEntryPre || { key: imageUrl, w, h }], settings, 'pre-translate')) >= 0; if (!quotaCountedPre) return false; }
+    if (hasTranslation && cacheProvenPre) { quotaCountedPre = (await countQuotaLogged([quotaEntryPre || { key: imageUrl, w, h, incognito: true /* round12 B2: fail closed */ }], settings, 'pre-translate')) >= 0; if (!quotaCountedPre) return false; }
     if (!hasTranslation) {
       diagPush('Pre-translate: all translations empty, not counting quota: ' + imageUrl.slice(0, 80));
       return false;
@@ -7947,7 +7962,7 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
     // height (long strips are 1:1). Pre-translate only runs when it is
     // on, so a Pro feature is always on here, but the gate keeps the
     // rule in one place (anyProFeatureOn).
-    if (!quotaCountedPre && (await countQuotaLogged([quotaEntryPre || { key: imageUrl, w, h }], settings, 'pre-translate')) < 0) return false;
+    if (!quotaCountedPre && (await countQuotaLogged([quotaEntryPre || { key: imageUrl, w, h, incognito: true /* round12 B2: fail closed */ }], settings, 'pre-translate')) < 0) return false;
     return true;
   } finally {
     for (const k of pxKeys.splice(0)) await pixelDrop(k);
@@ -8129,8 +8144,18 @@ async function runPipeline(tabId, opts = {}) {
   } catch {}
   // Auto-resume needs the page address (same-page check) and the resume
   // count (loop guard) in the run record. Read the tab URL now, at run start.
-  let runTabUrl = ''; let runIncognito = false;
-  try { const t0 = await chrome.tabs.get(tabId).catch(() => null); runTabUrl = runPageUrl || (t0 && t0.url) || ''; runIncognito = !!(t0 && t0.incognito); } catch {}
+  let runTabUrl = '';
+  // Round12 B2: fail CLOSED. A failed tabs.get used to leave
+  // runIncognito false, so an incognito run's quota entry
+  // persisted the plain picture URL instead of its hash.
+  // isIncognitoTab is the fail-closed probe (uninspectable =
+  // incognito); a proven normal tab still reads false.
+  let runIncognito = true;
+  try {
+    const t0 = await chrome.tabs.get(tabId).catch(() => null);
+    runTabUrl = runPageUrl || (t0 && t0.url) || '';
+    runIncognito = t0 ? !!t0.incognito : await isIncognitoTab(tabId);
+  } catch { runIncognito = true; }
   // Stamp the run's page on its entry (manual runs carry no
   // pageUrl): a page flip during this run is then provable, so
   // maybeAutoStart queues the flipped-to page instead of losing
@@ -8939,7 +8964,19 @@ async function runPipeline(tabId, opts = {}) {
       // record these patterns as owned by the page site so removing
       // that site revokes exactly them. Fire-and-forget on settle —
       // a late grant inside the grace window records too.
-      if (pageHost) promptP.then((g) => { if (g) { recordGrantOwners([...allOrigins], 'site:' + pageHost).catch(() => {}); clearMissingHostsForSite(pageHost, picHosts); } }).catch(() => {});
+      // Round12 B3: provenance is awaited below once the prompt
+      // has settled, before the gate/rerun — a revoke queued
+      // after this record sees the owner. A grant landing after
+      // the grace window still records via this same promise
+      // (queue-ordered in the background owner).
+      let promptSettled = false;
+      const provenanceP = promptP.then(async (g) => {
+        promptSettled = true;
+        if (g && pageHost) {
+          await recordGrantOwners([...allOrigins], 'site:' + pageHost).catch(() => {});
+          await clearMissingHostsForSite(pageHost, picHosts).catch(() => {});
+        }
+      }).catch(() => { promptSettled = true; });
       try {
         await withTimeout(promptP, PERMISSION_PROMPT_TIMEOUT_MS, 'host permission prompt');
       } catch (e) {
@@ -8952,6 +8989,7 @@ async function runPipeline(tabId, opts = {}) {
           await withTimeout(promptP, PERMISSION_PROMPT_LATE_GRANT_GRACE_MS, 'late host permission grant');
         } catch { /* grace expired — prompt never fired; contains check below decides */ }
       }
+      if (promptSettled) await provenanceP;
     }
     const gateMissing = opts.cacheOnlyAuto ? [] : await checkImageHostPermissions(images, tabUrl);
     // Known tail hosts (inventoryMissing: eligible pictures past
@@ -12164,25 +12202,10 @@ async function handleTranslateImage(tabId, srcUrl, uid, tabUrl, frameId) {
 // picture), and a multi-pic run that partly succeeds never sets
 // lastStatus.grantHost, so without this the popup never offers the grant
 // and those pictures keep failing.
-async function recordMissingHosts(ownerHost, hosts) {
-  try {
-    if (!ownerHost || !hosts || !hosts.length) return;
-    const got = await chrome.storage.local.get(MISSING_HOSTS_KEY);
-    // Scoped to the owner site, current owner's list never capped:
-    // the popup grant ask must cover every missing host in one ask,
-    // and another site's hosts must never leak into it.
-    await chrome.storage.local.set({ [MISSING_HOSTS_KEY]:
-      addMissingHosts(got[MISSING_HOSTS_KEY], ownerHost, hosts) });
-  } catch { /* recording must never break the run */ }
-}
-async function clearMissingHostsForSite(ownerHost, hosts) {
-  try {
-    if (!ownerHost) return;
-    const got = await chrome.storage.local.get(MISSING_HOSTS_KEY);
-    await chrome.storage.local.set({ [MISSING_HOSTS_KEY]:
-      clearMissingHosts(got[MISSING_HOSTS_KEY], ownerHost, hosts) });
-  } catch { /* stale record only re-offers a granted host */ }
-}
+// recordMissingHosts / clearMissingHostsForSite are imported
+// from shared/site-access.js (round12 B3): serialized through
+// the background grant-store queue with every other context's
+// missing-host and provenance mutations.
 
 // Permission gate (James, 2026-11-12): check permission for EVERY picture's
 // host BEFORE the run starts — you do not get a second chance. A picture
@@ -12689,6 +12712,10 @@ refreshContextMenu().catch(() => {});
 
 globalThis.__ctMlDiagLine = (line) => { try { diagPush(String(line).slice(0, 240)); } catch {} };
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  // Round12 B3: grant-store ops are answered by the site-access
+  // owner listener; this handler's unknown-message reply must
+  // not race it.
+  if (msg && msg.type === 'ct/grant-store') return false;
   if (msg && msg.type === 'ct/ml-diag-line') { diagPush(String(msg.line || '').slice(0, 240)); return false; }
   // Learned next-page link text: remember the last link click per tab
   // (one-way, no reply). The click must match a navigation that follows
@@ -12983,8 +13010,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         // picture-host grant belongs to, so removing that site can
         // revoke it and no other site's grant.
         if (pageHost) {
-          recordGrantOwners(grantOrigins, 'site:' + pageHost).catch(() => {});
-          clearMissingHostsForSite(pageHost, grantHosts);
+          // Round12 B3: awaited before the rerun/response — a
+          // revoke following this grant must see its owner.
+          await recordGrantOwners(grantOrigins, 'site:' + pageHost).catch(() => {});
+          await clearMissingHostsForSite(pageHost, grantHosts).catch(() => {});
         }
       }
       if (granted && sender.tab && sender.tab.id != null) {

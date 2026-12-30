@@ -55,6 +55,42 @@
   // while the tab is visible and a partial is still pending.
   let ctPartialRefire = null;
   let ctPartialRefireCount = 0; // bounded per partial episode
+  // Round12 D1: last partial force-load progress mark. The
+  // refire cap is progress-aware: a partial that advanced the
+  // resume offset or loaded/found new pictures resets the cap
+  // (a long JS-observer page needs more than 3 refires to reach
+  // its tail — each force-load is step/budget capped), while a
+  // partial making NO progress (never-loading placeholder)
+  // keeps counting toward the cap, so the loop guard stands.
+  let ctPartialProgressMark = null;
+  function notePartialProgress(r) {
+    ctPartialForceLoadPending = !!(r && r.partial);
+    if (!ctPartialForceLoadPending) {
+      ctPartialRefireCount = 0;
+      ctPartialProgressMark = null;
+      return;
+    }
+    const resume = (typeof forceLoadResume !== 'undefined' && forceLoadResume &&
+      forceLoadResume.href === location.href) ? forceLoadResume : null;
+    const mark = {
+      href: location.href,
+      loaded: (r && r.loaded) || 0,
+      total: (r && r.total) || 0,
+      offset: resume
+        ? (resume.windowY || 0) + (resume.windowDone ? 1 : 0) +
+          (Array.isArray(resume.containers)
+            ? resume.containers.reduce((a, e) => a + ((e && e.y) || 0) + ((e && e.done) ? 1 : 0), 0)
+            : 0)
+        : 0,
+    };
+    const prev = ctPartialProgressMark;
+    if (!prev || prev.href !== mark.href ||
+        mark.loaded > prev.loaded || mark.total > prev.total ||
+        mark.offset > prev.offset) {
+      ctPartialRefireCount = 0;
+    }
+    ctPartialProgressMark = mark;
+  }
   let ctLatestRunActive = false;
   // User minimum picture size, cached for the Drive viewer claim /
   // main proof floors (round11 A1/A3): a filmstrip thumbnail below
@@ -97,6 +133,9 @@
     // auto toggled off/on while pending, left it untranslated forever).
     let viewerPendingRetry = false;
     let viewerDedupeRetryAt = 0;
+    // Round12 A1: when the current main-sized preview src was
+    // first seen still loading (hung-load escape bound below).
+    let viewerMainWaitSrc = ''; let viewerMainWaitSince = 0;
     try {
       chrome.storage.onChanged.addListener((changes, area) => {
         if (area !== 'local' || !changes.settings) return;
@@ -134,15 +173,34 @@
       // Round11 A1: the largest in-viewport element INCLUDING a
       // still-loading preview is the main candidate. The loaded
       // filmstrip thumbnail used to claim first (token viewer: the
-      // claim named the thumbnail, not the preview). A loading /
-      // failed main, or a largest element below the main-sized
-      // floor (thumbnail only, main not laid out yet), waits —
-      // the 1s interval rechecks; no claim, no unlatch.
-      if (mainEl) {
-        const mr = mainEl.getBoundingClientRect();
-        if (!(mainEl.naturalWidth > 0) || Math.max(mr.width, mr.height) < ctMainFloor()) return;
-      }
+      // claim named the thumbnail, not the preview). Below the
+      // main-sized floor (thumbnail only, main not laid out yet,
+      // or a preview below the user's auto minimum) waits — the
+      // 1s interval rechecks; no claim, no unlatch.
+      // Round12 A1: a main-sized preview that FAILED
+      // (complete, no natural size) or is still loading past the
+      // bound must not wait forever — the by-id claim below
+      // (file id from the viewer URL, else this element's own
+      // src, never a thumbnail src) is exactly the fallback
+      // that can fetch it. Loading waits first (15s, the viewer
+      // retry cadence) so a normal preview load still claims
+      // loaded; only a hung load escapes.
       const src = mainEl ? (mainEl.currentSrc || mainEl.src || '') : '';
+      if (mainEl && src) {
+        const mr = mainEl.getBoundingClientRect();
+        if (Math.max(mr.width, mr.height) < ctMainFloor()) {
+          viewerMainWaitSrc = ''; return;
+        }
+        if (!(mainEl.naturalWidth > 0) && !mainEl.complete) {
+          if (viewerMainWaitSrc !== src) {
+            viewerMainWaitSrc = src; viewerMainWaitSince = Date.now(); return;
+          }
+          if (Date.now() - viewerMainWaitSince < 15000) return;
+          // Hung load: fall through and claim by id / own src.
+        } else viewerMainWaitSrc = '';
+        // Failed main (complete, no natural size) also falls
+        // through to the claim.
+      } else viewerMainWaitSrc = '';
       // Preview closed/hidden: unlatch. Reopening the same picture
       // in this same viewer document must fire again — a latched
       // lastPic left it untranslated forever.
@@ -1412,17 +1470,49 @@
     };
     const addSrcset = (raw) => { for (const u of srcsetUrls(raw)) addUrl(u); };
     // Picture identity for the translated-marker check below:
-    // origin + path + query, relative resolved. A placeholder lazy
-    // value names no picture (identity ''), but the marker itself may
-    // be a placeholder-NAMED real picture (stored only when big), so
-    // it is judged with allowPlaceholder.
+    // the STABLE identity (round12 D2), same normalization as
+    // content imageIdentity / SW picIdentityKey / pro
+    // proUsageKey — size/signature query params stripped,
+    // nhentai/hath/Drive file-id shapes merged. Full-query
+    // identity read a translated picture's size variant / rotated
+    // signed URL / i1->i2 host / Drive thumbnail shape as a NEW
+    // picture, so its host joined the grant ask for work already
+    // done. A placeholder lazy value names no picture (identity
+    // ''), but the marker itself may be a placeholder-NAMED real
+    // picture (stored only when big), so it is judged with
+    // allowPlaceholder. Self-contained: this collector is
+    // serialized into frames, so the sets live inside it.
     const picIdentity = (raw, allowPlaceholder) => {
       const s = String(raw || '').trim();
       if (!s || /^(data|blob|javascript|about):/i.test(s)) return '';
       if (!allowPlaceholder && isPlaceholderHostUrl(s)) return '';
       try {
         const u = new URL(s, location.href);
-        return /^https?:$/.test(u.protocol) ? u.origin + u.pathname + u.search : '';
+        if (!/^https?:$/.test(u.protocol)) return '';
+        const VOLATILE_Q = new Set(['w','h','width','height','size','quality','expires','signature','sig','policy','key-pair-id','auditcontext','utm_source','utm_medium','utm_campaign','awsaccesskeyid','googleaccessid','hdnea','hdntl','hdnts','__gda__','__token__','imwidth','imheight','imdensity','imformat','impolicy','ixlib','keystamp']);
+        const AZURE_SAS_Q = new Set(['sv','ss','srt','sp','se','st','spr','sr','si','sip','ses','sdd','skoid','sktid','skt','ske','sks','skv']);
+        const IMGIX_Q = new Set(['fit','auto','fm','format','dpr','ar','q','sat','bri','con','exp','gam','sharp','blur','px','palette','colors','cs','chromasub','dl','dpi','fill','fill-color','invert','nr','nrs','bg','s','usm','usmrad','vib','high','shad','lossless','min-w','min-h','max-w','max-h']);
+        const host = u.hostname.toLowerCase();
+        const azure = /(^|\.)(blob\.core\.windows\.net|azureedge\.net|azurefd\.net)$/.test(host) ||
+          (u.searchParams.has('sig') && u.searchParams.has('sv'));
+        const imgix = host.endsWith('.imgix.net') || u.searchParams.has('ixlib');
+        const signed = azure || imgix || [...u.searchParams.keys()].some(k => { const lk = k.toLowerCase(); return ['expires','signature','sig','policy','key-pair-id','hdnea','hdntl','hdnts','__token__','__gda__','awsaccesskeyid','googleaccessid'].includes(lk) || lk.startsWith('x-amz-') || lk.startsWith('x-goog-'); });
+        const kept = [...u.searchParams].filter(([k]) => { const lk = k.toLowerCase();
+          return !((lk === 'auth' || lk === 'token') && signed) && !VOLATILE_Q.has(lk) && !lk.startsWith('utm_') &&
+            !lk.startsWith('x-amz-') && !lk.startsWith('x-goog-') &&
+            !(azure && AZURE_SAS_Q.has(lk)) && !(imgix && IMGIX_Q.has(lk)); }).sort();
+        const stableQ = kept.length ? '?' + new URLSearchParams(kept).toString() : '';
+        let path = u.pathname;
+        let origin = u.origin;
+        if (/^i\d+\.nhentai\.net$/i.test(host)) return 'nhentai-cdn:' + path;
+        if (/(^|\.)hath\.network$/i.test(host)) return 'hath:/' + path.split('/').map(seg => seg.split(';').filter(part => !/^keystamp=/i.test(part)).join(';')).filter(Boolean).join('/') + stableQ;
+        if (/(^|\.)google(usercontent)?\.com$/i.test(host)) {
+          path = path.replace(/=[^/]*$/, '');
+          origin = origin.replace('lh3.google.com', 'lh3.googleusercontent.com');
+          const fid = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(path);
+          if (fid) return 'google-file:' + fid[1];
+        }
+        return origin + path + stableQ;
       } catch { return ''; }
     };
     const attr = (el, n) => {
@@ -2081,6 +2171,31 @@
     return best;
   }
 
+  // Round12 A2: largest visible element with NO size floor, plus
+  // the runner-up area. The viewer-main proof uses it only when
+  // no element meets the main-sized floor: a below-floor largest
+  // element may still be the preview (manual run on a 400x300
+  // preview — manual bypasses the user minimum), but only exact
+  // identity + dominance over the filmstrip proves it; a
+  // thumbnail among similar thumbnails is not dominant.
+  function largestVisibleImageEl() {
+    let best = null, bestArea = 0, secondArea = 0;
+    const vw = (typeof window !== 'undefined' && window.innerWidth) || 0;
+    const vh = (typeof window !== 'undefined' && window.innerHeight) || 0;
+    for (const im of allImages()) {
+      if (!im.isConnected) continue;
+      let r;
+      try { r = im.getBoundingClientRect(); } catch { continue; }
+      if (!(r.width > 0 && r.height > 0)) continue;
+      if (vw && vh && (r.bottom <= 0 || r.right <= 0 || r.top >= vh || r.left >= vw)) continue;
+      if (copyHidden(im)) continue;
+      const area = r.width * r.height;
+      if (area > bestArea) { secondArea = bestArea; bestArea = area; best = im; }
+      else if (area > secondArea) secondArea = area;
+    }
+    return { el: best, area: bestArea, secondArea };
+  }
+
   function findMainImage(minSize) {
     const min = Math.min(4000, Math.max(100, Number(minSize) || 460));
     const imgs = allImages().filter(im => {
@@ -2330,7 +2445,7 @@
     // Single-flight: overlapping force-loads share one scroll-through.
     if (forceLoadInflight) return forceLoadInflight;
     forceLoadInflight = forceLoadAllImagesInner()
-      .then((r) => { ctPartialForceLoadPending = !!(r && r.partial); if (!ctPartialForceLoadPending) ctPartialRefireCount = 0; return r; })
+      .then((r) => { notePartialProgress(r); return r; })
       .finally(() => { forceLoadInflight = null; });
     return forceLoadInflight;
   }
@@ -5573,7 +5688,16 @@
       latestRunPageUrl = (typeof msg.pageUrl === 'string' && msg.pageUrl)
         ? pageIdentity(msg.pageUrl)
         : pageIdentity(location.href);
-      try { const m0 = findMainImage(); latestRunMainSrc = m0 ? (m0.src || '') : ''; } catch { latestRunMainSrc = ''; }
+      // Round12 A1/A2: capture the largest displayed element's
+      // src first (a loading/failed preview findMainImage skips,
+      // crowning the thumbnail as the token-viewer proof), and
+      // only fall back to findMainImage when nothing main-sized
+      // is laid out (small manual preview).
+      try {
+        const big0 = largestDisplayedImageEl();
+        if (big0) latestRunMainSrc = elementIdentitySrc(big0) || '';
+        else { const m0 = findMainImage(); latestRunMainSrc = m0 ? (m0.src || '') : ''; }
+      } catch { latestRunMainSrc = ''; }
       openTabKeepAlive(msg.runId); // FIX3: tab-held keep-alive for this run.
       // Clear stale original-image markers from a previous run (SPA
       // navigation can leave them behind; a new run must not resolve
@@ -5872,15 +5996,40 @@
               // since then changes it and proof fails). Proof is
               // settled BEFORE any paint, so a miss paints nothing.
               const probeViewerMain = () => {
-                const mainElNow = largestDisplayedImageEl();
+                let mainElNow = largestDisplayedImageEl();
+                // Round12 A2: no main-sized element — the largest
+                // visible element may still be a small preview
+                // (manual bypasses the user minimum; the floor
+                // vetoed its paint). Below the floor, file-id /
+                // identityMatch proof is NOT enough (the filmstrip
+                // thumbnail satisfies it too): require exact
+                // identity (the uid element itself, or the exact
+                // src named at run start / by the render) AND
+                // dominance over the runner-up (preview >> thumbs;
+                // a thumbnail among thumbnails is not dominant, so
+                // thumbnail-alone still misses, round11 A3).
+                let belowFloor = false, dominant = true;
+                if (!mainElNow) {
+                  const cand = largestVisibleImageEl();
+                  if (cand.el) {
+                    mainElNow = cand.el; belowFloor = true;
+                    dominant = cand.area >= 2 * cand.secondArea;
+                  }
+                }
                 if (!mainElNow) return { mainElNow: null, mainSrcNow: '', mainProven: false };
                 const mainSrcNow = (mainElNow.dataset.ctOriginal &&
                     wasTranslatedEl(mainElNow, realSrc(mainElNow), mainElNow.dataset.ctOriginal))
                   ? mainElNow.dataset.ctOriginal : elementIdentitySrc(mainElNow);
-                const mainProven = !!(driveViewerProvenNow() ||
+                const exactProven = !!(
                   (msg.uid && mainElNow.dataset.ctUid === msg.uid && uidIdentityMatches(mainElNow, msg.srcUrl)) ||
-                  (latestRunMainSrc && (sameSrcUrl(mainSrcNow, latestRunMainSrc) || identityMatch(mainSrcNow, latestRunMainSrc))) ||
-                  (msg.srcUrl && identityMatch(mainSrcNow, msg.srcUrl)));
+                  (msg.srcUrl && mainSrcNow === msg.srcUrl) ||
+                  (latestRunMainSrc && mainSrcNow === latestRunMainSrc));
+                const mainProven = belowFloor
+                  ? (exactProven && dominant)
+                  : !!(driveViewerProvenNow() ||
+                    (msg.uid && mainElNow.dataset.ctUid === msg.uid && uidIdentityMatches(mainElNow, msg.srcUrl)) ||
+                    (latestRunMainSrc && (sameSrcUrl(mainSrcNow, latestRunMainSrc) || identityMatch(mainSrcNow, latestRunMainSrc))) ||
+                    (msg.srcUrl && identityMatch(mainSrcNow, msg.srcUrl)));
                 return { mainElNow, mainSrcNow, mainProven };
               };
               driveMainRequired = isDriveViewerFrame &&

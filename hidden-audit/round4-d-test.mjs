@@ -105,7 +105,7 @@ for (const [name, src] of [['content', content], ['popup', popup]]) {
       ? [extract(content, '  function validOriginal(', '\n  function realSrc(')] : []),
     extract(content, '  function realSrc(', '\n  // Which picture'),
     extract(content, '  function dataStamp(', '\n  function elementIdentitySrc('),
-    extract(content, '  const VOLATILE_Q', '\n  // Uid identity'),
+    extract(content, '\n  const VOLATILE_Q', '\n  // Uid identity'),
   ].join('\n');
   const location = { href: 'https://reader.example.com/ch1/' };
   const api = new Function('location',

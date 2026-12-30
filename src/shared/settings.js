@@ -399,6 +399,25 @@ export function updateSettingsIf(predicate, patch) {
   });
 }
 
+// Transform settings write (round12 B1): the patch is computed
+// from the FRESH stored object inside the same write-chain step
+// and cross-context Web Lock, for read-modify-write of one field
+// (pending-grant reconcile removing one whitelist entry) where a
+// patch computed outside the lock could clobber a concurrent
+// edit of that field. fn(freshNormalized) returns a patch object
+// or null (no write). Resolves true when written.
+export function updateSettingsTransform(fn) {
+  return queueSettingsWrite(async () => {
+    const raw = await readStoredSettingsObject();
+    const s = normalizeSettings({ ...DEFAULT_SETTINGS, ...raw });
+    if (!raw.targetLang) s.targetLang = browserTargetLang();
+    const patch = fn(s);
+    if (!patch || typeof patch !== 'object') return false;
+    await chrome.storage.local.set({ settings: { ...raw, ...patch } });
+    return true;
+  });
+}
+
 // Best-effort migration write-back inside getSettings(): a failed persist
 // must not reject getSettings() (every pipeline read goes through it).
 // The in-memory read is already corrected, so a failed persist only

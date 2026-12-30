@@ -820,10 +820,42 @@ export async function downloadFileToIdb(fileId, url, onProgress, signal) {
   // it changes before we write the manifest, the user deleted this
   // model mid-download and finishing would resurrect it.
   const deleteStampAtStart = await deletedAt(db, fileId);
+  // Round12 C1: attempt ownership. A zombie attempt (ML host
+  // silence/restart left it running) can wake after the user
+  // deleted the model AND a fresh re-download started or even
+  // completed; its cleanup then prefix-deleted the FRESH
+  // attempt's chunks/manifest (worst case Hayai under ja/en/zh,
+  // where nothing restarts it). Each attempt stamps an owner
+  // record + its token on the manifest; cleanup deletes only
+  // records no newer attempt owns. The delete itself already
+  // removed the pre-delete bytes, so skipping is safe.
+  const attemptStartedAt = Date.now();
+  const attemptToken = attemptStartedAt.toString(36) + '-' +
+    Math.random().toString(36).slice(2, 10);
+  const attemptKey = 'ct-download~' + fileId;
+  try { await idbPut(db, { id: attemptKey, at: attemptStartedAt, token: attemptToken }); } catch {}
+  const foreignFreshManifest = async () => {
+    const rec = await idbGet(db, fileId).catch(() => null);
+    return (rec && rec.bytes === spec.bytes &&
+      Number.isInteger(rec.chunks) && rec.chunks > 0 &&
+      rec.attempt !== attemptToken &&
+      Number(rec.downloadedAt) > attemptStartedAt) ? rec : null;
+  };
+  const newerAttemptOwns = async () => {
+    if (await foreignFreshManifest()) return true;
+    const a = await idbGet(db, attemptKey).catch(() => null);
+    return !!(a && a.token && a.token !== attemptToken &&
+      Number(a.at) > attemptStartedAt);
+  };
+  const deleteOwnRecords = async () => {
+    if (await newerAttemptOwns()) return false;
+    await deleteChunksByPrefix(db, fileId);
+    await idbDel(db, fileId);
+    return true;
+  };
   const assertNotDeleted = async () => {
     if (await deletedAt(db, fileId) !== deleteStampAtStart) {
-      await deleteChunksByPrefix(db, fileId).catch(() => {});
-      await idbDel(db, fileId).catch(() => {});
+      await deleteOwnRecords().catch(() => {});
       throw new Error(`download cancelled: ${fileId} was deleted during download`);
     }
   };
@@ -862,10 +894,7 @@ export async function downloadFileToIdb(fileId, url, onProgress, signal) {
         // When the flag does not match, verifyFileHash's reassembly
         // performs the same size checks while hashing.
         intact = await verifyStoredChunkSizes(db, fileId, existing);
-        if (!intact) {
-          await deleteChunksByPrefix(db, fileId);
-          await idbDel(db, fileId);
-        }
+        if (!intact) await deleteOwnRecords();
       }
     } else {
       intact = false; // manifest with no chunk count and no data: unverifiable
@@ -900,8 +929,7 @@ export async function downloadFileToIdb(fileId, url, onProgress, signal) {
           // the manifest is written, so a wrong pinned hash surfaces
           // there (and stops after 2 failures — see hashFailures)
           // instead of being cached again.
-          await deleteChunksByPrefix(db, fileId);
-          await idbDel(db, fileId);
+          await deleteOwnRecords();
         } else {
           if (ok === true) {
             // Stamp the flag (best effort — a failed put just means the
@@ -926,9 +954,10 @@ export async function downloadFileToIdb(fileId, url, onProgress, signal) {
   } else if (existing) {
     // Stale or wrong-version records: the file changed, so the old
     // chunks belong to another version — clear before writing.
-    if (existing.chunks) await deleteChunks(db, fileId, existing.chunks);
-    await deleteChunksByPrefix(db, fileId);
-    await idbDel(db, fileId);
+    if (existing.chunks && !(await newerAttemptOwns())) {
+      await deleteChunks(db, fileId, existing.chunks);
+    }
+    await deleteOwnRecords();
   }
   // L16: fresh bytes must pass the pinned SHA-256, which needs
   // crypto.subtle. Without it the old code proceeded size-only and
@@ -963,11 +992,17 @@ export async function downloadFileToIdb(fileId, url, onProgress, signal) {
 
   for (let attempt = 1; attempt <= DOWNLOAD_MAX_ATTEMPTS; attempt++) {
     if (signal && signal.aborted) throw stoppedError(fileId);
+    // Round12 C1: a newer attempt already completed this file
+    // while this one was zombie/retrying — its manifest is the
+    // result; never compete with or clean up after it. A delete
+    // during the retry wait aborts here instead of re-fetching
+    // the whole file only to abort at the manifest put.
+    if (await foreignFreshManifest()) return spec.bytes;
+    await assertNotDeleted();
     // Resume point: the contiguous chunks already stored. A restart
     // requested by the expired-link path deletes them first.
     if (restartFromZero) {
-      await deleteChunksByPrefix(db, fileId);
-      await idbDel(db, fileId);
+      await deleteOwnRecords();
       trustedBytes = 0;
       restartFromZero = false;
     }
@@ -982,8 +1017,7 @@ export async function downloadFileToIdb(fileId, url, onProgress, signal) {
     let chunkSizes = kept.sizes.slice();
     if (spec && spec.bytes && resumeFrom > spec.bytes) {
       // Stored chunks hold MORE than the file should be: wrong file.
-      await deleteChunksByPrefix(db, fileId);
-      await idbDel(db, fileId);
+      await deleteOwnRecords();
       trustedBytes = 0;
       resumeFrom = 0; idx = 0; chunkSizes = [];
     } else if (resumeFrom > 0) {
@@ -1071,8 +1105,7 @@ export async function downloadFileToIdb(fileId, url, onProgress, signal) {
         // inside this same attempt.
         stopInactivity();
         try { if (resp.body) await resp.body.cancel(); } catch { /* already closed */ }
-        await deleteChunksByPrefix(db, fileId);
-        await idbDel(db, fileId);
+        await deleteOwnRecords();
         trustedBytes = 0;
         resumeFrom = 0; idx = 0; loaded = 0; chunkSizes = [];
         resp = null;
@@ -1091,8 +1124,7 @@ export async function downloadFileToIdb(fileId, url, onProgress, signal) {
             // restart from 0 inside this same attempt.
             stopInactivity();
             try { if (resp.body) await resp.body.cancel(); } catch { /* already closed */ }
-            await deleteChunksByPrefix(db, fileId);
-            await idbDel(db, fileId);
+            await deleteOwnRecords();
             trustedBytes = 0;
             resumeFrom = 0; idx = 0; loaded = 0; chunkSizes = [];
             resp = null;
@@ -1224,8 +1256,11 @@ export async function downloadFileToIdb(fileId, url, onProgress, signal) {
         try { await reader.cancel(); } catch { /* stream already closed */ }
         // Wrong file, not resumable: drop every chunk of it, including
         // a resumed prefix the oversize stream just invalidated.
-        await deleteChunksByPrefix(db, fileId).catch(() => {});
-        await idbDel(db, fileId).catch(() => {});
+        // Round12 C1: unless a newer attempt already completed
+        // the file — then its records are not this stream's to
+        // drop, and the download is simply done.
+        if (await foreignFreshManifest()) return spec.bytes;
+        await deleteOwnRecords().catch(() => {});
         throw new Error(
           `downloaded ${fileId} exceeds ${spec.bytes} bytes — ` +
           `the server sent more than the expected file. Please try again.`);
@@ -1282,7 +1317,8 @@ export async function downloadFileToIdb(fileId, url, onProgress, signal) {
     if (spec && spec.bytes && loaded !== spec.bytes) {
       if (loaded > spec.bytes) {
         // More bytes than the file should be: wrong file, not resumable.
-        await deleteChunks(db, fileId, idx);
+        if (await foreignFreshManifest()) return spec.bytes;
+        if (!(await newerAttemptOwns())) await deleteChunks(db, fileId, idx);
         throw new Error(
           `downloaded ${fileId} is ${loaded} bytes but should be ${spec.bytes} — ` +
           `the download was truncated or is the wrong file. Please try again.`);
@@ -1305,16 +1341,19 @@ export async function downloadFileToIdb(fileId, url, onProgress, signal) {
       } catch (e) {
         // Reassembly failed (a chunk went missing): the stored bytes
         // are not trustworthy — drop them and try again.
-        await deleteChunksByPrefix(db, fileId);
-        await idbDel(db, fileId);
+        // Round12 C1: a chunk can be missing because a newer
+        // attempt replaced the records — its completed manifest
+        // is the result, never this attempt's cleanup target.
+        if (await foreignFreshManifest()) return spec.bytes;
+        await deleteOwnRecords();
         trustedBytes = 0;
         lastError = e;
         if (attempt >= DOWNLOAD_MAX_ATTEMPTS) throw lastError;
         continue;
       }
       if (hashOk === false) {
-        await deleteChunksByPrefix(db, fileId);
-        await idbDel(db, fileId);
+        if (await foreignFreshManifest()) return spec.bytes;
+        await deleteOwnRecords();
         trustedBytes = 0;
         // 2.4.36 (M2): escape hatch — a wrong pinned hash used to make
         // all 3 attempts re-fetch the whole file (up to 206 MB each)
@@ -1339,7 +1378,7 @@ export async function downloadFileToIdb(fileId, url, onProgress, signal) {
     // early-exit path and the first load skip re-hashing this install.
     // Only stamped when the hash actually passed (hashVerified) — a
     // size-only pass (no usable hash) leaves the flag unset.
-    const manifest = { id: fileId, bytes: loaded, chunks: idx, chunkSizes: chunkSizes.slice(0, idx), downloadedAt: Date.now() };
+    const manifest = { id: fileId, bytes: loaded, chunks: idx, chunkSizes: chunkSizes.slice(0, idx), downloadedAt: Date.now(), attempt: attemptToken };
     if (hashVerified && spec && spec.sha256) manifest.verifiedSha256 = spec.sha256;
     // L16: if the user deleted this model while it downloaded, do not
     // resurrect it with this manifest put. Check before AND after the
@@ -1360,6 +1399,12 @@ export async function downloadFileToIdb(fileId, url, onProgress, signal) {
     } catch { /* stray sweep is hygiene */ }
     // Successful download supersedes an old delete tombstone.
     try { await idbDel(db, deletedKey(fileId)); } catch { /* stamp comparison still guards */ }
+    // Clear our attempt record only if it is still ours — a
+    // newer attempt's record is its ownership proof.
+    try {
+      const a = await idbGet(db, attemptKey).catch(() => null);
+      if (a && a.token === attemptToken) await idbDel(db, attemptKey);
+    } catch {}
     return loaded;
   }
   throw lastError || new Error(`download failed for ${fileId}`);
