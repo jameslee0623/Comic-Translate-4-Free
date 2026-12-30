@@ -23,7 +23,7 @@ import {
   pageCacheGet, pageCachePut,
   pageCacheStats, clearPageCache,
 } from '../shared/page-cache.js';
-import { baseDomain, displayHost, fetchWithRedirectGuard, hasChromiumLocalNetworkGuard, hostOf, isPrivateHost, isSameHost, privateHostBlockedError, privateHostDnrRegexFilters, sameHostDnrAllowRegexFilter, privateBlockResourceTypeLists, isSiteAllowed, isPublicSuffix, siteGrantOrigins, pictureHostGrantOrigins, originAccessPatterns, recordGrantOwners, initGrantStoreOwner, reconcilePendingSiteGrant, recordMissingHosts, clearMissingHostsForSite, isCrossHostPrivateHost, overCapContinuationWanted, displayedPictureEligible, pickRunImages, createProgressMarkers, parseSchemeHostEntry, mergeSchemeHostEntries } from '../shared/site-access.js';
+import { baseDomain, displayHost, fetchWithRedirectGuard, hasChromiumLocalNetworkGuard, hostOf, isPrivateHost, isSameHost, privateHostBlockedError, privateHostDnrRegexFilters, sameHostDnrAllowRegexFilter, privateBlockResourceTypeLists, isSiteAllowed, isPublicSuffix, siteGrantOrigins, pictureHostGrantOrigins, originAccessPatterns, recordGrantOwners, initGrantStoreOwner, reconcilePendingSiteGrant, recordMissingHosts, clearMissingHostsForSite, isCrossHostPrivateHost, overCapContinuationWanted, displayedPictureEligible, pickRunImages, createProgressMarkers, parseSchemeHostEntry, mergeSchemeHostEntries, writePendingSiteGrant, clearPendingSiteGrant, stopPendingSiteGrantHeartbeat, siteRemovedAfterIntent, revokeGrantedAfterRemove, awaitPendingSiteGrantWrite } from '../shared/site-access.js';
 import { newOcrCheckpoint, validOcrCheckpoint, ocrCropState, markOcrAttempt, unmarkOcrAttempt, recordOcrResult, ocrCheckpointProgress, ocrResumeCap, ocrStrategyForAttempt, checkpointKeyFor, checkpointKeyMatches, ocrCheckpointFresh } from '../shared/ocr-checkpoint.js';
 import { urlShape, applyPattern, patternNumber, observeRules, observeLinkRules, observePicLinkRules, activeRuleFor, activeLinkTexts, activePicLinkRule, noteLearnResult } from '../shared/next-page-learn.js';
 
@@ -2526,9 +2526,12 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
     // from the stale candidate clears that candidate from
     // both records; a token main binds by its src below
     // (expectedDriveId ''), a named main by its file id.
-    // No main proof (canvas/blob) keeps the candidate as
-    // the only identity, and a proven-open preview with
-    // neither stays a preview run (not-ready), never grid.
+    // Round18 A1: no main proof (canvas/blob, failed or
+    // absent inventory) must NOT bind the stale candidate
+    // — it may name the previous picture. A proven-open
+    // preview with no proven main stays a preview run
+    // and fails not-ready below, never grid, never a
+    // synthetic fetch of the candidate.
     if (manualDriveProof && r && r.ok === true &&
         r.viewerVisible !== false && r.viewerMainSrc &&
         viewerMainSizeOk) {
@@ -2562,7 +2565,7 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
       drivePreviewRun = true;
     } else if (manualDriveProof && manualPreviewOpen) {
       drivePreviewRun = true;
-      if (manualCandidateId) expectedDriveId = manualCandidateId;
+      expectedDriveId = '';
     }
     const viewerEmptyProof = !!(r && r.ok === true && Array.isArray(r.images) &&
       !r.images.length && r.viewerVisible !== false && r.viewerMainSrc &&
@@ -2658,7 +2661,8 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
                 /(?:^|\.)google(?:usercontent)?\.com$/i.test(u.hostname);
             } catch { return false; }
           })();
-          const mainCurrent = !!(r && r.viewerMainSrc && viewerMainSizeOk);
+          const mainCurrent = !!(r && r.viewerMainSrc &&
+            r.viewerVisible !== false && viewerMainSizeOk);
           const claimCurrent = !!(claimPic && mainCurrent &&
             typeof sameDrivePic === 'function' &&
             sameDrivePic(claimPic, r.viewerMainSrc));
@@ -4962,6 +4966,20 @@ function triggerModelDownload(fileId, wantDeleteGen) {
       // null inner (delete/inflight/stopped) resolved the
       // deferred as a false done.
       if (inner && inner.attemptId) deferred.attemptId = inner.attemptId;
+      // Round18 C4: a deferred trigger settling null
+      // (delete/stopped after the restore) started
+      // nothing and announced nothing — Settings kept
+      // the file in-flight forever. Announce the
+      // not-started settle (only when no live attempt
+      // owns the file; that attempt announces itself).
+      if (!inner && !modelDownloadInflight.has(fileId) &&
+          !modelDownloadAttemptLive(fileId)) {
+        try {
+          chrome.runtime.sendMessage({
+            type: MSG.MODEL_PROGRESS, fileId, notStarted: true,
+          }).catch(() => {});
+        } catch {}
+      }
       return inner;
     });
     deferred.catch(() => {});
@@ -9304,7 +9322,27 @@ async function runPipeline(tabId, opts = {}) {
     // promptGranted here and never read — the gate decides purely from
     // the contains check below, so the prompt is awaited for its side
     // effect (the grant landing) only, and its return value is dropped.
+    let gateSiteRemoved = false;
     if (!opts.auto) {
+      // Round18 B1/B3: this prompt was unmarked — a
+      // remove while it was open left no tombstone
+      // origins, owners recorded unguarded, and the run
+      // proceeded on a removed site. Mark it like every
+      // other grant entry point, and await the marker +
+      // pre-granted snapshot before requesting.
+      const gateMarkerAt = Date.now();
+      const gateMarkerToken = pageHost
+        ? writePendingSiteGrant(pageHost, [...allOrigins], picHosts, 'grant')
+        : '';
+      if (gateMarkerToken) {
+        await awaitPendingSiteGrantWrite(gateMarkerToken);
+        if (await siteRemovedAfterIntent(pageHost, gateMarkerAt)
+            .catch(() => false)) {
+          await clearPendingSiteGrant(pageHost, gateMarkerToken)
+            .catch(() => {});
+          throw new Error(`"${pageHost}" was removed from your site access list — allow it again to translate this site.`);
+        }
+      }
       const promptP = promptForHostPermissions([...allOrigins]);
       // UI-1 provenance (2026-12-14 Tier 2): when the prompt grants,
       // record these patterns as owned by the page site so removing
@@ -9318,9 +9356,40 @@ async function runPipeline(tabId, opts = {}) {
       let promptSettled = false;
       const provenanceP = promptP.then(async (g) => {
         promptSettled = true;
+        if (gateMarkerToken) stopPendingSiteGrantHeartbeat(gateMarkerToken);
+        // Round18 B1: removed while the prompt was open
+        // — revoke what Allow newly granted, record no
+        // owners, and the gate below refuses the run.
+        if (pageHost && await siteRemovedAfterIntent(pageHost, gateMarkerAt)
+            .catch(() => false)) {
+          gateSiteRemoved = true;
+          if (g) {
+            await revokeGrantedAfterRemove(pageHost,
+              [...allOrigins], gateMarkerAt, gateMarkerToken)
+              .catch(() => {});
+          }
+          if (gateMarkerToken) {
+            await clearPendingSiteGrant(pageHost, gateMarkerToken)
+              .catch(() => {});
+          }
+          return;
+        }
         if (g && pageHost) {
-          await recordGrantOwners([...allOrigins], 'site:' + pageHost).catch(() => {});
-          await clearMissingHostsForSite(pageHost, picHosts).catch(() => {});
+          const recorded = await recordGrantOwners([...allOrigins],
+            'site:' + pageHost, { host: pageHost, intentAt: gateMarkerAt })
+            .catch(() => {});
+          if (recorded === false) {
+            gateSiteRemoved = true;
+            await revokeGrantedAfterRemove(pageHost,
+              [...allOrigins], gateMarkerAt, gateMarkerToken)
+              .catch(() => {});
+          } else {
+            await clearMissingHostsForSite(pageHost, picHosts).catch(() => {});
+          }
+        }
+        if (gateMarkerToken) {
+          await clearPendingSiteGrant(pageHost, gateMarkerToken)
+            .catch(() => {});
         }
       }).catch(() => { promptSettled = true; });
       try {
@@ -9336,6 +9405,9 @@ async function runPipeline(tabId, opts = {}) {
         } catch { /* grace expired — prompt never fired; contains check below decides */ }
       }
       if (promptSettled) await provenanceP;
+      if (gateSiteRemoved) {
+        throw new Error(`"${pageHost}" was removed from your site access list — allow it again to translate this site.`);
+      }
     }
     const gateMissing = opts.cacheOnlyAuto ? [] : await checkImageHostPermissions(images, tabUrl);
     // Known tail hosts (inventoryMissing: eligible pictures past
@@ -13364,30 +13436,83 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const scopeUid = (typeof msg.uid === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(msg.uid)) ? msg.uid : '';
     const scopeFrameId = (Number.isInteger(msg.frameId) && msg.frameId >= 0) ? msg.frameId : undefined;
     if (!grantOrigins.length) { sendResponse({ ok: false, error: 'no valid host to grant' }); return false; }
-    let req;
-    try {
-      req = chrome.permissions.request({ origins: grantOrigins });
-    } catch (e) {
-      sendResponse({ ok: false, error: String((e && e.message) || e).slice(0, 120) });
-      return false;
-    }
-    Promise.resolve(req).then(async granted => {
-      if (granted) {
-        // UI-1 provenance (2026-12-14 Tier 2): record which site this
-        // picture-host grant belongs to, so removing that site can
-        // revoke it and no other site's grant.
-        if (pageHost) {
-          // Round12 B3: awaited before the rerun/response — a
-          // revoke following this grant must see its owner.
-          await recordGrantOwners(grantOrigins, 'site:' + pageHost).catch(() => {});
-          await clearMissingHostsForSite(pageHost, grantHosts).catch(() => {});
+    // Round18 B1/B3: mark this prompt like every other
+    // grant entry point and await the marker + snapshot
+    // before requesting — remove-while-prompt then
+    // revokes the late Allow and starts no run.
+    const markerAt = Date.now();
+    const markerToken = pageHost
+      ? writePendingSiteGrant(pageHost, grantOrigins, grantHosts, 'grant')
+      : '';
+    (async () => {
+      if (markerToken) {
+        await awaitPendingSiteGrantWrite(markerToken);
+        if (await siteRemovedAfterIntent(pageHost, markerAt)
+            .catch(() => false)) {
+          await clearPendingSiteGrant(pageHost, markerToken).catch(() => {});
+          sendResponse({ ok: false, error: 'site removed' });
+          return;
         }
+      }
+      let granted = false;
+      try {
+        granted = await chrome.permissions.request({ origins: grantOrigins });
+      } catch (e) {
+        if (markerToken) {
+          await clearPendingSiteGrant(pageHost, markerToken).catch(() => {});
+        }
+        sendResponse({ ok: false, error: String((e && e.message) || e).slice(0, 120) });
+        return;
+      }
+      if (markerToken) stopPendingSiteGrantHeartbeat(markerToken);
+      // Round18 B1: removed while the prompt was open.
+      if (pageHost && await siteRemovedAfterIntent(pageHost, markerAt)
+          .catch(() => false)) {
+        if (granted) {
+          await revokeGrantedAfterRemove(pageHost, grantOrigins,
+            markerAt, markerToken).catch(() => {});
+        }
+        if (markerToken) {
+          await clearPendingSiteGrant(pageHost, markerToken).catch(() => {});
+        }
+        sendResponse({ ok: false, error: 'site removed' });
+        return;
+      }
+      if (granted && pageHost) {
+        // UI-1 provenance, tombstone-guarded (round18 B1):
+        // recorded before the rerun/response so a revoke
+        // following this grant sees its owner.
+        const recorded = await recordGrantOwners(grantOrigins,
+          'site:' + pageHost, { host: pageHost, intentAt: markerAt })
+          .catch(() => {});
+        if (recorded === false) {
+          await revokeGrantedAfterRemove(pageHost, grantOrigins,
+            markerAt, markerToken).catch(() => {});
+          if (markerToken) {
+            await clearPendingSiteGrant(pageHost, markerToken).catch(() => {});
+          }
+          sendResponse({ ok: false, error: 'site removed' });
+          return;
+        }
+        await clearMissingHostsForSite(pageHost, grantHosts).catch(() => {});
       }
       if (granted && sender.tab && sender.tab.id != null) {
         const tabId = sender.tab.id;
         // Master switch first: a grant re-run while off starts nothing
         // and must not cancel another tab's run on its way there.
         const settings = await getSettings().catch(() => null);
+        // Round18 B1: remove landed during record/settings
+        // — revoke and start no run.
+        if (pageHost && await siteRemovedAfterIntent(pageHost, markerAt)
+            .catch(() => false)) {
+          await revokeGrantedAfterRemove(pageHost, grantOrigins,
+            markerAt, markerToken).catch(() => {});
+          if (markerToken) {
+            await clearPendingSiteGrant(pageHost, markerToken).catch(() => {});
+          }
+          sendResponse({ ok: false, error: 'site removed' });
+          return;
+        }
         if (settings && settings.extensionEnabled === false) {
           diagPush('Grant re-run skipped — extension off.');
           // Not awaited: the reply below must not wait ~15s on a pill
@@ -13414,8 +13539,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
         }
       }
+      if (markerToken) {
+        await clearPendingSiteGrant(pageHost, markerToken).catch(() => {});
+      }
       sendResponse({ ok: !!granted });
-    }, () => sendResponse({ ok: false }));
+    })().catch(() => { try { sendResponse({ ok: false }); } catch {} });
     return true;
   }
   // Support popup buttons (content script). Only the popup's own links may

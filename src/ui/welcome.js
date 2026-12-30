@@ -8,6 +8,7 @@
 // (source 'manual'), which clears the flag. Languages below are the
 // whole Settings 🗣️ section, same keys and lists (shared/settings.js).
 import { getSettings, updateSettings as writeSettings, NATIVE_LANGS, TARGET_LANGS } from '../shared/settings.js';
+import { writeAllowAllIntent, awaitAllowAllIntentWrite, allowAllOffWins } from '../shared/site-access.js';
 const $ = id => document.getElementById(id);
 const escHtml = s => String(s == null ? '' : s).replace(/[&<>"]/g,
   c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -170,28 +171,41 @@ function applyAllowAll(on) {
 $('allowAllBtn').onclick = () => {
   const btn = $('allowAllBtn'), st = $('siteStatus');
   btn.disabled = true;
-  // Request synchronously in the click — no awaits before
-  // permissions.request() or Firefox drops the user gesture and the
-  // prompt never appears (same rule as popup/options).
-  let req;
-  try { req = chrome.permissions.request({ origins: ['<all_urls>'] }); }
-  catch { req = Promise.resolve(false); }
-  Promise.resolve(req).catch(() => false).then(async granted => {
+  // Round18 B4: intent marker awaited before the
+  // prompt — an OFF in Settings while this prompt is
+  // open wins over the late Allow.
+  const intentToken = writeAllowAllIntent(true);
+  (async () => {
+    await awaitAllowAllIntentWrite(intentToken);
+    let granted = false;
+    try { granted = await chrome.permissions.request({ origins: ['<all_urls>'] }); }
+    catch { granted = false; }
     if (!granted) {
       btn.disabled = false;
       st.textContent = ctMsg('whitelist_grant_denied') || 'Permission denied — site was not added.';
       st.className = 'err';
       return;
     }
+    if (await allowAllOffWins(intentToken)) {
+      await chrome.permissions.remove({ origins: ['<all_urls>'] })
+        .catch(() => false);
+      applyAllowAll(false);
+      return;
+    }
     try { await writeSettings({ allowAllSites: true }); }
     catch (err) {
-      // The permission itself is granted; popup/options reconcile
-      // storage from it on next open. Say so instead of failing silent.
       $('error').textContent = 'Could not save settings: ' + String((err && err.message) || err).slice(0, 100);
+    }
+    if (await allowAllOffWins(intentToken)) {
+      await chrome.permissions.remove({ origins: ['<all_urls>'] })
+        .catch(() => false);
+      await writeSettings({ allowAllSites: false }).catch(() => {});
+      applyAllowAll(false);
+      return;
     }
     try { chrome.runtime.sendMessage({ type: 'ct/sync-auto-start' }).catch(() => {}); } catch {}
     applyAllowAll(true);
-  });
+  })().catch(() => { btn.disabled = false; });
 };
 
 $('settingsBtn').onclick = () => { chrome.runtime.openOptionsPage(); };

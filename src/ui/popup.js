@@ -1,5 +1,5 @@
 // Popup: trigger runs, show progress, backend + language quick-switch, whitelist.
-import { siteGrantOrigins, originAccessPatterns, displayHost, hostOf, isSiteAllowed, sanitizeHost, recordGrantOwners, clearMissingHostsForSite, revokeRemovedOrigins, writePendingSiteGrant, clearPendingSiteGrant, stopPendingSiteGrantHeartbeat, reconcilePendingSiteGrant, readPendingSiteGrants, pendingIntentSupersedesPopup, removeSiteGrant, siteRemovedAfterIntent, revokeGrantedAfterRemove, grantStatusOwnedBySite, MISSING_HOSTS_KEY, missingHostsForSite, isCrossHostPrivateHost } from '../shared/site-access.js';
+import { siteGrantOrigins, originAccessPatterns, displayHost, hostOf, isSiteAllowed, sanitizeHost, recordGrantOwners, clearMissingHostsForSite, revokeRemovedOrigins, writePendingSiteGrant, clearPendingSiteGrant, stopPendingSiteGrantHeartbeat, reconcilePendingSiteGrant, readPendingSiteGrants, pendingIntentSupersedesPopup, removeSiteGrant, siteRemovedAfterIntent, revokeGrantedAfterRemove, grantStatusOwnedBySite, MISSING_HOSTS_KEY, missingHostsForSite, isCrossHostPrivateHost, awaitPendingSiteGrantWrite } from '../shared/site-access.js';
 import { NATIVE_LANGS as LANGS, TARGET_LANGS, getSettings, updateSettings as writeSettings } from '../shared/settings.js';
 import { PRO_FREE_DAILY_LIMIT, DODO_CHECKOUT_URL, getProUsageCount, proIsActive } from '../shared/pro.js';
 import { PROMO_CALENDAR, getActivePromo } from '../shared/promo.js';
@@ -801,8 +801,20 @@ function requestSiteAccessNow(host, kind) {
   const markerAt = Date.now();
   const markerToken = writePendingSiteGrant(host, unique, requestedHosts, markerKind);
   if (chrome.permissions && chrome.permissions.request) {
-    const req = chrome.permissions.request({ origins: unique }).catch(() => false)
-      .then(async granted => {
+    // Round18 B3: await marker + pre-granted snapshot
+    // landing before requesting; a remove in between
+    // means no prompt at all.
+    const req = (async () => {
+      await awaitPendingSiteGrantWrite(markerToken);
+      if (await siteRemovedAfterIntent(host, markerAt)
+          .catch(() => false)) {
+        stopPendingSiteGrantHeartbeat(markerToken);
+        await clearPendingSiteGrant(host, markerToken).catch(() => {});
+        return false;
+      }
+      return chrome.permissions.request({ origins: unique })
+        .catch(() => false);
+    })().then(async granted => {
         stopPendingSiteGrantHeartbeat(markerToken);
         // Round15 B3: removed while the prompt was open —
         // record nothing for a site the user just removed.

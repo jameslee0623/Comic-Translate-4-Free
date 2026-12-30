@@ -2,7 +2,7 @@
 import { BUILD } from '../shared/version.js';
 import { storeUrlForFirefox } from '../shared/contracts.js';
 import { DEFAULT_SETTINGS, NATIVE_LANGS as LANGS, TARGET_LANGS, getSettings, updateSettings, normalizeSettings, browserTargetLang } from '../shared/settings.js';
-import { parseManualHostInput, siteGrantOrigins, recordGrantOwners, revokeRemovedOrigins, writePendingSiteGrant, clearPendingSiteGrant, stopPendingSiteGrantHeartbeat, reconcilePendingSiteGrant, readPendingSiteGrants, removeSiteGrant, siteRemovedAfterIntent, revokeGrantedAfterRemove, normalizePendingMarkers, PENDING_SITE_GRANT_KEY } from '../shared/site-access.js';
+import { parseManualHostInput, siteGrantOrigins, recordGrantOwners, revokeRemovedOrigins, writePendingSiteGrant, clearPendingSiteGrant, stopPendingSiteGrantHeartbeat, reconcilePendingSiteGrant, readPendingSiteGrants, removeSiteGrant, siteRemovedAfterIntent, revokeGrantedAfterRemove, normalizePendingMarkers, PENDING_SITE_GRANT_KEY, awaitPendingSiteGrantWrite, writeAllowAllIntent, awaitAllowAllIntentWrite, allowAllOffWins } from '../shared/site-access.js';
 import { PRO_FREE_DAILY_LIMIT, DODO_CHECKOUT_URL, DODO_PORTAL_URL, getProUsageCount, proIsActive, proCheckDue, canAutoOrPre, activateProLicense, validateProLicense, deactivateProLicense } from '../shared/pro.js';
 import { readBenchLog, clearBenchLog, formatBenchTable } from '../shared/bench.js';
 const $ = id => document.getElementById(id);
@@ -293,10 +293,19 @@ $('wlAddBtn').onclick = () => {
   const markerToken = writePendingSiteGrant(h, origins, [], 'options-add');
   pendingGrantMarkers = [...pendingGrantMarkers,
     { token: markerToken, host: h, kind: 'options-add' }];
-  let req;
-  try { req = chrome.permissions.request({ origins }); }
-  catch { req = Promise.resolve(false); }
-  Promise.resolve(req).catch(() => false).then(async granted => {
+  // Round18 B3: await marker + snapshot before
+  // requesting; removed in between = no prompt.
+  (async () => {
+    await awaitPendingSiteGrantWrite(markerToken);
+    if (await siteRemovedAfterIntent(h, intentAt).catch(() => false)) {
+      wlAddBusy = false;
+      stopPendingSiteGrantHeartbeat(markerToken);
+      await clearPendingSiteGrant(h, markerToken).catch(() => {});
+      return;
+    }
+    let granted = false;
+    try { granted = await chrome.permissions.request({ origins }); }
+    catch { granted = false; }
     wlAddBusy = false;
     stopPendingSiteGrantHeartbeat(markerToken);
     // Only add the site if the permission was actually granted — otherwise
@@ -371,7 +380,7 @@ $('wlAddBtn').onclick = () => {
         { token: markerToken, proof: true, outcome: 'granted' }).catch(() => {});
     }
     syncAutoStart();
-  });
+  })();
 };
 // Enter in the input submits like the Add button. The .click() is dispatched
 // synchronously inside the real keydown gesture, so Firefox's transient
@@ -382,46 +391,55 @@ $('wlAdd').addEventListener('keydown', (e) => {
 
 $('allowAllSites').onchange = e => {
   const on = e.target.checked;
-  // "Allow all sites" needs the <all_urls> host permission. Request it
-  // synchronously in the gesture — no awaits before permissions.request()
-  // or Firefox drops the user gesture and the prompt never appears.
-  let p;
-  try {
-    p = on
-      ? chrome.permissions.request({ origins: ['<all_urls>'] })
-      : chrome.permissions.remove({ origins: ['<all_urls>'] }).catch(() => false); // any-site off gives all-sites access back
-  } catch {
-    p = Promise.resolve(false);
-  }
-  Promise.resolve(p).then(async granted => {
-    // If the user dismissed/denied the prompt, revert the checkbox.
+  // Round18 B4: generation-stamped intent through the
+  // grant-store queue, awaited before the prompt/remove
+  // — an OFF in another context while this ON prompt is
+  // open wins over the late Allow.
+  const intentToken = writeAllowAllIntent(on);
+  (async () => {
+    await awaitAllowAllIntentWrite(intentToken);
+    let granted = false;
+    try {
+      granted = on
+        ? await chrome.permissions.request({ origins: ['<all_urls>'] })
+        : await chrome.permissions.remove({ origins: ['<all_urls>'] })
+            .catch(() => false);
+    } catch { granted = false; }
+    if (on && granted && await allowAllOffWins(intentToken)) {
+      await chrome.permissions.remove({ origins: ['<all_urls>'] })
+        .catch(() => false);
+      e.target.checked = false;
+      saveNow();
+      syncAutoStart();
+      return;
+    }
     if (on && !granted) e.target.checked = false;
-    // permissions.remove resolving false can also mean there was
-    // nothing to remove (reaudit LOW): if <all_urls> is not held,
-    // OFF is the true state — save it instead of forcing the
-    // checkbox back ON with an error.
     if (!on && !granted) {
       const held = await chrome.permissions.contains({ origins: ['<all_urls>'] }).catch(() => true);
       if (!held) granted = true;
     }
     if (!on && !granted) {
-      // Removal refused/failed (audit M12): the browser still grants
-      // <all_urls>, so the switch goes back ON and storage keeps
-      // saying so — saving OFF here is what let the next popup open
-      // silently flip allow-all back on via reconcile.
       e.target.checked = true;
       const el = $('error');
       if (el) el.textContent = ctMsg('allow_all_remove_failed') ||
-        'Could not turn off “Translate any site” — the browser still grants access to all sites.';
+        'Could not turn off \u201cTranslate any site\u201d \u2014 the browser still grants access to all sites.';
     }
     saveNow();
     syncAutoStart();
-  }).catch(() => {
+    // OFF landed during the save: off still wins.
+    if (on && granted && await allowAllOffWins(intentToken)) {
+      await chrome.permissions.remove({ origins: ['<all_urls>'] })
+        .catch(() => false);
+      e.target.checked = false;
+      saveNow();
+      syncAutoStart();
+    }
+  })().catch(() => {
     e.target.checked = !on;
     if (!on) {
       const el = $('error');
       if (el) el.textContent = ctMsg('allow_all_remove_failed') ||
-        'Could not turn off “Translate any site” — the browser still grants access to all sites.';
+        'Could not turn off \u201cTranslate any site\u201d \u2014 the browser still grants access to all sites.';
     }
     saveNow();
     syncAutoStart();
@@ -1114,6 +1132,15 @@ chrome.runtime.onMessage.addListener(msg => {
   // download's row (deferred-trigger false done). Progress
   // names the live attempt; a terminal naming that same
   // attempt (or the first attempt seen) settles it.
+  // Round18 C4: deferred trigger settled not-started —
+  // clear the in-flight row or the button sticks.
+  if (msg.notStarted) {
+    delete dlAttemptByFile[msg.fileId];
+    dlInFlight.delete(msg.fileId);
+    dlDoneCheck();
+    refreshModels();
+    return;
+  }
   if (msg.done || msg.error || msg.stopped) {
     if (!msg.attemptId) return;
     const known = dlAttemptByFile[msg.fileId];
@@ -1131,6 +1158,23 @@ chrome.runtime.onMessage.addListener(msg => {
     const sameLifetime = known && msg.attemptId &&
       String(known).replace(/-\d+$/, '') ===
         String(msg.attemptId).replace(/-\d+$/, '');
+    // Round18 C3: a zombie progress from an OLDER SW
+    // lifetime (attempt id starts with its lifetime
+    // timestamp) must not overwrite the live attempt —
+    // it replaced dlAttemptByFile, so the live done was
+    // then ignored as superseded. Same-lifetime older
+    // seq is a zombie too. Ignore both entirely.
+    const lifeAt = (id) => {
+      const t = parseInt(String(id || '').split('-')[0], 36);
+      return Number.isFinite(t) ? t : null;
+    };
+    if (known && !sameLifetime) {
+      const knownLife = lifeAt(known), msgLife = lifeAt(msg.attemptId);
+      if (knownLife !== null && msgLife !== null &&
+          msgLife < knownLife) return;
+    }
+    if (known && sameLifetime && knownSeq !== null &&
+        msgSeq !== null && msgSeq < knownSeq) return;
     if (!known || !sameLifetime || knownSeq === null ||
         msgSeq === null || msgSeq >= knownSeq) {
       dlAttemptByFile[msg.fileId] = msg.attemptId;

@@ -182,9 +182,13 @@ check('C3 want origin threaded install+wait into downloadAll',
     : sw.indexOf('  if (modelDownloadInflight.has(fileId))', a));
   const mk = (inner) => new Function(
     'modelDownloadInflightRestore', 'triggerModelDownload',
-    'fileId', 'wantDeleteGen',
+    'fileId', 'wantDeleteGen', 'modelDownloadInflight',
+    'modelDownloadAttemptLive', 'chrome', 'MSG',
     seg + '\n return null;')(
-    Promise.resolve(), () => inner, 'detector', 0);
+    Promise.resolve(), () => inner, 'detector', 0,
+    new Map(), () => false,
+    { runtime: { sendMessage: async () => {} } },
+    { MODEL_PROGRESS: 'ct/model-progress' });
   const innerP = Promise.resolve({ ok: true });
   innerP.attemptId = 'life-7';
   const deferred = mk(innerP);
@@ -220,13 +224,15 @@ check('D1 position separate from step count',
     () => 'placeholder', () => false, () => true,
     (s) => 'stamp:' + s.length, () => false, () => 460,
     (u) => /^data:/i.test(u) || /placeholder/.test(u));
+  // Round18 D1: real data picture payload > 4096 chars.
+  const dataSrc = 'data:image/png;base64,' + 'A'.repeat(5000);
   const img = (nw, nh, box, stamped) => ({
     isConnected: true, complete: true,
     naturalWidth: nw, naturalHeight: nh,
-    src: 'data:image/png;base64,AAAA',
-    currentSrc: 'data:image/png;base64,AAAA',
+    src: dataSrc,
+    currentSrc: dataSrc,
     dataset: stamped
-      ? { ctRendered: 'stamp:' + 'data:image/png;base64,AAAA'.length }
+      ? { ctRendered: 'stamp:' + dataSrc.length }
       : {},
     getBoundingClientRect: () => ({ width: box, height: box * 1.33 }),
   });

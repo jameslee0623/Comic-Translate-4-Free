@@ -1755,6 +1755,17 @@ async function writePendingMarkersLocal(markers) {
 }
 
 const pendingHeartbeats = new Map();
+// Round18 B3: the marker write (incl. the pre-granted
+// snapshot) must LAND before permissions.request — a
+// prompt answered / site removed before the snapshot
+// queued left the tombstone with no snapshot, so the
+// revoke took pre-held origins or missed new ones.
+// Callers await this by token before requesting.
+const pendingWritePromises = new Map();
+export async function awaitPendingSiteGrantWrite(token) {
+  const w = pendingWritePromises.get(token);
+  if (w) await w.catch(() => {});
+}
 export function stopPendingSiteGrantHeartbeat(token) {
   const iv = pendingHeartbeats.get(token);
   if (iv) { clearInterval(iv); pendingHeartbeats.delete(token); }
@@ -1778,7 +1789,14 @@ export function writePendingSiteGrant(host, origins, requestedHosts, kind) {
     kind: PENDING_KINDS.includes(kind) ? kind : 'popup-allow',
     leaseUntil: now + PENDING_LEASE_MS,
   };
-  try { grantStoreOp('write-pending', { marker }).catch(() => {}); } catch {}
+  try {
+    const w = grantStoreOp('write-pending', { marker }).catch(() => '');
+    pendingWritePromises.set(token, w);
+    w.finally(() => {
+      const t = setTimeout(() => pendingWritePromises.delete(token), 60000);
+      if (t && typeof t.unref === 'function') t.unref();
+    });
+  } catch {}
   // Heartbeat while this context lives and the request is
   // unresolved: prompt-alive proof past the initial lease
   // (options tab prompt open for many minutes). Stops when
@@ -1809,15 +1827,35 @@ async function writePendingSiteGrantLocal(marker) {
   // answer (the remove that may land while it is open
   // carries this snapshot onto its tombstone). An Allow
   // after that remove revokes only newly granted origins.
-  if (m.origins.length && chrome.permissions &&
-      chrome.permissions.contains) {
-    const pre = [];
-    for (const pat of m.origins) {
-      if (await originPatternGranted(pat).catch(() => false)) {
-        pre.push(pat);
+  if (m.origins.length && chrome.permissions) {
+    // Round18 B5: snapshot the HELD patterns scheme-exact.
+    // Firefox records a '*://host/*' grant scheme-
+    // specifically (https leg only, say); the old lenient
+    // contains snapshot stored the requested '*://' pat,
+    // so a later Allow's new http leg read as pre-held
+    // and survived the remove-revoke as an orphan.
+    let pre = [];
+    let snapshotRead = false;
+    try {
+      const all = chrome.permissions.getAll
+        ? await chrome.permissions.getAll() : null;
+      if (all) {
+        snapshotRead = true;
+        const held = strList(all.origins);
+        pre = held.filter(hp => m.origins.some(
+          rp => originPatternCovers(rp, hp)));
+      }
+    } catch { /* exact-contains fallback below */ }
+    if (!snapshotRead && chrome.permissions.contains) {
+      for (const pat of m.origins) {
+        try {
+          if (await chrome.permissions.contains({ origins: [pat] })) {
+            pre.push(pat);
+          }
+        } catch { /* not held in this exact shape */ }
       }
     }
-    if (pre.length) m.preGrantedOrigins = pre;
+    if (pre.length) m.preGrantedOrigins = [...new Set(pre)];
   }
   // Strictly order sequential intents: two markers written
   // in the same millisecond still have a before/after, and
@@ -1854,6 +1892,22 @@ export async function readPendingSiteGrant() {
 // records a '*://host/*' grant scheme-specifically, so any
 // scheme shape of the same host pattern counts (same leniency
 // as hasOriginAccess in the popup).
+// Round18 B5: does a requested pattern cover a held
+// pattern, scheme-exact? '*://' requested covers either
+// scheme leg Firefox recorded; a scheme-specific request
+// covers only that leg (or a held '*://' grant).
+function originPatternCovers(requested, held) {
+  const parse = (pat) => {
+    const m = /^([a-z*]+):\/\/(\*\.)?([^/]+)\//i
+      .exec(String(pat || ''));
+    return m ? { scheme: m[1].toLowerCase(),
+      hostPat: ((m[2] || '') + m[3]).toLowerCase() } : null;
+  };
+  const r = parse(requested), h = parse(held);
+  if (!r || !h || r.hostPat !== h.hostPat) return false;
+  return r.scheme === '*' || h.scheme === '*' ||
+    r.scheme === h.scheme;
+}
 async function originPatternGranted(pattern) {
   const m = /^([a-z*]+):\/\/(\*\.)?([^/]+)\//i.exec(String(pattern || ''));
   if (!m) return false;
@@ -2108,7 +2162,9 @@ async function clearPendingSiteGrantLocal(host, selector) {
         origins: carriedOrigins, requestedHosts: [], at, kind: 'grant',
         ...(carriedPre.length
           ? { preGrantedOrigins: carriedPre } : {}),
-        state: 'removed', leaseUntil: at + PENDING_LEASE_MS });
+        state: 'removed',
+        leaseUntil: Math.max(at + PENDING_LEASE_MS,
+          ...carried.map(m => Number(m.leaseUntil) || 0)) });
       await writePendingMarkersLocal(rest);
       return true;
     }
@@ -2152,7 +2208,9 @@ async function removeSiteGrantLocal(hosts) {
       origins: carriedOrigins, requestedHosts: [], at, kind: 'grant',
       ...(carriedPre.length
         ? { preGrantedOrigins: carriedPre } : {}),
-      state: 'removed', leaseUntil: at + PENDING_LEASE_MS });
+      state: 'removed',
+      leaseUntil: Math.max(at + PENDING_LEASE_MS,
+        ...carried.map(m => Number(m.leaseUntil) || 0)) });
   }
   await writePendingMarkersLocal(kept);
   await updateSettingsTransform((fresh) => {
@@ -2182,21 +2240,53 @@ async function revokeGrantedAfterRemoveLocal(
   if (!tomb || (Number(tomb.at) || 0) <= (Number(intentAt) || 0)) {
     return [];
   }
+  // Round18 B2: the tombstone revoke is scoped to the
+  // intent window (the prompt lease). It was immortal:
+  // every later reconcile revoked the carried origins
+  // again, including a legitimate re-grant made long
+  // after the remove whose owner record was missing.
+  const tombLeaseUntil = Number(tomb.leaseUntil) ||
+    ((Number(tomb.at) || 0) + PENDING_LEASE_MS);
+  if (Date.now() > tombLeaseUntil) return [];
   const marker = token
     ? markers.find(m => m.token === token) : null;
   const requested = strList(origins).length
     ? strList(origins) : strList(tomb.origins);
   if (!requested.length) return [];
+  // Round18 B5: scheme-exact keys. A pre-held https leg
+  // must not protect a newly granted http leg (Firefox
+  // scheme-specific grants); a '*://' key still covers
+  // either leg (Chrome shape / legacy snapshot).
   const keyOf = (pat) => {
     const m = /^([a-z*]+):\/\/(\*\.)?([^/]+)\//i
       .exec(String(pat || ''));
-    return m ? ((m[2] || '') + m[3].toLowerCase()) : '';
+    return m ? (m[1].toLowerCase() + '|' +
+      (m[2] || '') + m[3].toLowerCase()) : '';
+  };
+  const keyMatches = (pat, keys) => {
+    const k = keyOf(pat);
+    if (!k) return false;
+    if (keys.has(k)) return true;
+    return keys.has('*|' + k.split('|')[1]);
   };
   const reqKeys = new Set(requested.map(keyOf).filter(Boolean));
   const preKeys = new Set([
     ...strList(marker && marker.preGrantedOrigins),
     ...strList(tomb.preGrantedOrigins),
   ].map(keyOf).filter(Boolean));
+  // Round18 B2: a later intent for this host (pending, or
+  // a granted proof) is a legitimate re-grant — its
+  // origins are protected even inside the tombstone
+  // window, not just while its marker is still pending.
+  const hostLc = String(host || '').toLowerCase();
+  const laterKeys = new Set(markers.filter(m =>
+    m.token !== tomb.token && m.state !== 'removed' &&
+    (!m.state || m.outcome === 'granted') &&
+    Math.max(Number(m.at) || 0, Number(m.proofAt) || 0) >
+      (Number(tomb.at) || 0) &&
+    (String(m.host || '').toLowerCase() === hostLc ||
+     String(m.host || '').toLowerCase().endsWith('.' + hostLc)))
+    .flatMap(m => strList(m.origins)).map(keyOf).filter(Boolean));
   let remaining = [];
   let protectedPatterns = strList(opts.protectedPatterns);
   try {
@@ -2227,6 +2317,7 @@ async function revokeGrantedAfterRemoveLocal(
     (Number(m.at) || 0) > (Number(tomb.at) || 0));
   const pendingKeys = new Set(pendingNewer
     .flatMap(m => strList(m.origins)).map(keyOf).filter(Boolean));
+  for (const k of laterKeys) pendingKeys.add(k);
   const pendingSites = new Set(pendingNewer
     .map(m => grantOwnerSite(m.host)).filter(Boolean));
   const remainingKnownKeys = new Set(remaining
@@ -2249,8 +2340,10 @@ async function revokeGrantedAfterRemoveLocal(
     if (typeof pat !== 'string' || pat === '<all_urls>') continue;
     if (never.has(pat)) continue;
     const key = keyOf(pat);
-    if (!key || !reqKeys.has(key) || preKeys.has(key)) continue;
-    if (pendingKeys.has(key) || remainingKnownKeys.has(key)) continue;
+    if (!key || !keyMatches(pat, reqKeys) ||
+        keyMatches(pat, preKeys)) continue;
+    if (keyMatches(pat, pendingKeys) ||
+        keyMatches(pat, remainingKnownKeys)) continue;
     const m = /^([a-z*]+):\/\/(\*\.)?([^/]+)\//i.exec(pat);
     const wildcard = !!(m && m[2]);
     const patternHost = sanitizeHost(m && m[3]);
@@ -2287,6 +2380,9 @@ async function runGrantStoreOp(op, msg) {
       String(msg.host || ''), msg.selector);
     case 'reconcile-pending': return reconcilePendingSiteGrantLocal(Number(msg.minAgeMs) || 0);
     case 'remove-site': return removeSiteGrantLocal(strList(msg.hosts));
+    case 'allow-all-intent': return writeAllowAllIntentLocal(
+      !!msg.on, String(msg.token || ''));
+    case 'allow-all-current': return readAllowAllIntentLocal();
     case 'revoke-granted-removed': return revokeGrantedAfterRemoveLocal(
       String(msg.host || ''), strList(msg.origins),
       Number(msg.intentAt) || 0, String(msg.token || ''),
@@ -2386,6 +2482,64 @@ export function recordGrantOwners(patterns, owner, guard) {
     ...(guard && guard.host ? { guardHost: String(guard.host),
       guardIntentAt: Number(guard.intentAt) || 0 } : {}),
   });
+}
+// Round18 B4: allow-all intent marker. Turning allow-all
+// ON prompts; turning it OFF in another context while
+// that prompt is open must win — the late Allow used to
+// resurrect <all_urls> + allowAllSites:true over the
+// off. Every on/off flip writes a generation-stamped
+// intent through the grant-store queue before its
+// prompt/remove; an ON resolver that finds a newer OFF
+// intent removes <all_urls> and saves nothing.
+export const ALLOW_ALL_INTENT_KEY = 'ct-allow-all-intent';
+async function writeAllowAllIntentLocal(on, token) {
+  const got = await chrome.storage.local.get(ALLOW_ALL_INTENT_KEY)
+    .catch(() => ({}));
+  const cur = (got && got[ALLOW_ALL_INTENT_KEY]) || {};
+  const marker = { token, on: !!on,
+    gen: (Number(cur.gen) || 0) + 1, at: Date.now() };
+  await chrome.storage.local.set({ [ALLOW_ALL_INTENT_KEY]: marker });
+  return marker;
+}
+async function readAllowAllIntentLocal() {
+  const got = await chrome.storage.local.get(ALLOW_ALL_INTENT_KEY)
+    .catch(() => ({}));
+  return (got && got[ALLOW_ALL_INTENT_KEY]) || null;
+}
+const allowAllWritePromises = new Map();
+export function writeAllowAllIntent(on) {
+  let token = '';
+  try { token = crypto.randomUUID(); } catch {}
+  if (!token) {
+    token = 'aa-' + Date.now().toString(36) + '-' +
+      Math.random().toString(36).slice(2);
+  }
+  try {
+    const w = grantStoreOp('allow-all-intent', { on: !!on, token })
+      .catch(() => null);
+    allowAllWritePromises.set(token, w);
+    w.finally(() => {
+      const t = setTimeout(() => allowAllWritePromises.delete(token), 60000);
+      if (t && typeof t.unref === 'function') t.unref();
+    });
+  } catch {}
+  return token;
+}
+export async function awaitAllowAllIntentWrite(token) {
+  const w = allowAllWritePromises.get(token);
+  if (w) await w.catch(() => {});
+}
+// True when a newer OFF intent superseded this ON intent.
+export async function allowAllOffWins(token) {
+  try {
+    const mine = allowAllWritePromises.get(token)
+      ? await allowAllWritePromises.get(token).catch(() => null)
+      : null;
+    const cur = await grantStoreOp('allow-all-current', {});
+    if (!cur || cur.on) return false;
+    if (mine && Number(cur.gen) > (Number(mine.gen) || 0)) return true;
+    return cur.token !== token;
+  } catch { return false; }
 }
 // Round17 B: revoke what an Allow newly granted after
 // the site was removed while its prompt was open.
