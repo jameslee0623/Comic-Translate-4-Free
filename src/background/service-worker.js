@@ -6200,6 +6200,37 @@ function cancelJoiningDriveRun(tabId, job) {
     }
   } catch {}
 }
+// General-page twin of cancelJoiningDriveRun: a foreground run for
+// the pre job's queued page is joining that job (waiting on
+// job.done). A proven switch away that cancels only the pre woke
+// the joining run, which redid and painted the page just left.
+// Cancel it first. Only the queued page (or its aliases) on the
+// job's source tab; source-page and other-tab runs are untouched.
+// Manual joining runs carry no pageUrl, so tabUrl (stamped at run
+// start) names their page too.
+function cancelJoiningGeneralRun(tabId, job) {
+  try {
+    if (!job || job.drive || typeof runs === 'undefined') return;
+    const targets = [job.url, ...(Array.isArray(job.aliases) ? job.aliases : [])].filter(Boolean);
+    if (!targets.length) return;
+    const same = (a, b) => (typeof samePageUrl === 'function')
+      ? samePageUrl(a, b)
+      : ((typeof navIdentityOf === 'function') ? navIdentityOf(a || '') === navIdentityOf(b || '') : a === b);
+    const isJoining = (r) => {
+      if (!r || r.tabId !== tabId || r.drivePre || r.cancelled) return false;
+      const page = r.pageUrl || r.tabUrl || '';
+      return !!page && targets.some((u) => same(page, u));
+    };
+    let found = false;
+    for (const r of runs.values()) if (isJoining(r)) { found = true; break; }
+    if (!found) return;
+    diagPush('Switched away — cancelling the run joining the pre-translate of that page.');
+    if (typeof cancelRunsWhere === 'function') cancelRunsWhere(isJoining, { quietPill: true }).catch(() => {});
+    else if (typeof abortRunResources === 'function') {
+      for (const [id, r] of runs) if (isJoining(r)) abortRunResources(id, r);
+    }
+  } catch {}
+}
 let driveSwitchPending = new Map(); // tabId -> {source, claimUrl, picId, at}
 let preSettingsGeneration = 0;
 let manualStartGeneration = 0; // latest manual/grant/popup start wins; earlier claim aborts after cancels
@@ -6287,7 +6318,22 @@ async function drivePreviewLive(tabId, tab, picId) {
       if (top && top.ok === true) return !!(top.viewer && top.open);
       return r.open === false ? false : null;
     }
-    if (r.picId) return r.picId === picId;
+    if (r.picId) {
+      if (r.picId !== picId) return false;
+      if (r.open !== false) return true;
+      // Known id but zero-size viewer: a closed preview's retained
+      // viewer document still answers with its file id — identity
+      // alone proved a closed preview live. Top-frame layout
+      // decides: an open viewer iframe (preview-open animation,
+      // viewer inner size not yet laid out) on this picture (or a
+      // token iframe naming none) is live; no/zero-size viewer, a
+      // different picture, or a silent top is not live proof.
+      const top = await askTop();
+      if (top && top.ok === true) {
+        return !!(top.viewer && top.open && (!top.id || top.id === picId));
+      }
+      return false;
+    }
     // Token viewer: alive, but its URL names no picture. Auto proved
     // the file id from its claim and fetched by that id (viewer
     // inventory had no usable main picture); requiring the viewer to
@@ -6392,8 +6438,15 @@ async function drainDriveSwitchPending(tabId) {
   if (!tab.active) { if (expired) drop('Drive pending auto dropped — expired on an inactive tab.'); else scheduleDrivePendingDrain(tabId); return; }
   if ((typeof foregroundRunState === 'function') && foregroundRunState(tabId).other) { scheduleDrivePendingDrain(tabId); return; }
   const jobNow = (typeof pretranslateJob !== 'undefined') ? pretranslateJob : null;
-  if (jobNow && jobNow.drive && jobNow.sourceTabId === tabId && pend.picId &&
-      sameDrivePic(jobNow.url, 'https://lh3.googleusercontent.com/u/0/d/' + pend.picId) &&
+  // Token pending (picId unknown) blocks on ANY same-tab Drive pre:
+  // identity is unproven, so it may be the pre job's own picture —
+  // draining started a concurrent duplicate foreground run instead
+  // of joining/waiting. Unknown is never proof of a non-queued
+  // switch (the early gate queued it for exactly that reason), so
+  // wait for the pre to settle; its finish drains this pending.
+  if (jobNow && jobNow.drive && jobNow.sourceTabId === tabId &&
+      (!pend.picId ||
+       sameDrivePic(jobNow.url, 'https://lh3.googleusercontent.com/u/0/d/' + pend.picId)) &&
       !preJobCancelled(jobNow)) { scheduleDrivePendingDrain(tabId); return; }
   // Duplicate auto for this picture already started after the pending
   // was queued (autoFired claim newer than pend) and next pre is
@@ -10837,6 +10890,7 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
       // for — only a switch AWAY from source+queued pages cancels.
       if (job.sourceUrl && typeof samePageUrl === 'function' && samePageUrl(job.sourceUrl, claimUrl)) return;
       diagPush('Pre-translate cancelled — switched to a non-queued page: ' + claimUrl.slice(0, 100));
+      if (typeof cancelJoiningGeneralRun === 'function') cancelJoiningGeneralRun(tabId, job);
       cancelPretranslate();
     } catch {}
   };
@@ -10919,6 +10973,9 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
       // only a switch to a non-queued, non-source picture cancels.
       const sourcePic0 = drivePicFromClaimUrl(driveJob0.sourceUrl || '');
       if (!(sourcePic0 && sameDrivePic(picNorm, sourcePic0)) && !preTargetDone(picNorm)) {
+        // Joining run first: cancelling only the pre woke it to
+        // paint the picture just left (manual joining included).
+        if (typeof cancelJoiningDriveRun === 'function') cancelJoiningDriveRun(tabId, driveJob0);
         cancelPretranslate(); // switch to non-queued, not-done picture: queued pre no longer wanted
       }
     } else if (String(source).includes('drive-viewer')) {
