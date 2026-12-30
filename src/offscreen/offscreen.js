@@ -1600,7 +1600,15 @@ const handlers = {
           let baberuReady = false;
           try { await ensureModel('ocr-baberu'); baberuReady = true; } catch (e) {
             if (e && e.cancelled) throw e;
-            if (/not in local cache/.test(String((e && e.message) || e || ''))) throw e;
+            // Round11 C: a PARTIAL Baberu delete (one graph /
+            // chunk gone, manifest corrupt, truncated, wrong
+            // file, integrity mismatch) is the same file-state
+            // failure as fully missing — surface it so fg/pre
+            // re-wait + retry before garble is cached. Only the
+            // missing-file message surfaced before; the rest
+            // kept the garbled Hayai text. OOM / other load
+            // failures still keep (fallbackKept below).
+            if (!isOom(e) && /not in local cache|cached model|corrupt manifest|missing chunk|truncated|wrong file|integrity check|SHA-256|delete it in the popup/.test(String((e && e.message) || e || ''))) throw e;
             for (const { at } of hayaiBad) { results[at].bad = false; results[at].fallbackKept = true; }
           }
           if (baberuReady) {

@@ -3648,9 +3648,14 @@ async function renderFromTier1(tabId, runId, tier1Entry, tier1Key, settings, tim
   checkCancelled(runId);
   try {
     const renderRes = await renderFromPageCache(tabId, runId, { ...tier1Entry, blocks }, settings, timings, srcUrl, { uid, onProgress: progress, frameId, frameUnknown: frameId == null });
-    if (tier2Saved || (renderRes && renderRes.ok !== false)) { if (typeof onWorkDone === 'function') onWorkDone(); }
+    // Round11 B2: render-only proof (Tier-2 not saved) must
+    // AWAIT the quota debt — unawaited, the run finished and
+    // the worker could die before the debt persisted, so the
+    // finished picture counted zero. (Tier-2-saved already
+    // awaited above; the repeat call is the idempotent no-op.)
+    if (tier2Saved || (renderRes && renderRes.ok !== false)) { if (typeof onWorkDone === 'function') await onWorkDone(); }
     return renderRes;
-  } catch (e) { if (tier2Saved && typeof onWorkDone === 'function') onWorkDone(); throw e; }
+  } catch (e) { if (tier2Saved && typeof onWorkDone === 'function') await onWorkDone(); throw e; }
 }
 
 async function renderFromPageCache(tabId, runId, entry, settings, timings, srcUrl, opts = {}) {
@@ -12124,6 +12129,26 @@ async function maybeAutoStart(tabId, tab, source, injectFirst, fromDrivePending 
     const picId0 = drivePicId(pic0) || drivePicId(String(claimUrl).split('#pic=')[0]) || ((typeof lastDriveFileId !== 'undefined') ? lastDriveFileId.get(tabId) || '' : '');
     const picNorm = picId0 ? ('https://lh3.googleusercontent.com/u/0/d/' + picId0) : pic0;
     if (sameDrivePic(driveJob0.url, picNorm)) {
+      // Round11 A4: flipping TO the queued picture leaves the
+      // source picture — its still-live AUTO run is obsolete
+      // and must cancel now, not finish (and count quota) while
+      // the queued picture waits behind it. A manual run, the
+      // pre itself, and a run already joining the queued
+      // picture are untouched.
+      try {
+        if (typeof runs !== 'undefined' && typeof cancelRunsWhere === 'function') {
+          const claimPicId = picId0 || drivePicId(picNorm);
+          const pagePicId = (r) => (typeof drivePicFromClaimUrl === 'function')
+            ? drivePicId(drivePicFromClaimUrl(r.pageUrl || '')) : '';
+          const isObsoleteSourceAuto = (r) => !!(r && r.tabId === tabId &&
+            r.auto && !r.drivePre && !r.cancelled &&
+            r.picId !== claimPicId && pagePicId(r) !== claimPicId);
+          if ([...runs.values()].some(isObsoleteSourceAuto)) {
+            diagPush('Auto-translate: flip to queued Drive picture cancels the obsolete source auto run.');
+            await cancelRunsWhere(isObsoleteSourceAuto, { quietPill: true });
+          }
+        }
+      } catch {}
       queueDriveSwitchPending(tabId, source, claimUrl, picId0 || drivePicId(driveJob0.url));
       diagPush('Auto-translate queued — waiting for pre-translate of this Drive picture.');
       return { skipped: 'drive-pending' };

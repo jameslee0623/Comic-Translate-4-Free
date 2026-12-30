@@ -1030,7 +1030,10 @@ async function refreshSite(settings) {
     // awaits before permissions.request() or Firefox drops the transient
     // activation and the prompt silently never fires.
     let req = null;
-    if (granting) {
+    // No permissions API = no prompt to decline; the whitelist
+    // add stands. A real prompt answered no rolls it back below.
+    const canRequest = !!(chrome.permissions && chrome.permissions.request);
+    if (granting && canRequest) {
       try { req = requestSiteAccessNow(host); } catch { /* keep going */ }
     }
     Promise.resolve(req).catch(() => false).then(async granted => {
@@ -1041,8 +1044,13 @@ async function refreshSite(settings) {
       const wl2 = new Set((cur && cur.siteWhitelist) || []);
       const removedEntries = [];
       if (granting) {
-        wl2.add(host);
-        if (!granted) $('error').textContent = 'Access declined — tap Grant access to allow this site and its picture hosts.';
+        if (canRequest && !granted) {
+          // Round11 B1: declining the permission prompt must roll
+          // back the optimistic whitelist add — the site stayed
+          // allowed (auto-registered) with no host access granted.
+          wl2.delete(host);
+          $('error').textContent = 'Access declined — site not allowed. Tap Allow again to grant this site and its picture hosts.';
+        } else wl2.add(host);
       } else for (const e of [...wl2]) {
         const w = String(e).toLowerCase();
         if (host === w || host.endsWith('.' + w)) { wl2.delete(e); removedEntries.push(e); }

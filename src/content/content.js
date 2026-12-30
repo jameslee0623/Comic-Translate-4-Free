@@ -32,6 +32,25 @@
   let ctPartialRefireCount = 0; // bounded per partial episode
   let ctLastRunOutcomeAt = 0;
   let ctLatestRunActive = false;
+  // User minimum picture size, cached for the Drive viewer claim /
+  // main proof floors (round11 A1/A3): a filmstrip thumbnail below
+  // the main-sized floor must never claim or prove the preview.
+  // Default 460 = settings default; a deliberate 0 means no
+  // minimum, so the floor falls back to the 120px inventory floor.
+  let ctMinImageSize = 460;
+  const ctMainFloor = () => (ctMinImageSize > 0
+    ? Math.min(4000, Math.max(100, ctMinImageSize)) : 120);
+  try {
+    chrome.storage.local.get('settings').then((got) => {
+      const v = got && got.settings && got.settings.minImageSize;
+      if (typeof v === 'number') ctMinImageSize = v;
+    }).catch(() => {});
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== 'local' || !changes.settings) return;
+      const v = changes.settings.newValue && changes.settings.newValue.minImageSize;
+      if (typeof v === 'number') ctMinImageSize = v;
+    });
+  } catch {}
 
   // 2.3.15/1.7.15: Vivaldi auto-translate trigger. This script is
   // registered for allowed sites (see syncAutoStartRegistrations in the
@@ -51,25 +70,44 @@
     let viewerAttempts = 0; let viewerDedupeRetryAt = 0;
     const fireViewer = () => {
       const imgs = [...document.images].filter(im => {
-        if (!im.isConnected || !(im.naturalWidth > 0)) return false;
+        if (!im.isConnected) return false;
         try {
           const r = im.getBoundingClientRect();
           if (!(r.width > 0 && r.height > 0)) return false;
+          // In-viewport only: an offscreen preload / clone is not
+          // the preview picture, however large.
+          const vw = window.innerWidth || 0, vh = window.innerHeight || 0;
+          if (vw && vh && (r.bottom <= 0 || r.right <= 0 || r.top >= vh || r.left >= vw)) return false;
           const cs = getComputedStyle(im);
-          return cs.display !== 'none' && cs.visibility !== 'hidden' && cs.visibility !== 'collapse';
+          return cs.display !== 'none' && cs.visibility !== 'hidden' && cs.visibility !== 'collapse' &&
+            parseFloat(cs.opacity) !== 0;
         } catch { return false; }
       });
       imgs.sort((a,b)=>(b.getBoundingClientRect().width*b.getBoundingClientRect().height)-(a.getBoundingClientRect().width*a.getBoundingClientRect().height));
-      const src = imgs[0] ? (imgs[0].currentSrc || imgs[0].src || '') : '';
+      const mainEl = imgs[0] || null;
+      // Round11 A1: the largest in-viewport element INCLUDING a
+      // still-loading preview is the main candidate. The loaded
+      // filmstrip thumbnail used to claim first (token viewer: the
+      // claim named the thumbnail, not the preview). A loading /
+      // failed main, or a largest element below the main-sized
+      // floor (thumbnail only, main not laid out yet), waits —
+      // the 1s interval rechecks; no claim, no unlatch.
+      if (mainEl) {
+        const mr = mainEl.getBoundingClientRect();
+        if (!(mainEl.naturalWidth > 0) || Math.max(mr.width, mr.height) < ctMainFloor()) return;
+      }
+      const src = mainEl ? (mainEl.currentSrc || mainEl.src || '') : '';
       // Preview closed/hidden: unlatch. Reopening the same picture in
       // this same viewer document must fire again — a latched lastPic
       // with the worker's pending entry dropped (closed preview,
       // toggle off) left the current picture never auto-translated.
       if (!src) { lastPic = ''; viewerRetryAt = 0; viewerSeenSrc = ''; viewerFiredAt = 0; viewerAttempts = 0; viewerDedupeRetryAt = 0; return; }
+      // Round11 A2: src change also resets viewerRetryAt — the
+      // previous picture's retry wait must not block this one.
       // A different picture on screen resets the per-picture state:
       // outcomes/attempts of the previous picture must not latch or
       // burn retries for this one (flip away and back re-fires).
-      if (src !== viewerSeenSrc) { viewerSeenSrc = src; viewerFiredAt = 0; viewerAttempts = 0; viewerDedupeRetryAt = 0; if (lastPic && lastPic !== src) lastPic = ''; }
+      if (src !== viewerSeenSrc) { viewerSeenSrc = src; viewerFiredAt = 0; viewerAttempts = 0; viewerDedupeRetryAt = 0; viewerRetryAt = 0; if (lastPic && lastPic !== src) lastPic = ''; }
       const served = viewerFiredAt && ctLastRunOutcome === 'done' && ctLastRunOutcomeAt > viewerFiredAt;
       if (src === lastPic) {
         if (served) { viewerAttempts = 0; viewerDedupeRetryAt = 0; return; }
@@ -1998,14 +2036,26 @@
   // a wait/miss, never a thumbnail confirm. Same size floor as
   // findMainImage; style-hidden copies are not on screen.
   function largestDisplayedImageEl(minSize) {
-    const min = Math.min(4000, Math.max(100, Number(minSize) || 460));
+    const min = (typeof ctMainFloor === 'function' && !minSize)
+      ? ctMainFloor()
+      : Math.min(4000, Math.max(100, Number(minSize) || 460));
     let best = null, bestArea = 0;
+    const vw = (typeof window !== 'undefined' && window.innerWidth) || 0;
+    const vh = (typeof window !== 'undefined' && window.innerHeight) || 0;
     for (const im of allImages()) {
-      if (!im.isConnected || imgStyleHidden(im)) continue;
+      // Round11 A3: copyHidden (style-hidden, opacity:0 self or
+      // ancestor, zero area) and offscreen copies are not the
+      // main picture on screen — an opacity:0 / offscreen large
+      // copy used to win and fail (or fake) the proof. The floor
+      // is main-sized (max dimension >= minimum): a 120px-plus
+      // filmstrip thumbnail alone must never prove as main while
+      // the preview is not laid out yet.
+      if (!im.isConnected) continue;
       let r;
       try { r = im.getBoundingClientRect(); } catch { continue; }
-      if (!((r.width >= 120 && r.height >= 120) ||
-          (r.width > 0 && r.height > 0 && Math.max(r.width, r.height) >= min))) continue;
+      if (!(r.width > 0 && r.height > 0 && Math.max(r.width, r.height) >= min)) continue;
+      if (vw && vh && (r.bottom <= 0 || r.right <= 0 || r.top >= vh || r.left >= vw)) continue;
+      if (copyHidden(im)) continue;
       const area = r.width * r.height;
       if (area > bestArea) { best = im; bestArea = area; }
     }
@@ -2254,7 +2304,21 @@
   // { loaded, total, ms, steps, directTriggered, scrolled, filterSkipped }
   // — filterSkipped counts pictures the qualify-or-skip filter left
   // untriggered (provably too small, see skipForceLoad).
-  async function forceLoadAllImages() {
+  let forceLoadInflight = null;
+  // Round11 D1: scroll-cap resume offsets (window + containers),
+  // kept across partial refires on the same page.
+  let forceLoadResume = null;
+  function forceLoadAllImages() {
+    // Single-flight (round11 A5, main parity): overlapping
+    // force-loads share one scroll-through instead of two
+    // scroll loops fighting over the viewport.
+    if (forceLoadInflight) return forceLoadInflight;
+    forceLoadInflight = forceLoadAllImagesInner()
+      .then((r) => { ctPartialForceLoadPending = !!(r && r.partial); if (!ctPartialForceLoadPending) ctPartialRefireCount = 0; return r; })
+      .finally(() => { forceLoadInflight = null; });
+    return forceLoadInflight;
+  }
+  async function forceLoadAllImagesInner() {
     const t0 = Date.now();
     const BUDGET_MS = 15000; // whole force-load must fit in this
     const DIRECT_WAIT_MS = 5000; // longest to wait for direct triggers
@@ -2268,6 +2332,18 @@
     const STEP_WAIT_MS = 60; // let the lazy-load observer fire after each scroll step
     const MAX_STEPS = 200; // taller than this is effectively infinite scroll
     const vh = Math.max(1, window.innerHeight || 800);
+    // Round11 D1: a scroll truncated by the step/budget cap used
+    // to restart at the top on every partial refire and hit the
+    // same cap — the tail past the cap never scrolled into view.
+    // Resume from the saved offset (window and each container);
+    // a different page discards the offsets.
+    const resume = (forceLoadResume && forceLoadResume.href === location.href)
+      ? forceLoadResume : null;
+    if (!resume) forceLoadResume = null;
+    let resumeWindowY = resume ? (resume.windowY || 0) : 0;
+    let resumeWindowDone = !!(resume && resume.windowDone);
+    const resumeContainers = resume && Array.isArray(resume.containers)
+      ? resume.containers : [];
     // Polling helper: the loops below wait on a SET of pictures settling
     // (all loaded, or stalled) — no single event fires for that, and the
     // stall check needs a timer anyway, so a sleep-based poll is the only
@@ -2502,8 +2578,10 @@
       try {
         let lastH = 0;
         for (;;) {
+          if (resumeWindowDone) break;
           if (lastSetY !== null && Math.abs((window.scrollY || 0) - lastSetY) > 2) {
             userScrolled = true; scrollAborted = true;
+            resumeWindowY = lastSetY;
             break;
           }
           // Fresh scan each step: the scroll-through appends new <img>
@@ -2512,16 +2590,18 @@
           invalidateImageCache();
           const h = pageHeight();
           const maxY = Math.max(0, h - vh);
-          const y = Math.min(maxY, steps * vh);
+          const y = Math.min(maxY, resumeWindowY + steps * vh);
           window.scrollTo({ top: y, left: 0, behavior: 'instant' });
           lastSetY = y;
           steps++;
           await sleep(STEP_WAIT_MS);
           const h2 = pageHeight();
           // At the bottom and nothing new appeared: done scrolling.
-          if (y >= maxY && h2 <= lastH) break;
+          if (y >= maxY && h2 <= lastH) { resumeWindowDone = true; break; }
           lastH = Math.max(lastH, h2);
-          if (steps >= MAX_STEPS || Date.now() - t0 >= BUDGET_MS) { scrollTruncated = true; break; }
+          if (steps >= MAX_STEPS || Date.now() - t0 >= BUDGET_MS) {
+            scrollTruncated = true; resumeWindowY = y + vh; break;
+          }
         }
       } finally {
         if (!userScrolled && Math.abs((window.scrollY || 0) - (lastSetY == null ? restoreY : lastSetY)) <= 2) {
@@ -2534,6 +2614,11 @@
       // scrollable ancestor of a still-untriggered picture through
       // its own height (same step budget, same user-wins rule per
       // container), then restore it.
+      if (!userScrolled && needsScroll() &&
+          (steps >= MAX_STEPS || Date.now() - t0 >= BUDGET_MS)) {
+        // Cap spent on the window: containers resume next refire.
+        scrollTruncated = true;
+      }
       if (!userScrolled && needsScroll() && steps < MAX_STEPS && Date.now() - t0 < BUDGET_MS) {
         const containers = new Set();
         try {
@@ -2554,6 +2639,10 @@
         for (const box of containers) {
           if (steps >= MAX_STEPS || Date.now() - t0 >= BUDGET_MS) { scrollTruncated = true; break; }
           if (!needsScroll()) break;
+          let boxResume = resumeContainers.find(e => e && e.el === box);
+          if (boxResume && boxResume.done) continue;
+          if (!boxResume) { boxResume = { el: box, y: 0, done: false }; resumeContainers.push(boxResume); }
+          const boxResumeY = boxResume.y || 0;
           const boxStartY = box.scrollTop || 0, boxStartX = box.scrollLeft || 0;
           const boxVh = Math.max(1, box.clientHeight || vh);
           let boxLastSet = null, boxUserMoved = false;
@@ -2568,19 +2657,22 @@
                 // proven-complete one.
                 boxUserMoved = true;
                 scrollAborted = true;
+                boxResume.y = boxLastSet;
                 break;
               }
               const maxY = Math.max(0, (box.scrollHeight || 0) - boxVh);
-              const y = Math.min(maxY, boxSteps * boxVh);
+              const y = Math.min(maxY, boxResumeY + boxSteps * boxVh);
               box.scrollTop = y;
               boxLastSet = y;
               boxSteps++;
               steps++;
               await sleep(STEP_WAIT_MS);
               const h2 = box.scrollHeight || 0;
-              if (y >= maxY && h2 <= lastBoxH) break;
+              if (y >= maxY && h2 <= lastBoxH) { boxResume.done = true; boxResume.y = y; break; }
               lastBoxH = Math.max(lastBoxH, h2);
-              if (steps >= MAX_STEPS || Date.now() - t0 >= BUDGET_MS) { scrollTruncated = true; break; }
+              if (steps >= MAX_STEPS || Date.now() - t0 >= BUDGET_MS) {
+                scrollTruncated = true; boxResume.y = y + boxVh; break;
+              }
             }
           } finally {
             if (!boxUserMoved) {
@@ -2623,6 +2715,14 @@
     // hidden-only — a visible scroll-aborted/truncated/still-
     // pending force-load returned partial to the worker but never
     // re-fired, so the unloaded tail stayed untranslated.
+    // Round11 D1: keep offsets only while a truncated/aborted
+    // scroll still has tail to reach; a completed scroll (or no
+    // scroll needed) clears them. Hidden partial keeps them.
+    if (scrollTruncated || scrollAborted) {
+      forceLoadResume = { href: location.href, windowY: resumeWindowY,
+        windowDone: resumeWindowDone,
+        containers: resumeContainers.filter(e => e && e.el && e.el.isConnected) };
+    } else if (!hiddenPartial) forceLoadResume = null;
     const partial = !!(hiddenPartial || scrollAborted || scrollTruncated || countPending() > 0 || needsScroll());
     ctPartialForceLoadPending = partial;
     if (!ctPartialForceLoadPending) ctPartialRefireCount = 0;
@@ -2782,14 +2882,23 @@
         // pictures count as blockedBig instead: quiet, but they
         // block the worker's page-done record. Loaded icons are
         // resolved — an icons-only page is proven picture-less.
-        if (im.isConnected && !inList && !im.complete && (r.width > 0 || r.height > 0) &&
-            (isBig || listedSize(r.width, r.height))) nUnresolved++;
+        // Round11 D2: mirror host eligibility for unknown
+        // dimensions — an eligible picture with one dimension
+        // still unknown (800x0 loading, 0x0 known-big) is neither
+        // isBig nor listedSize, so it counted neither unresolved
+        // nor blocked and the page read proven-empty/done.
+        const eligibleUnknownDim = hostEligible && !(r.width > 0 && r.height > 0) &&
+          !wasTranslatedEl(im, realSrc(im), im.dataset.ctOriginal);
+        if (im.isConnected && !inList && !im.complete &&
+            (((r.width > 0 || r.height > 0) && (isBig || listedSize(r.width, r.height))) ||
+             (eligibleUnknownDim && Math.max(r.width, r.height) > 0))) nUnresolved++;
         // Blocked-big also covers an eligible slice that failed to
         // load with no width/height attributes to call it big
         // (displayed 800x100, natural 0): it is above the limit and
         // untranslated, so it must block the done record.
-        if (im.isConnected && !inList && (isBig || listedSize(r.width, r.height)) &&
-            ((r.width === 0 && r.height === 0) || (im.complete && !im.naturalWidth))) nBlockedBig++;
+        if (im.isConnected && !inList && (isBig || listedSize(r.width, r.height) || eligibleUnknownDim) &&
+            ((r.width === 0 && r.height === 0) ||
+             (im.complete && (!im.naturalWidth || eligibleUnknownDim)))) nBlockedBig++;
         if (isBig && !inList) {
           if (!im.isConnected) reasons.notConn++;
           else if (!im.complete) reasons.notComplete++;
