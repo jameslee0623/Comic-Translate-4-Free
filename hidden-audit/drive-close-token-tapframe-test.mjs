@@ -26,6 +26,7 @@ const extract = (start, end) => {
 const code = [
   extract('function drivePicId(', '\nfunction drivePicFromClaimUrl'),
   extract('function drivePicFromClaimUrl(', '\nfunction sameDrivePic'),
+  extract('function sameDrivePic(', '\nfunction driveViewerFrameFor'),
   extract('function cancelJoiningDriveRun(', '\n// Non-queued switch'),
   extract('function cancelPreOnSwitch(', '\n// Persisted pre-translate job'),
   extract('async function getPipelineImages(', "\n// One picture's pixels"),
@@ -144,6 +145,10 @@ for (const [name, handler] of [
 const listReply = (images) => ({
   ok: true, images, total: images.length, unresolved: 0, blockedBig: 0,
   diag: '', bigSrcs: [], bigHosts: [], viewerVisible: true, viewerPicId: '',
+  // Current content shape (round13/14): viewer main proof.
+  viewerMainSrc: images[0] ? images[0].src : '',
+  viewerMainW: images[0] ? images[0].w : 0,
+  viewerMainH: images[0] ? images[0].h : 0,
 });
 {
   const state = {

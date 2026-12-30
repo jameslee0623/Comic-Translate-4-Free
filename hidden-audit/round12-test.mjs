@@ -127,7 +127,7 @@ const modelSpecs = read('../src/shared/model-specs.js');
     'allImages', 'copyHidden', 'window', 'ctMainFloor', 'msg',
     'latestRunMainSrc', 'driveViewerProvenNow', 'uidIdentityMatches',
     'sameSrcUrl', 'identityMatch', 'realSrc', 'wasTranslatedEl',
-    'elementIdentitySrc', 'validOriginal',
+    'elementIdentitySrc', 'validOriginal', 'driveWantId',
     largestSrc + probeSrc + '; return probeViewerMain();')(
     () => imgs, (im) => im._hidden, { innerWidth: 1280, innerHeight: 800 },
     () => 460, msg, latestRunMainSrc, () => !!fileIdProven,
@@ -135,7 +135,8 @@ const modelSpecs = read('../src/shared/model-specs.js');
     (a, b) => a === b,
     (a, b) => !!a && !!b && (a === b ||
       (a.includes('FILEID123456') && b.includes('FILEID123456'))),
-    (im) => im.src, () => false, (im) => im.src, () => null);
+    (im) => im.src, () => false, (im) => im.src, () => null,
+    fileIdProven ? 'FILEID123456' : '');
   const thumbs = () => [0, 1, 2].map(i =>
     mk(160, 120, { src: 'https://drive.google.com/u/0/drive-usercontent/FILEID123456=w200-' + i }));
   const smallMain = () => mk(400, 300, { src: 'https://lh3.googleusercontent.com/rd-d/smallmain' });
@@ -298,7 +299,7 @@ const modelSpecs = read('../src/shared/model-specs.js');
     popup.includes("writePendingSiteGrant(host, unique, requestedHosts, markerKind)") &&
     popup.includes("requestSiteAccessNow(host, 'popup-allow')") &&
     popup.includes('reconcilePendingSiteGrant(Date.now() - popupOpenedAt + 1)') &&
-    popup.includes('clearPendingSiteGrant(host)'));
+    popup.includes('clearPendingSiteGrant(host, markerToken)'));
   check('B3 SW is owner, pill/manual provenance awaited',
     sw.includes('initGrantStoreOwner()') &&
     sw.includes("if (msg && msg.type === 'ct/grant-store') return false;") &&

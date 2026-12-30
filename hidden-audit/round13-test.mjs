@@ -133,7 +133,7 @@ const modelSpecs = read('../src/shared/model-specs.js');
     'allImages', 'copyHidden', 'window', 'ctMainFloor', 'msg',
     'latestRunMainSrc', 'driveViewerProvenNow', 'uidIdentityMatches',
     'sameSrcUrl', 'identityMatch', 'realSrc', 'wasTranslatedEl',
-    'elementIdentitySrc', 'validOriginal',
+    'elementIdentitySrc', 'validOriginal', 'driveWantId',
     helpers + probeSrc + '; return probeViewerMain();')(
     () => imgs, (im) => im._hidden, { innerWidth: 1280, innerHeight: 800 },
     () => 460, msg, latestRunMainSrc, () => !!fileIdProven,
@@ -142,7 +142,8 @@ const modelSpecs = read('../src/shared/model-specs.js');
     (a, b) => a === b,
     (a, b) => !!a && !!b && (a === b ||
       (a.includes('FILEID123456') && b.includes('FILEID123456'))),
-    (im) => im.src, () => false, (im) => im.src, () => null);
+    (im) => im.src, () => false, (im) => im.src, () => null,
+    fileIdProven ? 'FILEID123456' : '');
   const thumbSrc = 'https://drive.google.com/u/0/drive-usercontent/FILEID123456=w200';
   const byId = 'https://lh3.googleusercontent.com/u/0/d/FILEID123456';
   const thumbs = () => [0, 1, 2].map(i => mk(160, 120, { src: thumbSrc + '-' + i }));
@@ -214,6 +215,7 @@ const modelSpecs = read('../src/shared/model-specs.js');
   globalThis.chrome = {
     runtime: {
       id: 'testid',
+      getURL: (path) => 'chrome-extension://testid/' + path,
       onMessage: { addListener: (fn) => listeners.push(fn) },
       sendMessage: async (msg) => new Promise((resolve) => {
         let done = false;
@@ -244,8 +246,18 @@ const modelSpecs = read('../src/shared/model-specs.js');
   // B1 sender distinction.
   check('B1 options page in tab accepted',
     owner.grantStoreSenderAllowed({ tab: { id: 1 }, url: 'chrome-extension://testid/src/ui/options.html' }) === true);
-  check('B1 Firefox options page accepted',
-    owner.grantStoreSenderAllowed({ tab: { id: 1 }, url: 'moz-extension://testid/src/ui/options.html' }) === true);
+  // Real Firefox shape (round14 B1): sender host is the
+  // per-install moz-extension UUID, runtime.id is the
+  // gecko id — only getURL('') names the sender base.
+  globalThis.chrome.runtime.id = 'comic-translate-4-free@jameslee0623.github.io';
+  globalThis.chrome.runtime.getURL = (path) =>
+    'moz-extension://123e4567-e89b-12d3-a456-426614174000/' + path;
+  check('B1 Firefox options page accepted (uuid sender, gecko id)',
+    owner.grantStoreSenderAllowed({ tab: { id: 1 }, url: 'moz-extension://123e4567-e89b-12d3-a456-426614174000/src/ui/options.html' }) === true);
+  check('B1 Firefox other extension rejected',
+    owner.grantStoreSenderAllowed({ tab: { id: 1 }, url: 'moz-extension://999e4567-e89b-12d3-a456-426614174999/src/ui/options.html' }) === false);
+  globalThis.chrome.runtime.id = 'testid';
+  globalThis.chrome.runtime.getURL = (path) => 'chrome-extension://testid/' + path;
   check('B1 web content script rejected',
     owner.grantStoreSenderAllowed({ tab: { id: 1 }, url: 'https://example.com/page' }) === false);
   check('B1 other extension page rejected',

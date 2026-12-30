@@ -2,7 +2,7 @@
 import { BUILD } from '../shared/version.js';
 import { storeUrlForFirefox } from '../shared/contracts.js';
 import { DEFAULT_SETTINGS, NATIVE_LANGS as LANGS, TARGET_LANGS, getSettings, updateSettings, normalizeSettings, browserTargetLang } from '../shared/settings.js';
-import { parseManualHostInput, siteGrantOrigins, recordGrantOwners, revokeRemovedOrigins, writePendingSiteGrant, clearPendingSiteGrant, reconcilePendingSiteGrant, readPendingSiteGrant, PENDING_SITE_GRANT_KEY } from '../shared/site-access.js';
+import { parseManualHostInput, siteGrantOrigins, recordGrantOwners, revokeRemovedOrigins, writePendingSiteGrant, clearPendingSiteGrant, stopPendingSiteGrantHeartbeat, reconcilePendingSiteGrant, readPendingSiteGrants, normalizePendingMarkers, PENDING_SITE_GRANT_KEY } from '../shared/site-access.js';
 import { PRO_FREE_DAILY_LIMIT, DODO_CHECKOUT_URL, DODO_PORTAL_URL, getProUsageCount, proIsActive, proCheckDue, canAutoOrPre, activateProLicense, validateProLicense, deactivateProLicense } from '../shared/pro.js';
 import { readBenchLog, clearBenchLog, formatBenchTable } from '../shared/bench.js';
 const $ = id => document.getElementById(id);
@@ -20,18 +20,21 @@ function fillLangs(sel, list, val) {
 }
 
 let allowedSites = [];
-// Round13 B3/B4: pending-grant marker state for this page.
-// optionsOpenedAt ages the startup reconcile like the popup
-// (only markers from before this page opened settle here);
-// pendingGrantMarker is cached so the Add click can decide
-// synchronously (typed add overwrites a popup-allow marker)
-// without burning the permission-request user gesture.
+// Round13 B3/B4, round14 B3: pending-grant markers (a
+// list of intents) for this page. optionsOpenedAt ages the
+// startup reconcile like the popup (only markers from
+// before this page opened settle here, and only after
+// their prompt-alive lease); pendingGrantMarkers is cached
+// so the Add click can decide synchronously (typed add
+// supersedes a popup-allow marker) without burning the
+// permission-request user gesture.
 const optionsOpenedAt = Date.now();
-let pendingGrantMarker = null;
+let pendingGrantMarkers = [];
 try {
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local' || !changes[PENDING_SITE_GRANT_KEY]) return;
-    pendingGrantMarker = changes[PENDING_SITE_GRANT_KEY].newValue || null;
+    pendingGrantMarkers = normalizePendingMarkers(
+      changes[PENDING_SITE_GRANT_KEY].newValue);
   });
 } catch {}
 
@@ -259,11 +262,11 @@ $('wlAddBtn').onclick = () => {
   // add (its prompt was declined, marker still pending) — the
   // user typing it here is typed intent that must never be
   // pruned by that marker. Fall through to the grant request;
-  // the options-add marker written below overwrites the
-  // popup-allow one. A plain already-added site still refuses.
-  const typedOverPopupMarker = !!(pendingGrantMarker &&
-    pendingGrantMarker.host === h &&
-    (!pendingGrantMarker.kind || pendingGrantMarker.kind === 'popup-allow'));
+  // the options-add marker written below supersedes the
+  // popup-allow one at reconcile. A plain already-added
+  // site still refuses.
+  const typedOverPopupMarker = pendingGrantMarkers.some(m =>
+    m.host === h && m.kind === 'popup-allow' && !m.state);
   if (allowedSites.includes(h) && !typedOverPopupMarker) {
     const el = $('error');
     if (el) el.textContent = ctMsg('whitelist_already_added') || 'That site is already allowed.';
@@ -285,21 +288,26 @@ $('wlAddBtn').onclick = () => {
   // granting, reconcile (popup/background/options start)
   // adds the site + provenance; a decline adds nothing and
   // prunes nothing typed.
-  writePendingSiteGrant(h, origins, [], 'options-add');
-  pendingGrantMarker = { host: h, kind: 'options-add' };
+  const markerToken = writePendingSiteGrant(h, origins, [], 'options-add');
+  pendingGrantMarkers = [...pendingGrantMarkers,
+    { token: markerToken, host: h, kind: 'options-add' }];
   let req;
   try { req = chrome.permissions.request({ origins }); }
   catch { req = Promise.resolve(false); }
   Promise.resolve(req).catch(() => false).then(async granted => {
     wlAddBusy = false;
+    stopPendingSiteGrantHeartbeat(markerToken);
     // Only add the site if the permission was actually granted — otherwise
     // it shows as "allowed" but translation can never start there. The
     // typed text stays so the user can retry (audit M28).
     if (!granted) {
-      // Decline settles the marker here; no entry was added
-      // by this click, and a typed-over optimistic entry is
-      // the user's typed intent — it stays (round13 B4).
-      await clearPendingSiteGrant(h).catch(() => {});
+      // Decline settles this intent here, leaving a typed-
+      // intent proof: no entry was added by this click, and
+      // a typed-over optimistic entry is the user's typed
+      // intent — it stays (round13 B4). Clearing by token
+      // leaves a newer same-host intent untouched (B3).
+      await clearPendingSiteGrant(h,
+        { token: markerToken, proof: true }).catch(() => {});
       const el = $('error');
       if (el) el.textContent = 'Access declined — site not added. Allow it again to grant this site and its picture hosts.';
       return;
@@ -313,9 +321,14 @@ $('wlAddBtn').onclick = () => {
     $('wlAdd').value = '';
     renderSiteList();
     const saved = await saveNow();
-    // Marker cleared only after the add persisted; a failed
-    // save leaves it for reconcile to add from the grant.
-    if (saved) await clearPendingSiteGrant(h).catch(() => {});
+    // Marker settled only after the add persisted (as an
+    // intent proof guarding the typed entry from an older
+    // popup marker's decline); a failed save leaves it for
+    // reconcile to add from the grant.
+    if (saved) {
+      await clearPendingSiteGrant(h,
+        { token: markerToken, proof: true }).catch(() => {});
+    }
     syncAutoStart();
   });
 };
@@ -443,7 +456,7 @@ async function load() {
   try {
     await reconcilePendingSiteGrant(Date.now() - optionsOpenedAt + 1);
   } catch { /* background unreachable — next start retries */ }
-  pendingGrantMarker = await readPendingSiteGrant().catch(() => null);
+  pendingGrantMarkers = await readPendingSiteGrants().catch(() => []);
   const s = await getSettings();
   lastSettings = s;
   applyToForm(s);

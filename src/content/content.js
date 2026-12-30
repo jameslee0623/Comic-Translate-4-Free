@@ -71,6 +71,13 @@
   // page). Only exceeding the best-ever loaded/total/offset
   // for this href is progress; re-covering old ground is not.
   let ctPartialProgressMark = null;
+  // Round14 D2: episode/resume/window key is pageIdentity,
+  // not the raw href (anchor/scrollspy/tracking churn is the
+  // same page; a genuine route/page change keys differently).
+  function ctPageKey() {
+    return (typeof pageIdentity === 'function')
+      ? pageIdentity(location.href) : location.href;
+  }
   function notePartialProgress(r) {
     ctPartialForceLoadPending = !!(r && r.partial);
     if (!ctPartialForceLoadPending) {
@@ -78,10 +85,11 @@
       ctPartialProgressMark = null;
       return;
     }
+    const pageKey = ctPageKey();
     const resume = (typeof forceLoadResume !== 'undefined' && forceLoadResume &&
-      forceLoadResume.href === location.href) ? forceLoadResume : null;
+      forceLoadResume.href === pageKey) ? forceLoadResume : null;
     const mark = {
-      href: location.href,
+      href: pageKey,
       loaded: (r && r.loaded) || 0,
       total: (r && r.total) || 0,
       offset: resume
@@ -2511,7 +2519,7 @@
     // same cap — the tail past the cap never scrolled into view.
     // Resume from the saved offset (window and each container);
     // a different page discards the offsets.
-    const resume = (forceLoadResume && forceLoadResume.href === location.href)
+    const resume = (forceLoadResume && forceLoadResume.href === ctPageKey())
       ? forceLoadResume : null;
     if (!resume) forceLoadResume = null;
     let resumeWindowY = resume ? (resume.windowY || 0) : 0;
@@ -2576,7 +2584,13 @@
         // real URL to trigger count pending until triggered
         // (round7 D2); once triggered and complete again (loaded
         // or failed again) they are settled for this force-load.
+        // Round14 D3: a style-hidden hung picture is not
+        // pending work — counting it kept every force-load
+        // partial and re-fired auto on every visibility
+        // return. (Tiny-attrs is already skipForceLoad;
+        // translated is already no forceLoadTarget.)
         if (im.isConnected && forceLoadTarget(im) && !skipForceLoad(im) &&
+            !imgStyleHidden(im) &&
             (!im.complete || !triggered.has(im))) n++;
       }
       return n;
@@ -2720,16 +2734,34 @@
       if (Math.max(boxW, boxH, attrW, attrH) >= 120) return true;
       return boxW === 0 && boxH === 0 && !attrW && !attrH;
     };
+    // Round14 D3: an incomplete picture needs the scroll
+    // only if it could become eligible work. The old
+    // eligibility-blind !complete leg made one hung tiny /
+    // style-hidden / translated picture keep every run
+    // partial + scrolling (visibility re-fire uncapped).
+    // Gates mirror countPending: tiny-attrs (skipForceLoad),
+    // style-hidden, and translated never scroll; a
+    // displayed-big (or size-unknown) incomplete placeholder
+    // still does — its real URL may only swap in on scroll.
+    const incompleteNeedsScroll = (im) => {
+      if (im.complete) return false;
+      if (im.dataset.ctOriginal && !translatedMarkerStale(im, im.dataset.ctOriginal)) return false;
+      if (imgStyleHidden(im)) return false;
+      const skip = skipForceLoad(im);
+      if (skip === 'tiny-attrs') return false;
+      if (skip === 'placeholder') return placeholderNeedsScroll(im);
+      return true;
+    };
+    const scrollWorkPic = (im) => incompleteNeedsScroll(im) ||
+      placeholderNeedsScroll(im) ||
+      !!(forceLoadTarget(im) && !skipForceLoad(im) && !imgStyleHidden(im) &&
+        !(im.dataset.ctOriginal &&
+          !translatedMarkerStale(im, im.dataset.ctOriginal)));
     const needsScroll = () => {
       invalidateImageCache(); // fresh scan, same reason as countPending
       for (const im of allImages()) {
         if (!im.isConnected || triggered.has(im)) continue;
-        if (!im.complete) return true;
-        if (placeholderNeedsScroll(im)) return true;
-        // Complete placeholder/failed appended since the direct
-        // phase: the scroll may swap it in; triggerDirect runs
-        // again after the scroll either way (round7 D2).
-        if (forceLoadTarget(im) && !skipForceLoad(im)) return true;
+        if (scrollWorkPic(im)) return true;
       }
       return false;
     };
@@ -2801,7 +2833,7 @@
         const containers = new Set();
         try {
           for (const im of allImages()) {
-            if (!im.isConnected || triggered.has(im) || (im.complete && !forceLoadTarget(im) && !placeholderNeedsScroll(im))) continue;
+            if (!im.isConnected || triggered.has(im) || !scrollWorkPic(im)) continue;
             let el = im.parentElement;
             while (el) {
               try {
@@ -2883,17 +2915,48 @@
     // Fresh scan for the final count: new pictures appended during the
     // scroll-through are not in the entry-time cache.
     invalidateImageCache();
+    // Round14 D1: loaded/total feed the partial-progress
+    // high-water mark, so count only ELIGIBLE pictures
+    // (displayed at/above the user's minimum, listedSize
+    // shape; declared-size when the box is not laid out yet,
+    // style-visible). Counting every <img> let ad/thumbnail
+    // DOM churn — an appended thumb, a tiny icon finishing —
+    // exceed the mark and reset the refire cap forever.
+    // Genuine tail progress still counts: a new eligible
+    // picture found (total) or loaded (loaded) past the
+    // best-ever mark resets, as does resume offset.
     let loaded = 0, total = 0;
-    for (const im of allImages()) {
-      if (!im.isConnected) continue;
-      total++;
-      if (im.complete && im.naturalWidth) loaded++;
+    {
+      const min = ctMainFloor();
+      for (const im of allImages()) {
+        if (!im.isConnected) continue;
+        if (im.dataset.ctOriginal && !translatedMarkerStale(im, im.dataset.ctOriginal)) continue;
+        let boxW = 0, boxH = 0, attrW = 0, attrH = 0;
+        try { const r = im.getBoundingClientRect(); boxW = r.width || 0; boxH = r.height || 0; } catch {}
+        try {
+          attrW = parseInt(im.getAttribute('width') || '0', 10) || 0;
+          attrH = parseInt(im.getAttribute('height') || '0', 10) || 0;
+        } catch {}
+        // listedSize shape at the minimum: both dimensions
+        // laid out, long dimension at/above the minimum
+        // (a thin slice above the limit is eligible work).
+        const displayedEligible = boxW > 0 && boxH > 0 &&
+          Math.max(boxW, boxH) >= min;
+        const declaredEligible = !(boxW > 0 && boxH > 0) &&
+          Math.max(attrW, attrH) >= min && !imgStyleHidden(im);
+        if (!displayedEligible && !declaredEligible) continue;
+        total++;
+        const live = im.currentSrc || im.src || '';
+        if (im.complete && im.naturalWidth && live &&
+            !isPlaceholderUrl(live) &&
+            !(/^data:/i.test(live) && im.dataset.ctRendered === dataStamp(live))) loaded++;
+      }
     }
     // Round11 D1: keep offsets only while a truncated/aborted
     // scroll still has tail to reach; a completed scroll (or no
     // scroll needed) clears them. Hidden partial keeps them.
     if (scrollTruncated || scrollAborted) {
-      forceLoadResume = { href: location.href, windowY: resumeWindowY,
+      forceLoadResume = { href: ctPageKey(), windowY: resumeWindowY,
         windowDone: resumeWindowDone,
         containers: resumeContainers.filter(e => e && e.el && e.el.isConnected) };
     } else if (!hiddenPartial) forceLoadResume = null;
@@ -3242,14 +3305,14 @@
       let head = tiers[0];
       lastInventoryWindowHead = tiers[0].length;
       if (head.length > INVENTORY_CAP) {
-        const href = String(location.href || '');
+        const href = ctPageKey();
         const offset = inventoryPageWindow.href === href
           ? inventoryPageWindow.offset % head.length : 0;
         lastInventoryWindowOffset = offset;
         head = [...head.slice(offset), ...head.slice(0, offset)];
         inventoryPageWindow = { href, offset: (offset + INVENTORY_CAP) % tiers[0].length };
       } else {
-        inventoryPageWindow = { href: String(location.href || ''), offset: 0 };
+        inventoryPageWindow = { href: ctPageKey(), offset: 0 };
       }
       listed = [...head, ...tiers[1], ...tiers[2], ...tiers[3]].slice(0, INVENTORY_CAP);
       const listedSet = new Set(listed);
@@ -6105,17 +6168,40 @@
                 // (same file id as the by-id synthetic render).
                 // Uid proof below the floor needs the exact src
                 // the render named (the inventoried small main).
+                // Round14 A3: latestRunMainSrc exactness proves
+                // the MAIN did not change, not that this render
+                // IS the main — a substituted wrong picture's
+                // translation painted onto the unchanged main.
+                // The latest/viewer-file proof must also bind
+                // msg.srcUrl to that main: identity match with
+                // the latest/main src, or srcUrl naming the
+                // very file id the viewer frame proves (the
+                // by-id synthetic render of a token main).
+                const srcFileId = (() => {
+                  const m = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(String(msg.srcUrl || ''));
+                  return m ? m[1] : '';
+                })();
+                const srcBoundToMain = !msg.srcUrl ||
+                  identityMatch(msg.srcUrl, mainSrcNow) ||
+                  !!(latestRunMainSrc &&
+                    (sameSrcUrl(mainSrcNow, latestRunMainSrc) ||
+                      identityMatch(mainSrcNow, latestRunMainSrc)) &&
+                    identityMatch(msg.srcUrl, latestRunMainSrc)) ||
+                  !!(srcFileId && driveWantId && srcFileId === driveWantId &&
+                    driveViewerProvenNow());
                 const exactProven = !!(
                   (msg.uid && mainElNow.dataset.ctUid === msg.uid &&
                     (belowFloor ? (msg.srcUrl && mainSrcNow === msg.srcUrl)
                       : uidIdentityMatches(mainElNow, msg.srcUrl))) ||
                   (msg.srcUrl && mainSrcNow === msg.srcUrl) ||
-                  (latestRunMainSrc && mainSrcNow === latestRunMainSrc));
+                  (latestRunMainSrc && mainSrcNow === latestRunMainSrc &&
+                    srcBoundToMain));
                 const mainProven = belowFloor
                   ? (exactProven && dominant)
-                  : !!(driveViewerProvenNow() ||
+                  : !!((driveViewerProvenNow() && srcBoundToMain) ||
                     (msg.uid && mainElNow.dataset.ctUid === msg.uid && uidIdentityMatches(mainElNow, msg.srcUrl)) ||
-                    (latestRunMainSrc && (sameSrcUrl(mainSrcNow, latestRunMainSrc) || identityMatch(mainSrcNow, latestRunMainSrc))) ||
+                    (latestRunMainSrc && srcBoundToMain &&
+                      (sameSrcUrl(mainSrcNow, latestRunMainSrc) || identityMatch(mainSrcNow, latestRunMainSrc))) ||
                     (msg.srcUrl && identityMatch(mainSrcNow, msg.srcUrl)));
                 return { mainElNow, mainSrcNow, mainProven };
               };

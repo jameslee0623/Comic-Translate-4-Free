@@ -139,8 +139,9 @@ if (branch) {
     run(mk({ src: 'data:image/webp;base64,AAAA', boxW: 800, boxH: 1000,
       dataset: { ctOriginal: 'https://x/page1.jpg' } })) === false);
   check('D1 needsScroll + containers consult placeholder eligibility',
-    content.includes('if (placeholderNeedsScroll(im)) return true;') &&
-    content.includes('!forceLoadTarget(im) && !placeholderNeedsScroll(im)'));
+    content.includes('placeholderNeedsScroll(im) ||') &&
+    content.includes('if (scrollWorkPic(im)) return true;') &&
+    content.includes('!scrollWorkPic(im)) continue;'));
   check('D1 still placeholder after scroll = partial (needsScroll in partial)',
     /(partial:|const partial =).*needsScroll\(\)/.test(content));
 }

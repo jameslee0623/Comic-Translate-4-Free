@@ -93,7 +93,7 @@ check('A5 force-load single-flight wrapper',
 // B1
 {
   const at = popup.indexOf('const canRequest');
-  const seg = at >= 0 ? popup.slice(at, at + 1400) : '';
+  const seg = at >= 0 ? popup.slice(at, at + 2400) : '';
   check('B1 decline rolls back whitelist add', at >= 0 &&
     seg.includes('if (canRequest && !granted)') &&
     seg.includes('wl2.delete(host);') &&
@@ -128,7 +128,7 @@ check('D1 container scroll resumes from saved offset',
   content.includes('boxResume.done = true'));
 check('D1 resume kept on truncation, cleared on completion',
   content.includes('if (scrollTruncated || scrollAborted)') &&
-  content.includes('forceLoadResume = { href: location.href') &&
+  content.includes('forceLoadResume = { href: ctPageKey()') &&
   content.includes('else if (!hiddenPartial) forceLoadResume = null;'));
 
 // D2
