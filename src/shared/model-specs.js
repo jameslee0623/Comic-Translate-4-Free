@@ -105,6 +105,44 @@ export function ocrEngineForLang(lang) {
   return (lang === 'ko' || lang === 'auto') ? 'ocr-hayai' : 'ocr-baberu';
 }
 
+// Korean HIGH round-2 decisions (pure, so they are headless-testable;
+// the service worker owns the state and acts on these):
+// 1. Auto wait give-up: the FIRST Hayai give-up falls back to Baberu;
+//    a second Hayai file giving up in the same poll is 'skip', never
+//    a throw — the wait keeps waiting on Baberu. A non-Hayai give-up,
+//    or a timeout while other models are still missing, still throws.
+export function hayaiWaitGiveUpAction({ sourceLang, useHayai, fellBack, failedGroup, missingGroups } = {}) {
+  const missing = Array.isArray(missingGroups) ? missingGroups : [];
+  if (sourceLang === 'auto' && fellBack && failedGroup === 'ocr-hayai') return 'skip';
+  if (sourceLang !== 'auto' || !useHayai || !missing.length) return 'throw';
+  if (failedGroup === 'ocr-hayai' || missing.every(g => g === 'ocr-hayai')) return 'fallback';
+  return 'throw';
+}
+// 2. Korean selected means Hayai is required: deleting it while the
+//    source is already Korean re-downloads it at once (no button).
+export function hayaiDeleteAutoRestart(sourceLang) {
+  return sourceLang === 'ko';
+}
+// 3. Manual/Korean download tap while a delete-doomed Hayai attempt
+//    is still blocked (live, or a fresh in-flight mark): queue the
+//    restart for when the old attempt settles. A tap with no delete
+//    before it never queues — the running attempt is the download.
+export function hayaiManualRestartWanted({ explicitWant, wasDeleted, group, blocked } = {}) {
+  return !!(explicitWant && wasDeleted && group === 'ocr-hayai' && blocked);
+}
+// 4. Hayai deleted mid-run (during detect / OCR load): auto falls
+//    back to Baberu for the CURRENT picture, explicit Korean
+//    re-downloads and retries it; anything else keeps its error.
+//    Missing is the trigger, not the opt-out: a Korean delete now
+//    clears the opt-out and re-downloads at once, so the current
+//    picture can hit a missing Hayai with no opt-out standing.
+export function hayaiOcrDeleteRecovery({ sourceLang, useHayai, missing } = {}) {
+  if (!useHayai || !missing) return 'none';
+  if (sourceLang === 'auto') return 'baberu';
+  if (sourceLang === 'ko') return 'redownload';
+  return 'none';
+}
+
 // Baberu character vocab, bundled (JSON array; id>=4 -> charset[id-4]).
 // From genshiai-daichi/baberu-ocr tokenizer/vocab.json.
 export const BABERU_VOCAB_ASSET = 'src/offscreen/ml/dicts/baberu-vocab.json';
