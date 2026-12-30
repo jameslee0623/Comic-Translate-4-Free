@@ -1216,12 +1216,6 @@ async function refreshModels() {
   // stays deleted — only its own Download button (or selecting
   // Korean source) brings it back, not a Download-all for others.
   const missing = r.models.filter(g => !g.downloaded && !g.deletedOptOut);
-  const hayai = r.models.find(g => g.id === 'ocr-hayai');
-  const krRow = $('koreanRedownloadRow');
-  if (krRow) {
-    krRow.style.display = ($('sourceLang').value === 'ko' && hayai && (!hayai.downloaded || hayai.deletedOptOut || hayai.sizeMismatch)) ? '' : 'none';
-    $('koreanRedownload').onclick = () => { downloadGroups([hayai]); refreshModels(); };
-  }
   for (const g of r.models) for (const f of g.files) fileToGroup[f.id] = g.id;
   // Download one or more groups; progress arrives via ct/model-progress.
   // 2.4.29: one message starts every missing file through the same

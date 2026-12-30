@@ -4033,7 +4033,8 @@ function setCacheOcrEngine(settings, useHayai) {
 }
 async function includeHayaiModels() {
   const s = await getSettings().catch(() => ({}));
-  if (!(s.sourceLang === 'ko' || s.sourceLang === 'auto')) return false;
+  if (s.sourceLang === 'ko') return true; // Korean selected: Hayai required, auto-downloads even if previously deleted
+  if (s.sourceLang !== 'auto') return false;
   return !(await hayaiDeletedOptOut());
 }
 async function includeOptionalModels() {
@@ -4041,7 +4042,7 @@ async function includeOptionalModels() {
   const hayaiWanted = s.sourceLang === 'ko' || s.sourceLang === 'auto';
   return {
     includeDistil: !!s.ocrDistilTest,
-    includeHayai: hayaiWanted && !(await hayaiDeletedOptOut()),
+    includeHayai: s.sourceLang === 'ko' || (hayaiWanted && !(await hayaiDeletedOptOut())),
     // Explicit Korean never loads Baberu; auto keeps it for the
     // kana fallback. Skip-inpaint never loads LaMa.
     includeBaberu: !(s.sourceLang === 'ko' && await hayaiEffectiveUse('ko')),
@@ -4071,7 +4072,8 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
   // Korean/Auto source select clear it and download again. Every
   // automatic source (install/update/run/watchdog) respects it,
   // even when a caller passes includeHayai=true from a run snapshot.
-  const hayaiManual = source === 'korean-selected' ||
+  const settingsNow = await getSettings().catch(() => ({}));
+  const hayaiManual = source === 'korean-selected' || settingsNow.sourceLang === 'ko' ||
     (source === 'manual' && (!Array.isArray(groupIds) || !groupIds.length || groupIds.includes('ocr-hayai')));
   if (hayaiManual) await setHayaiDeletedOptOut(false);
   const hayaiDeleted = hayaiManual ? false : await hayaiDeletedOptOut();
@@ -4231,8 +4233,10 @@ async function waitForModels(runId, includeDistil, includeHayai, onlyGroups, gat
       if (sourceLang === 'auto') {
         useHayai = false;
         diagPush('Korean OCR deleted — auto falls back to Baberu.');
+      } else if (sourceLang === 'ko') {
+        await setHayaiDeletedOptOut(false); // Korean selected: Hayai required, download below
       } else {
-        throw new Error('Korean OCR (optional) is not downloaded — you deleted it, so it will not re-download by itself. Open Settings → Models and tap Download next to "Korean OCR (optional)" to download it again.');
+        throw new Error('Korean OCR is not downloaded and could not be downloaded automatically. Check your connection and try again.');
       }
     }
   }
@@ -4256,10 +4260,10 @@ async function waitForModels(runId, includeDistil, includeHayai, onlyGroups, gat
       const hs = await getModelDownloadState({ includeHayai: true, onlyGroups: ['ocr-hayai'] }).catch(() => null);
       if (hs && hs.missing.length) {
         if (sourceLang === 'ko') {
-          // Explicit Korean has no fallback, and the deleted
-          // download will never restart by itself — error now
-          // with the manual path, not after the 15-min cap.
-          throw new Error('Korean OCR (optional) is not downloaded — you deleted it, so it will not re-download by itself. Open Settings → Models and tap Download next to "Korean OCR (optional)" to download it again.');
+          // Korean selected: Hayai required — clear delete and restart download.
+          await setHayaiDeletedOptOut(false);
+          await downloadAllMissingModels('korean-selected', ['ocr-hayai'], useDistil, true, gate);
+          continue;
         }
         useHayai = false;
         diagPush('Korean OCR deleted during model wait — auto falls back to Baberu.');
@@ -10903,7 +10907,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
       }
       // Manual Korean/Auto source select (re)downloads Hayai and
       // clears a previous delete opt-out (downloadAllMissingModels).
-      if ((nv.sourceLang === 'ko' || nv.sourceLang === 'auto') && ov.sourceLang !== nv.sourceLang) {
+      if (nv.sourceLang === 'ko' || (nv.sourceLang === 'auto' && ov.sourceLang !== nv.sourceLang)) {
         downloadAllMissingModels('korean-selected').catch(() => {});
       }
       // Backend/language fix clears the pre-translate soft-failure

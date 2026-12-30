@@ -128,9 +128,6 @@ async function refreshModelsReady() {
   // Korean OCR (optional) gates only when requiredForRun (ko/auto
   // source, not user-deleted); its row is always listed in Settings.
   const required = r.models.filter(g => g.id !== 'ocr-distil' && g.requiredForRun !== false);
-  const hayai = r.models.find(g => g.id === 'ocr-hayai');
-  const krRow = $('koreanRedownloadRow');
-  if (krRow) krRow.style.display = ($('sourceLang').value === 'ko' && hayai && (!hayai.downloaded || hayai.deletedOptOut || hayai.sizeMismatch)) ? '' : 'none';
   const ready = required.every(g => g.downloaded && !g.sizeMismatch);
   if (ready === modelsReady) return;
   modelsReady = ready;
@@ -888,12 +885,6 @@ $('clearCacheBtn').onclick = async () => {
 };
 
 $('sourceLang').onchange = e => { saveControl('sourceLang', e.target); setTimeout(() => refreshModelsReady().catch(() => {}), 300); };
-$('koreanRedownload').onclick = async () => {
-  $('koreanRedownload').disabled = true;
-  await chrome.runtime.sendMessage({ type: 'ct/download-all-models', groups: ['ocr-hayai'] }).catch(() => {});
-  $('koreanRedownload').disabled = false;
-  refreshModelsReady().catch(() => {});
-};
 $('targetLang').onchange = e => saveControl('targetLang', e.target);
 
 // Sync with the Settings page (and any other settings writer): re-render when
