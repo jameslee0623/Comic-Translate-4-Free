@@ -81,7 +81,7 @@ check('identity relative token distinct, size merges (pro)',
 // Content identity sets are the same strings as pro (parity by source).
 for (const setName of ['VOLATILE_Q', 'IMGIX_Q']) {
   const grab = (src) => {
-    const m = new RegExp('const ' + setName + '=new Set\\(\\[([^\\]]+)\\]\\)').exec(src);
+    const m = new RegExp('const ' + setName + '\\s*=\\s*new Set\\(\\[([^\\]]+)\\]\\)').exec(src);
     return m && m[1];
   };
   check('identity ' + setName + ' content == pro', grab(content) === grab(
@@ -116,6 +116,9 @@ for (const setName of ['VOLATILE_Q', 'IMGIX_Q']) {
   const code = [
     extract(content, '  function isPlaceholderUrl(', '\n  // Best (largest)'),
     extract(content, '  function srcsetBestUrl(', '\n  // Lazy-load fallback'),
+    // Branch realSrc reads the marker through validOriginal.
+    ...(content.includes('  function validOriginal(')
+      ? [extract(content, '  function validOriginal(', '\n  function realSrc(')] : []),
     extract(content, '  function realSrc(', '\n  // Which picture'),
     extract(content, '  function dataStamp(', '\n  // Showing OUR render'),
   ].join('\n');
