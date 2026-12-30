@@ -256,7 +256,7 @@ const listReply = (images) => ({
   };
   await makeSandbox(state).sendRender(1, 'run1', 'replace', 'data:,', 10, 10, [], {}, false,
     { srcUrl: srcB, uid: 'u1' });
-  const viewerCall = state.calls.find((c) => c.msg.viewerOnly);
+  const viewerCall = state.calls.find((c) => c.msg.type === 'ct/render' && c.msg.viewerOnly); // round8 A1: holder probe precedes broadcast
   check('drive broadcast render: viewerOnly without targetedFrame',
     !!viewerCall && viewerCall.frameId === undefined && viewerCall.msg.targetedFrame === false);
 }

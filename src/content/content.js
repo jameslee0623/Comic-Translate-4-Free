@@ -1341,7 +1341,7 @@
         const u = new URL(s, location.href);
         const hn = u.hostname.toLowerCase();
         if (/^https?:$/.test(u.protocol) && hn &&
-            !(isPrivateCollectorHost(hn) && hn !== String(location.hostname || '').toLowerCase())) hosts.add(hn);
+            !(isPrivateCollectorHost(hn) && hn !== String(location.hostname || '').toLowerCase())) hosts.add(u.protocol.replace(':', '') + '://' + hn); // scheme://host (round8 B2)
       } catch {}
     };
     const srcsetUrls = (raw) => {
@@ -2589,6 +2589,8 @@
   // that made the inventory.
   let lastBigSrcs = [];
   let lastBigHosts = []; // deduped hosts of ALL big pictures (bigSrcs caps at 200 URLs)
+  let lastBigHostSchemes = []; // scheme://host of ALL big pictures (round8 B2: wrong-scheme grant must not pass)
+  let inventoryPageWindow = { href: '', offset: 0 }; // capped-inventory paging (round8 D1)
   let lastInventoryUnresolved = 0; // pictures still loading that could become usable (see collectPageImages)
   let lastInventoryBlockedBig = 0; // big but complete-unusable: failed load / display:none (blocks done record, not quiet)
   // Pictures the inventory cannot see at all: inside iframes (the
@@ -2657,6 +2659,7 @@
       const reasons = { notConn: 0, notComplete: 0, noNat: 0, dispSmall: 0 };
       lastBigSrcs = [];
       lastBigHosts = [];
+      lastBigHostSchemes = [];
       let nBig = 0, nBigIn = 0, nUnresolved = 0, nBlockedBig = 0;
       for (const im of all) {
         // Big is decided FIRST, from natural size OR width/height attributes.
@@ -2767,7 +2770,7 @@
             if (lastBigSrcs.length < 200) lastBigSrcs.push(src); else bigSrcsCapped = true;
             // Host proof must cover pictures past the URL cap:
             // hosts dedupe naturally, so carry every host.
-            try { const h = new URL(src).hostname.toLowerCase(); if (h && !lastBigHosts.includes(h) && lastBigHosts.length < 1000) lastBigHosts.push(h); } catch {}
+            try { const u = new URL(src); const h = u.hostname.toLowerCase(); if (h && !lastBigHosts.includes(h) && lastBigHosts.length < 1000) lastBigHosts.push(h); const se = u.protocol.replace(':', '') + '://' + h; if (h && /^https?:$/.test(u.protocol) && !lastBigHostSchemes.includes(se) && lastBigHostSchemes.length < 1000) lastBigHostSchemes.push(se); } catch {}
           }
         }
       }
@@ -2871,19 +2874,40 @@
     // the diag instead of silently dropping the tail.
     const INVENTORY_CAP = 1000;
     const inventoryCapped = deduped.length > INVENTORY_CAP;
-    // Untranslated first when capped, so a >1000 page progresses
-    // instead of re-listing the translated front forever; any
-    // untranslated tail past the cap blocks the done record.
-    const listed = inventoryCapped
-      ? [...deduped].sort((a, b) =>
-          (wasTranslatedEl(a, realSrc(a), a.dataset.ctOriginal) ? 1 : 0) -
-          (wasTranslatedEl(b, realSrc(b), b.dataset.ctOriginal) ? 1 : 0)).slice(0, INVENTORY_CAP)
-      : deduped;
+    // Round8 D1 capped listing priority + paging: eligible
+    // untranslated first, then eligible translated, then
+    // below-minimum. A below-min/translated head filling the cap
+    // starved the eligible tail forever. Eligible-untranslated
+    // past the cap ROTATES by window across inventories (paging):
+    // a settled (failed/no-text) head the worker skips still
+    // filled every listing, so the unsettled tail was never even
+    // seen. Each capped inventory lists the next window; the
+    // worker's marker pick + continuation then reach every
+    // picture. Only eligible-untranslated left unlisted blocks
+    // the done record — below-minimum is a resolved skip.
+    let listed = deduped;
     if (inventoryCapped) {
-      const tailUntranslated = deduped.filter(im =>
-        !wasTranslatedEl(im, realSrc(im), im.dataset.ctOriginal)).length -
-        listed.filter(im => !wasTranslatedEl(im, realSrc(im), im.dataset.ctOriginal)).length;
-      if (tailUntranslated > 0) lastInventoryBlockedBig += tailUntranslated;
+      const tiers = [[], [], [], []];
+      for (const im of deduped) {
+        const r = im.getBoundingClientRect();
+        const eligible = r.width > 0 && r.height > 0 && Math.max(r.width, r.height) >= min;
+        const translated = wasTranslatedEl(im, realSrc(im), im.dataset.ctOriginal);
+        tiers[eligible ? (translated ? 1 : 0) : (translated ? 3 : 2)].push(im);
+      }
+      let head = tiers[0];
+      if (head.length > INVENTORY_CAP) {
+        const href = String(location.href || '');
+        const offset = inventoryPageWindow.href === href
+          ? inventoryPageWindow.offset % head.length : 0;
+        head = [...head.slice(offset), ...head.slice(0, offset)];
+        inventoryPageWindow = { href, offset: (offset + INVENTORY_CAP) % tiers[0].length };
+      } else {
+        inventoryPageWindow = { href: String(location.href || ''), offset: 0 };
+      }
+      listed = [...head, ...tiers[1], ...tiers[2], ...tiers[3]].slice(0, INVENTORY_CAP);
+      const listedSet = new Set(listed);
+      const tailEligible = tiers[0].filter(im => !listedSet.has(im)).length;
+      if (tailEligible > 0) lastInventoryBlockedBig += tailEligible;
     }
     if (diagLeftOut >= 0) {
       const why = diagWhy.slice();
@@ -3453,6 +3477,31 @@
       }
     }
   }
+  // Parsed srcset candidate URLs (round8 D2): the stick guard
+  // compares candidates by identity, never the raw srcset string
+  // — a site reformatting the same srcset (spacing, descriptor
+  // order, relative->absolute) read as reuse for a new picture,
+  // the guard disconnected, and the original swapped back.
+  function srcsetCandidateUrls(ss) {
+    const s = String(ss || '');
+    const urls = [];
+    let i = 0;
+    while (i < s.length) {
+      while (i < s.length && /[\s,]/.test(s[i])) i++;
+      if (i >= s.length) break;
+      let j = i;
+      while (j < s.length && !/\s/.test(s[j])) j++;
+      let url = s.slice(i, j);
+      if (url.endsWith(',')) { url = url.replace(/,+$/, ''); i = j; }
+      else {
+        let k = j;
+        while (k < s.length && s[k] !== ',') k++;
+        i = k + 1;
+      }
+      if (url && !/^data:/i.test(url) && url.length >= 2) urls.push(url);
+    }
+    return urls;
+  }
   function pictureSourceValues(im, dataUrl) {
     const pic = im && im.parentElement;
     if (!pic || pic.tagName !== 'PICTURE') return [];
@@ -3461,17 +3510,20 @@
       for (const attr of PICTURE_SOURCE_ATTRS) {
         const v = src.getAttribute && src.getAttribute(attr);
         if (!v || v === dataUrl) continue;
-        vals.push(v);
-        if ((attr === 'srcset' || attr === 'data-srcset') &&
-            typeof srcsetBestUrl === 'function') {
-          const best = srcsetBestUrl(v);
-          if (best && best !== v && best !== dataUrl) vals.push(best);
-        }
+        if (attr === 'srcset' || attr === 'data-srcset') {
+          // Candidates, not the raw string (round8 D2 above).
+          for (const u of srcsetCandidateUrls(v)) if (u !== dataUrl) vals.push(u);
+        } else vals.push(v);
       }
     }
     return vals;
   }
   function stickReplacedImage(im, dataUrl) {
+        const ownSrcsetOriginals = [
+      ...srcsetCandidateUrls(im.getAttribute && im.getAttribute('srcset')),
+      ...srcsetCandidateUrls(im.getAttribute && im.getAttribute('data-srcset')),
+      ...srcsetCandidateUrls(im.getAttribute && im.getAttribute('data-lazy-srcset')),
+    ];
     im.removeAttribute('srcset');
     // Lazy attributes the page's observer reads — if left pointing at
     // the original, the next re-evaluation restores it.
@@ -3490,7 +3542,9 @@
     // src/data-src variants included (round6 D). Record the values
     // being poisoned: the guard tells a swap-back to one of them
     // from a post-render change to a new picture (reuse, stale).
-    const sourceOriginals = new Set(pictureSourceValues(im, dataUrl));
+    const sourceOriginals = new Set([...pictureSourceValues(im, dataUrl), ...ownSrcsetOriginals]);
+    const sourceOriginalIds = new Set([...sourceOriginals]
+      .map(v => (typeof imageIdentity === 'function' ? imageIdentity(v) : '')).filter(Boolean));
     poisonPictureSources(im, dataUrl);
     im.dataset.ctRendered = dataStamp(dataUrl);
     im.src = dataUrl;
@@ -3595,6 +3649,7 @@
           // runs the new picture, never fought as the old render.
           const swapBack = sourceVals.every(v =>
             sourceOriginals.has(v) || samePicture(v) ||
+            sourceOriginalIds.has(typeof imageIdentity === 'function' ? imageIdentity(v) : '') ||
             isKnownPlaceholderSwap(v));
           if (!swapBack) {
             obs.disconnect();
@@ -3612,9 +3667,12 @@
         };
         if (!isKnownPlaceholderSwap(cur)) {
           if (/^data:/i.test(cur)) { reuse(); return; }
-          if (original) {
-            if (!samePicture(cur)) { reuse(); return; }
-            // Swap back to the original: fall through to re-apply.
+          if (samePicture(cur) ||
+              sourceOriginalIds.has(typeof imageIdentity === 'function' ? imageIdentity(cur) : '')) {
+            // Swap back to the original / a known srcset candidate
+            // (reformatted srcset included, round8 D2): re-apply.
+          } else if (original) {
+            reuse(); return;
           } else if (Date.now() - stuckAt > UNKNOWN_GUARD_MS) {
             // No identity and past the settling window: legit reuse.
             reuse();
@@ -5102,7 +5160,7 @@
       if (!frameAllowed) return false;
       if (window.top !== window.self && !(/drive\.google\.com$/i.test(location.hostname) && /^\/viewer\//.test(location.pathname))) return false;
       // Multi-pic inventory: every qualifying picture, top to bottom.
-      try { const images = collectPageImages(msg.minImageSize); const vm = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(location.href)) || /[?&]id=([A-Za-z0-9_-]{10,})/.exec(location.href); sendResponse({ ok: true, images, total: allImages().length, unresolved: lastInventoryUnresolved, blockedBig: lastInventoryBlockedBig, diag: lastInventoryDiag, bigSrcs: lastBigSrcs, bigHosts: lastBigHosts, viewerPicId: (window.top !== window.self && vm) ? vm[1] : '', viewerVisible: window.top === window.self || (window.innerWidth > 0 && window.innerHeight > 0 && document.visibilityState === 'visible') }); }
+      try { const images = collectPageImages(msg.minImageSize); const vm = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(location.href)) || /[?&]id=([A-Za-z0-9_-]{10,})/.exec(location.href); sendResponse({ ok: true, images, total: allImages().length, unresolved: lastInventoryUnresolved, blockedBig: lastInventoryBlockedBig, diag: lastInventoryDiag, bigSrcs: lastBigSrcs, bigHosts: lastBigHosts, bigHostSchemes: lastBigHostSchemes, viewerPicId: (window.top !== window.self && vm) ? vm[1] : '', viewerVisible: window.top === window.self || (window.innerWidth > 0 && window.innerHeight > 0 && document.visibilityState === 'visible') }); }
       catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
       return false;
     }
@@ -5392,6 +5450,7 @@
       // Identity probe (round6 A1): only a proven holding frame
       // answers, so the worker knows a broadcast render will land.
       const wantPicId = (() => {
+        if (msg.picId) return String(msg.picId);
         const fromSrc = imageIdentity(msg.srcUrl || '');
         return fromSrc.startsWith('google-file:') ? fromSrc.slice('google-file:'.length) : '';
       })();
@@ -5400,7 +5459,24 @@
         const vm = /\/(?:d|drive-usercontent)\/([A-Za-z0-9_-]{10,})/.exec(decodeURIComponent(location.href)) || /[?&]id=([A-Za-z0-9_-]{10,})/.exec(location.href);
         return vm ? vm[1] : '';
       })();
-      if (frameHasPicture(msg.srcUrl, msg.uid, true) ||
+      if (msg.viewerOnly) {
+        // Round8 A1 viewer-holder probe: ONLY the viewer frame
+        // showing this picture answers — a top-frame thumbnail
+        // holder must not green-light a viewerOnly broadcast that
+        // then hangs silent after a flip. A token viewer (no file
+        // id in its URL) answers only on picture identity the
+        // render itself could paint by (src/uid, or the run's
+        // main picture), mirroring the render paint proof.
+        const viewerVisible = window.innerWidth > 0 && window.innerHeight > 0 &&
+          document.visibilityState === 'visible';
+        if (isViewerFrame && viewerVisible &&
+            ((wantPicId && viewerPicId === wantPicId) ||
+             (!viewerPicId && (frameHasPicture(msg.srcUrl, msg.uid, true) ||
+               (!!latestRunMainSrc && frameHasPicture(latestRunMainSrc, null, true)))) ||
+             (!wantPicId && frameHasPicture(msg.srcUrl, msg.uid, true)))) {
+          sendResponse({ ok: true });
+        }
+      } else if (frameHasPicture(msg.srcUrl, msg.uid, true) ||
           (isViewerFrame && wantPicId && viewerPicId === wantPicId)) {
         sendResponse({ ok: true });
       }

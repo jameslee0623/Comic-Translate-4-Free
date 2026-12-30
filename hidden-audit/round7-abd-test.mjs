@@ -45,7 +45,7 @@ if (!branch) {
     content.includes('if (msg.identityOnly && !msg.targetedFrame && !identityProven) return false;'));
 } else {
   check('A branch frameProven gate + always replies',
-    content.includes('if (!frameProven) return false;') &&
+    content.includes('if (!frameProven) {') &&
     content.includes('sendResponse({ ok: true, replaced,'));
 }
 

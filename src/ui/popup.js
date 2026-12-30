@@ -531,7 +531,7 @@ function collectPageHostsInFrame(minSize) {
       const u = new URL(s, location.href);
       const hn = u.hostname.toLowerCase();
       if (/^https?:$/.test(u.protocol) && hn &&
-          !(isPrivateCollectorHost(hn) && hn !== String(location.hostname || '').toLowerCase())) hosts.add(hn);
+          !(isPrivateCollectorHost(hn) && hn !== String(location.hostname || '').toLowerCase())) hosts.add(u.protocol.replace(':', '') + '://' + hn); // scheme://host (round8 B2)
     } catch {}
   };
   const srcsetUrls = (raw) => {
@@ -695,15 +695,33 @@ function collectPageHostsInFrame(minSize) {
   return [...hosts];
 }
 let cachedImageHosts = [];
+let cachedImageHostSchemes = new Map(); // host -> Set of picture schemes on this page (round8 B2)
 // A granted `*://host/*` satisfies the query, but be lenient like
 // hasHostAccess in the service worker: scheme-specific grants count too.
-async function hasOriginAccess(host) {
-  // Accept an exact-host grant OR a base-domain grant (covers random
-  // per-visit subdomains); existing exact grants keep working.
-  for (const p of originAccessPatterns(host)) {
-    if (await chrome.permissions.contains({ origins: [p] }).catch(() => false)) return true;
+// Collector entries are scheme://host (round8 B2); older content
+// scripts return bare hosts (scheme unknown). Parse + validate:
+// content strings are not trusted hostnames (audit M11).
+function parseSchemeHostEntry(entry) {
+  const m = /^(https?):\/\/(.+)$/i.exec(String(entry || '').trim());
+  const h = sanitizeHost(m ? m[2] : entry);
+  return h ? { host: h, scheme: m ? m[1].toLowerCase() : '' } : null;
+}
+async function hasOriginAccess(host, schemes) {
+  // Round8 B2 scheme-aware: a wrong-scheme grant does not cover
+  // this page/picture. schemes = one scheme or every scheme the
+  // host's pictures use (each must be covered); absent = legacy
+  // any-scheme (recorded hosts carry no scheme).
+  const list = (Array.isArray(schemes) ? schemes : [schemes])
+    .map(x => String(x || '').replace(/:$/, '').toLowerCase())
+    .filter(x => x === 'http' || x === 'https');
+  for (const sch of (list.length ? list : [''])) {
+    let has = false;
+    for (const p of originAccessPatterns(host, sch)) {
+      if (await chrome.permissions.contains({ origins: [p] }).catch(() => false)) { has = true; break; }
+    }
+    if (!has) return false;
   }
-  return false;
+  return true;
 }
 function requestSiteAccessNow(host) {
   // Allow this site = this site + its related picture hosts only
@@ -798,6 +816,18 @@ async function refreshSite(settings) {
   // stale refresh truncate the newer refresh's full grant list
   // (its stale check ran only after the overwrites).
   let foundHosts = [];
+  const foundSchemes = new Map(); // host -> Set of picture schemes (round8 B2)
+  const addFoundEntries = (entries) => {
+    for (const e of entries || []) {
+      const parsed = parseSchemeHostEntry(e);
+      if (!parsed || parsed.host === host || isCrossHostPrivateHost(parsed.host, host)) continue;
+      if (!foundHosts.includes(parsed.host)) foundHosts.push(parsed.host);
+      if (parsed.scheme) {
+        if (!foundSchemes.has(parsed.host)) foundSchemes.set(parsed.host, new Set());
+        foundSchemes.get(parsed.host).add(parsed.scheme);
+      }
+    }
+  };
   if (tab && tab.id != null) {
     try {
       // All frames first (activeTab/host grant): one Allow = every
@@ -805,15 +835,13 @@ async function refreshSite(settings) {
       const frames = await chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, func: collectPageHostsInFrame, args: [settings.minImageSize] }).catch(() => null);
       if (Array.isArray(frames)) {
         const found = frames.flatMap(f => Array.isArray(f && f.result) ? f.result : []);
-        foundHosts = [...new Set(found.map(sanitizeHost).filter(h => h && h !== host && !isCrossHostPrivateHost(h, host)))];
+        addFoundEntries(found);
       }
     } catch { /* no activeTab/grant yet — content message below */ }
     try {
       const r = await chrome.tabs.sendMessage(tab.id, { type: 'ct/list-image-hosts', minImageSize: settings.minImageSize }, { frameId: 0 }).catch(() => null);
       if (r && r.ok && Array.isArray(r.hosts)) {
-        // Validate each host (audit M11): content-script strings are
-        // not trusted to be plain hostnames.
-        foundHosts = [...new Set([...foundHosts, ...r.hosts.map(sanitizeHost).filter(h => h && h !== host && !isCrossHostPrivateHost(h, host))])];
+        addFoundEntries(r.hosts);
       }
     } catch { /* content script not injected yet — page host is enough to try */ }
     if (!foundHosts.length) {
@@ -822,13 +850,17 @@ async function refreshSite(settings) {
         const src = r && r.image && r.image.src;
         if (src && /^https?:\/\//i.test(src)) {
           const ih = new URL(src).hostname.toLowerCase();
-          if (ih && ih !== host && !isCrossHostPrivateHost(ih, host)) foundHosts = [ih];
+          if (ih && ih !== host && !isCrossHostPrivateHost(ih, host)) {
+            foundHosts = [ih];
+            foundSchemes.set(ih, new Set([new URL(src).protocol.replace(':', '')]));
+          }
         }
       } catch { /* content script not injected yet — page host is enough to try */ }
     }
   }
   if (stale()) return; // a newer refresh owns cachedImageHosts now
   cachedImageHosts = foundHosts;
+  cachedImageHostSchemes = foundSchemes;
   try {
     // Scoped to THIS site: a previous site's missing hosts must never
     // merge into this site's grant ask.
@@ -901,11 +933,12 @@ async function refreshSite(settings) {
   const grantRow = $('grantRow');
   grantRow.style.display = 'none';
   if (ok && host && chrome.permissions && chrome.permissions.contains) {
-    const pageHas = await hasOriginAccess(host);
+    const pageScheme = (() => { try { return new URL(tab.url || '').protocol.replace(':', ''); } catch { return ''; } })();
+    const pageHas = await hasOriginAccess(host, pageScheme);
     let missingHost = null;
     const missingHosts = [];
     for (const ih of [...cachedImageHosts]) {
-      if (!(await hasOriginAccess(ih))) { if (!missingHost) missingHost = ih; missingHosts.push(ih); }
+      if (!(await hasOriginAccess(ih, [...(cachedImageHostSchemes.get(ih) || [])]))) { if (!missingHost) missingHost = ih; missingHosts.push(ih); }
     }
     if (stale()) return;
     const missing = !pageHas ? host : missingHost;
@@ -939,7 +972,7 @@ async function refreshSite(settings) {
       lastStatus.grantHost && !isCrossHostPrivateHost(lastStatus.grantHost, host) &&
       chrome.permissions && chrome.permissions.request) {
     const gh = lastStatus.grantHost;
-    if (!(await hasOriginAccess(gh).catch(() => true)) && !stale()) {
+    if (!(await hasOriginAccess(gh, [...(cachedImageHostSchemes.get(sanitizeHost(gh)) || [])]).catch(() => true)) && !stale()) {
       const gl = lastStatus.grantLabel || displayHost(gh, host);
       grantRow.style.display = '';
       $('grantBtn').classList.add('remind'); grantRow.scrollIntoView({ block: 'nearest' });

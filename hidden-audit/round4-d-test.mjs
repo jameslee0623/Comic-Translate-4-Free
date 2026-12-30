@@ -53,14 +53,14 @@ for (const [name, src] of [['content', content], ['popup', popup]]) {
     src: RENDER, 'data-ct-original': OLD, 'data-src': NEW,
   })]);
   check(name + ' collector: stale marker new lazy host asked, old not',
-    staleLazy.includes('new.example.com') && !staleLazy.includes('old.example.com'));
+    staleLazy.includes('https://new.example.com') && !staleLazy.some((h) => h.endsWith('://old.example.com')));
 
   const staleSet = collectorHosts(src, [fakeImg({
     src: RENDER, 'data-ct-original': OLD,
     srcset: NEW + ' 800w, https://new.example.com/p2-big.jpg 1600w',
   })]);
   check(name + ' collector: stale marker new srcset host asked, old not',
-    staleSet.includes('new.example.com') && !staleSet.includes('old.example.com'));
+    staleSet.includes('https://new.example.com') && !staleSet.some((h) => h.endsWith('://old.example.com')));
 
   const sameSet = collectorHosts(src, [fakeImg({
     src: RENDER, 'data-ct-original': OLD,
@@ -75,19 +75,19 @@ for (const [name, src] of [['content', content], ['popup', popup]]) {
     src: RENDER, 'data-ct-original': OLD, 'data-src': RENDER,
   }, pic)]);
   check(name + ' collector: stale marker new picture-source host asked',
-    stalePic.includes('new.example.com') && !stalePic.includes('old.example.com'));
+    stalePic.includes('https://new.example.com') && !stalePic.some((h) => h.endsWith('://old.example.com')));
 
   const invalid = collectorHosts(src, [fakeImg({
     src: RENDER, 'data-ct-original': RENDER, 'data-src': NEW,
   })]);
   check(name + ' collector: invalid (data:) marker never skips',
-    invalid.includes('new.example.com'));
+    invalid.includes('https://new.example.com'));
 
   const liveNew = collectorHosts(src, [fakeImg({
     src: NEW, 'data-ct-original': OLD, 'data-src': RENDER,
   })]);
   check(name + ' collector: live new picture asked, stale marker host not',
-    liveNew.includes('new.example.com') && !liveNew.includes('old.example.com'));
+    liveNew.includes('https://new.example.com') && !liveNew.some((h) => h.endsWith('://old.example.com')));
 
   const sameLazy = collectorHosts(src, [fakeImg({
     src: RENDER, 'data-ct-original': OLD, 'data-src': OLD,

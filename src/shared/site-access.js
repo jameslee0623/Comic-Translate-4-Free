@@ -463,12 +463,20 @@ export function siteGrantOrigins(siteHost, pictureHosts = []) {
  * OR a base-domain grant. Existing exact-host grants keep working — no
  * re-prompt after this change, unless the host itself is random per visit.
  */
-export function originAccessPatterns(host) {
+export function originAccessPatterns(host, scheme = '') {
   const h = sanitizeHost(host);
   if (!h) return [];
   const base = baseDomain(h);
   const hb = bracketIPv6(h), bb = bracketIPv6(base);
-  const pats = [`*://${hb}/*`, `http://${hb}/*`, `https://${hb}/*`];
+  // Round8 B2 scheme-aware: a scheme-specific grant for the OTHER
+  // scheme does not cover this picture/page — accepting either
+  // passed the gate, the fetch/injection then failed with no
+  // grant ask (popup row hidden too). Unknown scheme keeps the
+  // legacy any-scheme acceptance (recorded hosts carry no scheme).
+  const sch = String(scheme || '').replace(/:$/, '').toLowerCase();
+  const pats = (sch === 'http' || sch === 'https')
+    ? [`*://${hb}/*`, `${sch}://${hb}/*`]
+    : [`*://${hb}/*`, `http://${hb}/*`, `https://${hb}/*`];
   // The base wildcard only counts when the base may parent-match:
   // for 'img.com' the base is the TLD itself, and a '*://*.com/*'
   // grant must never satisfy the check (audit M9). The base-EXACT
@@ -479,6 +487,7 @@ export function originAccessPatterns(host) {
   // holds the wildcard too.
   if (base && bb !== hb && whitelistEntryCanParentMatch(base)) {
     pats.push(`*://*.${bb}/*`);
+    if (sch === 'http' || sch === 'https') pats.push(`${sch}://*.${bb}/*`);
   }
   return pats;
 }
@@ -716,7 +725,19 @@ export function createProgressMarkers({ identityKey, maxPages = 20, maxEntriesPe
         }
       }
       if (entry) {
-        const newlySettled = entry.kind === 'done' && kind !== 'done';
+        // Round8 B1 cache-miss rotation: a cache-only miss is NOT
+        // settled (no no-text/failed proof) — it only rotates the
+        // showing behind the unmarked tail. It never overwrites a
+        // settled/done marker, and re-noting the same showing is
+        // rotation, not progress (counting it refired forever).
+        if (kind === 'cacheMiss') {
+          if (entry.kind !== 'cacheMiss') return false;
+          entry.seq = ++seq;
+          if (img && img.uid) entry.uid = img.uid;
+          return false;
+        }
+        const newlySettled = (entry.kind === 'done' || entry.kind === 'cacheMiss') &&
+          kind !== 'done';
         entry.kind = kind;
         entry.seq = ++seq;
         if (img && img.uid) entry.uid = img.uid;
@@ -751,7 +772,7 @@ export function createProgressMarkers({ identityKey, maxPages = 20, maxEntriesPe
       }
       let oldestId = null, oldestSeq = Infinity;
       for (const [eid, e] of page) {
-        if (e.identity === id && e.kind !== 'done' && e.seq < oldestSeq) { oldestSeq = e.seq; oldestId = eid; }
+        if (e.identity === id && (e.kind === 'failed' || e.kind === 'noText') && e.seq < oldestSeq) { oldestSeq = e.seq; oldestId = eid; }
       }
       if (oldestId != null) page.delete(oldestId);
     },
@@ -822,7 +843,7 @@ export function pickRunImages(eligible, { cap, manual, markerKind, markerSeq }) 
   const tier = (im) => {
     const kind = info.get(im).kind;
     if (im.translated) return manual ? 2 : 5;
-    if (!kind || kind === 'done') return 0;
+    if (!kind || kind === 'done' || kind === 'cacheMiss') return 0; // cacheMiss: rotation only, still work
     if (kind === 'failed' && manual) return 1;
     if (kind === 'failed') return 3;
     return manual ? 2 : 4; // noText: manual revisit tier, auto settled
