@@ -38,7 +38,7 @@ const siteAccess = await import(new URL('../src/shared/site-access.js', import.m
     isConnected: true, complete, naturalWidth: complete ? w : 0, _hidden: !!hidden,
     getBoundingClientRect: () => ({ width: w, height: h }),
   });
-  const run = (imgs) => new Function('allImages', 'imgStyleHidden',
+  const run = (imgs) => new Function('allImages', 'copyHidden',
     src + '; return largestDisplayedImageEl();')(() => imgs, (im) => im._hidden);
   const thumb = mk(200, 200, true);
   const previewLoading = mk(900, 1200, false);
@@ -46,8 +46,10 @@ const siteAccess = await import(new URL('../src/shared/site-access.js', import.m
     run([thumb, previewLoading]) === previewLoading);
   check('A1 failed larger preview still largest (miss, not thumbnail)',
     run([thumb, mk(900, 1200, true)]) !== thumb);
-  check('A1 style-hidden large copy excluded',
-    run([thumb, mk(900, 1200, false, true)]) === thumb);
+  // Round11 A3 supersedes: thumbnail alone is below the
+  // main-sized floor and never proves as main.
+  check('A1 style-hidden large copy excluded, thumb below floor',
+    run([thumb, mk(900, 1200, false, true)]) === null);
   check('A1 below floor excluded', run([mk(100, 100, true)]) === null);
   // Render: proof settled before any paint; bounded wait; miss
   // paints nothing; verify step cannot resurrect thumbnail.
