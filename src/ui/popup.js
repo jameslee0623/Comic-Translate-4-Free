@@ -801,21 +801,21 @@ function requestSiteAccessNow(host, kind) {
   const markerAt = Date.now();
   const markerToken = writePendingSiteGrant(host, unique, requestedHosts, markerKind);
   if (chrome.permissions && chrome.permissions.request) {
-    // Round18 B3: await marker + pre-granted snapshot
-    // landing before requesting; a remove in between
-    // means no prompt at all.
-    const req = (async () => {
-      await awaitPendingSiteGrantWrite(markerToken);
-      if (await siteRemovedAfterIntent(host, markerAt)
-          .catch(() => false)) {
+    // Round19 B1: request SYNCHRONOUSLY in the click
+    // turn — awaiting the marker write first burned
+    // Firefox's transient activation and the prompt
+    // never fired. The marker write was initiated
+    // above (click-time snapshot stamped); the resolver
+    // queue-settles below before deciding anything.
+    let requestP;
+    try {
+      requestP = chrome.permissions.request({ origins: unique });
+    } catch { requestP = Promise.resolve(false); }
+    const req = Promise.resolve(requestP)
+      .catch(() => false)
+      .then(async granted => {
         stopPendingSiteGrantHeartbeat(markerToken);
-        await clearPendingSiteGrant(host, markerToken).catch(() => {});
-        return false;
-      }
-      return chrome.permissions.request({ origins: unique })
-        .catch(() => false);
-    })().then(async granted => {
-        stopPendingSiteGrantHeartbeat(markerToken);
+        await awaitPendingSiteGrantWrite(markerToken);
         // Round15 B3: removed while the prompt was open —
         // record nothing for a site the user just removed.
         if (granted && await siteRemovedAfterIntent(host, markerAt)) {
@@ -823,7 +823,8 @@ function requestSiteAccessNow(host, kind) {
           // revoke what it newly granted, not just record
           // nothing (orphan permission).
           await revokeGrantedAfterRemove(
-            host, unique, markerAt, markerToken).catch(() => {});
+            host, unique, markerAt, markerToken,
+            { justAnswered: true }).catch(() => {});
           await clearPendingSiteGrant(host, markerToken).catch(() => {});
           return false;
         }
@@ -833,7 +834,8 @@ function requestSiteAccessNow(host, kind) {
           if (recorded === false) {
             // Removed while the record queued (round17 B).
             await revokeGrantedAfterRemove(
-              host, unique, markerAt, markerToken).catch(() => {});
+              host, unique, markerAt, markerToken,
+              { justAnswered: true }).catch(() => {});
             if (markerKind === 'grant') {
               await clearPendingSiteGrant(host, markerToken)
                 .catch(() => {});
@@ -1210,7 +1212,7 @@ async function refreshSite(settings) {
         await revokeGrantedAfterRemove(host,
           (req && req.origins) || [],
           (req && req.markerAt) || intentAt,
-          markerToken).catch(() => {});
+          markerToken, { justAnswered: true }).catch(() => {});
       }
       if (granting && !removedAfterIntent &&
           await siteRemovedAfterIntent(host, intentAt).catch(() => false)) {
@@ -1219,7 +1221,7 @@ async function refreshSite(settings) {
           await revokeGrantedAfterRemove(host,
             (req && req.origins) || [],
             (req && req.markerAt) || intentAt,
-            markerToken).catch(() => {});
+            markerToken, { justAnswered: true }).catch(() => {});
           await revokeRemovedSiteOrigins([host],
             [...wl2].filter(e =>
               String(e).toLowerCase() !== host.toLowerCase()));

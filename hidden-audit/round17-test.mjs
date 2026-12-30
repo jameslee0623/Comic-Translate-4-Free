@@ -172,7 +172,7 @@ check('C3 want origin threaded install+wait into downloadAll',
   sw.includes('wantGenAtInstall') &&
   sw.includes('wantGenAtWait') &&
   /downloadAllMissingModels\('install'[^)]*wantGenAtInstall\)/.test(sw) &&
-  /downloadAllMissingModels\('run'[^)]*wantGenAtWait\)/.test(sw));
+  /downloadAllMissingModels\('run'[^)]*(wantGenAtWait|wantGenForDownloadAll)\)/.test(sw));
 {
   // C4 deferred segment functional.
   const a = sw.indexOf('  if (modelDownloadInflightRestore) {',
@@ -184,11 +184,15 @@ check('C3 want origin threaded install+wait into downloadAll',
     'modelDownloadInflightRestore', 'triggerModelDownload',
     'fileId', 'wantDeleteGen', 'modelDownloadInflight',
     'modelDownloadAttemptLive', 'chrome', 'MSG',
+    'modelDownloadLifetimeId', 'modelDownloadAttemptSeq',
+    'queueHayaiManualRestart', 'modelDeleteGenFor',
+    'modelDeleteInProgress', 'modelGroupForFile',
     seg + '\n return null;')(
     Promise.resolve(), () => inner, 'detector', 0,
     new Map(), () => false,
     { runtime: { sendMessage: async () => {} } },
-    { MODEL_PROGRESS: 'ct/model-progress' });
+    { MODEL_PROGRESS: 'ct/model-progress' },
+    'life', 0, () => {}, () => 0, new Map(), () => '');
   const innerP = Promise.resolve({ ok: true });
   innerP.attemptId = 'life-7';
   const deferred = mk(innerP);

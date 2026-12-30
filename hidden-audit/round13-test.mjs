@@ -57,7 +57,9 @@ const modelSpecs = read('../src/shared/model-specs.js');
   // Round17: manual bind block is covered by round17-test;
   // strip it from this claim/manual synthetic extraction.
   const round17ManualStrip = (segIn) => segIn.replace(
-    /[ ]*\/\/ Round17 A: (inventory failed|stale registered frame)[\s\S]*?(?=[ ]*const viewerEmptyProof)/, '');
+    /[ ]*\/\/ Round17 A: (inventory failed|stale registered frame)[\s\S]*?(?=[ ]*const viewerEmptyProof)/, '')
+    // Round19 A1 rediscovery is async; covered by round19-test.
+    .replace(/[ ]*\/\/ Round19 A1:[\s\S]*?(?=[ ]*if \(viewerBad\) \{)/, '');
   const seg = round17ManualStrip(badSeg) + sw.slice(at, end);
   const run = async ({ claimPic = '', expectedDriveId = '', list = [], r = null, minSize = 460 }) => {
     const state = { list, r };

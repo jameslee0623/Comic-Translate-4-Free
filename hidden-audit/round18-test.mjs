@@ -50,12 +50,16 @@ check('B1 gate+pill marked, guarded record, revoke/no-run',
   sw.includes("{ host: pageHost, intentAt: gateMarkerAt }") &&
   sw.includes("{ host: pageHost, intentAt: markerAt }") &&
   (sw.match(/revokeGrantedAfterRemove\(pageHost/g) || []).length >= 3);
-check('B3 marker+snapshot awaited before every site prompt',
+// Round19 B1 superseded the await-before-prompt half:
+// request fires sync in the click/message turn, marker
+// initiated sync before it, resolver queue-settles.
+check('B3 marker initiated before prompt, resolver queue-settles',
   sw.includes('await awaitPendingSiteGrantWrite(gateMarkerToken)') &&
   sw.includes('await awaitPendingSiteGrantWrite(markerToken)') &&
   popup.includes('await awaitPendingSiteGrantWrite(markerToken)') &&
   options.includes('await awaitPendingSiteGrantWrite(markerToken)') &&
-  siteAccess.includes('export async function awaitPendingSiteGrantWrite'));
+  siteAccess.includes('export async function awaitPendingSiteGrantWrite') &&
+  popup.includes('requestP = chrome.permissions.request'));
 check('B4 allow-all intent guard options+welcome, off wins',
   options.includes('writeAllowAllIntent(on)') &&
   options.includes('allowAllOffWins(intentToken)') &&

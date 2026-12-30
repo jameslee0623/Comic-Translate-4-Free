@@ -2570,9 +2570,75 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
     const viewerEmptyProof = !!(r && r.ok === true && Array.isArray(r.images) &&
       !r.images.length && r.viewerVisible !== false && r.viewerMainSrc &&
       viewerMainSizeOk);
-    const viewerBad = viewerFrame != null && (!r || r.ok !== true || !Array.isArray(r.images) || r.viewerVisible === false ||
+    let viewerBad = viewerFrame != null && (!r || r.ok !== true || !Array.isArray(r.images) || r.viewerVisible === false ||
       (expectedDriveId && r.viewerPicId && r.viewerPicId !== expectedDriveId) ||
       (!r.images.length && !viewerEmptyProof));
+    // Round19 A1: a stale hidden/dead/wrong viewer was
+    // forgotten and the run gave up in the SAME run —
+    // no rediscovery, so an open preview behind the
+    // stale frame threw not-ready (or synthetic-served
+    // with the stale frame). Forget, discover the live
+    // viewer by broadcast, and re-inventory it once.
+    const viewerSmallProven0 = !!(r && r.ok === true &&
+      Array.isArray(r.images) && !r.images.length &&
+      r.viewerVisible !== false && r.viewerMainSrc &&
+      r.viewerMainSmall);
+    if (viewerBad && !viewerSmallProven0 &&
+        (drivePreviewRun || manualDriveProof) && !opts.drivePre &&
+        typeof discoverDriveViewerFrame === 'function') {
+      const staleFrame = viewerFrame;
+      if (typeof forgetDriveViewer === 'function') {
+        forgetDriveViewer(tabId, staleFrame);
+      }
+      const found = await discoverDriveViewerFrame(
+        tabId, manualDriveProof ? '' : (expectedDriveId || claimPic))
+        .catch(() => null);
+      if (found != null) {
+        if (manualDriveProof) manualPreviewOpen = true;
+        viewerFrame = found;
+        r = await withTimeout(chrome.tabs.sendMessage(tabId,
+          { type: 'ct/list-images', viewerOnly: true, minImageSize: minSize },
+          { frameId: viewerFrame }), DATA_TIMEOUT_MS, 'list-images')
+          .catch(() => null);
+        viewerMainSizeOk = !!(r &&
+          (Math.max(r.viewerMainW || 0, r.viewerMainH || 0) >= minSize ||
+           (!opts.auto && r.viewerMainSmall)));
+        // Bind the rediscovered viewer's proven main for
+        // a manual run (same rule as the first inventory:
+        // proven main binds, no proof never binds stale).
+        if (manualDriveProof && r && r.ok === true &&
+            r.viewerVisible !== false && r.viewerMainSrc &&
+            viewerMainSizeOk) {
+          const mainId = (typeof drivePicId === 'function'
+            ? drivePicId(r.viewerMainSrc) : '') || r.viewerPicId || '';
+          expectedDriveId = mainId;
+          drivePreviewRun = true;
+          try {
+            if (typeof lastDriveFileId !== 'undefined') {
+              if (mainId) lastDriveFileId.set(tabId, mainId);
+              else lastDriveFileId.delete(tabId);
+            }
+            if (typeof driveViewerFrames !== 'undefined') {
+              driveViewerFrames.set(tabId,
+                { frameId: viewerFrame, picId: mainId, at: Date.now() });
+            }
+          } catch {}
+        } else if (manualDriveProof && manualPreviewOpen) {
+          drivePreviewRun = true;
+          expectedDriveId = '';
+        }
+        const emptyProof2 = !!(r && r.ok === true &&
+          Array.isArray(r.images) && !r.images.length &&
+          r.viewerVisible !== false && r.viewerMainSrc &&
+          viewerMainSizeOk);
+        viewerBad = !r || r.ok !== true ||
+          !Array.isArray(r.images) ||
+          r.viewerVisible === false ||
+          (expectedDriveId && r.viewerPicId &&
+            r.viewerPicId !== expectedDriveId) ||
+          (!r.images.length && !emptyProof2);
+      }
+    }
     if (viewerBad) {
       // Round16 A: an auto run refusing a proven small
       // main (empty inventory, viewerMainSmall) must not
@@ -4957,6 +5023,13 @@ function triggerModelDownload(fileId, wantDeleteGen) {
   // bookkeeping (the deferred call re-checks the mark itself).
   if (modelDownloadInflightRestore) {
     const restoreP = modelDownloadInflightRestore;
+    // Round19 C2: name this deferred want so Settings
+    // can bind its row to THIS trigger — a notStarted
+    // from another trigger must not settle the live
+    // row, and the inner attempt announces itself
+    // against the want when it actually starts.
+    const wantId = modelDownloadLifetimeId + '-want-' +
+      (++modelDownloadAttemptSeq);
     const deferred = restoreP.then(() => {
       if (modelDownloadInflightRestore === restoreP) modelDownloadInflightRestore = null;
       const inner = triggerModelDownload(fileId, wantDeleteGen);
@@ -4965,7 +5038,15 @@ function triggerModelDownload(fileId, wantDeleteGen) {
       // done announce carried attemptId undefined — and a
       // null inner (delete/inflight/stopped) resolved the
       // deferred as a false done.
-      if (inner && inner.attemptId) deferred.attemptId = inner.attemptId;
+      if (inner && inner.attemptId) {
+        deferred.attemptId = inner.attemptId;
+        try {
+          chrome.runtime.sendMessage({
+            type: MSG.MODEL_PROGRESS, fileId, started: true,
+            attemptId: inner.attemptId, wantId,
+          }).catch(() => {});
+        } catch {}
+      }
       // Round18 C4: a deferred trigger settling null
       // (delete/stopped after the restore) started
       // nothing and announced nothing — Settings kept
@@ -4977,12 +5058,14 @@ function triggerModelDownload(fileId, wantDeleteGen) {
         try {
           chrome.runtime.sendMessage({
             type: MSG.MODEL_PROGRESS, fileId, notStarted: true,
+            attemptId: wantId, wantId,
           }).catch(() => {});
         } catch {}
       }
       return inner;
     });
     deferred.catch(() => {});
+    deferred.wantId = wantId;
     return deferred;
   }
   // Round15 C4: the caller's want predates a delete of
@@ -5173,6 +5256,11 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
     : state.missing;
   const scope = (Array.isArray(groupIds) && groupIds.length) ? ' [' + groupIds.join(', ') + ']' : '';
   const started = [];
+  // Round19 C2: fileId -> attempt identity this trigger
+  // started (real attemptId, or the deferred wantId) —
+  // Settings binds its row to it, so a first-seen
+  // zombie progress/terminal cannot settle the row.
+  const startedAttempts = {};
   // Round15 C4: capture the delete generation with this
   // missing-file want; rechecked synchronously at trigger.
   const wantDeleteGens = new Map(missing.map(f =>
@@ -5280,13 +5368,18 @@ async function downloadAllMissingModels(source, groupIds, includeDistil, include
       }
       if (wantDeleteGens.get(f.id) !== modelDeleteGenFor(f.id)) continue;
       const p = triggerModelDownload(f.id, wantDeleteGens.get(f.id));
-      if (p) started.push(f.id);
+      if (p) {
+        started.push(f.id);
+        if (p.attemptId || p.wantId) {
+          startedAttempts[f.id] = p.attemptId || p.wantId;
+        }
+      }
     } catch {}
   }
   if (gaveUpChanged) persistModelDownloadGaveUp();
   if (started.length) diagPush('Download all (' + source + ')' + scope + ': started ' + started.length + ' model file(s): ' + started.join(', '));
   else if (missing.length) diagPush('Download all (' + source + ')' + scope + ': ' + missing.length + ' file(s) missing, none started' + (skippedGaveUp.length ? ' (' + skippedGaveUp.length + ' gave up)' : ''));
-  return { started, skippedGaveUp, stopped: false };
+  return { started, startedAttempts, skippedGaveUp, stopped: false };
 }
 
 // Wait until all models are downloaded, showing progress in the pill.
@@ -9324,25 +9417,18 @@ async function runPipeline(tabId, opts = {}) {
     // effect (the grant landing) only, and its return value is dropped.
     let gateSiteRemoved = false;
     if (!opts.auto) {
-      // Round18 B1/B3: this prompt was unmarked — a
-      // remove while it was open left no tombstone
-      // origins, owners recorded unguarded, and the run
-      // proceeded on a removed site. Mark it like every
-      // other grant entry point, and await the marker +
-      // pre-granted snapshot before requesting.
+      // Round18 B1: this prompt was unmarked — a remove
+      // while it was open left no tombstone origins,
+      // owners recorded unguarded, and the run proceeded
+      // on a removed site. Mark it like every other
+      // grant entry point.
       const gateMarkerAt = Date.now();
       const gateMarkerToken = pageHost
         ? writePendingSiteGrant(pageHost, [...allOrigins], picHosts, 'grant')
         : '';
-      if (gateMarkerToken) {
-        await awaitPendingSiteGrantWrite(gateMarkerToken);
-        if (await siteRemovedAfterIntent(pageHost, gateMarkerAt)
-            .catch(() => false)) {
-          await clearPendingSiteGrant(pageHost, gateMarkerToken)
-            .catch(() => {});
-          throw new Error(`"${pageHost}" was removed from your site access list — allow it again to translate this site.`);
-        }
-      }
+      // Round19 B1: no await between marker initiation
+      // and the prompt (Firefox gesture); provenance
+      // resolver queue-settles on the marker write.
       const promptP = promptForHostPermissions([...allOrigins]);
       // UI-1 provenance (2026-12-14 Tier 2): when the prompt grants,
       // record these patterns as owned by the page site so removing
@@ -9357,6 +9443,9 @@ async function runPipeline(tabId, opts = {}) {
       const provenanceP = promptP.then(async (g) => {
         promptSettled = true;
         if (gateMarkerToken) stopPendingSiteGrantHeartbeat(gateMarkerToken);
+        if (gateMarkerToken) {
+          await awaitPendingSiteGrantWrite(gateMarkerToken);
+        }
         // Round18 B1: removed while the prompt was open
         // — revoke what Allow newly granted, record no
         // owners, and the gate below refuses the run.
@@ -9365,8 +9454,8 @@ async function runPipeline(tabId, opts = {}) {
           gateSiteRemoved = true;
           if (g) {
             await revokeGrantedAfterRemove(pageHost,
-              [...allOrigins], gateMarkerAt, gateMarkerToken)
-              .catch(() => {});
+              [...allOrigins], gateMarkerAt, gateMarkerToken,
+              { justAnswered: true }).catch(() => {});
           }
           if (gateMarkerToken) {
             await clearPendingSiteGrant(pageHost, gateMarkerToken)
@@ -9381,8 +9470,8 @@ async function runPipeline(tabId, opts = {}) {
           if (recorded === false) {
             gateSiteRemoved = true;
             await revokeGrantedAfterRemove(pageHost,
-              [...allOrigins], gateMarkerAt, gateMarkerToken)
-              .catch(() => {});
+              [...allOrigins], gateMarkerAt, gateMarkerToken,
+              { justAnswered: true }).catch(() => {});
           } else {
             await clearMissingHostsForSite(pageHost, picHosts).catch(() => {});
           }
@@ -13436,27 +13525,25 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const scopeUid = (typeof msg.uid === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(msg.uid)) ? msg.uid : '';
     const scopeFrameId = (Number.isInteger(msg.frameId) && msg.frameId >= 0) ? msg.frameId : undefined;
     if (!grantOrigins.length) { sendResponse({ ok: false, error: 'no valid host to grant' }); return false; }
-    // Round18 B1/B3: mark this prompt like every other
-    // grant entry point and await the marker + snapshot
-    // before requesting — remove-while-prompt then
+    // Round18 B1: mark this prompt like every other
+    // grant entry point — remove-while-prompt then
     // revokes the late Allow and starts no run.
+    // Round19 B1: marker initiated synchronously and
+    // the request fires in THIS message turn (awaiting
+    // the marker write burned the pill click's gesture
+    // on Firefox); the resolver queue-settles below.
     const markerAt = Date.now();
     const markerToken = pageHost
       ? writePendingSiteGrant(pageHost, grantOrigins, grantHosts, 'grant')
       : '';
+    let requestP;
+    try {
+      requestP = chrome.permissions.request({ origins: grantOrigins });
+    } catch (e) { requestP = Promise.reject(e); }
     (async () => {
-      if (markerToken) {
-        await awaitPendingSiteGrantWrite(markerToken);
-        if (await siteRemovedAfterIntent(pageHost, markerAt)
-            .catch(() => false)) {
-          await clearPendingSiteGrant(pageHost, markerToken).catch(() => {});
-          sendResponse({ ok: false, error: 'site removed' });
-          return;
-        }
-      }
       let granted = false;
       try {
-        granted = await chrome.permissions.request({ origins: grantOrigins });
+        granted = await requestP;
       } catch (e) {
         if (markerToken) {
           await clearPendingSiteGrant(pageHost, markerToken).catch(() => {});
@@ -13465,12 +13552,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
       }
       if (markerToken) stopPendingSiteGrantHeartbeat(markerToken);
+      if (markerToken) await awaitPendingSiteGrantWrite(markerToken);
       // Round18 B1: removed while the prompt was open.
       if (pageHost && await siteRemovedAfterIntent(pageHost, markerAt)
           .catch(() => false)) {
         if (granted) {
           await revokeGrantedAfterRemove(pageHost, grantOrigins,
-            markerAt, markerToken).catch(() => {});
+            markerAt, markerToken, { justAnswered: true })
+            .catch(() => {});
         }
         if (markerToken) {
           await clearPendingSiteGrant(pageHost, markerToken).catch(() => {});
@@ -13487,7 +13576,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           .catch(() => {});
         if (recorded === false) {
           await revokeGrantedAfterRemove(pageHost, grantOrigins,
-            markerAt, markerToken).catch(() => {});
+            markerAt, markerToken, { justAnswered: true })
+            .catch(() => {});
           if (markerToken) {
             await clearPendingSiteGrant(pageHost, markerToken).catch(() => {});
           }
@@ -13506,7 +13596,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (pageHost && await siteRemovedAfterIntent(pageHost, markerAt)
             .catch(() => false)) {
           await revokeGrantedAfterRemove(pageHost, grantOrigins,
-            markerAt, markerToken).catch(() => {});
+            markerAt, markerToken, { justAnswered: true })
+            .catch(() => {});
           if (markerToken) {
             await clearPendingSiteGrant(pageHost, markerToken).catch(() => {});
           }
@@ -13767,8 +13858,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           // 2.4.31 (R5): msg.groups scopes the download — the per-file
           // Download button passes its one group, so only that group's
           // files start. No groups means everything missing, as before.
-          const { started, skippedGaveUp } = await downloadAllMissingModels('manual', msg.groups);
-          sendResponse({ ok: true, started, skippedGaveUp });
+          const { started, startedAttempts, skippedGaveUp } =
+            await downloadAllMissingModels('manual', msg.groups);
+          sendResponse({ ok: true, started, startedAttempts, skippedGaveUp });
           break;
         }
         case MSG.STOP_MODEL_DOWNLOAD: {
