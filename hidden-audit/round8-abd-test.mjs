@@ -23,7 +23,7 @@ const check = (name, cond) => {
 const sw = readFileSync(new URL('../src/background/service-worker.js', import.meta.url), 'utf8');
 const content = readFileSync(new URL('../src/content/content.js', import.meta.url), 'utf8');
 const popup = readFileSync(new URL('../src/ui/popup.js', import.meta.url), 'utf8');
-const branch = sw.includes('resolveDriveViewerFrame');
+const branch = content.includes('tokenViewerProven'); // merged main+Korean: main render-gate shape
 const siteAccess = await import(new URL('../src/shared/site-access.js', import.meta.url));
 
 // ---------- A1 ----------

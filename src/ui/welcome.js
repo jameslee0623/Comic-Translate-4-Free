@@ -96,7 +96,11 @@ async function refreshModels() {
   if (seq !== refreshSeq) return; // a newer refresh already answered
   if (r && r.ok && Array.isArray(r.models)) {
     downloadStopped = !!r.stopped;
-    modelGroups = r.models.filter(g => g.id !== 'ocr-distil');
+    // Korean OCR (optional) is listed here: it auto-downloads at the
+    // beginning with the other models. Only a user-deleted copy
+    // (deletedOptOut, delete sticks under Auto) drops off the list,
+    // so "all models ready" can still be true without it.
+    modelGroups = r.models.filter(g => g.id !== 'ocr-distil' && !g.deletedOptOut);
     // Per-file errors the worker already recorded (a download that
     // failed before this page opened sends no broadcast to us).
     const errs = (r.errors && typeof r.errors === 'object') ? r.errors : {};

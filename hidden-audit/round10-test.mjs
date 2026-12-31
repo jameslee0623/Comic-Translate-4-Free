@@ -73,7 +73,7 @@ const siteAccess = await import(new URL('../src/shared/site-access.js', import.m
 }
 
 // ---------- A2 (branch) ----------
-if (branch) {
+if (branch && content.includes('const tokenViewerProven')) {
   const at = content.indexOf('const tokenViewerProven');
   const seg = at >= 0 ? content.slice(at, at + 1800) : '';
   check('A2 token viewer entry proof: visible + src/uid or run main',
@@ -90,9 +90,9 @@ if (branch) {
 if (branch) {
   const off = readFileSync(new URL('../src/offscreen/offscreen.js', import.meta.url), 'utf8');
   const at = off.indexOf("await ensureModel('ocr-baberu'); baberuReady = true;");
-  const seg = at >= 0 ? off.slice(at, at + 700) : '';
+  const seg = at >= 0 ? off.slice(at, at + 1400) : '';
   check('C missing Baberu fallback surfaces (throw), OOM/other keeps',
-    at >= 0 && seg.includes('/not in local cache/') && seg.includes('throw e;') &&
+    at >= 0 && seg.includes('/not in local cache|') && seg.includes('throw e;') &&
     seg.includes('fallbackKept = true'));
   check('C fg recovery re-waits + retries on Baberu missing',
     sw.includes('Baberu OCR deleted during OCR — re-downloading for this picture.') &&

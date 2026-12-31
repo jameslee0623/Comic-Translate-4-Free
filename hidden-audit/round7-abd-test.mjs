@@ -20,7 +20,7 @@ const check = (name, cond) => {
 };
 const sw = readFileSync(new URL('../src/background/service-worker.js', import.meta.url), 'utf8');
 const content = readFileSync(new URL('../src/content/content.js', import.meta.url), 'utf8');
-const branch = sw.includes('resolveDriveViewerFrame');
+const branch = content.includes('if (!frameProven) {'); // merged main+Korean: main render-gate shape
 const extract = (src, start, end) => {
   const a = src.indexOf(start);
   const b = src.indexOf(end, a);

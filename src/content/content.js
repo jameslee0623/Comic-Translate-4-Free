@@ -1892,6 +1892,21 @@
   // placeholder. getAttribute is only consulted when the dataset holds
   // no real URL, matching the old short-circuit (some callers pass
   // objects without getAttribute).
+  // A ctOriginal marker is only valid on the page it was stored on.
+  // SPA reuse across a page/route change left a stamped element
+  // vouching for the previous page's picture: inventory reported the
+  // old original, identity matched the old picture, and the new
+  // page's picture never ran. No stored page (older version) keeps
+  // the old trust.
+  function validOriginal(im) {
+    try {
+      const orig = im && im.dataset && im.dataset.ctOriginal;
+      if (!orig) return '';
+      const page = im.dataset.ctPage;
+      if (page && pageIdentity(page) !== pageIdentity(location.href)) return '';
+      return orig;
+    } catch { return ''; }
+  }
   function realSrc(im) {
     const cur = im.currentSrc || im.src || '';
     // Lazy attribute values can be relative; the live src property
@@ -4134,7 +4149,7 @@
     if (!uidIdentityMatches(im, srcUrl)) {
       throw new Error('picture element was reused for a different picture during capture (identity check)');
     }
-    return { ...r, src: elementIdentitySrc(im), original: im.dataset.ctOriginal || '' };
+    return { ...r, src: elementIdentitySrc(im), original: validOriginal(im) };
   }
 
   // 2.4.30 (render confirm): returns the replaced element (null when
@@ -4322,7 +4337,7 @@
         const prev = guards.get(im);
         if (prev) { try { prev.disconnect(); } catch {} }
       }
-      const original = im.dataset.ctOriginal || '';
+      const original = validOriginal(im);
       const samePicture = (url) => {
         if (!original || !url) return false;
         if (url === original) return true;
@@ -4418,7 +4433,7 @@
     } catch { /* MutationObserver unavailable — the attribute fixes above still hold */ }
   }
 
-  function replaceMainImage(dataUrl) {
+  function replaceMainImage(dataUrl, srcHint) {
     let im = mainImgEl && mainImgEl.isConnected ? mainImgEl : null;
     // The stored element can go stale over a long pipeline (page re-rendered
     // the <img>); re-find it before giving up.
@@ -4427,7 +4442,11 @@
     // Always refresh the marker: on SPA-reused elements the old marker
     // points at a previous picture. Store the REAL url (realSrc resolves
     // a placeholder to data-src), not the live src.
-    storeOriginal(im, realSrc(im));
+    // srcHint (run-start main src / render srcUrl) is the original
+    // when the element already shows a data URL and realSrc can only
+    // return poisoned lazy data; identity must agree before trusting it.
+    const hint = (srcHint && identityMatch(elementIdentitySrc(im), srcHint)) ? srcHint : '';
+    storeOriginal(im, hint || realSrc(im));
     stickReplacedImage(im, dataUrl);
     return im;
   }
@@ -6155,6 +6174,7 @@
       // must never touch this page's DOM.
       latestRunId = msg.runId;
       ctLastRunOutcome = null;
+      ctLastRunOutcomeAt = 0;
       ctLatestRunActive = true;
       ctLatestRunAuto = msg.auto !== false;
       // Remember which page this run belongs to, as origin+path
@@ -6653,7 +6673,7 @@
                   // render element to match, so a newly-largest picture is
                   // left alone and the run reports the miss instead.
                   const renderOrig = msg.srcUrl ||
-                    (replacedEl && (replacedEl.dataset.ctOriginal || realSrc(replacedEl))) || '';
+                    (replacedEl && (validOriginal(replacedEl) || realSrc(replacedEl))) || '';
                   const isRenderEl = mainEl === replacedEl ||
                     (!!renderOrig && realSrc(mainEl) === renderOrig) ||
                     (!!msg.uid && !!mainUid && msg.uid === mainUid && uidIdentityMatches(mainEl, msg.srcUrl));

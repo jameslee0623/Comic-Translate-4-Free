@@ -52,7 +52,7 @@ Comic Translate 4 Free translates manga and comic pages automatically as you bro
 - One tab at a time — while one tab is translating, the other tab's Translate is grayed out. Cancel reads "Cancel other tab".
 - Right-click any image — choose "Send to Comic Translate 4 Free" to translate a specific picture, even one smaller than the minimum size. On a phone, long-press the image and tap the pill that appears.
 - 114 target languages via Google Translate, Gemini, or your own local LM Studio server.
-- Source language auto-detect — Japanese, English, Simplified/Traditional Chinese identified automatically from the OCR'd text.
+- Source language auto-detect — Japanese, English, Korean, Simplified/Traditional Chinese identified automatically from the OCR'd text. Korean source uses the optional Korean OCR model, which downloads with the other models and can be deleted in Settings.
 - Long-strip / webtoon support — tall pages are processed in overlapping segments so text stays sharp.
 - 22 UI languages — the extension interface follows your browser's language setting.
 - Target language defaults to your browser's language — change it anytime in Settings.
@@ -143,7 +143,6 @@ Auto-translate and pre-translate are Pro features — free for 40 images a day, 
 
 ## ⚠️ Known Issues
 
-- No Korean OCR yet — source languages are Japanese, English, and Simplified/Traditional Chinese. (Korean remains available as a translation target.)
 - Large sessions — translating dozens of images in one session can restart the extension in the background. If that happens, the run resumes automatically from where it left off.
 - Firefox — models run in the background page (no offscreen documents), sharing memory with everything else. Restart the browser if you see "no available backend found".
 - Firefox is slower than Chrome — Firefox extensions cannot use shared memory for multi-threading (SharedArrayBuffer), so the model runs on one CPU thread. This is a Firefox platform limit, not an extension bug ([Mozilla bug 1673477](https://bugzilla.mozilla.org/show_bug.cgi?id=1673477)).

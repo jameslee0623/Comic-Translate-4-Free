@@ -8,6 +8,7 @@ import { ALL_FILES, downloadFileToIdb, stampVerifiedSha256, isModelDownloadStopp
 import { Detector } from './ml/detector.js';
 import { BaberuOCR } from './ml/baberu.js';
 import { DistilOCR } from './ml/distil.js';
+import { HayaiOCR, koreanGuard } from './ml/hayai.js';
 import { meanBrightness } from '../shared/image-ops.js';
 import { Inpainter } from './ml/inpaint.js';
 import { tileOrigins, TILE_MAX } from '../shared/textblock.js';
@@ -548,6 +549,7 @@ async function runThreadBenchmark() {
 const detector = new Detector();
 const baberu = new BaberuOCR();
 const distil = new DistilOCR();
+const hayai = new HayaiOCR();
 const inpainter = new Inpainter();
 
 // Groups whose model file was re-downloaded while a run was using the
@@ -578,7 +580,7 @@ async function readStaleMarker(group) {
 }
 
 // Drop loaded ORT sessions so the next inference re-reads model files from
-// IndexedDB. group: 'detector' | 'ocr-baberu' | 'ocr-distil' | 'inpaint' | '*'.
+// IndexedDB. group: 'detector' | 'ocr-baberu' | 'ocr-distil' | 'ocr-hayai' | 'inpaint' | '*'.
 async function resetGroup(group) {
   // Returns true only when a loaded session was actually released —
   // OOM retry is allowed only when memory was really freed.
@@ -586,6 +588,7 @@ async function resetGroup(group) {
   if (group === 'detector' || group === '*') { if (detector.loaded) freed = true; await detector.reset(); delete sessionLoadedAt.detector; }
   if (group === 'ocr-baberu' || group === '*') { if (baberu.loaded) freed = true; await baberu.reset(); delete sessionLoadedAt['ocr-baberu']; }
   if (group === 'ocr-distil' || group === '*') { if (distil.loaded) freed = true; await distil.reset(); delete sessionLoadedAt['ocr-distil']; }
+  if (group === 'ocr-hayai' || group === '*') { if (hayai.loaded) freed = true; await hayai.reset(); delete sessionLoadedAt['ocr-hayai']; }
   if (group === 'inpaint' || group === '*') { if (inpainter.loaded) freed = true; await inpainter.reset(); delete sessionLoadedAt.inpaint; }
   return freed;
 }
@@ -701,6 +704,15 @@ async function loadBaberu(providers) {
 async function loadDistil(providers) {
   await distil.load(await modelBuffer('ocr-distil-u8s8'), providers, sessionOptionsFor());
 }
+async function loadHayai(providers) {
+  // One graph at a time, like Baberu: 112+62 MB buffers never resident
+  // together longer than session creation needs.
+  const prefill = await modelBuffer('ocr-hayai-prefill-int4');
+  const tokenizer = await modelBuffer('ocr-hayai-tokenizer');
+  const pos = await modelBuffer('ocr-hayai-pos-embedding');
+  await hayai.loadPrefill(prefill, tokenizer, pos, providers);
+  await hayai.loadDecode(await modelBuffer('ocr-hayai-decode-int4'), providers);
+}
 async function loadWithWebgpuFallback(kind, loadFn) {
   // 1.4.0 (m2): NO in-worker WASM fallback. Try WebGPU alone; on
   // creation failure, reset the group once (dispose any half-loaded
@@ -765,6 +777,7 @@ function residentModels() {
     if (detector.loaded) out.push('detector');
     if (baberu.loaded) out.push('ocr-baberu');
     if (distil.loaded) out.push('ocr-distil');
+    if (hayai.loaded) out.push('ocr-hayai');
     if (inpainter.loaded) out.push('inpaint');
   } catch {}
   return out;
@@ -780,7 +793,7 @@ function sessionOptionsFor() {
     : {};
 }
 
-const MODEL_KINDS = new Set(['detector', 'ocr-baberu', 'ocr-distil', 'inpaint']);
+const MODEL_KINDS = new Set(['detector', 'ocr-baberu', 'ocr-distil', 'ocr-hayai', 'inpaint']);
 let lastEnsureDiag = null;
 async function ensureModel(kind) {
   // Unknown kind used to resolve silently ({ok:true} from ML_ENSURE)
@@ -833,6 +846,15 @@ async function ensureModel(kind) {
         if (other !== kind) await resetGroup(other);
       }
     }
+    // One OCR engine resident at a time, every device: Hayai +
+    // Baberu together (~300MB sessions) is the auto-Korean OOM
+    // shape. Loading/using one engine drops the others; they
+    // reload on demand when their language comes back.
+    if (kind.startsWith('ocr-')) {
+      for (const g of ['ocr-baberu', 'ocr-distil', 'ocr-hayai']) {
+        if (g !== kind) await resetGroup(g);
+      }
+    }
     if (kind === 'detector' && !detector.loaded) {
       await detector.load(await modelBuffer('detector'), ['wasm'], sessionOptionsFor());
       sessionLoadedAt[kind] = loadStartAt;
@@ -854,6 +876,11 @@ async function ensureModel(kind) {
         await loadWithWebgpuFallback(kind, loadDistil);
         distil.setVocab(vocabJson); // inside the catch — same reason as Baberu above
       } catch (e) { await distil.reset(); throw e; }
+      sessionLoadedAt[kind] = loadStartAt;
+    } else if (kind === 'ocr-hayai' && !hayai.loaded) {
+      try {
+        await loadWithWebgpuFallback(kind, loadHayai);
+      } catch (e) { await hayai.reset(); throw e; }
       sessionLoadedAt[kind] = loadStartAt;
     } else if (kind === 'inpaint' && !inpainter.loaded) {
       await loadWithWebgpuFallback(kind, async (providers) => {
@@ -1187,7 +1214,7 @@ function unregisterDownloadController(fileId, ctrl) {
 
 const handlers = {
   [MSG.ML_PING]() {
-    return { ok: true, loaded: { detector: detector.loaded, baberu: baberu.loaded, distil: distil.loaded, inpaint: inpainter.loaded } };
+    return { ok: true, loaded: { detector: detector.loaded, baberu: baberu.loaded, distil: distil.loaded, hayai: hayai.loaded, inpaint: inpainter.loaded } };
   },
 
   async [MSG.ML_ENSURE]({ model }) {
@@ -1515,7 +1542,7 @@ const handlers = {
       // small image — during model load or inference. Drop the heavy models
       // we don't need for detection and retry once; they reload on demand.
       if (!isOom(e)) throw e;
-      const freedDetect = [await resetGroup('ocr-baberu'), await resetGroup('inpaint'), await resetGroup('ocr-distil')].some(Boolean);
+      const freedDetect = [await resetGroup('ocr-baberu'), await resetGroup('inpaint'), await resetGroup('ocr-distil'), await resetGroup('ocr-hayai')].some(Boolean);
       if (!freedDetect) throw e; // nothing freed: retry would OOM identically
       boxes = await runDetect();
     } finally {
@@ -1525,18 +1552,24 @@ const handlers = {
     return { ok: true, boxes, ms: Math.round(performance.now() - t0), inputMean: +meanBrightness(buf).toFixed(4) };
   },
 
-  async [MSG.ML_OCR]({ crops, runId, sourceLang, useDistil, debug, attempt, attemptToken }) {
+  async [MSG.ML_OCR]({ crops, runId, sourceLang, useDistil, useHayai, debug, attempt, attemptToken }) {
     throwIfCancelled(runId, attemptToken ?? attempt ?? 1);
     // Distil test (2026-11-25): when the test setting is on and the source
     // is Japanese (or auto — his manga pages are Japanese), OCR with the
     // distil model instead of Baberu. English/Chinese sources stay on
     // Baberu (distil reads Japanese only).
-    const useDistilForRun = !!useDistil && (!sourceLang || sourceLang === 'ja' || sourceLang === 'auto');
+    // Distil test is Japanese-only now: auto must Hayai-first so a
+    // Korean page is detected (kana fallback to Baberu below).
+    const useDistilForRun = !!useDistil && sourceLang === 'ja';
     // Per-crop low-memory calls share the runId: if an earlier crop of
     // THIS run already fell back to Baberu, do not reload distil here
     // (ping-pong reload per crop). A new run starts on distil again.
+    // useHayai===false: auto with user-deleted Korean OCR — Baberu
+    // fallback (sourceLang stays 'auto' for language detection).
     const engine = (useDistilForRun && !(isLowMemoryDevice() && baberuRestRunId === runId))
-      ? 'ocr-distil' : ocrEngineForLang(sourceLang || 'ja');
+      ? 'ocr-distil'
+      : useHayai === false ? 'ocr-baberu'
+      : ocrEngineForLang(sourceLang || 'ja');
     // DIAG (2.0.9): time the model load separately — it runs before t0
     // and is invisible in r.ms, so the SW split can tell load from run
     // (same as inpaint loadMs in 2.0.5).
@@ -1574,6 +1607,14 @@ const handlers = {
     // for the rest of this call instead of ping-ponging reloads, and
     // never call distil.ocr on a released session ('session not loaded').
     let baberuRest = engine !== 'ocr-distil' && baberuRestRunId === runId;
+    // Auto-Korean deferred fallback: guard-bad Hayai crops are not
+    // re-OCR'd with Baberu inline (double OCR + both engines
+    // resident). The page-level decision after the loop uses the
+    // Hangul/Kana totals: a Korean page drops bad crops like
+    // explicit ko; a non-Korean page swaps engines (Hayai reset
+    // by ensureModel) and re-reads only the bad crops.
+    const hayaiBad = []; // {c, at} into results
+    let hangulTotal = 0, kanaTotal = 0;
     try {
       let cropIdx = 0;
       for (const c of crops) {
@@ -1603,8 +1644,40 @@ const handlers = {
         // reads up to ~256 chars; the chunked path is a rare fallback
         // for over-long crops, re-OCR'd in overlapping pieces.
         let r;
-        if (engine === 'ocr-distil' && !baberuRest) {
-          if (!distil.loaded) await ensureModel('ocr-distil');
+        if (engine === 'ocr-hayai') {
+          // Korean source only. OOM recovery like Baberu: drop the
+          // inpainter first, retry this crop once. WASM-only, same
+          // autoregressive latency reason as Baberu.
+          try {
+            r = await hayai.ocr(u8, c.width, c.height, {
+              shouldAbort: () => cancelledRuns.has(runId) || cancelledAttempts.has(runId + '#' + (attemptToken ?? attempt ?? 1)),
+            });
+          } catch (e) {
+            if (!isOom(e) || c._oomRetried) {
+              if (e && e.cancelled) throw e;
+              throw new Error('ocr crop ' + c.id + ' (' + c.width + 'x' + c.height + '): ' + String((e && e.message) || e));
+            }
+            await resetGroup('inpaint');
+            await resetGroup('detector');
+            c._oomRetried = true;
+            r = await hayai.ocr(u8, c.width, c.height, {
+              shouldAbort: () => cancelledRuns.has(runId) || cancelledAttempts.has(runId + '#' + (attemptToken ?? attempt ?? 1)),
+            });
+          }
+          hangulTotal += (r.text.match(/[가-힯]/g) || []).length;
+          kanaTotal += (r.text.match(/[぀-ヿㇰ-ㇿ]/g) || []).length;
+          // Guard: Hayai garbles some system/SFX boxes into kana/CJK
+          // (2026-12-22 real test crop 11). Drop only clearly-garbled
+          // blocks (kana present, Hangul minority); SW logs badText.
+          const g = koreanGuard(r.text);
+          if (g.bad) {
+            if (sourceLang === 'ko') { r = { ...r, text: '', bad: true, badText: g.reason }; } // explicit Korean: never substitute Japanese text
+            else { r = { ...r, bad: true, badText: g.reason }; hayaiBad.push({ c, at: results.length }); }
+          }
+        } else if (engine === 'ocr-distil' && !baberuRest) {
+          // A truncated crop's Baberu fallback resets Distil (one
+          // OCR resident), so re-ensure per crop.
+          await ensureModel('ocr-distil');
           // OOM recovery, same as Baberu below: drop the inpainter first
           // to free memory, then retry this crop once.
           let d;
@@ -1664,7 +1737,68 @@ const handlers = {
             });
           }
         }
-        results.push({ id: c.id, text: r.text, chars: r.text.length, chunks: r.chunks, hitCeiling: r.hitCeiling, stopped: r.stopped, ms: Math.round(performance.now() - cT0) });
+        results.push({ id: c.id, text: r.text, chars: r.text.length, chunks: r.chunks, hitCeiling: r.hitCeiling, stopped: r.stopped, ...(r.bad ? { bad: true, badText: r.badText } : {}), ms: Math.round(performance.now() - cT0) });
+      }
+      if (hayaiBad.length) {
+        if (hangulTotal > 0 && hangulTotal >= kanaTotal) {
+          // Korean page: bad crops are garble, drop them like
+          // explicit ko. No Baberu load, no double OCR.
+          for (const { at } of hayaiBad) { results[at].text = ''; results[at].chars = 0; }
+        } else {
+          // Non-Korean page: swap engines — ensureModel resets
+          // Hayai before Baberu loads, so both are never resident.
+          // A fallback failure (incl. OOM after one recovery
+          // retry) keeps the Hayai text instead of failing OCR —
+          // EXCEPT a MISSING Baberu (round10 C): deleted during
+          // Hayai OCR, the garbled text was kept, returned ok,
+          // and cached. Surface the missing model instead: the
+          // worker's fg/pre OCR recovery re-waits for the delete
+          // aftermath re-download and retries this picture
+          // before anything is cached. OOM still keeps.
+          let baberuReady = false;
+          try { await ensureModel('ocr-baberu'); baberuReady = true; } catch (e) {
+            if (e && e.cancelled) throw e;
+            // Round11 C: a PARTIAL Baberu delete (one graph /
+            // chunk gone, manifest corrupt, truncated, wrong
+            // file, integrity mismatch) is the same file-state
+            // failure as fully missing — surface it so fg/pre
+            // re-wait + retry before garble is cached. Only the
+            // missing-file message surfaced before; the rest
+            // kept the garbled Hayai text. OOM / other load
+            // failures still keep (fallbackKept below).
+            if (!isOom(e) && /not in local cache|cached model|corrupt manifest|missing chunk|truncated|wrong file|integrity check|SHA-256|delete it in the popup/.test(String((e && e.message) || e || ''))) throw e;
+            for (const { at } of hayaiBad) { results[at].bad = false; results[at].fallbackKept = true; }
+          }
+          if (baberuReady) {
+            for (const { c, at } of hayaiBad) {
+              throwIfCancelled(runId);
+              try {
+                const u8 = new Uint8ClampedArray(await pixelPeek(c.key));
+                let fb;
+                try {
+                  fb = await baberu.ocrChunked(u8, c.width, c.height, { lang: 'ja', shouldAbort: () => cancelledRuns.has(runId) });
+                } catch (e) {
+                  if (!isOom(e)) throw e;
+                  await resetGroup('inpaint');
+                  await resetGroup('detector');
+                  fb = await baberu.ocrChunked(u8, c.width, c.height, { lang: 'ja', shouldAbort: () => cancelledRuns.has(runId) });
+                }
+                if (fb && fb.text && fb.text.trim()) {
+                  results[at].text = fb.text;
+                  results[at].chars = fb.text.length;
+                  results[at].chunks = fb.chunks;
+                  results[at].hitCeiling = fb.hitCeiling;
+                  results[at].stopped = fb.stopped;
+                  results[at].bad = false;
+                } else { results[at].bad = false; results[at].fallbackKept = true; }
+              } catch (e) {
+                if (e && e.cancelled) throw e;
+                results[at].bad = false;
+                results[at].fallbackKept = true; // keep Hayai text
+              }
+            }
+          }
+        }
       }
     } finally {
       releaseRun(runId);
@@ -1820,7 +1954,7 @@ const handlers = {
             if (/cancel/i.test(msg)) throw e;
             if (providersFor('inpaint')[0] === 'webgpu' && globalThis.__ctGpuInpaintWorker) throw e;
             if (!isOom(e)) throw e;
-            const freedInpaint = [await resetGroup('detector'), await resetGroup('ocr-baberu'), await resetGroup('ocr-distil')].some(Boolean);
+            const freedInpaint = [await resetGroup('detector'), await resetGroup('ocr-baberu'), await resetGroup('ocr-distil'), await resetGroup('ocr-hayai')].some(Boolean);
             if (!freedInpaint) throw e; // nothing freed: no identical retry
             p._oomRetried = true;
             out = await inpainter.inpaintPatch(

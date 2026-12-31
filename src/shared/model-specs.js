@@ -64,16 +64,314 @@ export const MODEL_GROUPS = [
         url: hf('muscgab/manga-ocr-nar-small-distil', 'onnx/manga_ocr_nar_small_distil_int8_u8s8.onnx') },
     ],
   },
+  {
+    // Hayai OCR v2.7 Supernova int4 (Korean source, branch korean-hayai
+    // 2026-12-22): manga/manhwa-trained, JA/ZH/KO/EN. Real-manhwa test
+    // 24 crops: 17/24 exact, CER 0.078 (PP-OCRv5+line-det 10/24,
+    // Kemolate 0/24). "Korean OCR (optional)": auto-downloads at the
+    // beginning (fresh install source is auto), user may delete it
+    // in Settings and the delete sticks until a manual Korean select
+    // or Download (SW opt-out); never auto-deleted. Row always listed
+    // (opts.includeHayai at the status call site). Base model
+    // Apache-2.0 (hayai-ocr-v2.7-supernova card); ONNX export repo has
+    // no card/license file of its own. Sizes/hashes from HF resolver
+    // X-Linked-Size/X-Linked-ETag, 2026-12-22.
+    id: 'ocr-hayai', labelKey: 'model_hayai', label: 'Korean OCR (optional)', optional: true,
+    files: [
+      { id: 'ocr-hayai-prefill-int4', file: 'hayai_prefill_int4.onnx', bytes: 112231104,
+        sha256: 'bd20e4da252c473cff866669c336bbb65918db5abea467c03fb5ebfb32eaa91d',
+        url: hf('JustANormalTinkerer/hayai-ocr-v2.7-supernova-onnx', 'hayai_prefill_int4.onnx') },
+      { id: 'ocr-hayai-decode-int4', file: 'hayai_decode_int4.onnx', bytes: 62101526,
+        sha256: '0169f02a68678fe0e180c75faef9e5f57fa63c179ea3d368f1aa8db59d0436e5',
+        url: hf('JustANormalTinkerer/hayai-ocr-v2.7-supernova-onnx', 'hayai_decode_int4.onnx') },
+      { id: 'ocr-hayai-tokenizer', file: 'tokenizer.json', bytes: 1247253,
+        sha256: 'f8a0a909c628a684fe463094614e236a8b1d3609e7770f77e7beafaf1056bf13',
+        url: hf('JustANormalTinkerer/hayai-ocr-v2.7-supernova-onnx', 'tokenizer.json') },
+      { id: 'ocr-hayai-pos-embedding', file: 'pos_embedding.npy', bytes: 786560,
+        sha256: '1f17badc2e3b79ce56ba095ea1b9b3cd1ed4edbeaffd03f9c230a5b4d803394f',
+        url: hf('JustANormalTinkerer/hayai-ocr-v2.7-supernova-onnx', 'pos_embedding.npy') },
+    ],
+  },
 ];
 
 // OCR engine routing by source language (LANGS in shared/settings.js):
+//   ko/auto -> Hayai first ('ocr-hayai' group; manhwa-trained,
+//     auto-downloads at the beginning; auto kana fallback Baberu)
 //   ja/en/zh-CN/zh-TW -> Baberu ('ocr-baberu' group; manga-trained)
 // (manga-ocr removed 2026-09-29: superseded by Baberu for Japanese.
 // Pororo + PP-OCRv5 en/chinese models removed 2026-09-28: superseded.
 // PP-OCRv6 small removed 2026-09-29: Baberu covers Traditional Chinese.
 // PP-OCRv5 Korean removed 2026-09-29: OCR quality too low for translation.)
 export function ocrEngineForLang(lang) {
-  return 'ocr-baberu'; // all source languages use Baberu
+  return (lang === 'ko' || lang === 'auto') ? 'ocr-hayai' : 'ocr-baberu';
+}
+
+// Korean HIGH round-2 decisions (pure, so they are headless-testable;
+// the service worker owns the state and acts on these):
+// 1. Auto wait give-up: the FIRST Hayai give-up falls back to Baberu;
+//    a second Hayai file giving up in the same poll is 'skip', never
+//    a throw — the wait keeps waiting on Baberu. A non-Hayai give-up,
+//    or a timeout while other models are still missing, still throws.
+export function hayaiWaitGiveUpAction({ sourceLang, useHayai, fellBack, failedGroup, missingGroups } = {}) {
+  const missing = Array.isArray(missingGroups) ? missingGroups : [];
+  if (sourceLang === 'auto' && fellBack && failedGroup === 'ocr-hayai') return 'skip';
+  if (sourceLang !== 'auto' || !useHayai || !missing.length) return 'throw';
+  if (failedGroup === 'ocr-hayai' || missing.every(g => g === 'ocr-hayai')) return 'fallback';
+  return 'throw';
+}
+// 2. Korean selected means Hayai is required: deleting it while the
+//    source is already Korean re-downloads it at once (no button).
+export function hayaiDeleteAutoRestart(sourceLang) {
+  return sourceLang === 'ko';
+}
+// 3. Manual/Korean download tap while a delete-doomed Hayai attempt
+//    is still blocked (live, or a fresh in-flight mark): queue the
+//    restart for when the old attempt settles. A tap with no delete
+//    before it never queues — the running attempt is the download.
+export function hayaiManualRestartWanted({ explicitWant, wasDeleted, group, blocked, manualRetry } = {}) {
+  // Round-6 HIGH C4: an explicit group Download retry during a
+  // QUEUED delete (opt-out not set yet, wasDeleted false) must
+  // queue too — otherwise the delete executes after the tap,
+  // sets the opt-out, and the retry is silently lost.
+  return !!(explicitWant && (wasDeleted || manualRetry) && group === 'ocr-hayai' && blocked);
+}
+// 4. Hayai deleted mid-run (during detect / OCR load): auto falls
+//    back to Baberu for the CURRENT picture, explicit Korean
+//    re-downloads and retries it; anything else keeps its error.
+//    Missing is the trigger, not the opt-out: a Korean delete now
+//    clears the opt-out and re-downloads at once, so the current
+//    picture can hit a missing Hayai with no opt-out standing.
+export function hayaiOcrDeleteRecovery({ sourceLang, useHayai, missing } = {}) {
+  if (!useHayai || !missing) return 'none';
+  if (sourceLang === 'auto') return 'baberu';
+  if (sourceLang === 'ko') return 'redownload';
+  return 'none';
+}
+// 5. Round-3 HIGH C: explicit Korean excludes Baberu from the model
+//    gate, so Baberu can be missing (never downloaded, or deleted to
+//    free space) while the watchdog alarm sits cleared — nothing was
+//    missing under Korean. Switching ko -> ja/en/zh then made Baberu
+//    required with nothing downloading it: popup Translate disabled
+//    forever. ANY source change starts download-all for the new
+//    gate. ko/auto keep the 'korean-selected' source (manual select
+//    clears the Hayai delete opt-out); ja/en/zh use
+//    'source-selected', which must NOT clear that opt-out — picking
+//    Japanese is not a request to resurrect deleted Korean OCR.
+//    Korean unchanged still heals (a settings save while ko +
+//    Hayai deleted); other unchanged saves start nothing.
+export function sourceSelectDownloadSource(oldLang, newLang) {
+  if (newLang === 'ko') return 'korean-selected';
+  if (oldLang === newLang) return null;
+  if (newLang === 'auto') return 'korean-selected';
+  return 'source-selected';
+}
+// 6. GET_MODELS self-heal for required Baberu (the backstop when
+//    the source changed while no storage listener ran): heal only a
+//    file that is stranded — missing, not downloading, no recorded
+//    error, no give-up. A recorded error / give-up is owned by the
+//    watchdog backoff + restart cap (and the manual Download
+//    button); re-triggering it on the popup's 3s poll would hammer
+//    a failing download and defeat the give-up. Never heal while
+//    Baberu is not required (explicit Korean) or while its delete
+//    is in progress (the heal would race the delete).
+//    Round-4 HIGH C exception: a delete-tombstone error/give-up
+//    ("deleted during download") is not a download failure — the
+//    delete doomed the old attempt, and Baberu has no delete
+//    opt-out: while it is required it must download again. That
+//    file is stranded exactly like the no-error case, so the heal
+//    fires for it too (downloadAllMissingModels clears the
+//    tombstone for the 'models-heal' source, see 7).
+export function requiredModelHealWanted({ required, deleteInProgress, files } = {}) {
+  if (required === false || deleteInProgress) return false;
+  return (Array.isArray(files) ? files : []).some(f =>
+    f && (!f.gaveUp || f.tombstoneGaveUp) &&
+    (!f.hasError || f.tombstoneError) && !f.downloading);
+}
+export function requiredBaberuHealWanted({ includeBaberu, deleteInProgress, files } = {}) {
+  return requiredModelHealWanted({ required: includeBaberu, deleteInProgress, files });
+}
+// 7. Round-4 HIGH C: Baberu deleted mid-download. The live attempt
+//    settles on the delete tombstone, the error classified
+//    permanent, and the persisted give-up stranded Translate for
+//    24h — source-selected/manual download-all could not clear a
+//    permanent give-up, and the GET_MODELS heal refused a file
+//    with an error/give-up. Baberu is the required OCR for every
+//    source except explicit Korean and has no delete opt-out
+//    (unlike Hayai), so its tombstone is clearable whenever the
+//    want is explicit or required: a manual download, selecting a
+//    Baberu source, the required-Baberu heal, or a restart already
+//    queued behind the doomed attempt. Automatic run/watchdog/
+//    install starts keep the permanent treatment — those paths
+//    recover through the heal/queue, never by resurrecting a
+//    model on their own. Other groups keep permanent-until-manual
+//    (Hayai has its own opt-out rule in the worker).
+export function requiredTombstoneClearable({ group, reason, source, includeBaberu, includeInpaint, includeDistil, queued } = {}) {
+  // Round-6 HIGH C1: detector (always required) and inpaint
+  // (required while skip-inpaint is off) have no delete opt-out
+  // either — their delete tombstone is clearable on the same
+  // explicit/required wants as Baberu's. Manual always clears
+  // (explicit download, even inpaint under skip-inpaint).
+  const required = group === 'detector' ||
+    (group === 'inpaint' && includeInpaint !== false) ||
+    (group === 'ocr-baberu' && includeBaberu !== false) ||
+    // Round-8 HIGH C1: Distil under ja+test (includeDistil) is
+    // the selected test engine — its delete tombstone clears
+    // on the same wants, or the aftermath re-download is
+    // skipped as a permanent give-up. Non-ja: never required.
+    (group === 'ocr-distil' && includeDistil === true);
+  if (!required && !(source === 'manual' && (group === 'inpaint' || group === 'ocr-baberu' || group === 'ocr-distil'))) return false;
+  if (!String(reason || '').includes('deleted during download')) return false;
+  if (queued) return true;
+  if (source === 'manual') return true;
+  return required &&
+    (source === 'source-selected' || source === 'korean-selected' ||
+     source === 'models-heal' ||
+     (source === 'distil-enabled' && group === 'ocr-distil'));
+}
+export function baberuTombstoneClearable(opts = {}) {
+  return requiredTombstoneClearable(opts);
+}
+// 8. A Baberu want blocked by a delete in flight or by the live
+//    (delete-doomed) attempt queues its restart for that attempt's
+//    settle, like the Hayai manual queue (3): without it the tap /
+//    source select / heal was silently skipped and nothing
+//    restarted the required model once the old attempt died on
+//    the tombstone. Manual queues even under explicit Korean
+//    (explicit download); required-source queues only while
+//    Baberu is actually required.
+//    Round-5 HIGH C2: deleteDoomed proof is REQUIRED. A want
+//    blocked behind a NORMAL live attempt must not queue — the
+//    running attempt is the download, and the queue's settle
+//    restart cleared its error/give-up, so a permanent failure
+//    (404) auto-restarted once with the give-up wiped. Proof is
+//    the delete itself (in flight/queued), a live attempt the
+//    delete stamped doomed, or a recorded delete tombstone.
+export function requiredRestartWanted({ group, source, includeBaberu, includeInpaint, includeDistil, blocked, deleteDoomed } = {}) {
+  // Round-6 HIGH C1: detector/inpaint wants blocked behind a
+  // delete queue the same way Baberu's do.
+  if (!blocked || !deleteDoomed) return false;
+  if (group !== 'ocr-baberu' && group !== 'detector' && group !== 'inpaint' && group !== 'ocr-distil') return false;
+  if (source === 'manual') return true;
+  const required = group === 'detector' ||
+    (group === 'inpaint' && includeInpaint !== false) ||
+    (group === 'ocr-baberu' && includeBaberu !== false) ||
+    (group === 'ocr-distil' && includeDistil === true);
+  return required &&
+    (source === 'source-selected' || source === 'korean-selected' ||
+     source === 'models-heal' ||
+     (source === 'distil-enabled' && group === 'ocr-distil'));
+}
+export function baberuRestartWanted(opts = {}) {
+  return requiredRestartWanted(opts);
+}
+// 9. Round-5 HIGH C1: Baberu deleted mid-run (the Hayai twin,
+//    4). While Baberu is required for the run (every source
+//    except explicit Korean with Hayai), a missing Baberu at
+//    OCR time re-enters the model wait for the CURRENT picture
+//    (the delete aftermath / heal re-downloads it) instead of
+//    failing this and every later picture on the generic
+//    missing-model error behind a cached modelsReady flag.
+export function baberuOcrDeleteRecovery({ includeBaberu, missing } = {}) {
+  return includeBaberu !== false && !!missing;
+}
+// 10. Round-5 HIGH C4: the Settings group Download button is a
+//     deliberate retry for that group — it clears even a
+//     PERMANENT give-up (404 / SHA-twice / quota), like the
+//     per-file DOWNLOAD_MODEL retry always did. Without it the
+//     button was a no-op for exactly the files showing
+//     "download failed — tap to retry", and no UI retry existed.
+//     Scoped manual only: an unscoped/internal manual call and
+//     every automatic source keep the permanent give-up.
+export function manualGroupDownloadRetry({ source, group, groupIds } = {}) {
+  return source === 'manual' && Array.isArray(groupIds) &&
+    groupIds.includes(group);
+}
+// 11. Round-5 HIGH C2, settle side: a queued restart may clear
+//     only the delete tombstone it queued behind. If the doomed
+//     attempt settled on a genuine failure instead (permanent
+//     404, network, transient), that error/give-up stands and
+//     the queue drops — clearing it auto-restarted a permanent
+//     failure and wiped its give-up. No recorded error/give-up
+//     (delete finished, attempt settled clean) restarts.
+export function queuedRestartSettleWanted({ errorReason, gaveUpReason, manualRetry } = {}) {
+  // Round-6 HIGH C4: a queued explicit group/per-file manual
+  // RETRY keeps its permanent-clear provenance — the doomed
+  // attempt settling on a genuine permanent failure does not
+  // cancel the user's deliberate retry. Required/manual wants
+  // keep the tombstone-only rule above.
+  if (manualRetry) return true;
+  const tombstone = (r) => !r ||
+    String(r).includes('deleted during download') ||
+    String(r).includes('Korean OCR was deleted');
+  return tombstone(errorReason) && tombstone(gaveUpReason);
+}
+// 12. Round-6 HIGH C5/C1: a required model (Baberu, detector,
+//     inpaint while skip-inpaint is off) deleted DURING a run's
+//     model wait settles on the delete tombstone, classified
+//     permanent — the wait threw the current picture instead of
+//     re-waiting for the delete aftermath's re-download. A
+//     tombstone error/give-up for a still-required group is a
+//     re-wait, never a throw. Genuine failures still throw.
+export function waitTombstoneRewaitWanted({ group, errorReason, gaveUpReason, includeBaberu, includeInpaint } = {}) {
+  const required = group === 'detector' ||
+    (group === 'inpaint' && includeInpaint !== false) ||
+    (group === 'ocr-baberu' && includeBaberu !== false);
+  if (!required) return false;
+  const tombstone = (r) => !!r && String(r).includes('deleted during download');
+  return tombstone(errorReason) || tombstone(gaveUpReason);
+}
+
+// 13. Round-7 HIGH C3: a Hayai restart queued as 'required'
+//     (Korean selected / run under Korean, blocked behind a
+//     delete) is only still wanted while Hayai is required —
+//     explicit Korean or auto. Switching to ja/en/zh before the
+//     restart lands (settle hook, watchdog, or the delete
+//     aftermath) must drop it, exactly like the Baberu
+//     required queue drops under Korean and the inpaint
+//     required queue drops under skip-inpaint. A manual /
+//     manual-retry want restarts regardless of source.
+export function hayaiQueuedRestartWanted({ kind, sourceLang } = {}) {
+  if (kind === 'manual' || kind === 'manual-retry') return true;
+  return sourceLang === 'ko' || sourceLang === 'auto';
+}
+// 14. Round-7 HIGH C5 (Baberu round-6 C3 twin): a download
+//     trigger delayed in ensureMlHost while its group was
+//     deleted must not start after the delete when the group
+//     is no longer required (Baberu under explicit Korean,
+//     inpaint under skip-inpaint) — starting snapshots the
+//     post-delete tombstone and resurrects the deleted model,
+//     and the delete aftermath does not re-download a
+//     not-required group, so nothing undoes it. Still-required
+//     proceeds: it IS the aftermath re-download. Detector is
+//     always required; Hayai has its opt-out gate instead.
+export function deletedDuringEnsureAbort({ group, genChanged, deleteInProgress, includeBaberu, includeInpaint, includeDistil } = {}) {
+  if (!genChanged && !deleteInProgress) return false;
+  if (group === 'ocr-baberu') return includeBaberu === false;
+  if (group === 'inpaint') return includeInpaint === false;
+  // Round-8 HIGH C1: Distil deleted while its trigger waited in
+  // ensureMlHost, under a source that does not want it (non-ja,
+  // or the test off) — starting now resurrects the delete.
+  if (group === 'ocr-distil') return includeDistil === false;
+  return false;
+}
+// 15. Round-8 HIGH C1: Distil is a debug-optional Japanese test
+//     model, never a required gate (the popup already treats it
+//     that way). It downloads only while Japanese is selected
+//     AND the test is on — the watchdog/download-all gate used
+//     to check the test alone, so deleting Distil under
+//     en/zh/ko/auto resurrected it. A delete under non-ja
+//     sticks; an explicit Settings group Download still
+//     fetches it (the worker's manual-scope exception).
+export function distilDownloadWanted({ ocrDistilTest, sourceLang } = {}) {
+  return !!ocrDistilTest && sourceLang === 'ja';
+}
+//     Missing / failed / deleted Distil under ja+test falls
+//     back to Baberu for the current picture/run instead of
+//     failing it — there was no recovery path at all. A delete
+//     still in flight counts: OCR must not race the byte
+//     removal when Baberu is already gated ready.
+export function distilBaberuFallbackWanted({ useDistil, missing, deleteInProgress } = {}) {
+  return !!useDistil && (!!missing || !!deleteInProgress);
 }
 
 // Baberu character vocab, bundled (JSON array; id>=4 -> charset[id-4]).
@@ -162,6 +460,7 @@ export async function getModelStatus(opts = {}) {
     // file as required.
     if (g.id === 'ocr-distil' && !opts.includeDistil) continue;
     if (g.id === 'inpaint' && opts.includeInpaint === false) continue;
+    if (g.id === 'ocr-hayai' && !opts.includeHayai) continue;
     const files = [];
     let done = true, sizeMismatch = false;
     for (const f of g.files) {
@@ -192,9 +491,15 @@ export async function getModelStatus(opts = {}) {
         if (rec.data) downloaded = true;
         else downloaded = hasExactChunkSet(keys, f.id, rec.chunks);
       }
+      // present: any stored record or chunk, even a partial
+      // download with no manifest yet — Settings must offer
+      // Delete for it (a partial Hayai otherwise can never be
+      // deleted and its opt-out never set).
+      const chunkInfo = chunkKeyInfo(keys, f.id);
+      const present = !!rec || chunkInfo.indices.size > 0 || chunkInfo.malformed.length > 0;
       files.push({
         id: f.id, file: f.file, bytes: rec ? rec.bytes : 0,
-        expectedBytes: f.bytes, downloaded, bytesOk, strayChunks,
+        expectedBytes: f.bytes, downloaded, bytesOk, strayChunks, present,
         // 2.4.36 (M2): whether the cached bytes were verified against the
         // pinned SHA-256 (once per install — see downloadFileToIdb and
         // offscreen modelBuffer). Size-only bytesOk cannot tell a
@@ -210,7 +515,7 @@ export async function getModelStatus(opts = {}) {
       if (rec && !bytesOk) { done = false; sizeMismatch = true; }
       if (!downloaded) { done = false; continue; }
     }
-    out.push({ id: g.id, label: g.label, labelKey: g.labelKey, required: !!g.required, downloaded: done, sizeMismatch, files });
+    out.push({ id: g.id, label: g.label, labelKey: g.labelKey, required: !!g.required, optional: !!g.optional, downloaded: done, sizeMismatch, present: files.some(f => f.present), files });
   }
   return out;
 }
@@ -294,11 +599,15 @@ export async function getModelDownloadState(opts = {}) {
   // every file (per-file lookups keep working), but missing/totalBytes/
   // loadedBytes cover only the models the run actually needs. Distil
   // counts only when the test is on (opts.includeDistil).
-  // Skip-inpaint runs never load LaMa, so its 206MB must not gate the run
-  // (opts.includeInpaint === false). Default keeps it required.
+  // includeBaberu/includeInpaint default true; explicit false
+  // excludes the group (explicit Korean never loads Baberu;
+  // skip-inpaint never loads LaMa). onlyGroups still scopes first,
+  // so a partial inpaint-only resume gates on inpaint alone.
   const gated = files.filter(f =>
     (!Array.isArray(opts.onlyGroups) || opts.onlyGroups.includes(f.group)) &&
     (opts.includeDistil || f.group !== 'ocr-distil') &&
+    (opts.includeHayai || f.group !== 'ocr-hayai') &&
+    (opts.includeBaberu !== false || f.group !== 'ocr-baberu') &&
     (opts.includeInpaint !== false || f.group !== 'inpaint'));
   const missing = gated.filter(f => !f.done);
   return {
@@ -1395,7 +1704,9 @@ export async function downloadFileToIdb(fileId, url, onProgress, signal, opts) {
     const contentType = resp.headers.get('content-type');
     if (contentType != null) {
       const mediaType = String(contentType).split(';')[0].trim().toLowerCase();
-      if (mediaType !== 'application/octet-stream') {
+      // HF serves .onnx as octet-stream but tokenizer.json as
+      // text/plain; exact size + sha256 below are the real check.
+      if (!['application/octet-stream', 'text/plain', 'application/json'].includes(mediaType)) {
         stopInactivity();
         throw new Error(`unexpected response from Hugging Face (got ${mediaType})`);
       }

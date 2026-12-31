@@ -1,4 +1,4 @@
-// Round-2 slice A HIGH regressions (main):
+// Round-2 slice A HIGH regressions (main + korean-hayai merged):
 // 1. Close Drive preview during join: folder claim proves close and
 //    cancels pre — the joining run must be cancelled too, not wake
 //    and claim-fetch/paint/count the closed picture.

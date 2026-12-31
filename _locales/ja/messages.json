@@ -535,6 +535,9 @@
   "model_distil": {
     "message": "OCR (テスト中)"
   },
+  "model_hayai": {
+    "message": "Korean OCR (optional)"
+  },
   "ocr_distil_test": {
     "message": "OCR (テスト中)"
   },

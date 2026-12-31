@@ -819,7 +819,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (formLoaded) refreshPro();
   // 2.4.30 (A-D6): enabling the Distil test adds its model row to the
   // list (the worker starts the lazy download) — refresh so it shows.
-  if (formLoaded && s.ocrDistilTest && !(changes.settings.oldValue || {}).ocrDistilTest) {
+  if (formLoaded && ((s.ocrDistilTest && !(changes.settings.oldValue || {}).ocrDistilTest) || s.sourceLang !== (changes.settings.oldValue || {}).sourceLang)) {
     refreshModels();
   }
 });
@@ -1527,7 +1527,13 @@ async function refreshModels() {
     return;
   }
   modelsBusyRetries = 0;
-  const missing = r.models.filter(g => !g.downloaded);
+  // Download-all scope: a user-deleted optional group (Korean OCR)
+  // stays deleted — only its own Download button (or selecting
+  // Korean source) brings it back, not a Download-all for others.
+  // Distil is debug-optional (round-8 C1): Download-all must not
+  // resurrect a deleted Distil under non-ja — only its own group
+  // Download button (or ja+test) fetches it.
+  const missing = r.models.filter(g => !g.downloaded && !g.deletedOptOut && g.id !== 'ocr-distil');
   for (const g of r.models) for (const f of g.files) fileToGroup[f.id] = g.id;
   // Download one or more groups; progress arrives via ct/model-progress.
   // 2.4.29: one message starts every missing file through the same
@@ -1677,7 +1683,7 @@ async function refreshModels() {
       dl.onclick = () => { downloadGroups([g]); refreshModels(); };
       btnBox.appendChild(dl);
     }
-    if (g.downloaded) {
+    if (g.downloaded || g.present) {
       const b = document.createElement('button');
       b.textContent = ctMsg('delete') || 'Delete';
       b.disabled = groupBusy;
