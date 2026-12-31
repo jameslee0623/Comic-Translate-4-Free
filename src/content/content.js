@@ -4731,6 +4731,7 @@
     lastPillSticky = !!sticky;
     lastPillGrant = null; // plain pills carry no grant button
     p.innerHTML = html;
+    bindPillButtons(p, null); // live progress pill's Cancel button, if present
     mirrorPillStatus(p.textContent);
     // Panel/pill toggle: when the debug panel is showing, the pill stays
     // hidden (its text is mirrored into the panel above). Only show the
@@ -4795,6 +4796,26 @@
     // the handlers and leave the pill's buttons dead.
     const x = p.querySelector('#ct-pill-x');
     if (x) x.onclick = e => { e.preventDefault(); p.style.display = 'none'; };
+    const c = p.querySelector('#ct-pill-cancel');
+    if (c) c.onclick = e => {
+      e.preventDefault();
+      c.disabled = true;
+      c.style.opacity = '.6';
+      // Same tab-scoped cancel as the popup Cancel button: no tabId,
+      // the worker infers this content script's tab from the sender,
+      // so only this tab's current run/pre stops.
+      try {
+        chrome.runtime.sendMessage({ type: 'ct/cancel-run' }, r => {
+          if (r && r.ok) return; // cancelled progress pill replaces this one
+          void chrome.runtime.lastError;
+          c.disabled = false;
+          c.style.opacity = '';
+        });
+      } catch {
+        c.disabled = false;
+        c.style.opacity = '';
+      }
+    };
     const g = p.querySelector('#ct-pill-grant');
     if (g && grant && grant.host) g.onclick = e => {
       e.preventDefault();
@@ -5293,8 +5314,16 @@
     // on every update, so long stages (inpaint, translate) left the page with
     // no visible progress between updates. done/cancelled still auto-hide;
     // errors stay until dismissed.
+    let cancelLabel = 'Cancel';
+    try {
+      const m = chrome.i18n.getMessage('cancel');
+      if (m) cancelLabel = m;
+    } catch { /* English fallback */ }
     showPill('Comic Translate 4 Free — ' + esc(stageLabel(stage)) +
-      ' ' + Math.round((progress || 0) * 100) + '%', true);
+      ' ' + Math.round((progress || 0) * 100) + '%' +
+      ' <button id="ct-pill-cancel" style="margin-left:8px;padding:4px 10px;border:1px solid #8c2f2f;border-radius:6px;' +
+      'background:#8c2f2f;color:#fff;font:600 12px sans-serif;cursor:pointer">' +
+      esc(cancelLabel) + '</button>', true);
   }
 
   // ------------------------------------------------------------ completion chime
