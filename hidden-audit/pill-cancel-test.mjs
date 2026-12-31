@@ -1,6 +1,7 @@
-// Pill Cancel (James approved preview 2026-12-31): Cancel button at
-// right end of the live status pill, after progress text, red
-// #8c2f2f, cancels this tab's current run/pre like popup Cancel.
+// Pill Cancel (James approved preview 2026-12-31): Cancel button
+// pinned to the live status pill's top-right corner, fixed-width
+// row, message wraps left/below, red #8c2f2f, cancels this tab's
+// current run/pre like popup Cancel.
 // Run: node hidden-audit/pill-cancel-test.mjs
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
@@ -27,8 +28,13 @@ const sandbox = {
 vm.createContext(sandbox);
 vm.runInContext(content.slice(a, b) + '\nglobalThis.__run = pillProgress;', sandbox);
 sandbox.__run('translate', 0.42);
-check('progress text first', pillHtml.startsWith('Comic Translate 4 Free — translate 42%'));
-check('Cancel button after progress, right end', pillHtml.indexOf('42%') < pillHtml.indexOf('id="ct-pill-cancel"'));
+check('fixed-width flex row, top-aligned', pillHtml.startsWith(
+  '<span style="display:flex;align-items:flex-start;gap:8px;width:min(312px,calc(100vw - 60px))">'));
+check('message column wraps left', pillHtml.includes(
+  '<span style="flex:1;min-width:0;overflow-wrap:anywhere">Comic Translate 4 Free — translate 42%</span>'));
+check('Cancel pinned right, never shrinks', pillHtml.includes(
+  '<button id="ct-pill-cancel" style="flex:none;margin-left:auto;'));
+check('Cancel after progress text', pillHtml.indexOf('42%') < pillHtml.indexOf('id="ct-pill-cancel"'));
 check('Cancel red #8c2f2f', pillHtml.includes('background:#8c2f2f'));
 check('Cancel label from locale key', pillHtml.includes('>Cancel</button>'));
 check('progress pill sticky', pillSticky === true);

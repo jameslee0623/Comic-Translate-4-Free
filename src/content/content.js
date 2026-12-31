@@ -5319,11 +5319,19 @@
       const m = chrome.i18n.getMessage('cancel');
       if (m) cancelLabel = m;
     } catch { /* English fallback */ }
-    showPill('Comic Translate 4 Free — ' + esc(stageLabel(stage)) +
-      ' ' + Math.round((progress || 0) * 100) + '%' +
-      ' <button id="ct-pill-cancel" style="margin-left:8px;padding:4px 10px;border:1px solid #8c2f2f;border-radius:6px;' +
+    // Approved layout: fixed-width row, message wraps in the left
+    // column, Cancel stays pinned to the pill's top-right corner no
+    // matter how long the message gets. Width = pill max-width 340
+    // minus its 14px side padding and 1px borders; the vw cap keeps
+    // the whole pill on narrow phone screens.
+    showPill('<span style="display:flex;align-items:flex-start;gap:8px;' +
+      'width:min(312px,calc(100vw - 60px))">' +
+      '<span style="flex:1;min-width:0;overflow-wrap:anywhere">Comic Translate 4 Free — ' +
+      esc(stageLabel(stage)) + ' ' + Math.round((progress || 0) * 100) + '%</span>' +
+      '<button id="ct-pill-cancel" style="flex:none;margin-left:auto;padding:4px 10px;' +
+      'border:1px solid #8c2f2f;border-radius:6px;' +
       'background:#8c2f2f;color:#fff;font:600 12px sans-serif;cursor:pointer">' +
-      esc(cancelLabel) + '</button>', true);
+      esc(cancelLabel) + '</button></span>', true);
   }
 
   // ------------------------------------------------------------ completion chime
