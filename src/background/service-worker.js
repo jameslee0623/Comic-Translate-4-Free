@@ -6558,7 +6558,7 @@ async function waitForModels(runId, includeDistil, includeHayai, onlyGroups, gat
       // Only gated files: skip-inpaint/distil-off must not clear the
       // in-flight mark of a LaMa/distil download still running.
       for (const f of state.files) {
-        if (f.group === 'inpaint' && includeInpaint === false) continue;
+        if (f.group === 'inpaint' && gate.includeInpaint === false) continue;
         if (f.group === 'ocr-distil' && !useDistil) continue;
         modelDownloadInflight.delete(f.id);
       }

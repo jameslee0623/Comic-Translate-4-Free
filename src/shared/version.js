@@ -17,7 +17,7 @@
 // the footer falls back to BUILD — showed a wrong build identity in
 // bug reports). build.sh still rewrites each built copy's BUILD to
 // that browser's manifest version and asserts the rewrite landed.
-export const BUILD = '2.6.0';
+export const BUILD = '2.6.1';
 // Git commit this build was made from, injected by build.sh into the
 // built copy (source tree stays 'dev'). Shown in the diagnostic log so
 // a pasted log says exactly which code was running (James, 2026-12-27:

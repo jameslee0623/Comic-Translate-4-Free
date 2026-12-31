@@ -133,5 +133,9 @@ check('lazy long page data-src present', content.includes('data-src') || content
 check('translation mismatch salvage present', read('src/background/translators.js').length > 0 &&
   (sw.includes('partialTranslation') || read('src/background/translators.js').includes('partial')));
 
+check('waitForModels inpaint gate scoped (2.6.0 includeInpaint crash)',
+  sw.includes("f.group === 'inpaint' && gate.includeInpaint === false") &&
+  !sw.includes("f.group === 'inpaint' && includeInpaint === false"));
+
 console.log(failures ? failures + ' FAILURES' : 'ALL PASS');
 process.exit(failures ? 1 : 0);
