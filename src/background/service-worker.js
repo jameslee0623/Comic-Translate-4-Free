@@ -2768,6 +2768,10 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
             // exempts a small manual main (round15 A1).
             viewerPics[0].drivePreviewClaim = true;
             list = [viewerPics[0]];
+            // Preview run is this picture only: filmstrip/grid
+            // thumbnails in the viewer inventory must not make
+            // it partial (James 2.6.2: 7-10 big could not load).
+            r = { ...r, images: list, total: 1, unresolved: 0, blockedBig: 0 };
             if (!opts.quiet) diagPush('Drive preview: token preview with no file id — using the usable viewer picture from inventory.');
           }
         } else {
@@ -2780,6 +2784,7 @@ async function getPipelineImages(tabId, settings, tabUrl, opts = {}) {
         // Viewer listed other pictures too (filmstrip): the preview
         // picture is the run, never the strip.
         list = list.filter(im => im && im.src && drivePicId(im.src) === expectedDriveId);
+        r = { ...r, images: list, total: list.length, unresolved: 0, blockedBig: 0 };
       }
     }
     total = r?.total || list.length;
@@ -7041,6 +7046,55 @@ async function maybeShowSupportPopupAtLimit(tabId) {
   }
 }
 
+
+// Drive cache identity by file id across capture sizes (James live
+// 2.6.2): pre captures the next picture at h1600, switch auto
+// captures the same file at h962. Content-hash+dims cache keys
+// differ, so pre reported done and auto re-OCR'd. Alias maps
+// file id + Tier-1 settings segments -> the Tier-1 key pre wrote;
+// lookup serves that entry (render scales it to the viewer) when
+// aspect matches. Committed only after a complete Tier-1 write
+// (or a complete content hit), never on lookup, so the smaller
+// switch capture cannot overwrite the larger pre entry.
+const DRIVE_CACHE_ALIASES_KEY = 'ctDriveCacheAliases';
+const drivePendingByTab = new Map(); // tabId -> Drive file id
+function driveAliasKey(driveId, tier1Key) {
+  const seg = String(tier1Key || '').split('~');
+  return driveId && seg.length >= 9 ? driveId + '~' + seg.slice(3).join('~') : '';
+}
+async function commitDriveCacheAlias(tabId, tier1Key) {
+  try {
+    const driveId = drivePendingByTab.get(tabId) || '';
+    const key = driveAliasKey(driveId, tier1Key);
+    if (!key) return;
+    const got = await chrome.storage.session.get(DRIVE_CACHE_ALIASES_KEY);
+    const aliases = (got && got[DRIVE_CACHE_ALIASES_KEY]) || {};
+    if (aliases[key] === tier1Key) return;
+    delete aliases[key];
+    aliases[key] = tier1Key;
+    const keys = Object.keys(aliases);
+    for (const k of keys.slice(0, Math.max(0, keys.length - 200))) delete aliases[k];
+    await chrome.storage.session.set({ [DRIVE_CACHE_ALIASES_KEY]: aliases });
+  } catch { /* alias is an optimization; content key still works */ }
+}
+async function lookupDriveCacheAlias(srcUrl, tier1Key, w, h) {
+  try {
+    const driveId = (typeof drivePicId === 'function') ? drivePicId(srcUrl || '') : '';
+    const key = driveAliasKey(driveId, tier1Key);
+    if (!key) return null;
+    const got = await chrome.storage.session.get(DRIVE_CACHE_ALIASES_KEY);
+    const aliases = (got && got[DRIVE_CACHE_ALIASES_KEY]) || {};
+    const storedKey = aliases[key];
+    if (!storedKey || storedKey === tier1Key) return null;
+    const entry = await pageCacheGet(storedKey);
+    if (!entry || !entry.imageDataUrl || !Array.isArray(entry.blocks) || !entry.blocks.length) return null;
+    if (!entry.width || !entry.height || !w || !h) return null;
+    const ratio = (entry.width / entry.height) / (w / h);
+    if (ratio < 0.98 || ratio > 1.02) return null;
+    return { entry, tier1Key: storedKey };
+  } catch { return null; }
+}
+
 // Shared page-cache lookup (normal runs + pre-translation): Tier 1 first,
 // then Tier 2; legacy v1 as fallback. Shapes: a full hit returns the
 // entry (blocks with translations), a Tier-1-only hit returns
@@ -7051,19 +7105,32 @@ async function maybeShowSupportPopupAtLimit(tabId) {
 // inpaint did not), so the caller resumes with mask/inpaint only. A
 // partial is NEVER returned as a renderable entry. A legacy hit returns
 // the entry, a miss returns null. `tier` is only for the diag lines.
-async function lookupPageCache(rgba, w, h, settings, tabId, tier) {
+async function lookupPageCache(rgba, w, h, settings, tabId, tier, srcUrl = '') {
   try {
     if (await isIncognitoTab(tabId)) return null;
     // Two-tier lookup: Tier 1 (target-independent) first, then Tier 2
     // (targetLang + backend). A Tier-1 hit with a new targetLang
     // translates only — skipping detect/OCR/inpaint.
-    const tier1Key = await buildCacheKeyTier1(rgba, w, h, settings);
+    let tier1Key = await buildCacheKeyTier1(rgba, w, h, settings);
+    const driveId = (typeof drivePicId === 'function') ? drivePicId(srcUrl || '') : '';
+    if (driveId) drivePendingByTab.set(tabId, driveId);
     let tier1Entry = await pageCacheGet(tier1Key);
     // Dimension guard: the entry must match the CURRENT (scaled) capture
     // dims. A mismatch means the entry was stored at different dims
     // (e.g. before the R3 normalization) — treat as miss and overwrite.
     if (tier1Entry && (tier1Entry.width !== w || tier1Entry.height !== h)) {
       tier1Entry = null;
+    }
+    if (!tier1Entry && driveId) {
+      const alias = await lookupDriveCacheAlias(srcUrl, tier1Key, w, h);
+      if (alias) {
+        tier1Entry = alias.entry;
+        tier1Key = alias.tier1Key;
+        diagPush('  Drive cache hit by file id (pre-translated at ' +
+          tier1Entry.width + 'x' + tier1Entry.height + ', serving scaled).');
+      }
+    } else if (tier1Entry && tier1Entry.imageDataUrl && driveId) {
+      await commitDriveCacheAlias(tabId, tier1Key);
     }
     if (tier1Entry) {
       const tier2Key = buildCacheKeyTier2(tier1Key, settings);
@@ -7231,13 +7298,15 @@ async function writeInpaintCache(tier1Key, w, h, finalDataUrl, blocks, effSettin
     if (await isIncognitoTab(tabId)) return 'skipped';
     if (!Array.isArray(blocks) || !blocks.length) return 'skipped';
     if (!blocks.some(b => b && typeof b.text === 'string' && b.text.trim())) return 'skipped';
-    return (await pageCachePut(tier1Key, {
+    const stored = await pageCachePut(tier1Key, {
       imageDataUrl: finalDataUrl, width: w, height: h,
       blocks: blocksNoTranslations(blocks), mode,
       // Resolved source language ('auto' already detected above) —
       // reused verbatim on Tier-1 hits instead of re-detecting (G10).
       sourceLang: effSettings.sourceLang,
-    })) === true;
+    });
+    if (stored === true) await commitDriveCacheAlias(tabId, tier1Key);
+    return stored === true;
   } catch (e) {
     diagPush('Inpaint cache write failed: ' + String((e && e.message) || e).slice(0, 120));
     return false;
@@ -9315,7 +9384,7 @@ async function pretranslateImage(job, imageUrl, pageUrl, sourceTabId, settings, 
     // translation) to do. A PARTIAL hit (per-stage caching) resumes
     // below with detect/OCR (and translate, when cached) skipped —
     // it must NOT report done here.
-    const cacheHit = await lookupPageCache(rgba, w, h, settings, sourceTabId, 'pretranslate');
+    const cacheHit = await lookupPageCache(rgba, w, h, settings, sourceTabId, 'pretranslate', imageUrl);
     let partialEntry = null, cachedTranslations = null, cachedBackend = null;
     const stageSaved = { ocr: false, inpaint: false, translate: false };
     let tier1Key = null;
@@ -11263,7 +11332,7 @@ async function runPipeline(tabId, opts = {}) {
       // An early return inside try still runs the finally below (runs.delete +
       // dropping staged pixel payloads), so cleanup is unchanged.
       checkCancelled(runId);
-      const cacheHit = await lookupPageCache(rgba, w, h, settings, tabId, tier);
+      const cacheHit = await lookupPageCache(rgba, w, h, settings, tabId, tier, manualSrc || img.src);
       if (opts.cacheOnlyAuto && !(cacheHit && !cacheHit.partial && !cacheHit.tier1Only)) return { ok: true, noText: true, cached: false };
       // Incremental per-stage caching (2026-12-17): a partial hit
       // (OCR saved, inpaint not done; translations too when translate
