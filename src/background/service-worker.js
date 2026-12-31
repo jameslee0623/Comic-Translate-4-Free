@@ -3161,8 +3161,24 @@ async function loadPipelineImagePixels(tabId, info, settings, tabUrl, opts = {})
   // Skip page-fetch for a host that failed it recently (see pageFetchDead
   // above): the page's fetch is CORS-blocked there, so it always fails
   // after ~800ms. Go straight to worker-fetch instead.
+  // Drive auto/pre capture (James 2.6.1): the claim URL is
+  // lh3.google.com/u/0/d/<id>=w1920; page/worker fetch of that
+  // host 403s and the background tab then redirects to rd-d.
+  // Manual right-click works because the visible copy lives on
+  // lh3.googleusercontent.com and page-fetch reads it. Fetch the
+  // same Drive file from that host first; identity/cache keep
+  // info.src unchanged.
+  let fetchSrc = info.src;
+  try {
+    const fu = new URL(info.src);
+    if (fu.hostname.toLowerCase() === 'lh3.google.com' &&
+        typeof drivePicId === 'function' && drivePicId(info.src)) {
+      fu.hostname = 'lh3.googleusercontent.com';
+      fetchSrc = fu.toString();
+    }
+  } catch {}
   let fetchHost = '';
-  try { fetchHost = new URL(info.src).hostname.toLowerCase(); } catch {}
+  try { fetchHost = new URL(fetchSrc).hostname.toLowerCase(); } catch {}
   throwIfRunCancelled();
   const deadSince = fetchHost ? pageFetchDead.get(fetchHost) : 0;
   const deadShortSince = fetchHost ? pageFetchDeadShort.get(fetchHost) : 0;
@@ -3191,7 +3207,7 @@ async function loadPipelineImagePixels(tabId, info, settings, tabUrl, opts = {})
     // receiver at all.
     const fetchFrame = (info.frameId != null) ? info.frameId : 0;
     const fetchAttempt = (frameOpts, identityOnly, timeoutMs) => raceCancel(Promise.race([
-      chrome.tabs.sendMessage(tabId, { type: 'ct/fetch-image-bytes', srcUrl: info.src, pageUrl: tabUrl || '', viewerOnly: info.frameId != null, targetedFrame: info.frameId != null, identityOnly }, frameOpts),
+      chrome.tabs.sendMessage(tabId, { type: 'ct/fetch-image-bytes', srcUrl: fetchSrc, pageUrl: tabUrl || '', viewerOnly: info.frameId != null, targetedFrame: info.frameId != null, identityOnly }, frameOpts),
       new Promise((_, rej) => setTimeout(() => rej(new Error('page download timed out after ' + (CAPTURE_FETCH_TIMEOUT_MS / 1000) + 's')), Math.max(1, timeoutMs))),
     ]));
     let f;
@@ -3238,7 +3254,7 @@ async function loadPipelineImagePixels(tabId, info, settings, tabUrl, opts = {})
     attempts.push({ tier: 'worker-fetch', ms: 0, ok: false, error: 'download skipped (overall capture budget exhausted)' });
   } else {
   try {
-    const { rgba, w, h, bytes } = await fetchImagePixels(info.src, tabUrl, { sourceUrl: tabUrl, signal: runSignal, budgetMs: LOAD_IMAGE_OVERALL_CAP_MS, deadline: Date.now() + Math.max(0, LOAD_IMAGE_OVERALL_CAP_MS - (performance.now() - capStart)) });
+    const { rgba, w, h, bytes } = await fetchImagePixels(fetchSrc, tabUrl, { sourceUrl: tabUrl, signal: runSignal, budgetMs: LOAD_IMAGE_OVERALL_CAP_MS, deadline: Date.now() + Math.max(0, LOAD_IMAGE_OVERALL_CAP_MS - (performance.now() - capStart)) });
     const mismatch = decodedSizeMismatch(w, h, info);
     if (mismatch) {
       failures.push('download: ' + mismatch);
@@ -3306,7 +3322,7 @@ async function loadPipelineImagePixels(tabId, info, settings, tabUrl, opts = {})
   // tip names a gesture that does not exist there; the pill is the
   // path and the explanation below still applies.
   const isPhoneBrowser = /Android|iPhone|iPad/i.test((typeof navigator !== 'undefined' && navigator.userAgent) || '');
-  const bypassTip = (serverRefused && !opts.srcUrl && !isPhoneBrowser)
+  const bypassTip = (serverRefused && !opts.srcUrl && !isPhoneBrowser && !(typeof drivePicId === 'function' && drivePicId(info.src || '')))
     ? (chrome.i18n.getMessage('err_bypass_tip',
         [chrome.i18n.getMessage('ctx_send_image') || 'Send to Comic Translate 4 Free'])
         || 'Tip: right-click the picture and choose "Send to Comic Translate 4 Free" to bypass this block.')

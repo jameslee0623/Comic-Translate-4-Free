@@ -4117,10 +4117,25 @@
         const all = allImages().filter(x => x.isConnected && x.complete && x.naturalWidth);
         if (all.length === 1) {
           let sameOrigin = false;
+          let driveRedirect = false;
           try {
-            sameOrigin = new URL(realSrc(all[0]) || all[0].src || '', location.href).origin === new URL(srcUrl, location.href).origin;
-          } catch { sameOrigin = false; }
-          if (sameOrigin) im = all[0];
+            const lone = new URL(realSrc(all[0]) || all[0].src || '', location.href);
+            const want = new URL(srcUrl, location.href);
+            sameOrigin = lone.origin === want.origin;
+            // Drive auto/pre (James 2.6.1): lh3.google.com/u/0/d/<id>
+            // redirects the background tab to
+            // lh3.googleusercontent.com/rd-d/<token>=w1920-h962.
+            // Different origin, same picture: the tab navigated the
+            // requested Drive URL and landed on Google's rd-d image
+            // document holding exactly one loaded picture. Accept
+            // only that shape — a lone unrelated image still fails.
+            driveRedirect = /(?:^|\.)google(?:usercontent)?\.com$/i.test(want.hostname) &&
+              /\/(?:d|drive-usercontent)\/[A-Za-z0-9_-]{10,}/.test(want.pathname) &&
+              location.hostname.toLowerCase() === 'lh3.googleusercontent.com' &&
+              /^\/rd-d\//.test(location.pathname) &&
+              lone.hostname.toLowerCase() === 'lh3.googleusercontent.com';
+          } catch { sameOrigin = false; driveRedirect = false; }
+          if (sameOrigin || driveRedirect) im = all[0];
         }
       }
     } else {
